@@ -758,6 +758,10 @@ came here.
   the address of `p` loads come before it as uses (T-259): skip the test and not those loads.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
+  Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
+  The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
+  The foreign preservation premise keeps validated caller identities and release history.
+  Owner transfers, reference results, variable arguments, and normal exit remain incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
   Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
