@@ -707,15 +707,18 @@ without a rewrite.
   connection after 30 s, retries it 3 times, and runs under `sudo timeout -k 10 <bound>`, so
   the signal goes to `apt-get` and not to `sudo`. The first download uses the list of the
   image and has a bound of 30 s. If it fails, the script deletes the azure line from the list,
-  and downloads from `archive.ubuntu.com` at most 3 times with a bound of 90 s. Then it unpacks
+  and uses the remaining mirrors for at most 3 downloads with a bound of 180 s. Then it unpacks
   from the apt cache at most 2 times with a bound of 120 s. Each `apt-get update` has a bound
   of 60 s and may fail or only warn, because an old index often still holds the packages. Each
   unpack first runs `dpkg --configure -a` with a bound of 60 s, because a timeout during an
   unpack leaves dpkg interrupted. The script writes `apt installed the packages in <n> s` to the
-  log. Each "Install the tools" step has `timeout-minutes: 20`. The worst case is 1050 s: 70 +
-  40 s for the first download, 3 x (70 + 100) s for the next 3, 2 x (70 + 130) s for the unpacks
-  and 3 sleeps of 10 s. That is inside the 1200 s step bound, so the last attempt can run to its
-  end. The 3 jobs that had `timeout-minutes: 20` now have 30. The fallback had 2 attempts of 60 s
+  log. Each "Install the tools" step has `timeout-minutes: 25`. The configured commands and
+  waits total 1320 s, including each 10-second KILL delay. Count 70 + 40 s for the first fetch,
+  3 x (70 + 190) s for fallback fetches, 2 x (70 + 130) s for unpacks, and 3 sleeps of 10 s.
+  The 1500 s step bound leaves 180 s for the other setup commands.
+  Four jobs in merge-group runs 46823700931 and 46826653361 exhausted the 90 s fallback bound.
+  The fallback now allows 180 s per download and keeps 3 attempts.
+  The fallback had 2 attempts of 60 s
   until merge-group runs 40565608599 and 40568754082 failed in both. In each run one file trickled
   on one connection. In run 40568754082 the other files came at 3 MB/s and more, but a 3.9 MB file
   did not end in 55 s, a rate of 0.071 MB/s or less, so 95 MB at that rate takes about 1340 s. A new
