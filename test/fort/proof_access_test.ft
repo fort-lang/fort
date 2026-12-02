@@ -1,0 +1,290 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| cast access and storage facts ok
+/// Checks cast access against verified storage and separately bound parameter slots.
+import check_env;
+import fort.diag;
+import fort.fir;
+import fort.proof.access;
+import fort.proof.model;
+import fort.types;
+import modules_env;
+import proof_env;
+import std.str;
+import std.strbuf;
+
+fn live_local_store() void {
+    string[8] lines = {
+        "fn write_word(u16 mut* p) void {",
+        "    *p = 9;",
+        "}",
+        "fn main() i32 {",
+        "    u32 mut word = 0;",
+        "    write_word(cast(&word, u16 mut*));",
+        "    return cast(word, i32);",
+        "}",
+    };
+    string[2] names = {"main", "write_word"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn released_allocation_read() void {
+    string[10] lines = {
+        "fn read_word(u16* p) u16 {",
+        "    return *p;",
+        "}",
+        "fn main() i32 {",
+        "    u32 mut* own mut word = new(u32);",
+        "    *word = 9;",
+        "    u16* view = cast(word, u16*);",
+        "    del(word);",
+        "    return cast(read_word(view), i32);",
+        "}",
+    };
+    string[2] names = {"main", "read_word"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 2 && verdict.related.line == 8);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diag.record_count(diagnostics) == 2);
+    assert(diag.record_at(diagnostics, 0).loc.line == 2);
+    assert(diag.record_at(diagnostics, 1).loc.line == 8);
+}
+
+fn parameter_slots_do_not_alias_argument_storage() void {
+    string[10] lines = {
+        "fn write_word(u16 mut* mut p) void {",
+        "    u32 mut private_word = 0;",
+        "    p = cast(&private_word, u16 mut*);",
+        "    *p = 9;",
+        "}",
+        "fn main() i32 {",
+        "    u32 mut word = 0;",
+        "    write_word(cast(&word, u16 mut*));",
+        "    return cast(word, i32);",
+        "}",
+    };
+    string[2] names = {"main", "write_word"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn rebinding_a_parameter_keeps_the_callers_reference() void {
+    string[14] lines = {
+        "fn replace(u16* mut p, u16* q) void {",
+        "    p = q;",
+        "}",
+        "fn main() i32 {",
+        "    u32 mut* own first = new(u32);",
+        "    u32 mut* own second = new(u32);",
+        "    u16* view = cast(first, u16*);",
+        "    replace(view, cast(second, u16*));",
+        "    del(second);",
+        "    u16 answer = *view;",
+        "    del(first);",
+        "    return cast(answer, i32);",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 5);
+}
+
+fn unsupported_effect_stops_before_a_later_violation() void {
+    string[12] lines = {
+        "fn read_word(u16* p) u16 {",
+        "    if (true) { return *p; }",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    u32 mut* own word = new(u32);",
+        "    u16* view = cast(word, u16*);",
+        "    del(word);",
+        "    return cast(read_word(view), i32);",
+        "}",
+        "",
+        "",
+    };
+    string[2] names = {"main", "read_word"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+}
+
+fn source_facts_reject_corrupt_candidates() void {
+    string[6] lines = {
+        "struct record { u32 word; i32* view; }",
+        "fn shape(u16* narrow) void { record item = record{}; }",
+        "fn main() i32 {",
+        "    u32 word = 0;",
+        "    return cast(word, i32);",
+        "}",
+    };
+    string[2] names = {"main", "shape"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.node* word_type = fir.local_at(context->closure[0], 1)->ty;
+    types.node* narrow_type = fir.local_at(context->closure[1], 1)->ty->elem;
+    access.object storage = {1, word_type, true};
+    access.fact original = access.initial(storage);
+    assert(original.end == 4 && original.alignment == 4);
+    assert(access.check(storage, original, 2, 2, true) == access.status.accepted);
+    access.fact mut candidate = original;
+    candidate.source = 2;
+    assert(!access.transfer(storage, original, candidate));
+    candidate = original;
+    candidate.end = 5;
+    assert(!access.transfer(storage, original, candidate));
+    candidate = original;
+    candidate.alignment = 8;
+    assert(!access.transfer(storage, original, candidate));
+    candidate = original;
+    candidate.layout = narrow_type;
+    assert(!access.transfer(storage, original, candidate));
+    candidate = original;
+    candidate.offset = 2;
+    candidate.alignment = 2;
+    assert(!access.transfer(storage, original, candidate));
+    candidate = original;
+    candidate.end = 2;
+    assert(access.transfer(storage, original, candidate));
+    assert(!access.transfer(storage, candidate, original));
+    candidate.alignment = 2;
+    assert(access.transfer(storage, original, candidate));
+    access.fact mut stronger = candidate;
+    stronger.alignment = 4;
+    assert(!access.transfer(storage, candidate, stronger));
+    assert(access.check(storage, candidate, 4, 2, false) == access.status.range);
+    assert(access.check(storage, candidate, 2, 4, false) == access.status.alignment);
+    candidate.end = 0;
+    assert(access.transfer(storage, original, candidate));
+    assert(access.check(storage, candidate, 1, 1, false) == access.status.empty);
+    access.object mut dead = storage;
+    dead.live = false;
+    assert(access.check(dead, original, 2, 2, false) == access.status.retired);
+
+    types.node* record_type = fir.local_at(context->closure[1], 2)->ty;
+    access.object record_storage = {3, record_type, true};
+    access.fact mut field = access.initial(record_storage);
+    assert(access.check(record_storage, field, 4, 4, true) == access.status.accepted);
+    field.offset = record_type->layout->fields[1].at;
+    assert(access.check(record_storage, field, 2, 2, true) == access.status.overlap);
+    access.fact mut erased = field;
+    erased.layout = narrow_type;
+    assert(!access.transfer(record_storage, field, erased));
+    assert(access.check(record_storage, erased, 2, 2, true) == access.status.invalid);
+}
+
+fn expect_diagnostic(string@ lines, u32 line, string message) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    u64 mut i = 0;
+    while (i < lines.len) {
+        strbuf.append(&text, lines[i]);
+        strbuf.push(&text, '\n');
+        i += 1;
+    }
+    assert(!check_env.check_src(context, strbuf.view(&text)));
+    assert(modules_env.errors(&context->m) == 1);
+    diag.record error = modules_env.report_at(&context->m, 0);
+    assert(error.loc.line == line && error.loc.col == 16);
+    assert(str.find(error.msg, message) >= 0);
+}
+
+fn source_diagnostics_keep_the_cast_position() void {
+    string[8] width = {
+        "fn write_word(u16 mut* p) void {",
+        "    *p = 9;",
+        "}",
+        "fn main() i32 {",
+        "    u8 mut byte = 0;",
+        "    write_word(cast(&byte, u16 mut*));",
+        "    return 0;",
+        "}",
+    };
+    expect_diagnostic(width[..], 6, "a cast never makes the pointee larger (1 to 2 bytes)");
+    string[13] alignment = {
+        "struct record {",
+        "    u8 prefix;",
+        "    u8[2] bytes;",
+        "    u32 alignment;",
+        "}",
+        "fn write_word(u16 mut* p) void {",
+        "    *p = 9;",
+        "}",
+        "fn main() i32 {",
+        "    record mut target = {};",
+        "    write_word(cast(&target.bytes, u16 mut*));",
+        "    return 0;",
+        "}",
+    };
+    expect_diagnostic(alignment[..], 11, "a cast never makes the alignment larger (1 to 2 bytes)");
+    string[16] hidden_slot = {
+        "struct record {",
+        "    u8 scalar;",
+        "    i32* view;",
+        "}",
+        "",
+        "fn write_byte(u8 mut* destination) void {",
+        "    *destination = 1;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    record mut target = {};",
+        "    i32 value = 19;",
+        "    target.view = &value;",
+        "    write_byte(cast(&target.view, u8 mut*));",
+        "    return cast(target.scalar, i32);",
+        "}",
+    };
+    expect_diagnostic(hidden_slot[..], 14, "a 'mut' cast hides the pointer i32* at byte 0");
+}
+
+fn callee_locals_end_before_the_result_escapes() void {
+    string[8] lines = {
+        "fn escape() u16* {",
+        "    u32 mut word = 0;",
+        "    return cast(&word, u16*);",
+        "}",
+        "fn main() i32 {",
+        "    u16* view = escape();",
+        "    return cast(*view, i32);",
+        "}",
+    };
+    string[2] names = {"main", "escape"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source && verdict.at.line == 3);
+    assert(verdict.related.line == 3);
+}
+
+fn main() i32 {
+    source_diagnostics_keep_the_cast_position();
+    callee_locals_end_before_the_result_escapes();
+    live_local_store();
+    released_allocation_read();
+    parameter_slots_do_not_alias_argument_storage();
+    rebinding_a_parameter_keeps_the_callers_reference();
+    unsupported_effect_stops_before_a_later_violation();
+    source_facts_reject_corrupt_candidates();
+    println("cast access and storage facts ok");
+    return 0;
+}

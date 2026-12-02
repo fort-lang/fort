@@ -1,0 +1,143 @@
+/// Checks reference facts against canonical storage and the preceding reference fact.
+import fort.types;
+
+/// The producer derives this object from verified storage, never from address bits.
+struct object {
+    u32 identity;
+    types.node* layout;
+    bool live;
+}
+
+/// Offset and window use bytes. Layout always names the original storage type.
+struct fact {
+    u32 source;
+    types.node* layout;
+    u64 offset;
+    u64 begin;
+    u64 end;
+    u64 alignment;
+}
+
+enum status { accepted, invalid, empty, retired, range, alignment, overlap, unsupported }
+
+fn sized(types.node* ty) bool {
+    return ty != null && ty->kind != types.type_kind.k_void &&
+        ty->kind != types.type_kind.k_null && ty->kind != types.type_kind.k_error &&
+        (ty->kind != types.type_kind.k_struct ||
+         (ty->layout != null && ty->layout->state == types.layout_state.l_resolved)) &&
+        types.type_size_fits(ty);
+}
+
+/// Canonical storage types come from the verified FIR closure.
+fn initial(object storage) fact {
+    if (storage.identity == 0 || !sized(storage.layout)) {
+        return fact{};
+    }
+    return fact{.source = storage.identity, .layout = storage.layout,
+        .end = types.type_sizeof(storage.layout),
+        .alignment = types.type_alignof(storage.layout)};
+}
+
+fn valid(object storage, fact value) bool {
+    fact original = initial(storage);
+    return original.source != 0 && value.source == original.source &&
+        value.layout == original.layout && value.begin <= value.offset &&
+        value.offset <= value.end && value.end <= original.end && value.alignment != 0 &&
+        original.alignment % value.alignment == 0 && value.offset % value.alignment == 0;
+}
+
+/// A transfer can forget accessible bytes and alignment. It cannot add either fact.
+fn transfer(object storage, fact input, fact proposed) bool {
+    return valid(storage, input) && valid(storage, proposed) &&
+        proposed.offset == input.offset && proposed.begin >= input.begin &&
+        proposed.end <= input.end && input.alignment % proposed.alignment == 0;
+}
+
+struct part {
+    types.node* ty;
+    u64 offset;
+}
+
+/// Traverses the original inline layout. Pointer payloads are not inline storage.
+fn disjoint(types.node* layout, u64 begin, u64 width) status {
+    if (!sized(layout) || begin > types.type_sizeof(layout) ||
+        width > types.type_sizeof(layout) - begin) {
+        return status.unsupported;
+    }
+    part[256] mut pending = {};
+    pending[0] = part{layout, 0};
+    u32 mut count = 1;
+    u32 mut work = 0;
+    while (count > 0) {
+        if (work == 256) {
+            return status.unsupported;
+        }
+        work += 1;
+        count -= 1;
+        part item = pending[count];
+        if (!sized(item.ty)) {
+            return status.unsupported;
+        }
+        u64 size = types.type_sizeof(item.ty);
+        if (size == 0 || width == 0 || item.offset >= begin + width ||
+            (item.offset <= begin && size <= begin - item.offset)) {
+            continue;
+        }
+        if (types.type_is_pointer_place(item.ty)) {
+            return status.overlap;
+        }
+        if (item.ty->kind == types.type_kind.k_struct) {
+            for (types.field member : item.ty->layout->fields) {
+                if (count == pending.len) {
+                    return status.unsupported;
+                }
+                pending[count] = part{member.ty, item.offset + member.at};
+                count += 1;
+            }
+        } else if (item.ty->kind == types.type_kind.k_array) {
+            if (!sized(item.ty->elem)) {
+                return status.unsupported;
+            }
+            u64 stride = types.type_sizeof(item.ty->elem);
+            if (stride == 0) {
+                continue;
+            }
+            u64 mut index = 0;
+            if (begin > item.offset) {
+                index = (begin - item.offset) / stride;
+            }
+            while (index < item.ty->len && item.offset + index * stride < begin + width) {
+                if (count == pending.len) {
+                    return status.unsupported;
+                }
+                pending[count] = part{item.ty->elem, item.offset + index * stride};
+                count += 1;
+                index += 1;
+            }
+        }
+    }
+    return status.accepted;
+}
+
+/// Check this range only after transfer validates the complete reaching reference fact.
+fn check(object storage, fact value, u64 width, u64 alignment, bool write) status {
+    if (!valid(storage, value)) {
+        return status.invalid;
+    }
+    if (!storage.live) {
+        return status.retired;
+    }
+    if (width == 0 || value.offset == value.end) {
+        return status.empty;
+    }
+    if (width > value.end - value.offset) {
+        return status.range;
+    }
+    if (alignment == 0 || value.alignment % alignment != 0 || value.offset % alignment != 0) {
+        return status.alignment;
+    }
+    if (write) {
+        return disjoint(storage.layout, value.offset, width);
+    }
+    return status.accepted;
+}
