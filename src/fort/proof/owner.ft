@@ -1,0 +1,107 @@
+/// Proposes ordered effects for one owning scalar argument and result.
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.types;
+
+u32 MAX_OPERATIONS = 256;
+
+struct candidate {
+    fir.func* body;
+    fir.statement*[MAX_OPERATIONS] operations;
+    u32 count;
+    bool complete;
+    u32 result_identity;
+    bool releases_input;
+}
+
+/// The checker derives these locations from the validated body.
+struct relation {
+    fir.func* body;
+    bool replaces;
+    diag.loc released;
+    diag.loc created;
+}
+
+fn find(relation@ known, ast.sym* target) relation {
+    for (relation item : known) {
+        if (item.body != null && item.body->sym == target) {
+            return item;
+        }
+    }
+    return relation{};
+}
+
+fn owning(types.node* ty) bool {
+    return model.reference(ty) && ty->is_own;
+}
+
+fn signature(fir.func* body) bool {
+    return body->ty->params.len == 1 && owning(body->ty->params[0]) &&
+        owning(body->ty->elem) && types.type_assignable(body->ty->elem, body->ty->params[0]);
+}
+
+/// Collects an operation certificate and traces the returned owner backward.
+/// The replay checker proves each effect independently of this trace.
+fn suggest(fir.func* body) candidate {
+    candidate mut proposed = {.body = body};
+    if (!signature(body) || fir.local_count(body) > model.MAX_LOCALS ||
+        fir.block_count(body) > model.MAX_BLOCKS) {
+        return proposed;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            if (proposed.count == MAX_OPERATIONS) {
+                return proposed;
+            }
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            proposed.operations[proposed.count] = stmt;
+            proposed.count += 1;
+            if (stmt->kind == fir.stmt_kind.st_del) {
+                proposed.releases_input = true;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            proposed.complete = true;
+            break;
+        }
+        if (term.kind != fir.term_kind.tk_goto &&
+            term.kind != fir.term_kind.tk_check_overwrite) {
+            return proposed;
+        }
+        cursor = term.target;
+    }
+    u32 mut target = 0;
+    u32 mut remaining = proposed.count;
+    while (remaining > 0) {
+        remaining -= 1;
+        fir.statement* stmt = proposed.operations[remaining];
+        if (stmt->kind != fir.stmt_kind.st_assign || !model.direct(body, stmt->place) ||
+            stmt->place.local != target) {
+            continue;
+        }
+        if (stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+            proposed.result_identity = 2;
+            return proposed;
+        }
+        if (stmt->value.kind != fir.rvalue_kind.rv_use || stmt->value.ops_len != 1) {
+            return proposed;
+        }
+        fir.operand item = fir.rvalue_operand(body, stmt->value, 0);
+        if (item.kind != fir.operand_kind.ok_move || !model.direct(body, item.place)) {
+            return proposed;
+        }
+        target = item.place.local;
+    }
+    if (target == 1) {
+        proposed.result_identity = 1;
+    }
+    return proposed;
+}
