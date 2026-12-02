@@ -1,0 +1,169 @@
+/// Validates borrowed parameter results by a forward walk of each verified callee operation.
+/// The supported summary requires live borrowed arguments and has an empty memory write footprint.
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.types;
+
+/// Inference proposes one parameter local as the return origin of this exact body.
+struct candidate {
+    fir.func* body;
+    u32 origin;
+}
+
+/// This relation remains inside one proof call. The caller never receives a summary token.
+struct relation {
+    fir.func* body;
+    u32 origin;
+}
+
+fn find(relation@ known, ast.sym* target) relation {
+    for (relation item : known) {
+        if (item.body != null && item.body->sym == target) {
+            return item;
+        }
+    }
+    return relation{};
+}
+
+struct slot {
+    bool active;
+    bool initialized;
+    u32 origin;
+}
+
+fn copy_origin(fir.func* body, fir.operand value, slot@ slots) u32 {
+    if (value.kind != fir.operand_kind.ok_copy || !model.direct(body, value.place) ||
+        !model.borrowed(fir.operand_type(body, value))) {
+        return 0;
+    }
+    slot item = slots[value.place.local];
+    if (!item.active || !item.initialized) {
+        return 0;
+    }
+    return item.origin;
+}
+
+fn result_origin(fir.func* body, fir.rvalue value, slot@ slots, relation@ known) u32 {
+    if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
+        return copy_origin(body, fir.rvalue_operand(body, value, 0), slots);
+    }
+    if (value.kind != fir.rvalue_kind.rv_call || value.callee != fir.callee_kind.cl_fn) {
+        return 0;
+    }
+    relation called = find(known, value.callee_sym);
+    if (called.body == null || called.origin == 0 || called.origin > value.ops_len ||
+        called.body->ty != value.callee_sym->ty ||
+        cast(value.ops_len, u64) != called.body->ty->params.len) {
+        return 0;
+    }
+    u32 mut i = 0;
+    u32 mut returned = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        types.node* target = called.body->ty->params[i];
+        if (!model.borrowed(target) ||
+            !types.type_assignable(target, fir.operand_type(body, item))) {
+            return 0;
+        }
+        u32 origin = copy_origin(body, item, slots);
+        if (origin == 0) {
+            return 0;
+        }
+        if (i + 1 == called.origin) {
+            returned = origin;
+        }
+        i += 1;
+    }
+    return returned;
+}
+
+fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ known) bool {
+    switch (stmt->kind) {
+    case fir.stmt_kind.st_live:
+        if (stmt->local == 0 || slots[stmt->local].active) {
+            return false;
+        }
+        slots[stmt->local] = slot{.active = true};
+        return true;
+    case fir.stmt_kind.st_dead:
+        if (stmt->local == 0 || !slots[stmt->local].active) {
+            return false;
+        }
+        slots[stmt->local] = slot{};
+        return true;
+    case fir.stmt_kind.st_assign:
+        if (!model.direct(body, stmt->place) ||
+            !model.borrowed(fir.place_type(body, stmt->place))) {
+            return false;
+        }
+        u32 target = stmt->place.local;
+        if (fir.local_at(body, target)->kind == fir.local_kind.lk_named &&
+            !slots[target].active) {
+            return false;
+        }
+        u32 origin = result_origin(body, stmt->value, slots[..], known);
+        if (origin == 0) {
+            return false;
+        }
+        slots[target] = slot{true, true, origin};
+        return true;
+    case fir.stmt_kind.st_del:
+        return false;
+    }
+}
+
+/// Checks all operations independently of the backward inference walk.
+/// The caller supplies verified FIR and relations validated within the same unchanged closure.
+fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
+    diag.loc at = model.location(body);
+    if (proposed.body != body) {
+        return model.missing(model.reason.body_identity, at);
+    }
+    if (proposed.origin == 0 || cast(proposed.origin, u64) > body->ty->params.len ||
+        !model.borrowed(body->ty->elem)) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        return model.missing(model.reason.limit, at);
+    }
+    slot[model.MAX_LOCALS] mut slots = {};
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        if (!model.borrowed(fir.local_at(body, i)->ty)) {
+            return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
+        }
+        i += 1;
+    }
+    i = 0;
+    while (cast(i, u64) < body->ty->params.len) {
+        slots[i + 1] = slot{true, true, i + 1};
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!statement(body, stmt, slots[..], known)) {
+                return model.missing(model.reason.unsupported, stmt->loc);
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (!slots[0].initialized || slots[0].origin != proposed.origin) {
+                return model.missing(model.reason.invalid_candidate, term.loc);
+            }
+            return model.result{.outcome = model.outcome.proved};
+        }
+        if (term.kind != fir.term_kind.tk_goto) {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+        cursor = term.target;
+    }
+    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}

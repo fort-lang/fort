@@ -1,0 +1,392 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| proof boundaries and diagnostics ok
+/// Checks missing evidence, empty owners, storage end, and source diagnostics.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import proof_env;
+
+fn expect(string@ lines, model.outcome expected_outcome, model.reason expected_reason,
+    u32 line) void {
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines, names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == expected_outcome && verdict.reason == expected_reason);
+    if (line != 0) {
+        assert(verdict.at.line == line);
+    }
+}
+
+fn an_empty_owner_has_no_obligation() void {
+    string[7] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = null;",
+        "    del(owner);",
+        "    del(owner);",
+        "    i32 result = 0;",
+        "    return result;",
+        "}",
+    };
+    expect(lines[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn an_empty_dereference_is_a_violation() void {
+    string[4] lines = {
+        "fn main() i32 {",
+        "    i32* view = null;",
+        "    return *view;",
+        "}",
+    };
+    expect(lines[..], model.outcome.violation, model.reason.empty_source, 3);
+}
+
+fn normal_storage_end_requires_empty_owners() void {
+    string[4] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return 0;",
+        "}",
+    };
+    expect(lines[..], model.outcome.violation, model.reason.owner_obligation, 3);
+}
+
+fn overwriting_a_live_owner_is_a_violation() void {
+    string[6] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own mut owner = new(i32);",
+        "    owner = new(i32);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    expect(lines[..], model.outcome.violation, model.reason.owner_obligation, 3);
+}
+
+fn a_borrow_copy_keeps_the_released_source() void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    i32* mut copied = null;",
+        "    copied = view;",
+        "    del(owner);",
+        "    i32* third = copied;",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 7 && verdict.related.line == 6);
+    assert(verdict.at.file.len > 0 && verdict.at.col > 0 && verdict.related.col > 0);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diag.record_count(diagnostics) == 2 && diagnostics->errors == 1);
+    diag.record error = diag.record_at(diagnostics, 0);
+    diag.record note = diag.record_at(diagnostics, 1);
+    assert(error.severity == diag.severity.error && error.loc.line == 7);
+    assert(note.severity == diag.severity.note && note.loc.line == 6);
+    assert(note.msg == "the source was released here");
+}
+
+fn a_replacement_does_not_read_the_old_borrow() void {
+    string[11] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own first = new(i32);",
+        "    i32 mut* own second = new(i32);",
+        "    i32* mut view = first;",
+        "    del(first);",
+        "    view = second;",
+        "    i32 answer = *view;",
+        "    del(second);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    expect(lines[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn an_unknown_call_has_no_summary() void {
+    string[8] lines = {
+        "fn choose(i32* value) i32* { return value; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = choose(owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.missing_summary, 4);
+}
+
+fn an_unchecked_wrapper_prevents_closure_success() void {
+    string[9] lines = {
+        "fn choose(i32* value) i32* { return value; }",
+        "fn wrap(i32* value) i32* { return choose(value); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = wrap(owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 2);
+}
+
+fn a_concealed_callee_write_prevents_proof() void {
+    string[10] lines = {
+        "fn write(i32 mut* first, i32* second) i32* {",
+        "    *first = 99;",
+        "    return second;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = write(owner, owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "write"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+}
+
+fn recursion_has_no_checked_summary() void {
+    string[7] lines = {
+        "fn recurse(i32* value) i32* { return recurse(value); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = recurse(owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "recurse"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 1);
+}
+
+fn unsupported_operations_stay_incomplete() void {
+    string[4] branch = {
+        "fn main() i32 {",
+        "    if (true) { return 1; }",
+        "    return 0;",
+        "}",
+    };
+    expect(branch[..], model.outcome.incomplete, model.reason.unsupported, 2);
+    string[5] field = {
+        "struct pair { i32 value; }",
+        "fn main() i32 {",
+        "    pair item = pair{1};",
+        "    return item.value;",
+        "}",
+    };
+    expect(field[..], model.outcome.incomplete, model.reason.unsupported, 3);
+    string[7] raw = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    void* bytes = cast(owner, void*);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    expect(raw[..], model.outcome.incomplete, model.reason.unsupported, 3);
+    string[6] arithmetic = {
+        "fn main() i32 {",
+        "    i32 first = 1;",
+        "    i32 second = 2;",
+        "    return first + second;",
+        "}",
+        "",
+    };
+    expect(arithmetic[..], model.outcome.incomplete, model.reason.unsupported, 4);
+    string[4] loop = {
+        "fn main() i32 {",
+        "    while (true) {}",
+        "    return 0;",
+        "}",
+    };
+    expect(loop[..], model.outcome.incomplete, model.reason.unsupported, 2);
+}
+
+fn invalid_fir_cannot_supply_evidence() void {
+    string[3] lines = {"fn main() i32 {", "    return 0;", "}"};
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    body->blocks.items[0].terminated = false;
+    model.result invalid = proof_env.prove(context);
+    assert(invalid.outcome == model.outcome.incomplete);
+    assert(invalid.reason == model.reason.invalid_fir && invalid.at.line == 2);
+    body->blocks.items[0].terminated = true;
+    u64 count = body->blocks.len;
+    body->blocks.len = 0;
+    model.result no_entry = proof_env.prove(context);
+    assert(no_entry.reason == model.reason.invalid_fir);
+    body->blocks.len = count;
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.func*[1] absent = {};
+    assert(proof.prove(absent[..], 0, &context->lower->rt).reason == model.reason.body_identity);
+    assert(proof.prove(context->closure[..], 1, &context->lower->rt).outcome ==
+        model.outcome.incomplete);
+    assert(proof.prove(context->closure[0..0], 0, &context->lower->rt).outcome ==
+        model.outcome.incomplete);
+}
+
+fn work_limits_cannot_supply_success() void {
+    string[3] lines = {"fn main() i32 {", "    return 0;", "}"};
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    fir.func*[model.MAX_FUNCTIONS + 1] mut many = {};
+    u64 mut i = 0;
+    while (i < many.len) {
+        many[i] = body;
+        i += 1;
+    }
+    assert(proof.prove(many[..], 0, &context->lower->rt).reason == model.reason.limit);
+    fir.func mut* changed = &context->bodies[0];
+    while (fir.local_count(changed) <= model.MAX_LOCALS) {
+        fir.local_add(changed, body->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+}
+
+fn default_results_and_violation_text_stay_distinct() void {
+    model.result zero = {};
+    assert(zero.outcome == model.outcome.incomplete);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(model.result{.outcome = model.outcome.proved}, diagnostics);
+    assert(diag.record_count(diagnostics) == 0);
+    model.report(model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.empty_source}, diagnostics);
+    assert(diag.record_at(diagnostics, 0).msg == "ownership proof found an empty source");
+    model.report(model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation}, diagnostics);
+    assert(diag.record_at(diagnostics, 1).msg ==
+        "ownership proof found an outstanding owner");
+    model.report(model.result{}, diagnostics);
+    assert(diag.record_at(diagnostics, 2).msg ==
+        "ownership proof is incomplete for this operation");
+    model.report(model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.released_source}, diagnostics);
+    assert(diag.record_count(diagnostics) == 5 &&
+        diag.record_at(diagnostics, 4).severity == diag.severity.note);
+}
+
+fn empty_call_arguments_need_a_different_summary() void {
+    string[8] lines = {
+        "fn choose(i32* first, i32* second) i32* { return second; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* empty = null;",
+        "    i32* view = choose(empty, owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 5);
+}
+
+fn liveness_does_not_depend_on_release_positions() void {
+    string[7] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return *view;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut releases = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u64 mut i = 0;
+        while (i < body->blocks.items[block].statements.len) {
+            if (body->blocks.items[block].statements.items[i].kind == fir.stmt_kind.st_del) {
+                body->blocks.items[block].statements.items[i].loc = diag.loc{};
+                releases += 1;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(releases == 1);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 5 && verdict.related.line == 0);
+}
+
+fn every_supplied_body_needs_a_summary() void {
+    string[5] lines = {
+        "fn unused(i32* value) i32* { return null; }",
+        "fn main() i32 {",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "unused"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.at.line == 1);
+}
+
+fn main() i32 {
+    an_empty_owner_has_no_obligation();
+    an_empty_dereference_is_a_violation();
+    normal_storage_end_requires_empty_owners();
+    overwriting_a_live_owner_is_a_violation();
+    a_borrow_copy_keeps_the_released_source();
+    a_replacement_does_not_read_the_old_borrow();
+    an_unknown_call_has_no_summary();
+    an_unchecked_wrapper_prevents_closure_success();
+    a_concealed_callee_write_prevents_proof();
+    recursion_has_no_checked_summary();
+    unsupported_operations_stay_incomplete();
+    invalid_fir_cannot_supply_evidence();
+    work_limits_cannot_supply_success();
+    default_results_and_violation_text_stay_distinct();
+    empty_call_arguments_need_a_different_summary();
+    liveness_does_not_depend_on_release_positions();
+    every_supplied_body_needs_a_summary();
+    println("proof boundaries and diagnostics ok");
+    return 0;
+}

@@ -1,0 +1,78 @@
+/// Defines the bounded direct-call proof subset of spec/ownership-proof.md.
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.types;
+
+u32 MAX_LOCALS = 256;
+u32 MAX_ALLOCATIONS = 256;
+u32 MAX_BLOCKS = 256;
+u64 MAX_FUNCTIONS = 64;
+
+enum outcome { incomplete, proved, violation }
+enum reason {
+    none,
+    invalid_fir,
+    unsupported,
+    missing_summary,
+    invalid_candidate,
+    body_identity,
+    limit,
+    unavailable,
+    empty_source,
+    released_source,
+    owner_obligation,
+}
+
+/// A proved result applies only to the selected entry and supplied closure.
+/// `source` names the allocation of the last indirect read. It is not a runtime address.
+struct result {
+    outcome outcome;
+    reason reason;
+    diag.loc at;
+    diag.loc related;
+    diag.loc source;
+}
+
+fn missing(reason why, diag.loc at) result {
+    return result{.outcome = outcome.incomplete, .reason = why, .at = at};
+}
+
+fn scalar(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_prim &&
+        ty->prim == prim.prim_kind.prim_i32;
+}
+
+fn reference(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr && scalar(ty->elem);
+}
+
+fn borrowed(types.node* ty) bool {
+    return reference(ty) && !ty->is_own;
+}
+
+fn direct(fir.func* body, fir.place at) bool {
+    return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
+        at.proj_len == 0;
+}
+
+fn location(fir.func* body) diag.loc {
+    return fir.block_at(body, 0)->term.loc;
+}
+
+/// Emits a source error and the release note for a validated stale access.
+fn report(result verdict, diag.sink mut* output) void {
+    if (verdict.outcome == outcome.proved) {
+        return;
+    }
+    if (verdict.reason == reason.released_source) {
+        diag.error(output, verdict.at, "ownership proof found a released source");
+        diag.note(output, verdict.related, "the source was released here");
+    } else if (verdict.outcome == outcome.violation && verdict.reason == reason.empty_source) {
+        diag.error(output, verdict.at, "ownership proof found an empty source");
+    } else if (verdict.outcome == outcome.violation && verdict.reason == reason.owner_obligation) {
+        diag.error(output, verdict.at, "ownership proof found an outstanding owner");
+    } else {
+        diag.error(output, verdict.at, "ownership proof is incomplete for this operation");
+    }
+}

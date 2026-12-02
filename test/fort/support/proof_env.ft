@@ -1,0 +1,58 @@
+/// Lowers source into a stable closure for direct ownership proof tests.
+import fort.fir;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.proof;
+import fort.proof.model;
+import lower_env;
+
+struct env {
+    // Keep the checker at a stable address until the FIR bodies end.
+    lower_env.env mut* own lower;
+    fir.func mut@ own bodies;
+    fir.func* mut@ own closure;
+}
+
+fn make(string@ lines, string@ names) env mut* own {
+    lower_env.env mut* own lower = lower_env.make();
+    env mut* own context = new(env);
+    context->lower = move(lower);
+    lower_env.check_lines(context->lower, lines, true);
+    del(context->bodies);
+    context->bodies = new(fir.func, names.len);
+    del(context->closure);
+    context->closure = new(fir.func*, names.len);
+    u64 mut i = 0;
+    while (i < names.len) {
+        fir_lower.report mut why = {};
+        fir.func mut* body = &context->bodies[i];
+        assert(fir_lower.lower_function(&context->lower->c.ck,
+            lower_env.decl(context->lower, names[i]), body, &why));
+        fir_verify.violation mut problem = {};
+        assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+        context->closure[i] = body;
+        i += 1;
+    }
+    return context;
+}
+
+fn drop(env mut context) void {
+    u64 mut i = 0;
+    while (i < context.bodies.len) {
+        fir.func_free(&context.bodies[i]);
+        i += 1;
+    }
+    del(context.closure);
+    del(context.bodies);
+    lower_env.drop_made(move(context.lower));
+}
+
+fn drop_made(env mut* own context) void {
+    env kept = move(*context);
+    del(context);
+    drop(move(kept));
+}
+
+fn prove(env* context) model.result {
+    return proof.prove(context->closure[..], 0, &context->lower->rt);
+}

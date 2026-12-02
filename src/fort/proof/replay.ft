@@ -1,0 +1,346 @@
+/// Replays the selected entry with fresh allocation identities and checked direct-call results.
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.proof.summary;
+import fort.types;
+
+struct cell {
+    bool active;
+    bool initialized;
+    u32 identity;
+}
+
+struct allocation {
+    bool live;
+    diag.loc created;
+    diag.loc released;
+}
+
+struct state {
+    cell[model.MAX_LOCALS] slots;
+    allocation[model.MAX_ALLOCATIONS + 1] allocations;
+    u32 issued;
+    model.result result;
+}
+
+fn refuse(state mut* flow, model.reason why, diag.loc at) bool {
+    flow->result.outcome = model.outcome.incomplete;
+    flow->result.reason = why;
+    flow->result.at = at;
+    return false;
+}
+
+fn violate(state mut* flow, model.reason why, diag.loc at) bool {
+    flow->result.outcome = model.outcome.violation;
+    flow->result.reason = why;
+    flow->result.at = at;
+    return false;
+}
+
+fn live(state mut* flow, u32 identity, diag.loc at) bool {
+    if (identity == 0) {
+        return violate(flow, model.reason.empty_source, at);
+    }
+    if (identity > flow->issued) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (!flow->allocations[identity].live) {
+        flow->result.related = flow->allocations[identity].released;
+        return violate(flow, model.reason.released_source, at);
+    }
+    return true;
+}
+
+fn readable(state* flow, u32 slot) bool {
+    return flow->slots[slot].active && flow->slots[slot].initialized;
+}
+
+fn access(fir.func* body, fir.place at, state mut* flow, diag.loc location, bool read) bool {
+    if (at.base != fir.base_kind.bk_local || at.local >= fir.local_count(body) ||
+        at.proj_len != 1 ||
+        fir.place_projection(body, at, 0).kind != fir.proj_kind.pj_deref ||
+        !model.reference(fir.local_at(body, at.local)->ty)) {
+        return refuse(flow, model.reason.unsupported, location);
+    }
+    if (!readable(flow, at.local)) {
+        return refuse(flow, model.reason.unavailable, location);
+    }
+    u32 identity = flow->slots[at.local].identity;
+    if (!live(flow, identity, location)) {
+        return false;
+    }
+    if (read) {
+        flow->result.source = flow->allocations[identity].created;
+    }
+    return true;
+}
+
+fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    fir.operand item = fir.rvalue_operand(body, value, 0);
+    if (!model.scalar(fir.operand_type(body, item))) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (item.kind == fir.operand_kind.ok_const) {
+        if (item.value.kind == fir.const_kind.ck_int || item.value.kind == fir.const_kind.ck_zero) {
+            return true;
+        }
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (item.kind != fir.operand_kind.ok_copy) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (model.direct(body, item.place)) {
+        return readable(flow, item.place.local) || refuse(flow, model.reason.unavailable, at);
+    }
+    return access(body, item.place, flow, at, true);
+}
+
+fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
+    diag.loc at, u32 mut* binding) bool {
+    if (value.callee != fir.callee_kind.cl_fn) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    summary.relation checked = summary.find(known, value.callee_sym);
+    if (checked.body == null || checked.origin == 0 || checked.origin > value.ops_len ||
+        checked.body->ty != value.callee_sym->ty ||
+        cast(value.ops_len, u64) != checked.body->ty->params.len) {
+        return refuse(flow, model.reason.missing_summary, at);
+    }
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        types.node* target = checked.body->ty->params[i];
+        if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
+            !model.reference(fir.operand_type(body, item)) || !model.borrowed(target) ||
+            !types.type_assignable(target, fir.operand_type(body, item))) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        if (!readable(flow, item.place.local)) {
+            return refuse(flow, model.reason.unavailable, at);
+        }
+        u32 identity = flow->slots[item.place.local].identity;
+        if (identity == 0) {
+            return refuse(flow, model.reason.empty_source, at);
+        }
+        if (!live(flow, identity, at)) {
+            return false;
+        }
+        if (i + 1 == checked.origin) {
+            *binding = identity;
+        }
+        i += 1;
+    }
+    return *binding != 0;
+}
+
+fn reference_value(fir.func* body, fir.rvalue value, types.node* target, state mut* flow,
+    summary.relation@ known, diag.loc at, u32 mut* binding) bool {
+    if (value.kind == fir.rvalue_kind.rv_call && !target->is_own) {
+        return bind_call(body, value, flow, known, at, binding);
+    }
+    if (value.kind == fir.rvalue_kind.rv_alloc && target->is_own && model.scalar(value.ty) &&
+        value.ops_len == 1) {
+        if (flow->issued == model.MAX_ALLOCATIONS) {
+            return refuse(flow, model.reason.limit, at);
+        }
+        fir.operand count = fir.rvalue_operand(body, value, 0);
+        u64 mut n = 0;
+        if (count.kind != fir.operand_kind.ok_const || count.value.kind != fir.const_kind.ck_int ||
+            !consts.cv_to_u64(count.value.value, &n) || n != 1) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        flow->issued += 1;
+        *binding = flow->issued;
+        flow->allocations[*binding] = allocation{.live = true, .created = at};
+        return true;
+    }
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    fir.operand item = fir.rvalue_operand(body, value, 0);
+    if (item.kind == fir.operand_kind.ok_const) {
+        if (item.value.kind == fir.const_kind.ck_zero ||
+            item.value.kind == fir.const_kind.ck_null) {
+            return true;
+        }
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (!model.direct(body, item.place) || !model.reference(fir.operand_type(body, item))) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (!readable(flow, item.place.local)) {
+        return refuse(flow, model.reason.unavailable, at);
+    }
+    types.node* original = fir.operand_type(body, item);
+    if (!types.type_assignable(target, original)) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    *binding = flow->slots[item.place.local].identity;
+    if (*binding != 0 && !live(flow, *binding, at)) {
+        return false;
+    }
+    if (target->is_own) {
+        if (item.kind != fir.operand_kind.ok_move || !original->is_own) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        flow->slots[item.place.local].identity = 0;
+        return true;
+    }
+    if (item.kind != fir.operand_kind.ok_copy) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    return true;
+}
+
+fn storage(fir.func* body, fir.statement* stmt, state mut* flow) bool {
+    u32 slot = stmt->local;
+    if (slot == 0 || (stmt->kind == fir.stmt_kind.st_live) == flow->slots[slot].active) {
+        return refuse(flow, model.reason.unavailable, stmt->loc);
+    }
+    if (fir.local_at(body, slot)->ty->is_own && flow->slots[slot].identity != 0) {
+        return violate(flow, model.reason.owner_obligation, stmt->loc);
+    }
+    bool starts = stmt->kind == fir.stmt_kind.st_live;
+    bool initialized = starts && flow->slots[slot].initialized;
+    flow->slots[slot] = cell{starts, initialized, 0};
+    return true;
+}
+
+fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@ known) bool {
+    diag.loc location = stmt->loc;
+    switch (stmt->kind) {
+    case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
+        return storage(body, stmt, flow);
+    case fir.stmt_kind.st_del:
+        fir.place at = stmt->place;
+        types.node* ty = fir.place_type(body, at);
+        if (!model.direct(body, at) || !model.reference(ty) || !ty->is_own) {
+            return refuse(flow, model.reason.unsupported, location);
+        }
+        if (!readable(flow, at.local)) {
+            return refuse(flow, model.reason.unavailable, location);
+        }
+        u32 identity = flow->slots[at.local].identity;
+        if (identity != 0) {
+            if (!live(flow, identity, location)) {
+                return false;
+            }
+            flow->allocations[identity].live = false;
+            flow->allocations[identity].released = location;
+            flow->slots[at.local].identity = 0;
+        }
+        return true;
+    case fir.stmt_kind.st_assign:
+        fir.place at = stmt->place;
+        types.node* ty = fir.place_type(body, at);
+        if (!model.direct(body, at)) {
+            if (!model.scalar(ty)) {
+                return refuse(flow, model.reason.unsupported, location);
+            }
+            // Select the destination before the source. Check it again before the store.
+            return access(body, at, flow, location, false) &&
+                scalar_value(body, stmt->value, flow, location) &&
+                access(body, at, flow, location, false);
+        }
+        if (fir.local_at(body, at.local)->kind == fir.local_kind.lk_named &&
+            !flow->slots[at.local].active) {
+            // Lowering initializes empty owners before their first storage marker.
+            if (stmt->stmt != 0 || !model.reference(ty) || !ty->is_own ||
+                stmt->value.kind != fir.rvalue_kind.rv_use || stmt->value.ops_len != 1) {
+                return refuse(flow, model.reason.unavailable, location);
+            }
+            fir.operand zero = fir.rvalue_operand(body, stmt->value, 0);
+            if (zero.kind != fir.operand_kind.ok_const ||
+                zero.value.kind != fir.const_kind.ck_zero || flow->slots[at.local].identity != 0) {
+                return refuse(flow, model.reason.unsupported, location);
+            }
+            flow->slots[at.local].initialized = true;
+            return true;
+        }
+        u32 mut binding = 0;
+        if (model.reference(ty)) {
+            if (!reference_value(body, stmt->value, ty, flow, known, location, &binding)) {
+                return false;
+            }
+            if (ty->is_own && flow->slots[at.local].identity != 0) {
+                return violate(flow, model.reason.owner_obligation, location);
+            }
+        } else if (!model.scalar(ty)) {
+            return refuse(flow, model.reason.unsupported, location);
+        } else if (!scalar_value(body, stmt->value, flow, location)) {
+            return false;
+        }
+        flow->slots[at.local] = cell{true, true, binding};
+        return true;
+    }
+}
+
+/// The proof driver verifies FIR and validates `known` before this walk.
+fn walk(fir.func* body, summary.relation@ known) model.result {
+    diag.loc at = model.location(body);
+    if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        return model.missing(model.reason.limit, at);
+    }
+    state mut flow = {};
+    flow.result = model.missing(model.reason.unsupported, at);
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        types.node* ty = fir.local_at(body, i)->ty;
+        if (!model.scalar(ty) && !model.reference(ty)) {
+            return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
+        }
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            if (!apply(body, fir.block_statement(body, cursor, i), &flow, known)) {
+                return flow.result;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (!readable(&flow, 0)) {
+                return model.missing(model.reason.unavailable, term.loc);
+            }
+            u32 mut identity = 1;
+            while (identity <= flow.issued) {
+                if (flow.allocations[identity].live) {
+                    violate(&flow, model.reason.owner_obligation, term.loc);
+                    return flow.result;
+                }
+                identity += 1;
+            }
+            flow.result.outcome = model.outcome.proved;
+            flow.result.reason = model.reason.none;
+            flow.result.at = term.loc;
+            return flow.result;
+        }
+        if (term.kind == fir.term_kind.tk_check_overwrite) {
+            if (!model.direct(body, term.place) ||
+                !readable(&flow, term.place.local)) {
+                return model.missing(model.reason.unsupported, term.loc);
+            }
+            if (flow.slots[term.place.local].identity != 0) {
+                violate(&flow, model.reason.owner_obligation, term.loc);
+                return flow.result;
+            }
+        } else if (term.kind != fir.term_kind.tk_goto) {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+        cursor = term.target;
+    }
+    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}

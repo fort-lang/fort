@@ -1,0 +1,70 @@
+/// Proposes a result origin by tracing its last definitions backward.
+/// This pass does not validate the callee effects. The forward checker supplies that proof.
+import fort.fir;
+import fort.proof.model;
+import fort.proof.summary;
+
+fn suggest(fir.func* body, summary.relation@ known) summary.candidate {
+    summary.candidate none = summary.candidate{.body = body};
+    if (fir.block_count(body) > model.MAX_BLOCKS || fir.local_count(body) > model.MAX_LOCALS) {
+        return none;
+    }
+    u32[model.MAX_BLOCKS] mut path = {};
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    u32 mut count = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        path[count] = cursor;
+        count += 1;
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            break;
+        }
+        if (term.kind != fir.term_kind.tk_goto) {
+            return none;
+        }
+        cursor = term.target;
+    }
+    if (fir.block_at(body, cursor)->term.kind != fir.term_kind.tk_return) {
+        return none;
+    }
+    u32 mut slot = 0;
+    while (count > 0) {
+        count -= 1;
+        u32 block = path[count];
+        u32 mut i = fir.block_statement_count(body, block);
+        while (i > 0) {
+            i -= 1;
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if ((stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) &&
+                stmt->local == slot) {
+                return none;
+            }
+            if (stmt->kind != fir.stmt_kind.st_assign || !model.direct(body, stmt->place) ||
+                stmt->place.local != slot) {
+                continue;
+            }
+            fir.rvalue value = stmt->value;
+            u32 mut input = 0;
+            if (value.kind == fir.rvalue_kind.rv_call && value.callee == fir.callee_kind.cl_fn) {
+                summary.relation called = summary.find(known, value.callee_sym);
+                if (called.body == null || called.origin == 0 || called.origin > value.ops_len) {
+                    return none;
+                }
+                input = called.origin - 1;
+            } else if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+                return none;
+            }
+            fir.operand item = fir.rvalue_operand(body, value, input);
+            if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place)) {
+                return none;
+            }
+            slot = item.place.local;
+        }
+    }
+    if (slot == 0 || cast(slot, u64) > body->ty->params.len) {
+        return none;
+    }
+    return summary.candidate{body, slot};
+}
