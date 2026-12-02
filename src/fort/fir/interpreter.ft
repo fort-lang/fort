@@ -267,7 +267,7 @@ struct machine {
     u64 heap_live;
     ast.sym* args_init_entry;
     ast.sym* args_entry;
-    ast.sym* flush_entry;
+    ast.sym* shutdown_entry;
     u8 mut@ own scratch;
     u64 stack_limit;
     u64 stack_bytes;
@@ -277,7 +277,7 @@ struct machine {
 
 /// Fills `it` for a run of the functions of `m`, and of each function with a body of the closure
 /// that `ck` checked: the run lowers such a function when it meets it first. The closure must hold
-/// `std.rt`, whose `alloc`, `release`, `regrow`, `args_init`, `args` and `flush_all` the run calls.
+/// `std.rt`, whose `alloc`, `release`, `regrow`, `args_init`, `args` and `shutdown` the run calls.
 fn init(machine mut* it, check.checker mut* ck, fir.module* m, bool capture) void {
     it->ck = ck;
     it->m = m;
@@ -293,7 +293,7 @@ fn init(machine mut* it, check.checker mut* ck, fir.module* m, bool capture) voi
     it->regrow_entry = module_entry(ck, fir_verify.RUNTIME_MODULE, "regrow");
     it->args_init_entry = module_entry(ck, fir_verify.RUNTIME_MODULE, "args_init");
     it->args_entry = module_entry(ck, fir_verify.RUNTIME_MODULE, "args");
-    it->flush_entry = module_entry(ck, fir_verify.RUNTIME_MODULE, "flush_all");
+    it->shutdown_entry = module_entry(ck, fir_verify.RUNTIME_MODULE, "shutdown");
     for (u64 mut i = 0; i < HEAP_ENTRIES; i++) {
         it->heap_entry[i] = module_entry(ck, HEAP_MODULE, HEAP_NAMES[i]);
     }
@@ -2744,7 +2744,7 @@ fn invoke(machine mut* it, ast.sym* s, u64@ values, u64 dest) void {
 
 /// Runs the program whose `main` is `main_fn` as the `main` that the compiler emits starts it
 /// (toolchain.md 6 item 22): `std.rt.args_init` with `argv`, then `std.rt.args`, then `main`,
-/// then `std.rt.flush_all`. The run then ends with the status of `main` & 0xFF, unless it ended
+/// then `std.rt.shutdown`. The run then ends with the status of `main` & 0xFF, unless it ended
 /// before. A call of `exit` ends it at once.
 fn run_program(machine mut* it, ast.sym* main_fn, string@ argv) outcome {
     u64 count = argv.len;
@@ -2767,11 +2767,16 @@ fn run_program(machine mut* it, ast.sym* main_fn, string@ argv) outcome {
         invoke(it, main_fn, values[..0], 0);
     }
     i32 status = cast(widen(it->ret, WORD_BITS / 2), i32);
+    // Keep exit leaks at the fort entry's return site. Shutdown events keep their own sites.
+    ast.sym* exit_sym = it->sh.sym;
+    diag.loc exit_at = it->sh.at;
+    diag.loc exit_expansion = it->sh.exit_at;
+    invoke(it, it->shutdown_entry, values[..0], 0);
     if (!has_ended(it)) {
+        it->sh.sym = exit_sym;
+        it->sh.at = exit_at;
+        it->sh.exit_at = exit_expansion;
         shadow.test_exit(&it->sh);
-    }
-    invoke(it, it->flush_entry, values[..0], 0);
-    if (!has_ended(it)) {
         it->end.status = status & STATUS_MASK;
         it->end.kind = outcome_kind.oc_exit;
     }

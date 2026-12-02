@@ -1582,7 +1582,7 @@ came here.
   pass keeps needs its entry (review round 2 of T-255: a pass that kept shift checks under
   `--release` passed the verifier and called a missing `fail_shift`). Only a test with a stub
   `std.rt`, or an old `--std-dir`, meets the second, the third or the fourth. The compiler tests
-  no other `std.rt` function: `alloc`, `release`, `args_init`, `args` and `flush_all` are assumed,
+  no other `std.rt` function: `alloc`, `release`, `args_init`, `args` and `shutdown` are assumed,
   so `del(p)` under `--release` with an empty `std.rt` writes a call to an undefined
   `std.rt.release`.
   Until T-255 the direct path (`gen_stmt.ft`, `gen_expr.ft`) wrote both. On T-253's tree and on
@@ -1714,6 +1714,14 @@ came here.
   Missing target bodies give incomplete proof at the indirect call.
 
 ## 7. The runtime and the standard library
+
+- **Normal process exit releases the argument header after flushing output** (`std.rt.shutdown`).
+  The emitted entry calls shutdown after the fort entry returns. `std.rt.exit` calls it before C
+  `exit`. Ordinary `flush_all` calls preserve the header. FIR observes exit leaks after shutdown.
+  It keeps the fort entry's return location for those leaks and shutdown locations for shutdown
+  events. `test/fort/fir/runtime_exit_test.ft` checks process boundaries. The native fixtures
+  `test/lang/run/stdlib/197_rt_shutdown_return.ft` and `198_rt_shutdown_explicit.ft` inspect the
+  cleared header and live bytes from C exit observers.
 
 - **`std.rt.regrow` takes the pointer and the length of the span, and no span** (D12.2,
   `spec/toolchain.md` 5.1). The entry makes the tests in the order of D12.2. Its operand test is
@@ -3012,7 +3020,7 @@ relies on.
   undefined state. Method: probed.
 - **R21. The start-up code.** Sites: the emitted `main` (`gen_main`, `gen.ft:1588`) and `args_init`
   (`std/rt.ft:1129`). The start files of the C library call `main(argc, argv)`. The emitted `main`
-  calls `std.rt.args_init`, `std.rt.args`, the `main` of the program and `std.rt.flush_all`, and
+  calls `std.rt.args_init`, `std.rt.args`, the `main` of the program and `std.rt.shutdown`, and
   returns the status with the mask 255 (`gen.ft:1642`). C behavior: `argv[0]` to `argv[argc - 1]`
   point to strings with a NUL, and the return from `main` calls `exit` (C11 5.1.2.2.1, 5.1.2.2.3).
   Guard: no module can call `args_init` (`check.ft:2681`). Evidence: `rt.args_init(1, null)` in a

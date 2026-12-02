@@ -245,7 +245,7 @@ file: `fort [options] --lib <name> <root>`.
 - `--fir-run` runs steps 0 to 3 of section 2 over the closure of a program, and then runs its FIR
   with the interpreter of `spec/fir.md` 11 in place of steps 4 to 6 (D14.1). The run starts as the
   `main` of section 6 item 22 starts: `std.rt.args_init` with the arguments, `std.rt.args`, the
-  entry `main` and `std.rt.flush_all`. The arguments are the entry file, as the compiler was given
+  entry `main` and `std.rt.shutdown`. The arguments are the entry file, as the compiler was given
   it, then each argument after `--`. Each function goes through the lowering and the verifier, and
   no emptiness pass and no build-mode pass runs, so the run has each check of the checked mode and
   a `check(overwrite: p)` continues (`spec/ownership-design.md` 3.2). The program writes to the
@@ -293,7 +293,7 @@ file: `fort [options] --lib <name> <root>`.
   of a check kind, another form is other parameters than rule V7 requires. A check that the
   selected mode removes needs no entry.
   The compiler assumes the other `std.rt` functions that it calls (`alloc`, `free`, `args_init`,
-  `args`, `flush_all`) and does not test them.
+  `args`, `shutdown`) and does not test them.
   `--fir-stats` then writes one line to stdout after the module is written, `lowered N of M`: N
   functions that the translator wrote of M definitions of fort functions in the closure, the
   compiler-emitted `main` not counted. A refusal is a compile error, so in a line that a build
@@ -1219,12 +1219,14 @@ fn flush_all() void;
 // module (section 6 item 22): it calls `args_init`, which builds the argument
 // span from `argv` (one string per argument, NUL-terminated, since it is the
 // `argv` byte sequence itself), then `args`, then the entry module's `main`,
-// then `flush_all`, and returns `status & 0xFF`. The span lives for
-// the whole process and `args()` hands it out for `sys.args()`. `exit`
-// flushes every buffer and ends the process with `status & 0xFF`;
-// `sys.exit` is a call to it.
+// then `shutdown`, and returns `status & 0xFF`. Shutdown flushes every
+// buffer, then releases the owning argument header. `args()` hands out
+// the span for `sys.args()` before shutdown. Ordinary `flush_all` calls
+// preserve that header. `exit` calls shutdown, then C `exit` with
+// `status & 0xFF`; `sys.exit` is a call to it.
 fn args_init(i32 argc, char* mut* argv) void;
 fn args() string@;
+fn shutdown() void;
 fn exit(i32 status) noreturn;
 ```
 
@@ -1832,7 +1834,7 @@ emitter's text is a change here.
       call void @"std.rt.args_init"(i32 %argc, ptr %argv)
       call void @"std.rt.args"(ptr sret(%fort.span) %args)
       %t0 = call i32 @"main.main"(ptr %args)
-      call void @"std.rt.flush_all"()
+      call void @"std.rt.shutdown"()
       %t1 = and i32 %t0, 255
       ret i32 %t1
     }
@@ -1848,7 +1850,7 @@ emitter's text is a change here.
       call void @"std.rt.args_init"(i32 %argc, ptr %argv)
       call void @"std.rt.args"(ptr sret(%fort.span) %args)
       %t0 = call i32 @"main.main"()
-      call void @"std.rt.flush_all"()
+      call void @"std.rt.shutdown"()
       %t1 = and i32 %t0, 255
       ret i32 %t1
     }
@@ -1858,8 +1860,9 @@ emitter's text is a change here.
     of item 7, written `sret(%fort.span)` on its own definition.
     The call writes `call void @"std.rt.args"(ptr sret(%fort.span) %args)` on both targets
     (D9.9).
-    `args_init` runs first, since `args` hands out what it built. The `and` is D11.6's
-    `status & 0xFF`.
+    `args_init` runs first, since `args` hands out what it built. Shutdown runs after the fort
+    entry returns. It flushes output before releasing the owning argument header.
+    The `and` is D11.6's `status & 0xFF`.
 
 23. **`-S` and `-c`** (D14.1). `-S` writes the module and stops, so the text above is exactly
     what a user reads; `-c` writes it into the temporary directory and runs `--cc -c` over it
@@ -1935,7 +1938,7 @@ entry:
   ret void
 }
 
-define dso_local void @"std.rt.flush_all"() #0 {
+define dso_local void @"std.rt.shutdown"() #0 {
 entry:
   ret void
 }
@@ -1962,7 +1965,7 @@ entry:
   call void @"std.rt.args_init"(i32 %argc, ptr %argv)
   call void @"std.rt.args"(ptr sret(%fort.span) %args)
   %t0 = call i32 @"main.main"()
-  call void @"std.rt.flush_all"()
+  call void @"std.rt.shutdown"()
   %t1 = and i32 %t0, 255
   ret i32 %t1
 }
@@ -2034,7 +2037,7 @@ entry:
   ret void
 }
 
-define dso_local void @"std.rt.flush_all"() #0 {
+define dso_local void @"std.rt.shutdown"() #0 {
 entry:
   ret void
 }
@@ -2086,7 +2089,7 @@ entry:
   call void @"std.rt.args_init"(i32 %argc, ptr %argv)
   call void @"std.rt.args"(ptr sret(%fort.span) %args)
   %t0 = call i32 @"abort.main"()
-  call void @"std.rt.flush_all"()
+  call void @"std.rt.shutdown"()
   %t1 = and i32 %t0, 255
   ret i32 %t1
 }

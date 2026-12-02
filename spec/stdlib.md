@@ -1775,6 +1775,7 @@ fn args() string@;
 fn flush(i32 fd) void;
 fn flush_all() void;
 fn reset_buffer(i32 fd) void;
+fn shutdown() void;
 fn exit(i32 status) noreturn;
 ```
 
@@ -1787,10 +1788,11 @@ fn exit(i32 status) noreturn;
   again at the next output, so it fits the file that the descriptor names then (D11.5). `io.close`
   calls it before `close(2)`, and `io.dup2` calls it for its new descriptor.
 - `flush_all`: writes out every runtime buffer. The library does not call it; it is
-  there for programs that write through `libc.write` after printing (2.2), and the `main` the
-  compiler emits calls it at exit (D11.6).
-- `exit`: flushes every runtime buffer and exits with `status & 0xFF`; `sys.exit` is a
-  call to it.
+  there for programs that write through `libc.write` after printing (2.2). It preserves the argument
+  header and existing argument spans.
+- `shutdown`: flushes every runtime buffer, then releases the owning argument header. The emitted
+  `main` calls it after the fort entry returns (D11.6).
+- `exit`: calls shutdown, then C `exit` with `status & 0xFF`; `sys.exit` is a call to it.
 
 Three properties of the runtime the library also depends on: `del` frees by the pointer alone,
 and its caller gives no length (D10.3, D17.9, used by 1.3); `own` changes no bits (D17.1, D17.3),
