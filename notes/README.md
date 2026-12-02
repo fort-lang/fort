@@ -27,6 +27,7 @@ The files below stand in `spec/`. Each one implements the decisions it cites and
 | `spec/core-language.md` | statements, expressions, functions, and the core syntax |
 | `spec/type-system.md` | types, mutability, conversions and constants |
 | `spec/memory-model.md` | where values live, ownership, pointers, spans and the run-time checks |
+| `spec/ownership-proof.md` | the operation model for static ownership proof (D17.22) |
 | `spec/module-system.md` | modules, imports, name resolution and the C foreign function interface |
 | `spec/stdlib.md` | the standard library |
 | `spec/toolchain.md` | the command line, the build pipeline, diagnostics, the runtime, codegen |

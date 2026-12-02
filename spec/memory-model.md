@@ -592,6 +592,13 @@ dereference` (D10.6). The use rule of D17.21 covers a use of a local owner after
 `del`: a use of such a local owner that a `move`, a `del` or a call can have vacated is a compile
 error.
 
+### 2.6 Static ownership proof
+
+D17.22 defines the target for static ownership enforcement.
+[`ownership-proof.md`](ownership-proof.md) specifies the operations and their proof obligations.
+The proof follows references through calls, fields, arrays, and aliases. It uses no lifetime
+annotations. Until default enforcement lands, unselected builds retain the existing owner rules.
+
 ## 3. Pointers
 
 A pointer `T*` holds the address of one `T` or is `null`. There is no pointer arithmetic, so

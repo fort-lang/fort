@@ -5108,6 +5108,43 @@ says ownership is "by convention", this section supersedes it.
   the exception of kill rule 5, and it names `regrow` as no call (D12.2). The compiler implements
   the checks of `null` in a later change.
 
+### D17.22 Static ownership proof
+- owner: `memory-model.md` (2.6), `ownership-proof.md`, `toolchain.md` (build modes).
+- rule: A build with static ownership enforcement proves the ownership operations of its checked
+  fort closure. The proof applies in debug and release builds. A missing proof is a compile error.
+  The proof uses fort bodies or checked summaries bound to precompiled fort libraries (D9.11).
+  It adds no lifetime annotation, contract syntax, `unsafe` block, or runtime identity data.
+
+  Each live allocation has exactly one owner. A move changes that owner and preserves the
+  allocation identity. A release ends the identity. Owning edges cannot form a cycle.
+  Before a reference write, prove one target slot on each reaching alternative. Before an owner
+  overwrite, prove that the target is empty after right-side effects. A non-reference write must
+  be disjoint from reference slots of its fort target. Before a shallow release, prove that the
+  allocation has no owned children. Normal storage end requires empty owning slots.
+
+  A borrow retains its source across copies, aggregate operations, casts, stores, and calls.
+  Each use and outward transfer of a borrow requires a live source. A write that replaces a
+  borrowed slot does not read its old contents. A borrow cannot leave a frame if it designates
+  storage that ends with that frame. Apply deferred effects before checking normal return.
+
+  Normal executable exit requires that no fort allocation obligation remains. This includes
+  owning globals and owners in suspended fort frames. A library can retain owners between calls
+  and supplies explicit cleanup. A proved abort does not require cleanup. An unknown outcome does
+  not remove a possible normal continuation.
+
+  An admitted `extern` declaration is the foreign trust boundary (D9.8, D17.13). Check fort
+  arguments and declared ownership transfers. Proof requires no body for a foreign function.
+  The foreign premise covers hidden effects and validity of foreign results. A cast cannot
+  introduce foreign trust. Analyze available fort callback bodies as fort code.
+
+  This is the target for static enforcement. Until default enforcement lands, unselected builds
+  retain the rules of D17.11, D17.14, D17.20 and D17.21. D10.9 defines the runtime behavior of dead
+  storage. That behavior supplies no static proof for a use after release or storage end.
+- rationale: A unique target and an acyclic owner graph give stores and cleanup local proof rules.
+  Inferred caller requirements avoid annotations. A checker can reject an operation when it lacks
+  the facts that the rules require.
+- history: The user approved the fresh ownership plan and its unique reference write rule.
+
 ## D18 Float printing in the runtime
 
 Names the entry points that produce D11.7's float text and settles what D11.7 leaves to the runtime.
