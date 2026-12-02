@@ -1,0 +1,164 @@
+/// Checks ordered field certificates against each operation of verified FIR.
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.proof.summary;
+import fort.types;
+
+u32 MAX_FIELDS = 16;
+u32 MAX_OPERATIONS = 256;
+
+struct candidate {
+    fir.func* body;
+    fir.statement*[MAX_OPERATIONS] operations;
+    u32 count;
+    bool complete;
+}
+
+struct relation {
+    fir.func* body;
+}
+
+fn find(relation@ known, ast.sym* target) fir.func* {
+    for (relation item : known) {
+        if (item.body != null && item.body->sym == target) {
+            return item.body;
+        }
+    }
+    return null;
+}
+
+fn is_structure(types.node* ty) bool {
+    if (ty == null || ty->kind != types.type_kind.k_struct ||
+        types.type_layout_state(ty) != types.layout_state.l_resolved ||
+        fir.struct_field_count(ty) == 0 || fir.struct_field_count(ty) > MAX_FIELDS) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < fir.struct_field_count(ty)) {
+        if (!model.borrowed(fir.struct_field_type(ty, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn is_reference(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own &&
+        is_structure(ty->elem);
+}
+
+fn is_borrowed(types.node* ty) bool {
+    return model.borrowed(ty) || is_reference(ty);
+}
+
+fn is_projected(fir.func* body, fir.place at) bool {
+    return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
+        at.proj_len == 2 && is_reference(fir.local_at(body, at.local)->ty) &&
+        fir.place_projection(body, at, 0).kind == fir.proj_kind.pj_deref &&
+        fir.place_projection(body, at, 1).kind == fir.proj_kind.pj_field;
+}
+
+fn is_input(fir.func* body, fir.operand value) bool {
+    if (value.kind == fir.operand_kind.ok_const && is_borrowed(fir.operand_type(body, value))) {
+        return value.value.kind == fir.const_kind.ck_null ||
+            value.value.kind == fir.const_kind.ck_zero;
+    }
+    return value.kind == fir.operand_kind.ok_copy &&
+        is_borrowed(fir.operand_type(body, value)) &&
+        (model.direct(body, value.place) || is_projected(body, value.place));
+}
+
+fn is_supported(fir.func* body, fir.statement* stmt, relation@ known,
+    summary.relation@ scalar) bool {
+    if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
+        return stmt->local != 0 && is_borrowed(fir.local_at(body, stmt->local)->ty);
+    }
+    if (stmt->kind != fir.stmt_kind.st_assign ||
+        (!model.direct(body, stmt->place) && !is_projected(body, stmt->place))) {
+        return false;
+    }
+    fir.rvalue value = stmt->value;
+    types.node* target = fir.place_type(body, stmt->place);
+    if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1 && is_borrowed(target)) {
+        return is_input(body, fir.rvalue_operand(body, value, 0));
+    }
+    if (!model.direct(body, stmt->place) || value.kind != fir.rvalue_kind.rv_call ||
+        value.callee != fir.callee_kind.cl_fn) {
+        return false;
+    }
+    fir.func* mut called = find(known, value.callee_sym);
+    if (called == null) {
+        called = summary.find(scalar, value.callee_sym).body;
+    }
+    if (called == null || cast(value.ops_len, u64) != called->ty->params.len ||
+        called->ty != value.callee_sym->ty) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        if (!is_input(body, fir.rvalue_operand(body, value, i))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Checks the complete footprint. An empty candidate cannot hide a body write.
+fn validate(fir.func* body, candidate proposed, relation@ known,
+    summary.relation@ scalar) model.result {
+    diag.loc at = model.location(body);
+    if (proposed.body != body) {
+        return model.missing(model.reason.body_identity, at);
+    }
+    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        return model.missing(model.reason.limit, at);
+    }
+    if (!proposed.complete || proposed.count > MAX_OPERATIONS) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    if (body->ty->elem->kind != types.type_kind.k_void) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    u32 mut i = 1;
+    while (i < fir.local_count(body)) {
+        types.node* ty = fir.local_at(body, i)->ty;
+        if (!is_borrowed(ty) && ty->kind != types.type_kind.k_void) {
+            return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
+        }
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    u32 mut count = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (count >= proposed.count || proposed.operations[count] != stmt) {
+                return model.missing(model.reason.invalid_candidate, stmt->loc);
+            }
+            if (!is_supported(body, stmt, known, scalar)) {
+                return model.missing(model.reason.unsupported, stmt->loc);
+            }
+            count += 1;
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (count != proposed.count) {
+                return model.missing(model.reason.invalid_candidate, term.loc);
+            }
+            return model.result{.outcome = model.outcome.proved};
+        }
+        if (term.kind != fir.term_kind.tk_goto) {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+        cursor = term.target;
+    }
+    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}

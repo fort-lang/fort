@@ -1,0 +1,381 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| field certificates and boundaries ok
+/// Checks omitted writes, operation order, unsupported effects, and containing storage.
+import fort.fir;
+import fort.proof;
+import fort.proof.field.inference;
+import fort.proof.field.summary as field_summary;
+import fort.proof.model;
+import fort.proof.summary;
+import proof_env;
+
+string[8] TEMPORARY_SOURCE = {
+    "struct box { i32* view; }",
+    "fn main() i32 {",
+    "    i32 mut* own owner = new(i32);",
+    "    box* mut alias = null;",
+    "    i32 value = *box{owner}.view;",
+    "    del(owner);",
+    "    return value;",
+    "}",
+};
+
+fn make_temporary() proof_env.env mut* own {
+    string[1] names = {"main"};
+    return proof_env.make(TEMPORARY_SOURCE[..], names[..]);
+}
+
+fn a_materialized_temporary_supports_an_immediate_read() void {
+    proof_env.env mut* own context = make_temporary();
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 3);
+}
+
+fn a_temporary_read_needs_its_materializing_statement() void {
+    proof_env.env mut* own context = make_temporary();
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut changed = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u64 mut i = 0;
+        while (i < body->blocks.items[block].statements.len) {
+            fir.statement mut* stmt = &body->blocks.items[block].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 5 &&
+                stmt->value.kind == fir.rvalue_kind.rv_use) {
+                stmt->stmt += 1;
+                changed += 1;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 5);
+}
+
+fn a_temporary_address_cannot_escape() void {
+    proof_env.env mut* own context = make_temporary();
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut temporary = 0;
+    u32 mut alias = 0;
+    u32 mut local = 1;
+    while (local < fir.local_count(body)) {
+        if (field_summary.is_structure(fir.local_at(body, local)->ty) &&
+            fir.local_at(body, local)->kind == fir.local_kind.lk_temp) {
+            temporary = local;
+        }
+        if (fir.local_name(fir.local_at(body, local)) == "alias") {
+            alias = local;
+        }
+        local += 1;
+    }
+    assert(temporary != 0 && alias != 0);
+    u32 mut changed = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u64 mut i = 0;
+        while (i < body->blocks.items[block].statements.len) {
+            fir.statement mut* stmt = &body->blocks.items[block].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 5 &&
+                stmt->value.kind == fir.rvalue_kind.rv_use) {
+                stmt->place = fir.place_local(alias);
+                stmt->value = fir.rvalue_addr(body, fir.place_local(temporary), false);
+                changed += 1;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 5);
+}
+
+fn an_unused_null_argument_has_no_container_access() void {
+    string[10] lines = {
+        "struct box { i32* view; }",
+        "fn ignore(box* p) void {}",
+        "fn wrap(box* p) void { ignore(p); ignore(null); }",
+        "fn main() i32 {",
+        "    box* p = null;",
+        "    ignore(p);",
+        "    ignore(null);",
+        "    wrap(p);",
+        "    return 0;",
+        "}",
+    };
+    string[3] names = {"main", "wrap", "ignore"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn a_callee_can_replace_an_empty_parameter() void {
+    string[15] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* mut p, box mut* fresh, i32* incoming) void {",
+        "    p = fresh;",
+        "    p->view = incoming;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {};",
+        "    box mut* missing = null;",
+        "    update(missing, &item, owner);",
+        "    i32 value = *item.view;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+}
+
+fn an_empty_parameter_rejects_at_the_container_access() void {
+    string[9] lines = {
+        "struct box { i32* view; }",
+        "fn inspect(box* p) void {",
+        "    i32* saved = p->view;",
+        "}",
+        "fn main() i32 {",
+        "    box* p = null;",
+        "    inspect(p);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "inspect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 3);
+}
+
+fn a_certificate_cannot_omit_or_reorder_writes() void {
+    string[5] lines = {
+        "struct box { i32* view; }",
+        "fn stamp(box mut* first, box mut* second, i32* a, i32* b) void {",
+        "    first->view = a;",
+        "    second->view = b;",
+        "}",
+    };
+    string[1] names = {"stamp"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    field_summary.relation[1] fields = {};
+    summary.relation[1] scalar = {};
+    field_summary.candidate proposed = inference.suggest(body, fields[..], scalar[..]);
+    assert(proposed.complete && proposed.count == 2);
+    assert(field_summary.validate(body, proposed, fields[..], scalar[..]).outcome ==
+        model.outcome.proved);
+    field_summary.candidate mut missing = proposed;
+    missing.count = 0;
+    assert(field_summary.validate(body, missing, fields[..], scalar[..]).reason ==
+        model.reason.invalid_candidate);
+    missing.count = 1;
+    assert(field_summary.validate(body, missing, fields[..], scalar[..]).reason ==
+        model.reason.invalid_candidate);
+    field_summary.candidate mut reversed = proposed;
+    reversed.operations[0] = proposed.operations[1];
+    reversed.operations[1] = proposed.operations[0];
+    assert(field_summary.validate(body, reversed, fields[..], scalar[..]).reason ==
+        model.reason.invalid_candidate);
+    field_summary.candidate mut duplicate = proposed;
+    duplicate.operations[1] = duplicate.operations[0];
+    assert(field_summary.validate(body, duplicate, fields[..], scalar[..]).reason ==
+        model.reason.invalid_candidate);
+}
+
+fn an_unmodeled_effect_prevents_closure_proof() void {
+    string[14] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* target, i32 mut* incoming) void {",
+        "    target->view = incoming;",
+        "    *incoming = 7;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {};",
+        "    update(&item, owner);",
+        "    i32 answer = *item.view;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 4);
+}
+
+fn missing_field_callees_prevent_proof() void {
+    string[10] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* target, i32* incoming) void { target->view = incoming; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {};",
+        "    update(&item, owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 6);
+}
+
+fn containing_storage_ends_before_its_source() void {
+    string[13] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut* mut alias = null;",
+        "    {",
+        "        box mut item = {.view = owner};",
+        "        alias = &item;",
+        "    }",
+        "    i32 answer = *alias->view;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source && verdict.at.line == 9);
+    assert(verdict.related.line == 8);
+}
+
+fn replacing_a_stale_field_with_null_does_not_read_it() void {
+    string[9] lines = {
+        "struct box { i32* view; }",
+        "fn clear(box mut* target) void { target->view = null; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {.view = owner};",
+        "    del(owner);",
+        "    clear(&item);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "clear"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn an_empty_field_dereference_is_a_violation() void {
+    string[5] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 {",
+        "    box item = {};",
+        "    return *item.view;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 4);
+}
+
+fn repeated_acyclic_calls_have_a_work_limit() void {
+    string[18] lines = {
+        "struct box { i32* view; }",
+        "fn f0(box mut* p, i32* v) void { p->view = v; }",
+        "fn f1(box mut* p, i32* v) void { f0(p, v); f0(p, v); f0(p, v); }",
+        "fn f2(box mut* p, i32* v) void { f1(p, v); f1(p, v); f1(p, v); }",
+        "fn f3(box mut* p, i32* v) void { f2(p, v); f2(p, v); f2(p, v); }",
+        "fn f4(box mut* p, i32* v) void { f3(p, v); f3(p, v); f3(p, v); }",
+        "fn f5(box mut* p, i32* v) void { f4(p, v); f4(p, v); f4(p, v); }",
+        "fn f6(box mut* p, i32* v) void { f5(p, v); f5(p, v); f5(p, v); }",
+        "fn f7(box mut* p, i32* v) void { f6(p, v); f6(p, v); f6(p, v); }",
+        "fn f8(box mut* p, i32* v) void { f7(p, v); f7(p, v); f7(p, v); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {};",
+        "    f8(&item, owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[10] names = {"main", "f8", "f7", "f6", "f5", "f4", "f3", "f2", "f1", "f0"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+}
+
+fn a_parameter_cell_is_separate_from_its_container() void {
+    string[17] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* mut first, box mut* second, i32* incoming) void {",
+        "    first = second;",
+        "    first->view = incoming;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    box mut one = {.view = left};",
+        "    box mut two = {.view = left};",
+        "    update(&one, &two, right);",
+        "    del(right);",
+        "    i32 answer = *one.view;",
+        "    del(left);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+}
+
+fn main() i32 {
+    a_materialized_temporary_supports_an_immediate_read();
+    a_temporary_read_needs_its_materializing_statement();
+    a_temporary_address_cannot_escape();
+    an_unused_null_argument_has_no_container_access();
+    a_callee_can_replace_an_empty_parameter();
+    an_empty_parameter_rejects_at_the_container_access();
+    a_certificate_cannot_omit_or_reorder_writes();
+    an_unmodeled_effect_prevents_closure_proof();
+    missing_field_callees_prevent_proof();
+    containing_storage_ends_before_its_source();
+    replacing_a_stale_field_with_null_does_not_read_it();
+    an_empty_field_dereference_is_a_violation();
+    repeated_acyclic_calls_have_a_work_limit();
+    a_parameter_cell_is_separate_from_its_container();
+    println("field certificates and boundaries ok");
+    return 0;
+}

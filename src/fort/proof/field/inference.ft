@@ -1,0 +1,45 @@
+/// Proposes the exact ordered operation list of an acyclic void body.
+import fort.fir;
+import fort.proof.field.summary as field_summary;
+import fort.proof.model;
+import fort.proof.summary;
+
+fn suggest(fir.func* body, field_summary.relation@ known,
+    summary.relation@ scalar) field_summary.candidate {
+    field_summary.candidate mut proposed = {.body = body};
+    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        return proposed;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (proposed.count == field_summary.MAX_OPERATIONS) {
+                return proposed;
+            }
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                (stmt->value.callee != fir.callee_kind.cl_fn ||
+                 (field_summary.find(known, stmt->value.callee_sym) == null &&
+                  summary.find(scalar, stmt->value.callee_sym).body == null))) {
+                return proposed;
+            }
+            proposed.operations[proposed.count] = stmt;
+            proposed.count += 1;
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            proposed.complete = true;
+            return proposed;
+        }
+        if (term.kind != fir.term_kind.tk_goto) {
+            return proposed;
+        }
+        cursor = term.target;
+    }
+    return proposed;
+}

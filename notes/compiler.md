@@ -764,6 +764,20 @@ came here.
   Owner transfers, reference results, variable arguments, and normal exit remain incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
   Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
+- **Field proof applies operations under actual slot equality** (D6.3, D17.22).
+  `proof.field.inference` proposes an ordered operation certificate for each supported void callee.
+  `proof.field.summary` checks its complete correspondence with the verified body before publication.
+  `proof.field.replay` gives each local struct a storage identity and each declared field a position.
+  Parameter cells copy actual references. They do not create new identities for designated storage.
+  An empty struct argument stays empty until an operation accesses its container.
+  A materialized flat struct temporary supports field reads within its source FIR statement.
+  The field path refuses temporary addresses because it does not prove their retention or escape.
+  A field load checks its container and borrowed source. A field store does not read the old borrow.
+  Calls preserve fields outside their checked writes. Return checks only the borrows retained by those writes.
+  Allocation records preserve release history after owner slots become empty.
+  Flat borrowed `i32*` fields are supported. Other field layouts give incomplete proof.
+  The field path permits 16 fields and 256 certificate operations per body.
+  Replay stops with incomplete proof after 16,384 statements and terminators across calls.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`
   whose arms lend takes the lent type and a copy fills it, and an owning `?:` or `cast` is read by
