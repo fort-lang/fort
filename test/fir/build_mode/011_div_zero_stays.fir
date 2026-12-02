@@ -1,4 +1,4 @@
-//! pass: build-mode --release --no-bounds-check
+//! pass: build-mode --release
 //! pass: verify
 //! expect:
 //| fn main.dz(_1 (a): u32, _2 (b): u32) -> u32 {
@@ -17,7 +17,7 @@
 //|     }
 //| }
 // The lowering of `return a / b;` on `u32`. No build mode removes the check of the kind
-// `div_zero`, so the check and the `eq` that feeds it stay under --release --no-bounds-check.
+// `div_zero`, so the check and the `eq` that feeds it stay under --release.
 fn main.dz(_1 (a): u32, _2 (b): u32) -> u32 {
     let _3: bool #6:14;
     let _4: u32 #6:14;

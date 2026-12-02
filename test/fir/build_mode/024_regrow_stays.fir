@@ -1,4 +1,4 @@
-//! pass: build-mode --release --no-bounds-check
+//! pass: build-mode --release
 //! pass: verify
 //! expect:
 //| fn main.f(_1 (n): u64) -> u64 {

@@ -1636,8 +1636,7 @@ changes the function, and the verifier runs after it. The passes run in this ord
      a constant, a parameter, a named local or a field, keeps every read, and its mask goes as
      dead (T-247).
    - It keeps each `check` of the kinds `bounds`, `span` and `null` in every mode (D10.6). The
-     pass of 2026-11-11 still replaces `check(_, bounds, ...)` and `check(_, span, ...)` by
-     `goto` under `--no-bounds-check`. The compiler removes the option in a later change.
+     compiler has no option that removes these checks.
    - It then removes each assignment `_t = rvalue` where `_t` is a temporary of the lowering,
      the rvalue is an operand, an arithmetic, overflow, bitwise, shift, comparison or `cast`
      rvalue, or `addr`, the rvalue contains no `move` operand, and no statement or terminator
@@ -2132,8 +2131,8 @@ is not escaped changes only through the statements that name it, which is what m
 locals exact.
 
 An analysis must not derive a fact from the continuation edge of a `check` that a build mode
-removes (`overflow`, `shift`): the fact holds only in the modes that keep that check. Until the
-compiler loses `--no-bounds-check` (D10.6), the rule also covers `bounds` and `span`.
+removes (`overflow`, `shift`): the fact holds only in the modes that keep that check.
+Both modes keep `bounds` and `span` (D10.6).
 The emptiness pass proves each overwrite check in every mode (D17.11). The continuation
 edge of every other kind, and every edge of a `switch`, carries a fact that holds in every mode.
 

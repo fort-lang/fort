@@ -4,10 +4,9 @@
 # <std-dir> is the staged standard library of the build, build/<Host>/debug/std, and not std/.
 #
 # The script reads the test list from `test/lang/run_tests.py --list run/`.
-# For each test it writes the `-S` output of <fort> in three modes:
+# For each test it writes the `-S` output of <fort> in two modes:
 #   <out-dir>/default/<name>.ll    the flags of the test only
 #   <out-dir>/release/<name>.ll    `--release` and the flags of the test
-#   <out-dir>/nobounds/<name>.ll   `--no-bounds-check` and the flags of the test
 # <name> is the test path without `.ft`, with each `/` changed to `_`.
 # Two snapshots compare with `diff -r` (D19.5). A ticket that must not change the emitted IR
 # uses them as its identity check. A snapshot of a compiler before T-253, whose direct path wrote
@@ -18,10 +17,8 @@
 # translator wrote, of M definitions. It prints the sums of each mode at the end. A compiler
 # before T-253 has no --fir-stats and refuses every test in this mode.
 #
-# The emitter reads two build options (`gen_options`, src/fort/gen.ft).
-# `--release` controls the overflow checks and the overwrite checks.
-# `--no-bounds-check` controls the index and span checks, and `--release` keeps those checks
-# (D10.6). The two options change different text, so the script writes three modes.
+# Release mode removes overflow checks and masks shift counts.
+# Both modes keep index and span checks.
 #
 # The script compiles each test the way run_tests.py does. It runs in test/lang and gives the
 # entry as a path relative to test/lang. A directory test has the entry `<path>/main.ft`.
@@ -108,7 +105,7 @@ status=0
 if [ -n "$stats" ]; then
     : >"$out/stats.txt"
 fi
-for mode in default release nobounds; do
+for mode in default release; do
     mkdir -p "$out/$mode"
 done
 
@@ -120,11 +117,10 @@ while IFS= read -r path; do
     esac
     name=$(echo "${path%.ft}" | tr / _)
     flags=$(flags_of "$entry")
-    for mode in default release nobounds; do
+    for mode in default release; do
         case "$mode" in
             default) option= ;;
             release) option=--release ;;
-            nobounds) option=--no-bounds-check ;;
         esac
         module=$out/$mode/$name.ll
         # Two test paths must not give one file name.
@@ -158,7 +154,7 @@ rm -f "$out/stderr.txt" "$out/stdout.txt"
 
 tests=$(wc -l <"$list" | tr -d ' ')
 echo "ir_snapshot.sh: $tests tests"
-for mode in default release nobounds; do
+for mode in default release; do
     count=$(find "$out/$mode" -name '*.ll' | wc -l | tr -d ' ')
     echo "ir_snapshot.sh: $mode: $count modules"
 done
@@ -166,7 +162,7 @@ skipped=$(wc -l <"$out/skipped.txt" | tr -d ' ')
 echo "ir_snapshot.sh: $skipped skipped (skipped.txt)"
 if [ -n "$stats" ]; then
     # Each line of stats.txt is `<mode> <path> lowered <n> of <m>`.
-    for mode in default release nobounds; do
+    for mode in default release; do
         awk -v mode="$mode" '
             $1 == mode && $3 == "lowered" { n += $4; m += $6 }
             END { printf "ir_snapshot.sh: %s: lowered %d of %d (stats.txt)\n", mode, n, m }

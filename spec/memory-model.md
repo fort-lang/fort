@@ -1057,8 +1057,8 @@ Notes:
   when an `extern` declared `noreturn` returns anyway. Linux x86-64 raises SIGILL.
   Mac arm64 raises SIGTRAP. Neither target flushes buffered output before that signal.
 - The compiler has no option that removes a check (D10.6). Until 2026-11-11 the option
-  `--no-bounds-check` removed the index and span checks. The compiler removes the option in a later
-  change. Bootstrap-0 is frozen, and it keeps its option.
+  `--no-bounds-check` removed the index and span checks. Bootstrap-0 is frozen, and it keeps its
+  option.
 
 ```fort
 i32 mut@ own s = new(i32, 3);

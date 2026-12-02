@@ -1,4 +1,4 @@
-//! pass: build-mode --release --no-bounds-check
+//! pass: build-mode --release
 //! pass: verify
 //! expect:
 //| fn main.ac(_1 (n): i32) -> void {

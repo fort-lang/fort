@@ -8,14 +8,14 @@ D17.11 and its note at each of those positions, and nowhere else. A program of L
 keeps an allocation at an exit on purpose, so its runs give the error of the leak rule and its note
 there too, after the errors of D17.11 (D17.20), and no other error of the leak rule.
 
-The test compiles each program in four modes: a checked build, a `--release` build, a
-`--no-bounds-check` build and `--check`. A mode flag in the `//! flags:` of a program does not
-replace the mode under test, so each program gets all four modes. A build runs with `-S` into a
+The test compiles each program in three modes: checked, `--release` and `--check`.
+A mode flag in the `//! flags:` of a program does not
+replace the mode under test, so each program gets all three modes. A build runs with `-S` into a
 temporary directory, so it needs no `--cc`. A build that reports the error must write no module
 file, and a build of a FIXED program must write one.
 Each run must exit 1 with the same diagnostics, so checked and release builds give the same
-verdict. That is 32 runs: 8 programs, 9 sites, 4 modes. Each program of FIXED stores after a
-`del` or a `move`, and each of its 24 runs (6 programs, 4 modes) must exit 0 with no diagnostic.
+verdict. That is 24 runs: 8 programs, 9 sites, 3 modes. Each program of FIXED stores after a
+`del` or a `move`, and each of its 18 runs (6 programs, 3 modes) must exit 0 with no diagnostic.
 """
 
 import argparse
@@ -30,13 +30,13 @@ OPTIONS = None
 LANG = Path(__file__).resolve().parent / "lang"
 FLAGS = re.compile(r"^//! flags:(.*)$", re.M)
 DIAGNOSTIC = re.compile(r"^(\S+):(\d+):(\d+): (error|note): (.*)$")
-# The mode options of the four runs. An empty list is a checked build.
-MODES = ([], ["--release"], ["--no-bounds-check"], ["--check"])
+# The mode options of the three runs. An empty list is a checked build.
+MODES = ([], ["--release"], ["--check"])
 # The flags that select a mode. The test takes them out of the flags of a program.
-MODE_FLAGS = ("--release", "--no-bounds-check", "--check")
+MODE_FLAGS = ("--release", "--check")
 # The runs of each test: the programs of each table times the modes.
-FORMER_RUNS = 32
-FIXED_RUNS = 24
+FORMER_RUNS = 24
+FIXED_RUNS = 18
 # Each former trap program, below test/lang, with the sites of the error: the file name, the line,
 # the column and the place that the message names. The comment gives the run test that held the
 # trap. 054 has two sites: the store of line 22 ran at run time, and the static rule reports it.
@@ -49,7 +49,7 @@ FORMER_SITES = {
         ("049_overwrite_own_element.ft", 15, 15, "owners[0]")],
     # run/modes/008_overwrite_check_kept.ft
     "fail/ownership/050_overwrite_no_bounds_check.ft": [
-        ("050_overwrite_no_bounds_check.ft", 20, 7, "p")],
+        ("050_overwrite_no_bounds_check.ft", 12, 7, "p")],
     # run/ownership/012_overwrite_checked.ft
     "fail/ownership/051_overwrite_checked.ft": [("051_overwrite_checked.ft", 22, 7, "p")],
     # run/ownership/013_overwrite_release.ft
@@ -166,11 +166,11 @@ class OracleTest(unittest.TestCase):
         self.assertEqual(runs, FIXED_RUNS)
 
     def test_a_mode_flag_of_a_program_does_not_replace_the_mode_under_test(self):
-        # 052 asks for --release and 050 for --no-bounds-check; each mode runs as itself
+        # 052 selects release mode. The test still runs each mode.
         release = "fail/ownership/052_overwrite_release.ft"
         bounds = "fail/ownership/050_overwrite_no_bounds_check.ft"
         self.assertEqual(flags_of(release), ["--release"])
-        self.assertEqual(flags_of(bounds), ["--no-bounds-check"])
+        self.assertEqual(flags_of(bounds), [])
         self.assertEqual(options_of(release, [], "o.ll"), ["-S", "-o", "o.ll"])
         self.assertEqual(options_of(bounds, [], "o.ll"), ["-S", "-o", "o.ll"])
         self.assertEqual(options_of(bounds, ["--release"], "o.ll"),

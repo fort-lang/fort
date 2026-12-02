@@ -177,7 +177,7 @@ fn a_check_with_no_runtime_entry_is_an_error() void {
 // no `fail_overflow`, and the empty runtime is enough: no error, and both functions are written.
 // An entry is needed only by the checks that the pass of the mode keeps.
 fn a_check_that_the_mode_removes_needs_no_runtime_entry() void {
-    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, false, ""});
+    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
     assert(emit(e, ADD[..], false));
     assert(gen_env.errors(e) == 0);
@@ -201,12 +201,9 @@ string[9] INDEX_SHIFT = {
     "}\n",
 };
 
-// Each mode excuses the entries of the kinds that its build-mode pass removes, and no other, with
-// the empty runtime. `--release` keeps the bounds check of `at`, so `at` is an error that names
-// `fail_bounds`, and removes the shift check of `sh`, so `sh` needs no `fail_shift`.
-// `--no-bounds-check` removes the bounds check and keeps the overflow check of ADD.
+// Both build modes keep bounds and span checks.
 fn each_mode_excuses_only_the_kinds_that_it_removes() void {
-    gen_env.env mut* own r = gen_env.make_with(gen.gen_options{true, false, ""});
+    gen_env.env mut* own r = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(r));
     assert(!emit(r, INDEX_SHIFT[..], false));
     assert(gen_env.said(r, " has no entry `fail_bounds` with the parameters that `at` needs"));
@@ -214,31 +211,29 @@ fn each_mode_excuses_only_the_kinds_that_it_removes() void {
     string released = gen_env.funcs(r);
     assert(str.find(released, "main.at\"") < 0);
     assert(str.find(definition(released, "sh"), "fail_shift") < 0);
-    gen_env.env mut* own n = gen_env.make_with(gen.gen_options{false, true, ""});
+    gen_env.env mut* own n = gen_env.make_with(gen.gen_options{false, ""});
     defer gen_env.drop_made(move(n));
     assert(emit(n, INDEX_SHIFT[..], false) == false);
     assert(gen_env.said(n, " has no entry `fail_shift` with the parameters that `sh` needs"));
-    assert(gen_env.errors(n) == 1);
-    string unbounded = gen_env.funcs(n);
-    assert(str.find(definition(unbounded, "at"), "fail_bounds") < 0);
-    assert(str.find(unbounded, "main.sh\"") < 0);
-    gen_env.env mut* own a = gen_env.make_with(gen.gen_options{false, true, ""});
+    assert(gen_env.errors(n) == 2);
+    string checked = gen_env.funcs(n);
+    assert(str.find(checked, "main.at\"") < 0);
+    assert(str.find(checked, "main.sh\"") < 0);
+    gen_env.env mut* own a = gen_env.make_with(gen.gen_options{false, ""});
     defer gen_env.drop_made(move(a));
     assert(!emit(a, ADD[..], false));
     assert(gen_env.said(a, NO_OVERFLOW));
 }
 
-// Under both modes the pass removes both checks, so the empty runtime is enough. A pass that
-// kept a check would leave it to the verifier after the pass, which excuses no kind and so stops
-// the build with a panic of rule V7.
-fn both_modes_need_no_entry_for_an_index_or_a_shift() void {
-    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, true, ""});
+// Release mode removes the shift check. The bounds check still requires its runtime entry.
+fn release_needs_the_bounds_entry() void {
+    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
-    assert(emit(e, INDEX_SHIFT[..], false));
-    assert(gen_env.errors(e) == 0);
-    assert(e->g.lowered == 3);
+    assert(!emit(e, INDEX_SHIFT[..], false));
+    assert(gen_env.errors(e) == 1);
+    assert(e->g.lowered == 2);
     string text = gen_env.funcs(e);
-    assert(str.find(text, "fail_bounds") < 0);
+    assert(gen_env.said(e, " has no entry `fail_bounds` with the parameters that `at` needs"));
     assert(str.find(text, "fail_shift") < 0);
 }
 
@@ -544,7 +539,7 @@ fn main() i32 {
     a_check_with_no_runtime_entry_is_an_error();
     a_check_that_the_mode_removes_needs_no_runtime_entry();
     each_mode_excuses_only_the_kinds_that_it_removes();
-    both_modes_need_no_entry_for_an_index_or_a_shift();
+    release_needs_the_bounds_entry();
     gen_env.run(a_construct_that_the_lowering_refuses_is_an_error);
     a_fail_with_no_runtime_entry_is_an_error_and_an_overwrite_check_needs_none();
     a_designated_literal_zeroes_its_padding();

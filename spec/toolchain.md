@@ -7,9 +7,8 @@ together with D9.10, D9.11, D10, D11, D12, D18 and the run-time side of D17. Whe
 
 **The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined." A
 fort program has no undefined behavior (D10.7). Sections 1 to 3 state the end state of that ruling:
-the compiler has no option that removes a check (D10.6, D14.1). The compiler of that date still
-takes the option `--no-bounds-check`, which removes the index and span checks. The compiler removes
-the option in a later change. Bootstrap-0 is frozen, and it keeps its option (D10.6). Sections 5 and
+the compiler has no option that removes a check (D10.6, D14.1).
+Bootstrap-0 is frozen, and it keeps its option (D10.6). Sections 5 and
 6 describe the runtime and the IR of that date. Later changes of the compiler and the runtime bring
 three points to them: the check of `null` (D10.6), frame storage (D10.9, D19.4) and the
 release-only bit in `summaries/` (D9.11). Sections 2.2, 5.1 and 5.2, and item 10 of section 6,
@@ -379,8 +378,8 @@ Twenty-four report a command line the compiler cannot use and then print the usa
 `unknown --fir-after pass '<name>'`,
 `--fir-test does not combine with --tokens, --ast, --check, --json, --index or --fir`,
 `--fir-stats does not combine with --tokens, --ast, --check, --index, --fir or --fir-test`,
-`--fir-run does not combine with --tokens, --ast, --check, --json, --index, --use, --release,
---no-bounds-check or another --fir option`,
+`--fir-run does not combine with --tokens, --ast, --check, --json, --index, --use, --release
+or another --fir option`,
 `-- requires --fir-run`, `--fir-events requires --fir-run`,
 `invalid --cfg assignment '<entry>'`, `invalid --cfg key '<key>'`, `empty --cfg list entry`,
 `duplicate --cfg key '<key>'`, and `cannot override compiler configuration key '<key>'`,
@@ -389,8 +388,6 @@ Twenty-four report a command line the compiler cannot use and then print the usa
 `cannot link target '<triple>' with a '<built target>' compiler`.
 The last four target errors stop before output. `<triple>` shows the selected target.
 `<built target>` shows the binary's built target.
-The text of `--fir-run` names `--no-bounds-check`, because the compiler of 2026-11-11 takes that
-option. The compiler removes the option in a later change.
 Four report an operation of section 2 that
 failed, with the system's error text as `<reason>`: `cannot read '<file>': <reason>` (the entry
 file), `cannot write '<file>': <reason>` (the LLVM IR module), `cannot create a temporary directory
@@ -419,7 +416,7 @@ a library root, a file of the build, the archiver or the compiler executable:
 `library root '<root>' holds no module`, `cannot read library '<path>': <reason>`,
 `library '<path>' is corrupt`, `library '<path>' is named '<other>', not '<name>'`,
 `library '<name>' was built with another <field>`, where `<field>` is `compiler`, `target`,
-`build mode`, `bounds mode` or `configuration`,
+`build mode` or `configuration`,
 `library '<name>' uses library '<dep>', which no --use names`,
 `library '<name>' was built against another interface of '<dep>'`,
 `library cycle: '<a>' uses '<b>' uses '<a>'`, which starts and ends at the first library of
@@ -678,8 +675,8 @@ between them. A hash is 64 lowercase hex digits. The lines come in this order:
 | `object <hash>`     | entry   | the SHA-256 of `object.o` (section 2.3)                 |
 
 - The `bounds` line is `bounds on` in each build, because the compiler has no option that removes a
-  check (D10.6). The manifest keeps the field and its two values (D9.11): the compiler of 2026-11-11
-  writes `bounds off` under `--no-bounds-check`. The compiler removes the option in a later change.
+  check (D10.6). The manifest keeps the field (D9.11).
+  The reader rejects an older artifact with `bounds off`.
 - The `cfg` lines hold the whole configuration map, the three target keys included, in byte
   order of the key. The `xcc` lines keep the command-line order. The `use` lines are in byte
   order of the name.

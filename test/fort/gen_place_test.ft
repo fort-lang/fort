@@ -94,21 +94,14 @@ fn an_index_into_a_span_reads_the_length_out_of_its_header() void {
                            "ptr @.file.0, i32 5, i32 19)\n"));
 }
 
-fn no_bounds_check_removes_the_branch_and_nothing_else() void {
-    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{false, true, ""});
+fn release_keeps_the_bounds_check() void {
+    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
     string[3] mut lines = {ARR, IDX, "    i32 mut a = arr[i];"};
     assert(gen_env.open_lines(e, lines[..]));
-    // `--no-bounds-check` removes the index branch, and the element is
-    // reached the same way.
     string got = gen_env.main_text(e);
-    gen_env.expect_in(
-        got, gen_env.join4(e, "  %t3 = load i32, ptr %i.1, align 4\n",
-                           "  %t4 = sext i32 %t3 to i64\n",
-                           "  %t5 = getelementptr inbounds [3 x i32], ptr %arr.0, i64 0, i64 %t4\n",
-                           "  %t6 = load i32, ptr %t5, align 4\n"));
-    assert(str.find(got, "br i1") < 0);
-    assert(str.find(got, "fail_bounds") < 0);
+    assert(str.find(got, "br i1") >= 0);
+    assert(str.find(got, "fail_bounds") >= 0);
 }
 
 // ---- span expressions --------------------------------------------------------------------
@@ -337,15 +330,13 @@ fn an_unsigned_count_needs_no_branch_at_all() void {
 }
 
 fn a_negative_count_is_checked_and_the_check_survives_release_mode() void {
-    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, true, ""});
+    gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
     string[3] mut lines = {"    i32 mut n = 3;", "    i32 mut@ own mut s = new(i32, n);",
                            "    del(s);"};
     assert(gen_env.open_lines(e, lines[..]));
-    // It is not a bounds check, so neither `--release` nor
-    // `--no-bounds-check` removes it, and it is reported with the signed
-    // value the source wrote. No mode has an overwrite check, so the header
-    // goes straight into `s`.
+    // Release mode keeps the allocation-count check and reports the signed source value.
+    // The proved store writes the header directly into `s`.
     string[11] want = {
         "  %t0 = load i32, ptr %n.0, align 4\n",
         "  %t1 = sext i32 %t0 to i64\n",
@@ -523,7 +514,7 @@ fn move_of_a_scalar_reads_the_value_before_it_empties_the_operand() void {
 fn main() i32 {
     an_index_into_an_array_is_checked_against_its_written_length();
     an_index_into_a_span_reads_the_length_out_of_its_header();
-    no_bounds_check_removes_the_branch_and_nothing_else();
+    release_keeps_the_bounds_check();
     a_span_of_an_array_checks_both_bounds_in_one_branch();
     a_field_of_a_value_and_a_field_behind_a_pointer_are_one_shape();
     the_pseudo_fields_of_a_span_are_its_header_fields();

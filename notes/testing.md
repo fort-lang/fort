@@ -722,8 +722,7 @@ bullet at a time and without a rewrite.
   local and the loop of `green_constant_pruned`, which never ends, also natively.
 - **The run corpus holds fir.interpreter against the native checked build** (ctest `fir-run`,
   `spec/ownership-design.md` 3.5). `test/fir_run_test.py` runs each program of `test/lang/run` and
-  `test/lang/programs` under `fort --fir-run` with its flags, without `--release` and
-  `--no-bounds-check`, its arguments after `--` and its stdin. A program whose stderr holds `the
+  `test/lang/programs` under `fort --fir-run` with its flags, without `--release`, its arguments after `--` and its stdin. A program whose stderr holds `the
   run calls '<name>', which the interpreter does not run` is `outside`. Each other program is
   built in the checked mode with the same flags and run with the same input, and the two must give
   the same stdout, stderr and status. The script prints the three counts, the count of the outside
@@ -1364,7 +1363,7 @@ bullet at a time and without a rewrite.
   with `--use std=<artifact>`, and requires the same compile status and, from the two programs,
   the same stdout, stderr and status. It also verifies the IR module of each entry unit. A
   used library must have the build mode, the bounds mode and the configuration of the build, so
-  the script builds one artifact for each set of `--release`, `--no-bounds-check` and `--cfg`
+  the script builds one artifact for each set of `--release` and `--cfg`
   that the programs give. A program with `//! link:` helpers is compiled with `-c` and linked by
   hand, with the `lib.a` after the helpers. The program of `test/library/chain` is built against
   `std.flib` and two more libraries, `zzz` using `aaa`; GNU ld resolves archives in the order of
@@ -1394,8 +1393,8 @@ bullet at a time and without a rewrite.
 - Product tests use `build/<Host>/<preset>/fort` and `build/<Host>/<preset>/std`. They do not
   compare the C compiler with the fort compiler.
 - The ctest `fixpoint` compiles HEAD twice. It compares the two LLVM modules and the two compiler
-  binaries. It also verifies both modules with LLVM. It does that in four build modes: checked,
-  `--release`, and each with `--no-bounds-check` (T-261). CI runs it on the Linux and the Darwin
+  binaries. It also verifies both modules with LLVM. It does that in two build modes: checked
+  and `--release` (T-261). CI runs it on the Linux and the Darwin
   runners (`notes/environment.md` 7).
 - A successful native build proves the bootstrap edge. The C compiler builds bootstrap-1.
   Bootstrap-0 builds the next compiler in the C-started chain.

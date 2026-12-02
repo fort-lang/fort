@@ -29,7 +29,7 @@ The passes run in the order of their `pass:` directives, each on every function 
   rule, the function, the block and the statement.
 - `build-mode` runs the emptiness pass of `spec/fir.md` 11, which reports nothing here, and then
   the build-mode pass with its proof: an overwrite check that it does not prove stays. Its
-  arguments select the mode: `--release`, `--no-bounds-check`, both in either order, or none for
+  arguments select the mode: `--release`, or none for
   the default mode. Spaces separate the arguments. The pass does not run the verifier, so a test
   of it names `verify` in a second `pass:` directive.
 - `run` runs the module with the interpreter fir.interpreter (`spec/fir.md` 11), and a test with
