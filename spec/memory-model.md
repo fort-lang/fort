@@ -1134,7 +1134,9 @@ redirected to a file or a pipe. The runtime exports `std.rt.flush(i32 fd)` and `
 flushes the buffer and makes it ask `isatty` again at its next output, because the descriptor can
 name a file of another type after the call.
 Program start and exit are the `main` the compiler emits: it asks the runtime to build `args`,
-calls the entry module's `main`, flushes, and returns that result masked to eight bits (D11.6).
+calls the entry module's `main`, then calls `std.rt.shutdown` (D11.6). Shutdown flushes output,
+then releases the owning argument header. The emitted `main` returns the result masked to eight
+bits.
 The runtime is `std.rt`, fort like the rest of the library (D13.1).
 
 ## 8. No undefined behavior

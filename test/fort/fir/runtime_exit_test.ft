@@ -1,0 +1,65 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| return ok
+//| explicit ok
+//| abort ok
+/// Checks the argument allocation at FIR process boundaries.
+import fort.fir;
+import fort.fir.interpreter;
+import run_env;
+import std.strbuf;
+
+string[4] RETURN = {
+    "fn main(string@ args) i32 {",
+    "    println(args.len);",
+    "    return 267;",
+    "}",
+};
+
+string[4] EXPLICIT = {
+    "import std.rt;",
+    "fn main() i32 {",
+    "    rt.exit(-238);",
+    "}",
+};
+
+string[4] ABORT = {
+    "import extern; import std.libc;",
+    "fn main() i32 {",
+    "    libc.abort();",
+    "}",
+};
+
+fn boundary(run_env.env mut* e, string@ source, string@ argv, u64 bytes, string@ want) void {
+    run_env.check(e, source);
+    fir.module mut* own m = fir.module_make();
+    defer fir.module_drop_made(move(m));
+    interpreter.machine mut* own it = interpreter.make(&e->c.ck, m, true);
+    defer interpreter.drop_made(move(it));
+    it->sh.reporting = true;
+    interpreter.run_program(it, run_env.function(e, m, "main"), argv);
+    assert(it->heap_live == bytes);
+    strbuf.clear(&e->text);
+    interpreter.write_report(it, &e->text);
+    run_env.expect(strbuf.view(&e->text), want);
+}
+
+fn main() i32 {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    string[3] argv = {"prog", "alpha", "beta"};
+    string[2] returned = {"stdout \"3\\x0A\"", "exit 11"};
+    boundary(e, RETURN[..], argv[..], 0, returned[..]);
+    string[2] empty = {"stdout \"0\\x0A\"", "exit 11"};
+    boundary(e, RETURN[..], argv[..0], 0, empty[..]);
+    println("return ok");
+    string[1] exited = {"exit 18"};
+    boundary(e, EXPLICIT[..], argv[..], 0, exited[..]);
+    boundary(e, EXPLICIT[..], argv[..0], 0, exited[..]);
+    println("explicit ok");
+    string[1] aborted = {"abort"};
+    boundary(e, ABORT[..], argv[..], 48, aborted[..]);
+    println("abort ok");
+    return 0;
+}

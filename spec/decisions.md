@@ -3071,7 +3071,9 @@ Sections:
   `main` calls `std.rt.args_init(argc, argv)`, which builds the `string@` of arguments from `argv`,
   then `std.rt.args()`, which writes that span into the frame of the emitted `main`. It then calls
   the entry module's `main` (D8.6): with the span when that `main` declares the parameter, and with
-  no argument when it does not. It then calls `std.rt.flush_all()` and returns `status & 0xFF`.
+  no argument when it does not. It then calls `std.rt.shutdown()` and returns `status & 0xFF`.
+  Shutdown flushes output, then releases the owning argument header. `std.rt.exit` calls shutdown
+  before C `exit`. Ordinary `flush_all` calls preserve the argument header.
   The span goes by pointer, which is D9.9's internal convention for an aggregate parameter. The
   span in the frame of the emitted `main` is the caller-made copy of that convention, so no second
   copy exists. `toolchain.md` 5 fixes the runtime entry points and `toolchain.md` 6 the definition
@@ -3088,6 +3090,7 @@ Sections:
   entry module's `main` declared the parameter, then called that `main`. The T-088 amendment left
   `fort_entry` unchanged and gave no reason for it. The emitted `main` now calls the entry
   module's `main` itself and passes its own span, which D9.9 already makes the caller-made copy.
+  Amended 2026-12-01: normal process exit releases the runtime argument header after flushing output.
 
 ### D11.7 How the print family writes a value
 - owner: `memory-model.md` (Runtime errors), `toolchain.md` (Build modes, runtime).

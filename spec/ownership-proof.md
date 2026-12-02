@@ -99,8 +99,9 @@ An owner passed to a callee or returned to a caller changes location once. A tem
 the owner in transit is subject to the same obligation as an owning slot.
 
 At normal process exit, after runtime cleanup, check the executable's globals and active fort
-frames. No remaining fort allocation can require release. Proved abort ends the path without a
-cleanup obligation. A possible normal exit still requires cleanup when the call cannot return to
+frames. The emitted entry and `std.rt.exit` call `std.rt.shutdown` at their normal exit boundary.
+Shutdown flushes output, then releases the runtime's owning argument header. No remaining fort
+allocation can require release. Proved abort ends the path without a cleanup obligation. A possible normal exit still requires cleanup when the call cannot return to
 its caller. An unresolved outcome supplies no evidence that a continuation is unreachable.
 
 A library summary describes its global state at each call. It can retain owners after a call.

@@ -144,7 +144,7 @@ so each import has one reading (`notes/style.md` 3.1 rule 1).
   analysis rejects. The interpreter runs a `check` as a checked build does. A failed check ends the
   run with the runtime error of D11.4. A `check(overwrite: p)` continues.
 - A whole program. The run starts as the emitted `main` of `toolchain.md` 6 item 22 starts: it
-  calls `std.rt.args_init`, then `args`, then the entry `main`, then `std.rt.flush_all`.
+  calls `std.rt.args_init`, then `args`, then the entry `main`, then `std.rt.shutdown`.
 - A FIR test function, with the arguments that the test gives. `alloc` and `del` are operations of
   the interpreter.
 - The externs of this list, and no others. A `call extern` of one of them runs, from `std.rt` or

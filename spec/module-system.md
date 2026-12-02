@@ -888,10 +888,11 @@ calls `std.rt.args_init`, which builds a `string@` of `argc` strings whose bytes
 entries, each NUL-terminated, then `std.rt.args`, which writes that span into the frame of the
 emitted `main`. The emitted `main` then calls `<entry>.main`: with the span by hidden pointer
 (section 9) when `main` declares the parameter, and with no argument when it does not. That span is
-the caller-made copy, so no second copy exists. It then calls `std.rt.flush_all` (D11.5) and returns
-`status & 0xFF` (`toolchain.md` 6 item 22). `args[0]` is the program name. The runtime keeps the
-span for the life of the process and hands it out through `std.rt.args()` (`stdlib.md` 3), so that
-`sys.args()` works in modules whose `main` takes no parameter. `sys.exit` (D13.2) is the other
+the caller-made copy, so no second copy exists. It then calls `std.rt.shutdown` and returns
+`status & 0xFF` (`toolchain.md` 6 item 22). Shutdown flushes output, then releases the owning
+argument header. `args[0]` is the program name. Before shutdown, the runtime hands out the span
+through `std.rt.args()` (`stdlib.md` 3). Thus `sys.args()` works in modules whose `main` takes no
+parameter. `sys.exit` (D13.2) is the other
 normal exit; a runtime error aborts (D11.4).
 
 ## 12. Worked examples
