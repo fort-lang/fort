@@ -1,0 +1,115 @@
+/// Keeps exact boolean values for checked input cases.
+import fort.fir;
+import fort.prim;
+import fort.proof.model;
+import fort.types;
+
+u8 FALSE = 1;
+u8 TRUE = 2;
+u32 MAX_CASES = 4;
+
+fn is_type(types.node* ty) bool {
+    return types.is_prim(ty, prim.prim_kind.prim_bool);
+}
+
+/// Zero means unknown. One and two mean false and true.
+fn operand(fir.func* body, fir.operand item, u8@ values) u8 {
+    if (!is_type(fir.operand_type(body, item))) {
+        return 0;
+    }
+    if (item.kind == fir.operand_kind.ok_const) {
+        if (item.value.kind == fir.const_kind.ck_zero) {
+            return FALSE;
+        }
+        if (item.value.kind == fir.const_kind.ck_bool && item.value.value.mag <= 1) {
+            return item.value.value.mag == 0 ? FALSE : TRUE;
+        }
+    } else if (item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place)) {
+        return values[item.place.local];
+    }
+    return 0;
+}
+
+fn value(fir.func* body, fir.rvalue item, u8@ values) u8 {
+    if (item.ops_len != 1) {
+        return 0;
+    }
+    u8 result = operand(body, fir.rvalue_operand(body, item, 0), values);
+    if (item.kind == fir.rvalue_kind.rv_use) {
+        return result;
+    }
+    if (item.kind == fir.rvalue_kind.rv_not && result != 0) {
+        return result == FALSE ? TRUE : FALSE;
+    }
+    return 0;
+}
+
+/// Returns zero when the signature needs more than four cases.
+fn count(fir.func* body) u32 {
+    u32 mut result = 1;
+    u64 mut i = 0;
+    while (i < body->ty->params.len) {
+        types.node* ty = body->ty->params[i];
+        if (is_type(ty)) {
+            if (result == MAX_CASES) {
+                return 0;
+            }
+            result *= 2;
+        } else if (!model.borrowed(ty)) {
+            return 0;
+        }
+        i += 1;
+    }
+    return result;
+}
+
+fn seed(fir.func* body, u32 input, u8 mut@ values) void {
+    u32 mut bit = 1;
+    u32 mut i = 1;
+    while (cast(i, u64) <= body->ty->params.len) {
+        types.node* ty = body->ty->params[i - 1];
+        if (is_type(ty)) {
+            values[i] = (input & bit) == 0 ? FALSE : TRUE;
+            bit *= 2;
+        }
+        i += 1;
+    }
+}
+
+/// Returns the selected case plus one. Zero means that an argument lacks proof.
+fn binding(fir.func* body, fir.rvalue call, u8@ values) u32 {
+    u32 mut result = 0;
+    u32 mut bit = 1;
+    u32 mut i = 0;
+    while (i < call.ops_len) {
+        if (is_type(call.callee_sym->ty->params[i])) {
+            u8 known = operand(body, fir.rvalue_operand(body, call, i), values);
+            if (known == 0 || bit > MAX_CASES / 2) {
+                return 0;
+            }
+            if (known == TRUE) {
+                result += bit;
+            }
+            bit *= 2;
+        }
+        i += 1;
+    }
+    return result + 1;
+}
+
+/// Returns the destination block plus one. Zero means that the condition lacks proof.
+fn target(fir.func* body, fir.terminator term, u8@ values) u32 {
+    u8 known = operand(body, term.cond, values);
+    if (known == 0) {
+        return 0;
+    }
+    u32 mut i = 0;
+    while (i < term.arms_len) {
+        fir.arm branch = fir.term_arm(body, &term, i);
+        if (branch.value.mag == (known == TRUE ? 1 : 0)) {
+            return branch.target + 1;
+        }
+        i += 1;
+    }
+    return term.otherwise + 1;
+}

@@ -5,6 +5,7 @@ import fort.fir;
 import fort.fir_verify;
 import fort.proof.infer;
 import fort.proof.model;
+import fort.proof.recursion;
 import fort.proof.replay;
 import fort.proof.summary;
 import fort.proof.foreign;
@@ -121,6 +122,7 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
 
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
 /// Each invocation verifies the bodies and derives new summaries. No summary survives the call.
+/// Recursive calls can use checked borrowed result cases with boolean inputs.
 fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     preflight verified = verify(bodies, entry, rt);
     if (!verified.valid) {
@@ -140,7 +142,7 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
                     if (checked.outcome != model.outcome.proved) {
                         return checked;
                     }
-                    known[i] = summary.relation{bodies[i], proposed.origin};
+                    known[i] = summary.relation{.body = bodies[i], .origin = proposed.origin};
                     remaining -= 1;
                     progress = true;
                 }
@@ -148,6 +150,13 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
             i += 1;
         }
         if (!progress) {
+            if (recursion.has_cases(bodies, entry, known[0..bodies.len])) {
+                model.result checked = recursion.derive(bodies, entry, known[0..bodies.len]);
+                if (checked.outcome != model.outcome.proved) {
+                    return checked;
+                }
+                break;
+            }
             i = 0;
             while (i < bodies.len) {
                 if (i != entry && known[i].body == null) {

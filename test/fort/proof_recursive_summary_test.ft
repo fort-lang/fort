@@ -1,0 +1,201 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| recursive case validation and boundaries ok
+/// Checks exhaustive cases, argument bindings, component publication, and normal continuation.
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.recursion;
+import fort.proof.replay;
+import fort.proof.summary;
+import proof_env;
+
+string[9] MUTUAL = {
+    "fn choose(bool more, bool again, i32* first, i32* other) i32* {",
+    "    if (!more) { return first; }",
+    "    return relay(again, false, other, first);",
+    "}",
+    "fn relay(bool more, bool again, i32* first, i32* other) i32* {",
+    "    if (!more) { return first; }",
+    "    return choose(again, false, other, first);",
+    "}",
+    "fn main() i32 { return 0; }",
+};
+
+fn candidates_require_all_input_cases() void {
+    string[3] names = {"main", "choose", "relay"};
+    proof_env.env mut* own context = proof_env.make(MUTUAL[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[3] none = {};
+    summary.relation[3] mut proposed = {};
+    recursion.suggest(context->closure[..], 0, none[..], proposed[..]);
+    assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+        model.outcome.proved);
+    u64 mut body = 1;
+    while (body < 3) {
+        summary.relation original = proposed[body];
+        assert(original.case_count == 4);
+        assert(original.cases[0] == 3 && original.cases[1] == 4 &&
+            original.cases[2] == 3 && original.cases[3] == 3);
+        proposed[body].cases[1] = 3;
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+            model.outcome.incomplete);
+        proposed[body] = original;
+        proposed[body].cases[0] = 0;
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+            model.outcome.incomplete);
+        proposed[body] = original;
+        proposed[body].case_count = 3;
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).reason ==
+            model.reason.invalid_candidate);
+        proposed[body] = original;
+        proposed[body].body = context->closure[0];
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).reason ==
+            model.reason.body_identity);
+        proposed[body] = original;
+        body += 1;
+    }
+}
+
+fn recursive_edges_bind_actual_arguments() void {
+    u64 mut changed = 1;
+    while (changed < 3) {
+        string[3] names = {"main", "choose", "relay"};
+        proof_env.env mut* own context = proof_env.make(MUTUAL[..], names[..]);
+        summary.relation[3] none = {};
+        summary.relation[3] mut proposed = {};
+        recursion.suggest(context->closure[..], 0, none[..], proposed[..]);
+        fir.func mut* body = &context->bodies[changed];
+        u32 mut block = 0;
+        bool mut found = false;
+        u32 mut call_first = 0;
+        while (block < fir.block_count(body)) {
+            u32 mut i = 0;
+            while (i < fir.block_statement_count(body, block)) {
+                fir.rvalue value = fir.block_statement(body, block, i)->value;
+                if (value.kind == fir.rvalue_kind.rv_call) {
+                    fir.operand first = fir.rvalue_operand(body, value, 2);
+                    body->ops.items[value.ops_first + 2] =
+                        fir.rvalue_operand(body, value, 3);
+                    body->ops.items[value.ops_first + 3] = first;
+                    call_first = value.ops_first;
+                    found = true;
+                }
+                i += 1;
+            }
+            block += 1;
+        }
+        assert(found && proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+            model.outcome.incomplete);
+        // Restore the reference swap. Then bind the wrong boolean argument.
+        body->ops.items[call_first + 2] = fir.operand_copy(fir.place_local(4));
+        body->ops.items[call_first + 3] = fir.operand_copy(fir.place_local(3));
+        body->ops.items[call_first] = fir.operand_copy(fir.place_local(1));
+        assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+            model.outcome.incomplete);
+        proof_env.drop_made(move(context));
+        changed += 1;
+    }
+}
+
+fn a_failed_member_publishes_no_relations() void {
+    string[10] lines = {
+        "fn choose(bool more, bool again, i32 mut* first, i32 mut* other) i32 mut* {",
+        "    if (!more) { return first; }",
+        "    return relay(again, false, other, first);",
+        "}",
+        "fn relay(bool more, bool again, i32 mut* first, i32 mut* other) i32 mut* {",
+        "    *first = 99;",
+        "    if (!more) { return first; }",
+        "    return choose(again, false, other, first);",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "choose", "relay"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[3] mut known = {};
+    model.result verdict = recursion.derive(context->closure[..], 0, known[..]);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.at.line == 6);
+    assert(verdict.reason == model.reason.unsupported);
+    assert(known[0].body == null && known[1].body == null && known[2].body == null);
+    model.result whole = proof_env.prove(context);
+    assert(whole.outcome == model.outcome.incomplete && whole.at.line == 6);
+}
+
+fn a_hypothesis_keeps_the_normal_continuation() void {
+    string[12] lines = {
+        "fn choose(bool more, bool again, i32* first, i32* other) i32* {",
+        "    if (!more) { return first; }",
+        "    return choose(more, again, first, other);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = choose(true, false, owner, owner);",
+        "    i32 answer = 0;",
+        "    i32 result = answer + 1;",
+        "    del(owner);",
+        "    return result;",
+        "}",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[2] none = {};
+    summary.relation[2] mut proposed = {};
+    proposed[1].body = context->closure[1];
+    proposed[1].case_count = 4;
+    u32 mut input = 0;
+    while (input < 4) {
+        proposed[1].cases[input] = 3;
+        input += 1;
+    }
+    // This result relation supplies no proof that the true case returns.
+    assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+        model.outcome.proved);
+    model.result continuation = replay.walk(context->closure[0], proposed[..]);
+    assert(continuation.outcome == model.outcome.incomplete && continuation.at.line == 9);
+    assert(continuation.reason == model.reason.unsupported);
+    // Inference cannot complete the unsupported recursive cycle from a base result alone.
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+}
+
+fn caller_boolean_copies_keep_the_selected_case() void {
+    string[17] lines = {
+        "fn choose(bool more, bool again, i32* first, i32* other) i32* {",
+        "    if (!more) { return first; }",
+        "    return choose(again, false, other, first);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    bool first = false;",
+        "    bool more = !first;",
+        "    bool again = first;",
+        "    i32* view = choose(more, again, left, right);",
+        "    del(left);",
+        "    i32 answer = *view;",
+        "    del(right);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+}
+
+fn main() i32 {
+    candidates_require_all_input_cases();
+    recursive_edges_bind_actual_arguments();
+    a_failed_member_publishes_no_relations();
+    a_hypothesis_keeps_the_normal_continuation();
+    caller_boolean_copies_keep_the_selected_case();
+    println("recursive case validation and boundaries ok");
+    return 0;
+}

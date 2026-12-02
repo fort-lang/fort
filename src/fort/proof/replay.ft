@@ -2,6 +2,7 @@
 import fort.consts;
 import fort.diag;
 import fort.fir;
+import fort.proof.boolean;
 import fort.proof.model;
 import fort.proof.summary;
 import fort.proof.foreign;
@@ -22,6 +23,7 @@ struct allocation {
 struct state {
     cell[model.MAX_LOCALS] slots;
     allocation[model.MAX_ALLOCATIONS + 1] allocations;
+    u8[model.MAX_LOCALS] booleans;
     u32 issued;
     model.result result;
 }
@@ -155,15 +157,34 @@ fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation
         return refuse(flow, model.reason.unsupported, at);
     }
     summary.relation checked = summary.find(known, value.callee_sym);
-    if (checked.body == null || checked.origin == 0 || checked.origin > value.ops_len ||
+    if (checked.body == null ||
         checked.body->ty != value.callee_sym->ty ||
         cast(value.ops_len, u64) != checked.body->ty->params.len) {
+        return refuse(flow, model.reason.missing_summary, at);
+    }
+    u32 mut origin = checked.origin;
+    if (checked.case_count != 0) {
+        u32 selected = boolean.binding(body, value, flow->booleans[..]);
+        if (selected == 0 || selected > checked.case_count) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        origin = checked.cases[selected - 1];
+    }
+    if (origin == 0 || origin > value.ops_len) {
         return refuse(flow, model.reason.missing_summary, at);
     }
     u32 mut i = 0;
     while (i < value.ops_len) {
         fir.operand item = fir.rvalue_operand(body, value, i);
         types.node* target = checked.body->ty->params[i];
+        if (boolean.is_type(target)) {
+            if (boolean.operand(body, item, flow->booleans[..]) == 0 ||
+                !types.type_assignable(target, fir.operand_type(body, item))) {
+                return refuse(flow, model.reason.unsupported, at);
+            }
+            i += 1;
+            continue;
+        }
         if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
             !model.reference(fir.operand_type(body, item)) || !model.borrowed(target) ||
             !types.type_assignable(target, fir.operand_type(body, item))) {
@@ -179,7 +200,7 @@ fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation
         if (!live(flow, identity, at)) {
             return false;
         }
-        if (i + 1 == checked.origin) {
+        if (i + 1 == origin) {
             *binding = identity;
         }
         i += 1;
@@ -257,6 +278,7 @@ fn storage(fir.func* body, fir.statement* stmt, state mut* flow) bool {
     bool starts = stmt->kind == fir.stmt_kind.st_live;
     bool initialized = starts && flow->slots[slot].initialized;
     flow->slots[slot] = cell{starts, initialized, 0};
+    flow->booleans[slot] = 0;
     return true;
 }
 
@@ -319,6 +341,12 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@
             if (ty->is_own && flow->slots[at.local].identity != 0) {
                 return violate(flow, model.reason.owner_obligation, location);
             }
+        } else if (boolean.is_type(ty)) {
+            u8 value = boolean.value(body, stmt->value, flow->booleans[..]);
+            if (value == 0) {
+                return refuse(flow, model.reason.unsupported, location);
+            }
+            flow->booleans[at.local] = value;
         } else if (!model.scalar(ty)) {
             return refuse(flow, model.reason.unsupported, location);
         } else if (!scalar_value(body, stmt->value, flow, location)) {
@@ -343,7 +371,7 @@ fn walk(fir.func* body, summary.relation@ known) model.result {
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         types.node* ty = fir.local_at(body, i)->ty;
-        if (!model.scalar(ty) && !model.reference(ty)) {
+        if (!model.scalar(ty) && !model.reference(ty) && !boolean.is_type(ty)) {
             return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
         }
         i += 1;
