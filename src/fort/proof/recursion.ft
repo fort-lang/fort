@@ -1,0 +1,358 @@
+/// Proposes and checks boolean cases for borrowed results in direct recursive components.
+import fort.fir;
+import fort.proof.boolean;
+import fort.proof.model;
+import fort.proof.summary;
+import fort.types;
+
+struct slot {
+    bool active;
+    bool initialized;
+    u32 origin;
+}
+
+fn copy_origin(fir.func* body, fir.operand item, u32@ origins) u32 {
+    if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
+        !model.borrowed(fir.operand_type(body, item))) {
+        return 0;
+    }
+    return origins[item.place.local];
+}
+
+fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed) u32 {
+    if (call.callee != fir.callee_kind.cl_fn || call.callee_sym == null) {
+        return 0;
+    }
+    summary.relation target = summary.find(proposed, call.callee_sym);
+    if (target.body == null || target.body->ty != call.callee_sym->ty ||
+        cast(call.ops_len, u64) != target.body->ty->params.len) {
+        return 0;
+    }
+    if (target.case_count == 0) {
+        return target.origin;
+    }
+    u32 selected = boolean.binding(body, call, values);
+    if (selected == 0 || selected > target.case_count) {
+        return 0;
+    }
+    return target.cases[selected - 1];
+}
+
+/// Inference traces origins. It does not establish storage availability or an empty footprint.
+fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
+    u32[model.MAX_LOCALS] mut origins = {};
+    u8[model.MAX_LOCALS] mut values = {};
+    boolean.seed(body, input, values[..]);
+    u32 mut i = 1;
+    while (cast(i, u64) <= body->ty->params.len) {
+        if (model.borrowed(fir.local_at(body, i)->ty)) {
+            origins[i] = i;
+        }
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
+                u32 target = stmt->place.local;
+                fir.rvalue item = stmt->value;
+                u32 mut origin = 0;
+                if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
+                    origin = copy_origin(body, fir.rvalue_operand(body, item, 0), origins[..]);
+                } else if (item.kind == fir.rvalue_kind.rv_call) {
+                    u32 parameter = called_origin(body, item, values[..], proposed);
+                    if (parameter != 0 && parameter <= item.ops_len) {
+                        origin = copy_origin(body, fir.rvalue_operand(body, item, parameter - 1),
+                            origins[..]);
+                    }
+                }
+                origins[target] = origin;
+                values[target] = boolean.value(body, item, values[..]);
+            } else if (stmt->kind == fir.stmt_kind.st_live ||
+                stmt->kind == fir.stmt_kind.st_dead) {
+                origins[stmt->local] = 0;
+                values[stmt->local] = 0;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            return origins[0];
+        }
+        if (term.kind == fir.term_kind.tk_goto) {
+            cursor = term.target;
+        } else if (term.kind == fir.term_kind.tk_switch) {
+            u32 next = boolean.target(body, term, values[..]);
+            if (next == 0) {
+                return 0;
+            }
+            cursor = next - 1;
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/// Candidate generation uses finite propagation. The checker does not trust this iteration.
+fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
+    summary.relation mut@ proposed) void {
+    u64 mut i = 0;
+    while (i < bodies.len) {
+        proposed[i] = known[i];
+        if (i != entry && known[i].body == null) {
+            proposed[i].body = bodies[i];
+            proposed[i].case_count = boolean.count(bodies[i]);
+        }
+        i += 1;
+    }
+    u64 mut round = 0;
+    bool mut changed = true;
+    while (changed && round < bodies.len * cast(boolean.MAX_CASES, u64)) {
+        changed = false;
+        i = 0;
+        while (i < bodies.len) {
+            if (i != entry && known[i].body == null) {
+                u32 mut input = 0;
+                while (input < proposed[i].case_count) {
+                    u32 origin = guess(bodies[i], input, proposed[..]);
+                    if (origin != proposed[i].cases[input]) {
+                        proposed[i].cases[input] = origin;
+                        changed = true;
+                    }
+                    input += 1;
+                }
+            }
+            i += 1;
+        }
+        round += 1;
+    }
+}
+
+fn available(fir.func* body, fir.operand item, slot@ slots) bool {
+    return item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
+        slots[item.place.local].active && slots[item.place.local].initialized;
+}
+
+fn result_origin(fir.func* body, fir.rvalue item, slot@ slots, u8@ values,
+    summary.relation@ proposed) u32 {
+    if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
+        fir.operand source = fir.rvalue_operand(body, item, 0);
+        if (available(body, source, slots) && model.borrowed(fir.operand_type(body, source))) {
+            return slots[source.place.local].origin;
+        }
+        return 0;
+    }
+    if (item.kind != fir.rvalue_kind.rv_call) {
+        return 0;
+    }
+    u32 parameter = called_origin(body, item, values, proposed);
+    if (parameter == 0 || parameter > item.ops_len) {
+        return 0;
+    }
+    u32 mut i = 0;
+    while (i < item.ops_len) {
+        fir.operand source = fir.rvalue_operand(body, item, i);
+        types.node* target = item.callee_sym->ty->params[i];
+        if (!types.type_assignable(target, fir.operand_type(body, source))) {
+            return 0;
+        }
+        if (boolean.is_type(target)) {
+            if (boolean.operand(body, source, values) == 0) {
+                return 0;
+            }
+        } else if (!model.borrowed(target) || !available(body, source, slots) ||
+            slots[source.place.local].origin == 0) {
+            return 0;
+        }
+        i += 1;
+    }
+    fir.operand source = fir.rvalue_operand(body, item, parameter - 1);
+    if (!model.borrowed(item.callee_sym->ty->params[parameter - 1]) ||
+        !available(body, source, slots)) {
+        return 0;
+    }
+    return slots[source.place.local].origin;
+}
+
+fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ values,
+    summary.relation@ proposed) bool {
+    switch (stmt->kind) {
+    case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
+        u32 local = stmt->local;
+        bool starts = stmt->kind == fir.stmt_kind.st_live;
+        if (local == 0 || slots[local].active == starts) {
+            return false;
+        }
+        slots[local] = slot{.active = starts};
+        values[local] = 0;
+        return true;
+    case fir.stmt_kind.st_assign:
+        if (!model.direct(body, stmt->place)) {
+            return false;
+        }
+        u32 local = stmt->place.local;
+        if (fir.local_at(body, local)->kind == fir.local_kind.lk_named && !slots[local].active) {
+            return false;
+        }
+        types.node* ty = fir.place_type(body, stmt->place);
+        if (model.borrowed(ty)) {
+            u32 origin = result_origin(body, stmt->value, slots[..], values[..], proposed);
+            if (origin == 0) {
+                return false;
+            }
+            slots[local] = slot{true, true, origin};
+            return true;
+        }
+        if (boolean.is_type(ty)) {
+            u8 value = boolean.value(body, stmt->value, values[..]);
+            if (value == 0) {
+                return false;
+            }
+            slots[local] = slot{true, true, 0};
+            values[local] = value;
+            return true;
+        }
+        return false;
+    case fir.stmt_kind.st_del:
+        return false;
+    }
+}
+
+/// Checks the complete reaching path under one exhaustive boolean input case.
+fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed) model.result {
+    slot[model.MAX_LOCALS] mut slots = {};
+    u8[model.MAX_LOCALS] mut values = {};
+    boolean.seed(body, input, values[..]);
+    u32 mut i = 1;
+    while (cast(i, u64) <= body->ty->params.len) {
+        slots[i] = slot{true, true, model.borrowed(fir.local_at(body, i)->ty) ? i : 0};
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!statement(body, stmt, slots[..], values[..], proposed)) {
+                return model.missing(model.reason.unsupported, stmt->loc);
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (expected == 0 || !slots[0].initialized || slots[0].origin != expected) {
+                return model.missing(model.reason.invalid_candidate, term.loc);
+            }
+            return model.result{.outcome = model.outcome.proved};
+        }
+        if (term.kind == fir.term_kind.tk_goto) {
+            cursor = term.target;
+        } else if (term.kind == fir.term_kind.tk_switch) {
+            u32 next = boolean.target(body, term, values[..]);
+            if (next == 0) {
+                return model.missing(model.reason.unsupported, term.loc);
+            }
+            cursor = next - 1;
+        } else {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+    }
+    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}
+
+fn same_relation(summary.relation left, summary.relation right) bool {
+    if (left.body != right.body || left.origin != right.origin ||
+        left.case_count != right.case_count) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < boolean.MAX_CASES) {
+        if (left.cases[i] != right.cases[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Validates all unpublished bodies before the driver publishes any relation.
+/// Recursive hypotheses describe normal returns. They supply no termination fact.
+fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
+    summary.relation@ proposed) model.result {
+    u64 mut i = 0;
+    while (i < bodies.len) {
+        fir.func* body = bodies[i];
+        if (i == entry || known[i].body != null) {
+            if (!same_relation(known[i], proposed[i])) {
+                return model.missing(model.reason.invalid_candidate, model.location(body));
+            }
+        } else {
+            if (proposed[i].body != body) {
+                return model.missing(model.reason.body_identity, model.location(body));
+            }
+            u32 count = boolean.count(body);
+            if (count == 0 || proposed[i].case_count != count || proposed[i].origin != 0 ||
+                !model.borrowed(body->ty->elem)) {
+                return model.missing(model.reason.invalid_candidate, model.location(body));
+            }
+            u32 mut input = 0;
+            while (input < count) {
+                u32 origin = proposed[i].cases[input];
+                if (origin != 0 && (cast(origin, u64) > body->ty->params.len ||
+                    !model.borrowed(body->ty->params[origin - 1]))) {
+                    return model.missing(model.reason.invalid_candidate, model.location(body));
+                }
+                input += 1;
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < bodies.len) {
+        if (i != entry && known[i].body == null) {
+            u32 mut input = 0;
+            while (input < proposed[i].case_count) {
+                model.result checked = check_case(bodies[i], input, proposed[i].cases[input],
+                    proposed);
+                if (checked.outcome != model.outcome.proved) {
+                    return checked;
+                }
+                input += 1;
+            }
+        }
+        i += 1;
+    }
+    return model.result{.outcome = model.outcome.proved};
+}
+
+fn derive(fir.func*@ bodies, u64 entry, summary.relation mut@ known) model.result {
+    summary.relation[model.MAX_FUNCTIONS] mut proposed = {};
+    suggest(bodies, entry, known[..], proposed[0..bodies.len]);
+    model.result checked = validate(bodies, entry, known[..], proposed[0..bodies.len]);
+    if (checked.outcome == model.outcome.proved) {
+        u64 mut i = 0;
+        while (i < bodies.len) {
+            known[i] = proposed[i];
+            i += 1;
+        }
+    }
+    return checked;
+}
+
+fn has_cases(fir.func*@ bodies, u64 entry, summary.relation@ known) bool {
+    u64 mut i = 0;
+    while (i < bodies.len) {
+        if (i != entry && known[i].body == null && boolean.count(bodies[i]) > 1) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}

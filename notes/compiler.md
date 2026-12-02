@@ -546,6 +546,13 @@ came here.
 
 ## 6. The IR emitter
 
+- **Recursive result proof checks boolean input cases** (D17.22).
+  Recursive scalar result relations enumerate at most four boolean input cases.
+  Candidate generation supplies no proof. The checker validates all unpublished bodies before it
+  publishes their relations. It composes each recursive case through the actual argument bindings.
+  Recursive hypotheses describe normal results and supply no termination fact.
+  `proof_recursive_summary_test.ft` checks both mutual bodies and caller continuation.
+
 - **An emitter that copies a value and then clears its source needs an intermediate.** `move(lv)`
   writes into a destination the emitter cannot prove distinct from the operand (`s = move(s)`,
   `*p = move(*q)`, `v[i] = move(v[j])`), so it reads into a register or a `%tmpK` slot first and
