@@ -781,6 +781,9 @@ came here.
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
   The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
+  Scalar replay validates i32 addition, subtraction, and their overflow flags in evaluation order.
+  It checks the continuation of an overflow guard because release mode removes that guard.
+  The guard supplies no ownership fact. Other unsupported conditions and computations prevent proof.
   The foreign preservation premise keeps validated caller identities and release history.
   The scalar body path leaves owner transfers, reference results, variable arguments, and
   explicit process exit incomplete.

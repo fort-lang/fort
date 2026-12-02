@@ -1,0 +1,265 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| mode independent scalar overflow proof ok
+/// Checks release continuations and scalar reads before integer overflow flags.
+import fort.consts;
+import fort.fir;
+import fort.fir_verify;
+import fort.proof.model;
+import fort.prim;
+import fort.types;
+import pass_env;
+import proof_env;
+
+string[15] SOURCE = {
+    "fn carry(i32* source) i32* {",
+    "    return source;",
+    "}",
+    "",
+    "fn main() i32 {",
+    "    i32 mut* own owner = new(i32);",
+    "    *owner = 23;",
+    "    i32* view = carry(owner);",
+    "    i32 limit = 2147483647;",
+    "    // The owner remains live.",
+    "    i32 wrapped = limit + 1;",
+    "    i32 answer = *view;",
+    "    del(owner);",
+    "    return answer;",
+    "}",
+};
+
+fn expect(model.result verdict, model.outcome expected_outcome,
+    model.reason expected_reason, u32 line, u32 release) void {
+    assert(verdict.outcome == expected_outcome && verdict.reason == expected_reason);
+    if (line != 0) {
+        assert(verdict.at.line == line);
+    }
+    if (release != 0) {
+        assert(verdict.related.line == release && verdict.related.col > 0);
+    }
+}
+
+fn check_modes(string@ lines, model.outcome expected_outcome,
+    model.reason expected_reason, u32 line, u32 release) void {
+    u32 mut mode = 0;
+    while (mode < 2) {
+        string[2] names = {"main", "carry"};
+        proof_env.env mut* own context = proof_env.make(lines, names[..]);
+        defer proof_env.drop_made(move(context));
+        expect(proof_env.prove(context), expected_outcome, expected_reason, line, release);
+        u64 mut i = 0;
+        while (i < context->bodies.len) {
+            pass_env.build(context->lower, &context->bodies[i], pass_env.mode{mode == 1});
+            i += 1;
+        }
+        expect(proof_env.prove(context), expected_outcome, expected_reason, line, release);
+        mode += 1;
+    }
+}
+
+fn overflow_continuations_keep_the_ownership_obligations() void {
+    check_modes(SOURCE[..], model.outcome.proved, model.reason.none, 0, 0);
+    string[15] mut stale = SOURCE;
+    stale[9] = "    del(owner);";
+    stale[12] = "    // The read requires a live source.";
+    check_modes(stale[..], model.outcome.violation, model.reason.released_source, 12, 10);
+    // The stale read precedes the unsupported comparison in the measured source.
+    stale[13] = "    return wrapped < 0 ? answer : 17;";
+    check_modes(stale[..], model.outcome.violation, model.reason.released_source, 12, 10);
+    string[15] mut subtract = SOURCE;
+    subtract[8] = "    i32 limit = -2147483648;";
+    subtract[10] = "    i32 wrapped = limit - 1;";
+    check_modes(subtract[..], model.outcome.proved, model.reason.none, 0, 0);
+    subtract[9] = "    del(owner);";
+    subtract[12] = "    // The read requires a live source.";
+    check_modes(subtract[..], model.outcome.violation, model.reason.released_source, 12, 10);
+}
+
+fn indirect_operands_need_live_sources_before_the_flag() void {
+    string[15] mut lines = SOURCE;
+    lines[10] = "    i32 wrapped = *view + 1;";
+    check_modes(lines[..], model.outcome.proved, model.reason.none, 0, 0);
+    lines[9] = "    del(owner);";
+    lines[12] = "    // The operand requires a live source.";
+    check_modes(lines[..], model.outcome.violation, model.reason.released_source, 11, 10);
+    lines[10] = "    i32 wrapped = 1 - *view;";
+    check_modes(lines[..], model.outcome.violation, model.reason.released_source, 11, 10);
+    lines[10] = "    i32 wrapped = *view +% 1;";
+    check_modes(lines[..], model.outcome.violation, model.reason.released_source, 11, 10);
+    lines[10] = "    i32 wrapped = 1 -% *view;";
+    check_modes(lines[..], model.outcome.violation, model.reason.released_source, 11, 10);
+}
+
+fn a_flag_validates_its_operand_before_the_continuation() void {
+    string[15] mut lines = SOURCE;
+    lines[9] = "    del(owner);";
+    lines[10] = "    i32 wrapped = *view + 1;";
+    lines[11] = "    i32 answer = 23;";
+    lines[12] = "    // The flag reads the released source.";
+    string[2] names = {"main", "carry"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut changed = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement mut* stmt = &body->blocks.items[block].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_add) {
+                // Keep the flag's indirect read as the only scalar read of this source.
+                stmt->value.kind = fir.rvalue_kind.rv_use;
+                body->ops.items[stmt->value.ops_first] =
+                    fir.rvalue_operand(body, stmt->value, 1);
+                stmt->value.ops_len = 1;
+                changed += 1;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(changed == 1);
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+    expect(proof_env.prove(context), model.outcome.violation,
+        model.reason.released_source, 11, 10);
+}
+
+fn retained_checks_do_not_supply_a_release_continuation() void {
+    string[2] names = {"main", "carry"};
+    proof_env.env mut* own context = proof_env.make(SOURCE[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut found = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        fir.terminator mut* term = &body->blocks.items[block].term;
+        if (term->kind == fir.term_kind.tk_check && term->check == fir.check_kind.chk_overflow) {
+            term->check = fir.check_kind.chk_div_overflow;
+            found += 1;
+        }
+        block += 1;
+    }
+    assert(found == 1);
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+    expect(proof_env.prove(context), model.outcome.incomplete, model.reason.unsupported, 11, 0);
+}
+
+fn unsupported_conditions_and_arithmetic_stay_incomplete() void {
+    string[15] mut lines = SOURCE;
+    lines[10] = "    assert(limit < 1);";
+    check_modes(lines[..], model.outcome.incomplete, model.reason.unsupported, 11, 0);
+    lines[10] = "    i32 wrapped = limit * 2;";
+    check_modes(lines[..], model.outcome.incomplete, model.reason.unsupported, 11, 0);
+    lines[8] = "    i64 limit = 2147483647;";
+    lines[10] = "    i64 wrapped = limit + 1;";
+    check_modes(lines[..], model.outcome.incomplete, model.reason.unsupported, 0, 0);
+}
+
+fn overflow_operands_keep_the_exact_integer_width() void {
+    prim.prim_kind[2] widths = {prim.prim_kind.prim_u32, prim.prim_kind.prim_i64};
+    for (prim.prim_kind width : widths) {
+        string[2] names = {"main", "carry"};
+        proof_env.env mut* own context = proof_env.make(SOURCE[..], names[..]);
+        defer proof_env.drop_made(move(context));
+        fir.func mut* body = &context->bodies[0];
+        types.node* ty = types.type_prim(&context->lower->c.ck.types, width);
+        u32 mut changed = 0;
+        u32 mut block = 0;
+        while (block < fir.block_count(body)) {
+            u32 mut i = 0;
+            while (i < fir.block_statement_count(body, block)) {
+                fir.statement* stmt = fir.block_statement(body, block, i);
+                if (stmt->kind == fir.stmt_kind.st_assign &&
+                    stmt->value.kind == fir.rvalue_kind.rv_add_overflows) {
+                    u32 first = stmt->value.ops_first;
+                    body->ops.items[first] = fir.operand_const(fir.const_int(ty,
+                        consts.cv_from_i64(1)));
+                    body->ops.items[first + 1] = fir.operand_const(fir.const_int(ty,
+                        consts.cv_from_i64(2)));
+                    changed += 1;
+                }
+                i += 1;
+            }
+            block += 1;
+        }
+        assert(changed == 1);
+        fir_verify.violation mut problem = {};
+        assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+        expect(proof_env.prove(context), model.outcome.incomplete,
+            model.reason.unsupported, 11, 0);
+    }
+}
+
+fn a_missing_overflow_condition_fails_verification() void {
+    string[2] names = {"main", "carry"};
+    proof_env.env mut* own context = proof_env.make(SOURCE[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 mut removed = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        fir.block mut* current = &body->blocks.items[block];
+        u64 mut i = 0;
+        while (i < current->statements.len) {
+            if (current->statements.items[i].kind == fir.stmt_kind.st_assign &&
+                current->statements.items[i].value.kind == fir.rvalue_kind.rv_add_overflows) {
+                u64 mut j = i + 1;
+                while (j < current->statements.len) {
+                    current->statements.items[j - 1] = current->statements.items[j];
+                    j += 1;
+                }
+                current->statements.len -= 1;
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        block += 1;
+    }
+    assert(removed == 1);
+    fir_verify.violation mut problem = {};
+    assert(fir_verify.find_violation(body, &context->lower->rt, &problem));
+    expect(proof_env.prove(context), model.outcome.incomplete, model.reason.invalid_fir, 11, 0);
+}
+
+fn an_overflow_guard_keeps_the_recursive_call_case() void {
+    string[16] mut lines = {
+        "fn carry(bool swap, i32* first, i32* second) i32* {",
+        "    if (!swap) { return first; }",
+        "    return carry(false, second, first);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own first = new(i32);",
+        "    i32 mut* own second = new(i32);",
+        "    bool swap = true;",
+        "    i32 limit = 2147483647;",
+        "    i32 wrapped = limit + 1;",
+        "    i32* view = carry(swap, first, second);",
+        "    del(first);",
+        "    i32 answer = *view;",
+        "    del(second);",
+        "    return answer;",
+        "}",
+    };
+    check_modes(lines[..], model.outcome.proved, model.reason.none, 0, 0);
+    lines[7] = "    bool swap = false;";
+    check_modes(lines[..], model.outcome.violation, model.reason.released_source, 13, 12);
+}
+
+fn main() i32 {
+    overflow_continuations_keep_the_ownership_obligations();
+    indirect_operands_need_live_sources_before_the_flag();
+    a_flag_validates_its_operand_before_the_continuation();
+    retained_checks_do_not_supply_a_release_continuation();
+    unsupported_conditions_and_arithmetic_stay_incomplete();
+    overflow_operands_keep_the_exact_integer_width();
+    a_missing_overflow_condition_fails_verification();
+    an_overflow_guard_keeps_the_recursive_call_case();
+    println("mode independent scalar overflow proof ok");
+    return 0;
+}
