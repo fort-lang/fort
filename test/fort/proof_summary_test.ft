@@ -1,0 +1,143 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| summary inference and independent validation ok
+/// Checks proposed origins, complete effect validation, and exact callee identity.
+import fort.fir;
+import fort.proof;
+import fort.proof.infer;
+import fort.proof.model;
+import fort.proof.summary;
+import proof_env;
+
+string[7] SOURCE = {
+    "fn choose(i32* first, i32* second) i32* { return second; }",
+    "fn first(i32* first, i32* second) i32* { return first; }",
+    "fn wrap(i32* first, i32* second) i32* { return choose(first, second); }",
+    "fn swap(i32* first, i32* second) i32* { return choose(second, first); }",
+    "fn write(i32 mut* first, i32* second) i32* { *first = 99; return second; }",
+    "fn relay(i32* first, i32* second) i32* { i32* mut p = first; p = second; return p; }",
+    "fn empty(i32* first, i32* second) i32* { return null; }",
+};
+
+fn origins_require_independent_validation() void {
+    string[7] names = {"choose", "first", "wrap", "swap", "write", "relay", "empty"};
+    proof_env.env mut* own context = proof_env.make(SOURCE[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[1] mut known = {};
+    fir.func* choose = context->closure[0];
+    summary.candidate proposed = infer.suggest(choose, known[..]);
+    assert(proposed.body == choose && proposed.origin == 2);
+    assert(summary.validate(choose, proposed, known[..]).outcome == model.outcome.proved);
+    assert(summary.validate(choose, summary.candidate{choose, 1}, known[..]).outcome ==
+        model.outcome.incomplete);
+    assert(summary.validate(choose, summary.candidate{choose, 0}, known[..]).outcome ==
+        model.outcome.incomplete);
+    assert(summary.validate(choose, summary.candidate{choose, 3}, known[..]).outcome ==
+        model.outcome.incomplete);
+    known[0] = summary.relation{choose, 2};
+    fir.func* wrap = context->closure[2];
+    summary.candidate wrapped = infer.suggest(wrap, known[..]);
+    assert(wrapped.origin == 2);
+    assert(summary.validate(wrap, wrapped, known[..]).outcome == model.outcome.proved);
+    assert(summary.validate(wrap, summary.candidate{wrap, 1}, known[..]).outcome ==
+        model.outcome.incomplete);
+    fir.func* swap = context->closure[3];
+    summary.candidate swapped = infer.suggest(swap, known[..]);
+    assert(swapped.origin == 1);
+    assert(summary.validate(swap, swapped, known[..]).outcome == model.outcome.proved);
+    assert(summary.validate(swap, summary.candidate{swap, 2}, known[..]).outcome ==
+        model.outcome.incomplete);
+    fir.func* writer = context->closure[4];
+    summary.candidate concealed = infer.suggest(writer, known[..]);
+    assert(concealed.origin == 2);
+    model.result write = summary.validate(writer, concealed, known[..]);
+    assert(write.outcome == model.outcome.incomplete && write.reason == model.reason.unsupported);
+    fir.func* relay = context->closure[5];
+    summary.candidate relayed = infer.suggest(relay, known[..]);
+    assert(relayed.origin == 2);
+    assert(summary.validate(relay, relayed, known[..]).outcome == model.outcome.proved);
+    assert(infer.suggest(context->closure[6], known[..]).origin == 0);
+    // A matching signature does not establish a matching body or target.
+    fir.func* other = context->closure[1];
+    assert(other->ty == choose->ty);
+    assert(summary.validate(other, proposed, known[..]).reason == model.reason.body_identity);
+    known[0] = summary.relation{other, 1};
+    assert(infer.suggest(wrap, known[..]).origin == 0);
+    assert(summary.validate(wrap, wrapped, known[..]).outcome == model.outcome.incomplete);
+}
+
+fn changed_body_requires_new_validation() void {
+    string[10] lines = {
+        "fn choose(i32* first, i32* second) i32* { return second; }",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    i32* view = choose(left, right);",
+        "    i32 answer = *view;",
+        "    del(left);",
+        "    del(right);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result before = proof_env.prove(context);
+    assert(before.outcome == model.outcome.proved && before.source.line == 4);
+    summary.relation[1] none = {};
+    fir.func mut* body = &context->bodies[1];
+    summary.candidate old = infer.suggest(body, none[..]);
+    fir.rvalue changed = fir.rvalue_use(body, fir.operand_copy(fir.place_local(1)));
+    body->blocks.items[0].statements.items[0].value = changed;
+    assert(summary.validate(body, old, none[..]).reason == model.reason.invalid_candidate);
+    model.result after = proof_env.prove(context);
+    assert(after.outcome == model.outcome.proved && after.source.line == 3);
+    fir.func*[2] duplicate = {body, body};
+    assert(proof.prove(duplicate[..], 0, &context->lower->rt).reason == model.reason.body_identity);
+}
+
+fn forward_and_backward_walks_follow_goto() void {
+    string[1] lines = {"fn choose(i32* first, i32* second) i32* { return second; }"};
+    string[1] names = {"choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    u32 next = fir.block_new(body);
+    fir.block_mut(body, 0)->term = fir.term_goto(next, returned.loc, returned.stmt);
+    fir.block_set_terminator(body, next, returned);
+    fir.func*[1] closure = {body};
+    assert(proof.verify(closure[..], 0, &context->lower->rt).valid);
+    summary.relation[1] none = {};
+    summary.candidate proposed = infer.suggest(body, none[..]);
+    assert(proposed.origin == 2);
+    assert(summary.validate(body, proposed, none[..]).outcome == model.outcome.proved);
+}
+
+fn parameter_slots_must_match_the_signature() void {
+    string[1] lines = {"fn choose(i32* first, i32* second) i32* { return second; }"};
+    string[1] names = {"choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    body->locals.items[1].kind = fir.local_kind.lk_named;
+    proof.preflight mismatch = proof.verify(context->closure[..], 0, &context->lower->rt);
+    assert(!mismatch.valid && mismatch.failure.reason == model.reason.invalid_fir);
+    body->locals.items[1].kind = fir.local_kind.lk_param;
+    body->locals.items[1].number = 2;
+    assert(!proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    body->locals.items[1].number = 1;
+    body->locals.items[1].ty = body->ty->elem->elem;
+    assert(!proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+}
+
+fn main() i32 {
+    origins_require_independent_validation();
+    changed_body_requires_new_validation();
+    forward_and_backward_walks_follow_goto();
+    parameter_slots_must_match_the_signature();
+    println("summary inference and independent validation ok");
+    return 0;
+}

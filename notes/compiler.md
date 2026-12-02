@@ -756,6 +756,10 @@ came here.
   `p` in `check(overwrite: p)` is the one read with `is_use` false (`spec/fir.md` 14), so an
   ownership analysis such as T-182 skips it, and V12 and V13 test every read. The pointers that
   the address of `p` loads come before it as uses (T-259): skip the test and not those loads.
+- **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
+  FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
+  The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
+  Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`
   whose arms lend takes the lent type and a copy fills it, and an owning `?:` or `cast` is read by

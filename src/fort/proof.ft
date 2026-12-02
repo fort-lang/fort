@@ -1,0 +1,156 @@
+/// Proves one parameterless entry in a supplied acyclic direct-call FIR closure.
+/// This package does not publish a whole-program proof or change the compiler CLI.
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.proof.infer;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import fort.types;
+
+struct preflight {
+    bool valid;
+    model.result failure;
+}
+
+fn invalid_location(fir.func* body, fir_verify.violation problem) diag.loc {
+    if (problem.block >= fir.block_count(body)) {
+        return diag.loc{};
+    }
+    u32 count = fir.block_statement_count(body, problem.block);
+    if (problem.position < count) {
+        return fir.block_statement(body, problem.block, problem.position)->loc;
+    }
+    if (problem.position == count) {
+        return fir.block_at(body, problem.block)->term.loc;
+    }
+    return diag.loc{};
+}
+
+fn signature_holds(fir.func* body) bool {
+    if (body->ty == null || body->ty->kind != types.type_kind.k_fn ||
+        body->ty->params.len >= cast(fir.local_count(body), u64)) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        fir.local* local_at = fir.local_at(body, i);
+        if (local_at->ty == null || local_at->number != i) {
+            return false;
+        }
+        if (i == 0) {
+            if (local_at->kind != fir.local_kind.lk_return ||
+                !types.type_equal(local_at->ty, body->ty->elem)) {
+                return false;
+            }
+        } else if (cast(i, u64) <= body->ty->params.len) {
+            if (local_at->kind != fir.local_kind.lk_param ||
+                !types.type_equal(local_at->ty, body->ty->params[i - 1])) {
+                return false;
+            }
+        } else if (local_at->kind == fir.local_kind.lk_param ||
+            local_at->kind == fir.local_kind.lk_return) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
+    if (bodies.len == 0 || entry >= bodies.len) {
+        return preflight{false, model.missing(model.reason.body_identity, diag.loc{})};
+    }
+    if (bodies.len > model.MAX_FUNCTIONS) {
+        return preflight{false, model.missing(model.reason.limit, diag.loc{})};
+    }
+    u64 mut i = 0;
+    while (i < bodies.len) {
+        fir.func* body = bodies[i];
+        if (body == null || body->sym == null || body->ty != body->sym->ty) {
+            return preflight{false, model.missing(model.reason.body_identity, diag.loc{})};
+        }
+        if (!signature_holds(body) || fir.block_count(body) == 0) {
+            return preflight{false, model.missing(model.reason.invalid_fir, diag.loc{})};
+        }
+        if (fir.local_count(body) > model.MAX_LOCALS ||
+            fir.block_count(body) > model.MAX_BLOCKS) {
+            return preflight{false, model.missing(model.reason.limit, diag.loc{})};
+        }
+        u64 mut j = 0;
+        while (j < i) {
+            if (bodies[j]->sym == body->sym || bodies[j] == body) {
+                return preflight{false, model.missing(model.reason.body_identity, diag.loc{})};
+            }
+            j += 1;
+        }
+        fir_verify.violation mut problem = {};
+        if (fir_verify.find_violation(body, rt, &problem)) {
+            return preflight{false, model.missing(model.reason.invalid_fir,
+                invalid_location(body, problem))};
+        }
+        i += 1;
+    }
+    return preflight{.valid = true};
+}
+
+fn first_missing(fir.func* body, summary.relation@ known) model.result {
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                (stmt->value.callee != fir.callee_kind.cl_fn ||
+                 summary.find(known, stmt->value.callee_sym).body == null)) {
+                return model.missing(model.reason.missing_summary, stmt->loc);
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    return model.missing(model.reason.unsupported, model.location(body));
+}
+
+/// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
+/// Each invocation verifies the bodies and derives new summaries. No summary survives the call.
+fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
+    preflight verified = verify(bodies, entry, rt);
+    if (!verified.valid) {
+        return verified.failure;
+    }
+    summary.relation[model.MAX_FUNCTIONS] mut known = {};
+    u64 mut remaining = bodies.len - 1;
+    while (remaining > 0) {
+        bool mut progress = false;
+        u64 mut i = 0;
+        while (i < bodies.len) {
+            if (i != entry && known[i].body == null) {
+                summary.candidate proposed = infer.suggest(bodies[i], known[0..bodies.len]);
+                if (proposed.origin != 0) {
+                    model.result checked = summary.validate(bodies[i], proposed,
+                        known[0..bodies.len]);
+                    if (checked.outcome != model.outcome.proved) {
+                        return checked;
+                    }
+                    known[i] = summary.relation{bodies[i], proposed.origin};
+                    remaining -= 1;
+                    progress = true;
+                }
+            }
+            i += 1;
+        }
+        if (!progress) {
+            i = 0;
+            while (i < bodies.len) {
+                if (i != entry && known[i].body == null) {
+                    return first_missing(bodies[i], known[0..bodies.len]);
+                }
+                i += 1;
+            }
+        }
+    }
+    return replay.walk(bodies[entry], known[0..bodies.len]);
+}
