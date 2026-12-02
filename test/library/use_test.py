@@ -57,7 +57,7 @@ import run_tests  # noqa: E402
 
 # The options of a program that its used library must share (D9.11): the build mode, the bounds
 # mode and the configuration map. `--cfg` takes the argument after it.
-LIBRARY_FLAGS = ("--release", "--no-bounds-check")
+LIBRARY_FLAGS = ("--release",)
 CFG_FLAG = "--cfg"
 
 

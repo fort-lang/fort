@@ -507,10 +507,7 @@ fn each_option_of_the_key_gives_its_own_entry() void {
     assert(stats_are("miss", "library", "std", "absent"));
     assert(build_std(OTHER_CC[..]) == EXIT_OK);
     assert(stats_are("miss", "library", "std", "absent"));
-    string[1] bounds = {"--no-bounds-check"};
-    assert(build_std(bounds[..]) == EXIT_OK);
-    assert(stats_are("miss", "library", "std", "absent"));
-    assert(entry_count("std/.fort-cache/1") == 7);
+    assert(entry_count("std/.fort-cache/1") == 6);
     // each of them hits after its first build, and -o is not in the key
     assert(build_std(RELEASE[..1]) == EXIT_OK);
     assert(stats_are("hit", "library", "std", ""));
@@ -520,7 +517,7 @@ fn each_option_of_the_key_gives_its_own_entry() void {
     assert(build_std(other_out[..]) == EXIT_OK);
     assert(stats_are("hit", "library", "std", ""));
     assert(entry_count("other.flib") == 4);
-    assert(runs("compile") == 7);
+    assert(runs("compile") == 6);
 }
 
 fn the_archiver_runs_with_zero_dates() void {
@@ -1211,7 +1208,45 @@ fn a_hit_writes_the_summary_file_of_its_entry_and_a_changed_one_is_a_miss() void
 // An empty list of options.
 string[1] NO_MORE = {""};
 
+fn an_unchecked_legacy_cache_entry_is_a_miss() void {
+    start();
+    assert(build_std(NO_MORE[..0]) == EXIT_OK);
+    strbuf.str_buf mut key = strbuf.create();
+    defer del(key.data);
+    stats_key(&key);
+    strbuf.str_buf mut path = strbuf.create();
+    defer del(path.data);
+    entry_path("std/.fort-cache", strbuf.view(&key), "manifest", &path);
+    string own text = contents(strbuf.view(&path));
+    defer del(text);
+    i64 bounds = str.find(text, "\nbounds on\n");
+    assert(bounds > 0);
+    strbuf.str_buf mut changed = strbuf.create();
+    defer del(changed.data);
+    u64 at = cast(bounds, u64);
+    strbuf.append(&changed, text[..at]);
+    strbuf.append(&changed, "\nbounds off\n");
+    strbuf.append(&changed, text[at + "\nbounds on\n".len..]);
+    string body = strbuf.view(&changed);
+    i64 key_at = str.find(body, "\nkey ");
+    assert(key_at > 0);
+    u64 first = cast(key_at, u64) + 1;
+    strbuf.str_buf mut manifest = strbuf.create();
+    defer del(manifest.data);
+    strbuf.append(&manifest, body[..first]);
+    strbuf.append(&manifest, "key ");
+    artifact.append_hash(&manifest, cast(body[..first], u8@));
+    strbuf.append(&manifest, body[first + 68..]);
+    write_file(strbuf.view(&path), strbuf.view(&manifest));
+    assert(build_std(NO_MORE[..0]) == EXIT_OK);
+    assert(stats_are("miss", "library", "std", "corrupt"));
+    assert(runs("compile") == 2);
+    assert(build_std(NO_MORE[..0]) == EXIT_OK);
+    assert(stats_are("hit", "library", "std", ""));
+}
+
 fn main() i32 {
+    an_unchecked_legacy_cache_entry_is_a_miss();
     the_cache_options_need_a_library_build();
     the_cache_options_take_any_library_build();
     println("usage ok");

@@ -39,16 +39,9 @@ string[KIND_COUNT] KIND_TERMS = {
     "fail(panic, copy _4);",
 };
 
-// The column "removed by" of spec/fir.md 8: whether --release removes each kind of KIND_TERMS,
-// and whether --no-bounds-check does. The overwrite check of KIND_TERMS tests a parameter, which
-// the emptiness pass cannot prove empty, so no mode removes it (the_proof_decides_each_overwrite
-// holds the removal of a proved one).
+// Release mode removes these check kinds. The unproved overwrite check stays.
 bool[KIND_COUNT] BY_RELEASE = {
     true, true, false, false, false, false, false, false, false, false, false, false, false,
-};
-
-bool[KIND_COUNT] BY_NO_BOUNDS = {
-    false, false, false, false, true, true, false, false, false, false, false, false, false,
 };
 
 string[5] KIND_PRELUDE = {
@@ -82,7 +75,7 @@ fn assigned_kind(fir.func* f, u32 b, u32 i) fir.rvalue_kind {
     return fir.block_statement(f, b, i)->value.kind;
 }
 
-// Each of the four modes removes exactly the kinds of its column, for 13 terminators. A removed
+// Each of the two modes removes exactly the kinds of its column, for 13 terminators. A removed
 // check leaves `goto bb1`, and bb1 merges into bb0, so one block that returns stays. The mask of
 // the shift check reads the parameter `_2`, which nothing reads later, so the mask goes too. A
 // kept check keeps its block and its continuation.
@@ -103,7 +96,7 @@ fn each_mode_removes_the_kinds_of_its_column() void {
             fir.func mut* f = &fm->funcs.items[0];
             fir.term_kind before = fir_env.term_kind_of(f, 0);
             pass_env.build(e, f, m);
-            if ((m.release && BY_RELEASE[k]) || (m.no_bounds && BY_NO_BOUNDS[k])) {
+            if (m.release && BY_RELEASE[k]) {
                 assert(fir.block_count(f) == 1);
                 assert(fir_env.term_kind_of(f, 0) == fir.term_kind.tk_return);
                 assert(fir.block_statement_count(f, 0) == 0);
@@ -118,9 +111,9 @@ fn each_mode_removes_the_kinds_of_its_column() void {
         }
         k += 1;
     }
-    // overflow, shift, bounds and span in two modes each, and the unproved overwrite in none
-    assert(removed == 8);
-    assert(kept == 44);
+    // Release mode removes overflow and shift. The other 24 cases keep their terminators.
+    assert(removed == 2);
+    assert(kept == 24);
 }
 
 // A removed check whose continuation cannot merge leaves `goto` at the location, the exit and the
@@ -163,7 +156,7 @@ fn expect_left_goto(fir.terminator* t) void {
 
 // Runs the pass with no verifier, for an input that breaks a rule on purpose.
 fn build_unverified(fir.func mut* f, pass_env.mode m) void {
-    pass_env.build_proved(f, m.release, m.no_bounds);
+    pass_env.build_proved(f, m.release);
 }
 
 // ---- the width of the mask ----------------------------------------------------------------------
@@ -918,8 +911,7 @@ fn each_use_keeps_its_temporary() void {
         "}",
     };
     assert(pass_env.unchanged(e, USE_PRELUDE[..], text[..], pass_env.CHECKED));
-    // --no-bounds-check removes the bounds check of `branch`, and so changes the module
-    assert(!pass_env.unchanged(e, USE_PRELUDE[..], text[..], pass_env.NO_BOUNDS));
+    assert(pass_env.unchanged(e, USE_PRELUDE[..], text[..], pass_env.RELEASE));
 }
 
 // The pointer that the place of an overwrite check loads: the `del` empties `(*_2)`, so every

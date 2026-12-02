@@ -1,4 +1,4 @@
-//! pass: build-mode --release --no-bounds-check
+//! pass: build-mode --release
 //! pass: verify
 //! expect:
 //| fn main.dov(_1 (a): i32, _2 (b): i32) -> i32 {

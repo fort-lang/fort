@@ -1,5 +1,5 @@
 /// Holds the build-mode pass of FIR (spec/fir.md 11): it rewrites one verified function for the
-/// build mode that `--release` and `--no-bounds-check` select.
+/// build mode that `--release` selects.
 //
 // The module uses switches and no function-pointer dispatch table. It holds no module-level
 // mutable state: each vector that the pass allocates belongs to one call and is freed before the
@@ -58,15 +58,15 @@ struct mask_table {
 
 /// Rewrites `f` for the build mode. `verdicts` is the proof that prover.prove gave for `f`.
 /// Every mode removes each `check(overwrite: p)` that `verdicts` proves, and each other one stays.
-/// `release` removes the checks of the kinds `overflow` and `shift`, and `no_bounds` removes the
-/// kinds `bounds` and `span`. Every other check and every `fail` stays. The pass then removes
+/// `release` removes the checks of the kinds `overflow` and `shift`.
+/// Every other check and every `fail` stays. The pass then removes
 /// each pure assignment to a temporary that nothing uses, folds the store after a removed
 /// overwrite check, merges the continuation of each removed check into the block of the check,
 /// and numbers the blocks again in ascending order.
 // The steps keep the order of spec/fir.md 11. The verifier accepts the result when it accepts
 // `f`; the callers run it after the pass. A build reaches the pass with no unproved check, and
 // the translator refuses one that stays (fir_llvm.translate_terminator).
-fn build_mode(fir.func mut* f, bool release, bool no_bounds, prover.proof* verdicts) void {
+fn build_mode(fir.func mut* f, bool release, prover.proof* verdicts) void {
     u64 n = f->blocks.len;
     if (verdicts->proved.len != n) {
         panic("fir_passes.build_mode: the proof is of another function");
@@ -75,7 +75,7 @@ fn build_mode(fir.func mut* f, bool release, bool no_bounds, prover.proof* verdi
     defer del(done);
     mask mut@ own masks = new(mask, n);
     defer del(masks);
-    u64 count = remove_checks(f, release, no_bounds, verdicts, done, masks);
+    u64 count = remove_checks(f, release, verdicts, done, masks);
     substitute(f, masks[0..count]);
     remove_dead(f);
     fold_stores(f, done);
@@ -88,7 +88,7 @@ fn build_mode(fir.func mut* f, bool release, bool no_bounds, prover.proof* verdi
 // statement index of the check, and records it in `done`. An overwrite check goes only when
 // `verdicts` proves it. A shift check leaves its mask at the end of its block and in `masks`.
 // Returns the count of the masks.
-fn remove_checks(fir.func mut* f, bool release, bool no_bounds, prover.proof* verdicts,
+fn remove_checks(fir.func mut* f, bool release, prover.proof* verdicts,
                  removal mut@ done, mask mut@ masks) u64 {
     u64 mut count = 0;
     u32 mut b = 0;
@@ -96,7 +96,7 @@ fn remove_checks(fir.func mut* f, bool release, bool no_bounds, prover.proof* ve
         fir.terminator t = fir.block_at(f, b)->term;
         bool checks = t.kind == fir.term_kind.tk_check
             || (t.kind == fir.term_kind.tk_check_overwrite && prover.is_proved(verdicts, b));
-        if (checks && fir.term_removable(t.check, release, no_bounds)) {
+        if (checks && fir.term_removable(t.check, release)) {
             u64 at = cast(b, u64);
             done[at].removed = true;
             if (t.kind == fir.term_kind.tk_check_overwrite) {

@@ -1,4 +1,4 @@
-//! pass: build-mode --release --no-bounds-check
+//! pass: build-mode --release
 //! pass: verify
 //! prelude:
 //| enum color {

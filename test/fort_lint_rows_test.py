@@ -2530,7 +2530,7 @@ class Parts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             root = os.path.realpath(out)
             write(root, "test/lang/run/a/001_one.ft",
-                  "//! run\n//! flags: --release --cfg a=1,b= --no-bounds-check --cfg c=x=y\n"
+                  "//! run\n//! flags: --release --cfg a=1,b= --cfg c=x=y\n"
                   "//! stdout:\n//| 1\n// --cfg z=0 is no directive\nfn main() i32 {}\n")
             write(root, "test/lang/run/modules/d/main.ft", "//! run\n//! flags: --cfg k=v\n")
             write(root, "test/lang/run/modules/d/dep.ft", "//! flags: --cfg other=1\n")

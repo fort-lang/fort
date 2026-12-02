@@ -33,7 +33,7 @@ string[9] WORKED = {
 // In every mode the overwrite check of the declaration goes, `_3 = alloc<i32>(const u64 1)` and
 // `_2 = move _3` fold into one store at the location of the `alloc`, and bb1 merges into bb0.
 // bb2 and bb3 become bb1 and bb2, and the `switch` names them. The function has no other check,
-// so the three modes write one text.
+// so the two modes write one text.
 fn the_worked_example_folds_and_merges() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -65,7 +65,6 @@ fn the_worked_example_folds_and_merges() void {
         "}",
     };
     lower_env.expect(pass_env.lowered(e, WORKED[..], "f", pass_env.RELEASE), want[..]);
-    lower_env.expect(pass_env.lowered(e, WORKED[..], "f", pass_env.NO_BOUNDS), want[..]);
     lower_env.expect(pass_env.lowered(e, WORKED[..], "f", pass_env.CHECKED), want[..]);
     assert(!pass_env.keeps_lowering(e, WORKED[..], "f", pass_env.CHECKED));
 }
@@ -129,11 +128,7 @@ fn a_store_through_a_pointer_folds() void {
     lower_env.expect(pass_env.lowered(e, STORES[..], "g", pass_env.CHECKED), want[..]);
 }
 
-// The store into `v[i]`: the checked mode and --release keep the two bounds checks, fold the call
-// into the element `_1[_6]` and merge the continuation of the overwrite check. With
-// --no-bounds-check, the bounds checks go with their `ge` and their reported `cast`, and the three
-// continuations merge into bb0. The index locals `_3` and `_6` stay for the places that read
-// them.
+// Both modes fold the store and retain its two index checks.
 fn a_store_into_an_element_folds() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -169,28 +164,6 @@ fn a_store_into_an_element_folds() void {
     };
     lower_env.expect(pass_env.lowered(e, STORES[..], "a", pass_env.RELEASE), release[..]);
     lower_env.expect(pass_env.lowered(e, STORES[..], "a", pass_env.CHECKED), release[..]);
-    string[18] both = {
-        "fn main.a(_1 (v): u8 mut* own[2], _2 (i): i64) -> void {",
-        "    let _0: void;",
-        "    let _3: u64 #12:10;",
-        "    let _4: bool #12:10;",
-        "    let _5: i64 #12:10;",
-        "    let _6: u64 #13:6;",
-        "    let _7: bool #13:6;",
-        "    let _8: i64 #13:6;",
-        "    let _9: u8 mut* own #13:16;",
-        "",
-        "    bb0: {",
-        "        _3 = cast<u64>(copy _2) #12:10 s1;",
-        "        del(move _1[_3]) #12:5 s1;",
-        "        _6 = cast<u64>(copy _2) #13:6 s2;",
-        "        _1[_6] = call fn main.grab() #13:16 s2;",
-        "        return #14:1 s0;",
-        "    }",
-        "}",
-    };
-    lower_env.expect(pass_env.lowered(e, STORES[..], "a", pass_env.BOTH), both[..]);
-    lower_env.expect(pass_env.lowered(e, STORES[..], "a", pass_env.NO_BOUNDS), both[..]);
 }
 
 // The three reassignments of `p` and the declaration of `q` fold: the rvalue of the temporary,
@@ -355,8 +328,8 @@ fn a_loop_masks_and_wraps() void {
         "}",
     };
     lower_env.expect(pass_env.lowered(e, LOOP[..], "sum", pass_env.RELEASE), want[..]);
-    // --no-bounds-check finds no check that it removes
-    assert(pass_env.keeps_lowering(e, LOOP[..], "sum", pass_env.NO_BOUNDS));
+    // Checked mode keeps the overflow and shift checks.
+    assert(pass_env.keeps_lowering(e, LOOP[..], "sum", pass_env.CHECKED));
 }
 
 // ---- bounds and spans ---------------------------------------------------------------------------
@@ -372,57 +345,11 @@ string[8] PICK = {
     "}",
 };
 
-// Under --no-bounds-check the four bounds and span checks go. bb0 takes bb1 and keeps its
-// `switch`, whose arms now name bb1 and bb2. The arm of `case 0` takes bb5, and the arm of
-// `default` takes bb6 and then bb7, a chain of two removed checks. The span `_10` and the index
-// locals stay; the `or` and the `gt`s of the span check go in two rounds. The block after the
-// `switch`, which no terminator names, keeps its `unreachable` and takes the number 3.
-fn the_bounds_of_a_switch_go() void {
+// Both build modes keep bounds and span checks.
+fn the_bounds_of_a_switch_stay() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
-    string[39] want = {
-        "fn main.pick(_1 (v): i32[4], _2 (i): i32, _3 (b): u8@) -> u8 {",
-        "    let _0: u8;",
-        "    let _4: u64 #2:14;",
-        "    let _5: bool #2:14;",
-        "    let _6: i64 #2:14;",
-        "    let _7: u64 #4:17;",
-        "    let _8: bool #4:17;",
-        "    let _9: i64 #4:17;",
-        "    let _10: u8@ #6:17;",
-        "    let _11: u64 #6:17;",
-        "    let _12: bool #6:17;",
-        "    let _13: bool #6:17;",
-        "    let _14: bool #6:17;",
-        "    let _15: i64 #6:17;",
-        "    let _16: i64 #6:17;",
-        "    let _17: u64 #6:22;",
-        "    let _18: bool #6:22;",
-        "    let _19: i64 #6:22;",
-        "",
-        "    bb0: {",
-        "        _4 = cast<u64>(copy _2) #2:14 s1;",
-        "        switch(copy _1[_4]) -> [i32 0: bb1, otherwise: bb2] #2:5 s1;",
-        "    }",
-        "    bb1: {",
-        "        _7 = cast<u64>(const i32 1) #4:17 s2;",
-        "        _0 = copy _3[_7] #4:17 s2;",
-        "        return #4:9 s2;",
-        "    }",
-        "    bb2: {",
-        "        _11 = cast<u64>(copy _2) #6:17 s3;",
-        "        _10 = slice(_3, copy _11, copy _3.1) #6:17 s3;",
-        "        _17 = cast<u64>(const i32 0) #6:22 s3;",
-        "        _0 = copy _10[_17] #6:22 s3;",
-        "        return #6:9 s3;",
-        "    }",
-        "    bb3: {",
-        "        unreachable #8:1 s0;",
-        "    }",
-        "}",
-    };
-    lower_env.expect(pass_env.lowered(e, PICK[..], "pick", pass_env.NO_BOUNDS), want[..]);
-    // --release finds no check that it removes
+    assert(pass_env.keeps_lowering(e, PICK[..], "pick", pass_env.CHECKED));
     assert(pass_env.keeps_lowering(e, PICK[..], "pick", pass_env.RELEASE));
 }
 
@@ -452,7 +379,7 @@ fn main() i32 {
     println("stores ok");
     a_loop_masks_and_wraps();
     println("loops ok");
-    the_bounds_of_a_switch_go();
+    the_bounds_of_a_switch_stay();
     println("bounds ok");
     the_default_mode_keeps_each_lowered_function();
     println("default ok");

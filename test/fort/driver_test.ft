@@ -100,15 +100,14 @@ fn write_runtime() void {
 // Each spelling sets its own flag and nothing else. The parse stops at
 // PARSE_OK with the entry file in place.
 fn every_flag_sets_its_own_option() void {
-    string[8] mut argv = {"fort", "-S", "-c", "--release", "--no-bounds-check", "--check",
+    string[7] mut argv = {"fort", "-S", "-c", "--release", "--check",
                           "entry.ft", ""};
     driver.options mut* own opts = driver.options_make();
     defer driver.options_drop_made(move(opts));
-    assert(driver.parse(opts, argv[0..7]) == driver.PARSE_OK);
+    assert(driver.parse(opts, argv[0..6]) == driver.PARSE_OK);
     assert(opts->emit_ir);
     assert(opts->compile_only);
     assert(opts->release);
-    assert(opts->no_bounds_check);
     assert(opts->check);
     assert(opts->have_entry);
     assert(opts->entry == "entry.ft");
@@ -354,7 +353,7 @@ fn help_prints_the_usage_line_and_the_option_table() void {
     assert(str.starts_with(out, "usage: fort [options] entry.ft\noptions:\n"));
     // One line per option follows the usage line and the
     // `options:` header.
-    assert(capture.line_count(out) == 42);
+    assert(capture.line_count(out) == 41);
     assert(str.find(out, "--overwrite-report") < 0);
     string leak =
         "  --leak-report      as --check, and write each leak site that is no error yet\n";
@@ -1336,11 +1335,11 @@ fn fir_stats_combines_only_with_a_build() void {
         strbuf.append(&want, "\nusage: fort [options] entry.ft\n");
         assert(err == strbuf.view(&want));
     }
-    string[7] mut build = {"fort", "-S", "-c", "--release", "--no-bounds-check", "--fir-stats",
+    string[6] mut build = {"fort", "-S", "-c", "--release", "--fir-stats",
                            "entry.ft"};
     driver.options mut* own opts = driver.options_make();
     defer driver.options_drop_made(move(opts));
-    assert(driver.parse(opts, build[0..7]) == driver.PARSE_OK);
+    assert(driver.parse(opts, build[0..6]) == driver.PARSE_OK);
     assert(opts->fir_stats && opts->emit_ir && opts->compile_only && opts->release);
 }
 
@@ -1567,8 +1566,8 @@ string[4] OLD_RUNTIME = {
     "}",
 };
 
-// The options of the three build modes: `-S` a second time stands for the default mode.
-string[3] MODES = {"-S", "--release", "--no-bounds-check"};
+// The options of the two build modes: `-S` a second time stands for the default mode.
+string[2] MODES = {"-S", "--release"};
 
 // Two functions whose overflow checks name an entry that the empty runtime of this test lacks,
 // which rule V7 refuses (spec/fir.md 10), and a `main` that keeps every rule. No known source
@@ -1826,7 +1825,7 @@ fn a_proved_store_leaves_no_check_in_any_mode() void {
     defer del(before);
     assert(lines_with(before, "        check(overwrite: ") == 3);
     // `--fir-after=build-mode` a second time stands for the default mode
-    string[3] fir_modes = {"--fir-after=build-mode", "--release", "--no-bounds-check"};
+    string[2] fir_modes = {"--fir-after=build-mode", "--release"};
     string[4] mut after = {"fort", "--fir-after=build-mode", "", "ow_proved.ft"};
     for (string mode : fir_modes) {
         after[2] = mode;
@@ -2548,11 +2547,7 @@ string[2] SPAN_ERRORS = {
     "span_site.ft:3:21: note: 'buf' is moved here\n",
 };
 
-// Checked and release builds give the same verdict of rule (b) (D17.21): --check gives the same
-// error alone, with --release, and with --no-bounds-check, which drops the bounds check that reads
-// the header of the span, and so does a build in each mode. The run reads SPAN_RUNTIME: rule V7
-// refuses a check whose entry the runtime lacks (fir.md 10), and no use of a function that is not
-// lowered is an error.
+// The static use rule gives the same diagnostic in checked and release modes.
 fn the_use_error_is_the_same_in_each_mode() void {
     assert(os.make_dir("std_span", 0o700) || sys.errno() == libc.EEXIST);
     write_lines("std_span/rt.ft", SPAN_RUNTIME[..]);
@@ -2560,7 +2555,7 @@ fn the_use_error_is_the_same_in_each_mode() void {
     string[5] mut alone = {"fort", "--std-dir", "std_span", "--check", "span_site.ft"};
     assert(run(alone[0..5]) == EXIT_COMPILE_ERROR);
     assert(reported_in_order("span_site.ft:", SPAN_ERRORS[..]));
-    string[2] modes = {"--release", "--no-bounds-check"};
+    string[1] modes = {"--release"};
     string[6] mut check = {"fort", "--std-dir", "std_span", "--check", "--release",
                            "span_site.ft"};
     for (string mode : modes) {
@@ -2672,7 +2667,7 @@ fn fir_verify_report_holds_a_function_built_by_hand() void {
     assert(fir_env.errors(e) == 0);
     fir_verify.runtime rt = fir_verify.runtime_of(&e->c.ck);
     diag.loc at = diag.loc{"v9.ft", 1, 4, 1, 5};
-    driver.report_function(first_function(m), &rt, at, false, false, &out);
+    driver.report_function(first_function(m), &rt, at, false, &out);
     assert(str.starts_with(strbuf.view(&out), "v9.ft:1:4: fir.verify: V9 a path from bb0 "));
     assert(str.ends_with(strbuf.view(&out), "unreachable: main.f bb2 statement 0 (s0)\n"));
     assert(capture.line_count(strbuf.view(&out)) == 1);
@@ -2694,7 +2689,7 @@ fn fir_verify_report_holds_a_function_built_by_hand() void {
     fir_parse.parse_into(&e->c.m.s, "t.fir", strbuf.view(&text), fir_env.prelude(e), good);
     bool[2] modes = {false, true};
     for (bool mode : modes) {
-        driver.report_function(first_function(good), &rt, at, mode, mode, &out);
+        driver.report_function(first_function(good), &rt, at, mode, &out);
         assert(strbuf.view(&out) == "");
     }
 }
@@ -2711,14 +2706,12 @@ string[5] FIR_INDEX = {
     "fn main() i32 {",
     "    i32[4] a = {1, 2, 3, 4};",
     "    u64 mut i = 2;",
-    "    return a[i];",
+    "    return a[a[i]];",
     "}",
 };
 
-// --no-bounds-check reaches the build-mode pass of the FIR path: the module that the FIR path
-// writes for `a[i]` calls `std.rt.fail_bounds` in the default mode and under --release, which
-// keeps bounds checks (D10.6), and does not under --no-bounds-check.
-fn no_bounds_check_reaches_the_build_mode_pass() void {
+// The entry function retains two index checks in checked and release modes.
+fn both_modes_keep_the_bounds_check() void {
     assert(os.make_dir("std_bounds", 0o700) || sys.errno() == libc.EEXIST);
     write_lines("std_bounds/rt.ft", BOUNDS_RUNTIME[..]);
     write_lines("fir_index.ft", FIR_INDEX[..]);
@@ -2732,8 +2725,7 @@ fn no_bounds_check_reaches_the_build_mode_pass() void {
         assert(count == "lowered 2 of 2\n");
         string own module = capture.text("fir_index.ll");
         defer del(module);
-        bool checked = str.find(module, "call void @\"std.rt.fail_bounds\"(i64 ") >= 0;
-        assert(checked == (mode != "--no-bounds-check"));
+        assert(lines_with(module, "  call void @\"std.rt.fail_bounds\"(i64 ") == 2);
     }
 }
 
@@ -2893,7 +2885,7 @@ u64 FIR_TEST_BAD_PASS_COUNT = 8;
 // or `verify`. The flags of the build modes are exact: `--release=1` and `-release` are no mode.
 string[FIR_TEST_BAD_PASS_COUNT] FIR_TEST_BAD_PASSES = {
     "build-mode --release=1",
-    "build-mode --no-bounds-check -release",
+    "build-mode --release -release",
     "build-mode --Release",
     "bogus",
     "verifier",
@@ -2970,10 +2962,7 @@ string[FIR_ADD_RELEASE_LINES] FIR_ADD_RELEASE = {
     "        return #3:5 s2;",
 };
 
-// --fir-after=build-mode runs the build-mode pass for the mode that --release and
-// --no-bounds-check select, and the verifier after it. The default mode and --no-bounds-check
-// leave `a + 3` as the lowering wrote it; --release removes its overflow check. --fir-after=lower
-// reads no mode.
+// Release mode removes the overflow check. Checked mode keeps the lowered function.
 fn fir_after_build_mode_runs_the_pass_of_the_mode() void {
     write_check_runtime();
     write_file("fir_add.ft", FIR_ADD);
@@ -2985,7 +2974,7 @@ fn fir_after_build_mode_runs_the_pass_of_the_mode() void {
     assert(str.find(lowered, "check(copy _2, overflow) -> bb1 #3:14 s2;") >= 0);
     string[6] mut modes = {"fort", "--std-dir", "std_checks", "--fir-after=build-mode", "",
                            "fir_add.ft"};
-    string[3] kept = {"--fir-after=build-mode", "--no-bounds-check", "--fir-after=lower"};
+    string[2] kept = {"--fir-after=build-mode", "--fir-after=lower"};
     for (string flag : kept) {
         modes[4] = flag;
         assert(run(modes[0..6]) == EXIT_OK);
@@ -3041,9 +3030,7 @@ fn write_passes_test(string@ passes) void {
 string FIR_TEST_RELEASED =
     "        _3 = add(copy _1, const i32 1);\n        _0 = copy _3;\n        return;\n    }\n}\n";
 
-// The `pass:` directives of a `.fir` test run in order. `build-mode` takes --release and
-// --no-bounds-check in either order and with more than one space, and with no argument it is the
-// default mode, which keeps the check. The pass `verify` after it tests its result.
+// The directives run in order. Only --release selects a different build mode.
 fn fir_test_runs_its_passes_in_order() void {
     write_check_runtime();
     string[5] mut argv = {"fort", "--std-dir", "std_checks", "--fir-test", "t.fir"};
@@ -3053,7 +3040,7 @@ fn fir_test_runs_its_passes_in_order() void {
     assert(captured_err_is_empty());
     assert(out_has(FIR_TEST_RELEASED));
     assert(!out_has("check("));
-    string[3] both = {"verify", "build-mode  --no-bounds-check  --release", "verify"};
+    string[3] both = {"verify", "build-mode   --release", "verify"};
     write_passes_test(both[..]);
     assert(run(argv[0..5]) == EXIT_OK);
     assert(out_has(FIR_TEST_RELEASED));
@@ -3061,10 +3048,10 @@ fn fir_test_runs_its_passes_in_order() void {
     write_passes_test(checked[..]);
     assert(run(argv[0..5]) == EXIT_OK);
     assert(out_has("        check(copy _2, overflow) -> bb1;\n"));
-    string[2] no_bounds = {"none", "build-mode --no-bounds-check"};
-    write_passes_test(no_bounds[..]);
-    assert(run(argv[0..5]) == EXIT_OK);
-    assert(out_has("        check(copy _2, overflow) -> bb1;\n"));
+    string[2] removed_mode = {"none", "build-mode --no-bounds-check"};
+    write_passes_test(removed_mode[..]);
+    assert(run(argv[0..5]) == EXIT_USAGE);
+    assert(err_has("fort: error: unknown build mode '--no-bounds-check'\n"));
     // the first pass that does not run stops the test before any pass runs
     string[3] bad = {"build-mode --release", "verify", "bogus"};
     write_passes_test(bad[..]);
@@ -3087,7 +3074,18 @@ fn fir_test_of_a_malformed_file_is_exit_one() void {
     assert(!out_has("fn "));
 }
 
+fn the_removed_bounds_option_is_unknown() void {
+    string[3] args = {"fort", "--no-bounds-check", "entry.ft"};
+    assert(run(args[..]) == EXIT_USAGE);
+    string own err = captured_err();
+    defer del(err);
+    assert(err_has("fort: error: unknown option '--no-bounds-check'\n"));
+    assert(str.ends_with(err, "usage: fort [options] entry.ft\n"));
+    assert(capture.line_count(err) == 2);
+}
+
 fn main() i32 {
+    the_removed_bounds_option_is_unknown();
     write_runtime();
     every_flag_sets_its_own_option();
     index_implies_check_and_json();
@@ -3150,7 +3148,7 @@ fn main() i32 {
     a_runtime_entry_with_other_parameters_is_a_compile_error();
     fir_verify_report_writes_one_line_for_each_function();
     fir_verify_report_holds_a_function_built_by_hand();
-    no_bounds_check_reaches_the_build_mode_pass();
+    both_modes_keep_the_bounds_check();
     fir_verify_report_names_a_check_with_no_runtime_entry();
     overwrite_report_is_an_unknown_option();
     each_unproved_store_is_an_error_in_every_mode();

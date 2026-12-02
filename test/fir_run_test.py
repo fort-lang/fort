@@ -4,7 +4,7 @@ each program (spec/ownership-design.md 3.5).
 
 For each program of test/lang/run and test/lang/programs, the script runs `fort --fir-run` with
 the flags of the program, its arguments after `--`, and its stdin. The flags lose `--release`
-and `--no-bounds-check`, because the interpreter runs the FIR before the build-mode pass, as the
+because the interpreter runs the FIR before the build-mode pass, as the
 checked mode does. A run whose stderr holds `the run calls '<name>', which the interpreter does
 not run` calls a function that the interpreter does not model: the program is `outside`, and it
 is no case of the oracle. For each other program the script builds the program in the checked
@@ -55,7 +55,7 @@ sys.path.insert(0, str(LANG))
 import run_tests  # noqa: E402
 
 # The flags of a build mode, which the checked build of the oracle drops.
-MODE_FLAGS = ("--release", "--no-bounds-check")
+MODE_FLAGS = ("--release",)
 # The line of `fort --fir-run` for a call that the interpreter does not model.
 OUTSIDE_RE = re.compile(
     rb"fort: error: the run calls '([^']*)', which the interpreter does not run"

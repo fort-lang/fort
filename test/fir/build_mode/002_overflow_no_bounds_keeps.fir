@@ -1,4 +1,4 @@
-//! pass: build-mode --no-bounds-check
+//! pass: build-mode
 //! pass: verify
 //! expect:
 //| fn main.f(_1 (a): i32, _2 (b): i32) -> i32 {
@@ -16,8 +16,7 @@
 //|         return #2:5 s1;
 //|     }
 //| }
-// --no-bounds-check removes the bounds and span checks only, so the overflow check of
-// `return a + b;` and the `add_overflows` that feeds it stay.
+// Checked mode keeps the overflow check and its condition.
 fn main.f(_1 (a): i32, _2 (b): i32) -> i32 {
     let _3: bool #2:14;
     let _4: i32 #2:14;
