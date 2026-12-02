@@ -1,0 +1,40 @@
+/// Proposes reachable block alternatives within explicit state and work limits.
+import fort.fir;
+import fort.proof.loops.state;
+import fort.proof.loops.transfer;
+import fort.proof.model;
+
+fn suggest(fir.func* body, state.limits bounds) state.candidate mut* own {
+    state.candidate mut* own proposed = new(state.candidate);
+    proposed->body = body;
+    if (bounds.states == 0 || bounds.states > state.MAX_STATES || bounds.work > state.MAX_WORK ||
+        fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        proposed->failure = model.missing(model.reason.limit, model.location(body));
+        return move(proposed);
+    }
+    proposed->entries = new(state.entry, bounds.states);
+    state.frame mut flow = {};
+    u32 mut cursor = 0;
+    u32 mut work = bounds.work;
+    while (state.find(proposed, cursor, &flow, fir.local_count(body)) == proposed->len) {
+        if (proposed->len == bounds.states) {
+            proposed->failure = model.missing(model.reason.limit,
+                fir.block_at(body, cursor)->term.loc);
+            return move(proposed);
+        }
+        proposed->entries[proposed->len] = state.entry{cursor, flow};
+        proposed->len += 1;
+        u32 mut target = model.MAX_BLOCKS;
+        model.result checked = transfer.block(body, cursor, &flow, &work, &target);
+        if (checked.outcome == model.outcome.incomplete) {
+            proposed->failure = checked;
+            return move(proposed);
+        }
+        // Keep the failing input. Only the separate checker can publish the violation.
+        if (checked.outcome == model.outcome.violation || target == model.MAX_BLOCKS) {
+            return move(proposed);
+        }
+        cursor = target;
+    }
+    return move(proposed);
+}

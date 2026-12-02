@@ -756,6 +756,14 @@ came here.
   `p` in `check(overwrite: p)` is the one read with `is_use` false (`spec/fir.md` 14), so an
   ownership analysis such as T-182 skips it, and V12 and V13 test every read. The pointers that
   the address of `p` loads come before it as uses (T-259): skip the test and not those loads.
+- **Loop proof keeps retired allocation sources** (D17.22). `proof.loops` supports one typed
+  allocation site with at most one live instance. Release changes current borrowed sources to retired.
+  Allocation preserves retired sources. The candidate contains block-entry alternatives, including
+  the initial state and each back edge. The checker follows established states from the real entry.
+  Candidate membership checks each edge without supplying its transfer facts. Extra unreachable
+  candidates cannot supply a violation witness. Limits and unsupported operations give incomplete proof.
+  `proof.prove` selects this path after FIR verification for a single-body cyclic closure with boolean
+  state. Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
