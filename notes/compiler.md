@@ -763,6 +763,9 @@ came here.
   The foreign preservation premise keeps validated caller identities and release history.
   Owner transfers, reference results, variable arguments, and normal exit remain incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
+  Replay keeps the original integer element type beside each allocation identity.
+  A direct typed access requires that exact element type for its width, alignment, and extent.
+  The integer scalar predicate excludes boolean branch facts and pointer reinterpretation.
   Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
 - **Field proof applies operations under actual slot equality** (D6.3, D17.22).
   `proof.field.inference` proposes an ordered operation certificate for each supported void callee.

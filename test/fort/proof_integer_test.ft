@@ -1,0 +1,208 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| matched 8 live and 8 stale integer borrows
+/// Checks exact typed integer access through validated direct borrowed results.
+/// Rejected programs only lower and undergo proof. Their bodies never execute.
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof.infer;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import fort.types;
+import proof_env;
+import std.strbuf;
+
+string[8] INTEGERS = {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"};
+
+fn direct_result(string name, bool stale) void {
+    string[9] mut lines = {
+        "fn borrow($* source) $* { return source; }",
+        "fn main() i32 {",
+        "    $ mut* own owner = new($);",
+        "    *owner = 7;",
+        "    $* view = borrow(owner);",
+        "    $ answer = *view;",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    if (stale) {
+        lines[5] = "    del(owner);";
+        lines[6] = "    $ answer = *view;";
+    }
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    u64 mut line_index = 0;
+    while (line_index < lines.len) {
+        string line = lines[line_index];
+        u64 mut column = 0;
+        while (column < line.len) {
+            char ch = line[column];
+            if (ch == '$') {
+                strbuf.append(&text, name);
+            } else {
+                strbuf.push(&text, ch);
+            }
+            column += 1;
+        }
+        strbuf.push(&text, '\n');
+        line_index += 1;
+    }
+    string[1] source = {strbuf.view(&text)};
+    string[2] names = {"main", "borrow"};
+    proof_env.env mut* own context = proof_env.make(source[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (!stale) {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.reason == model.reason.none && verdict.source.line == 3);
+        return;
+    }
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 7 && verdict.related.line == 6);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diagnostics->errors == 1 && diag.record_count(diagnostics) == 2);
+    assert(diag.record_at(diagnostics, 0).loc.line == 7);
+    assert(diag.record_at(diagnostics, 1).loc.line == 6);
+    assert(diag.record_at(diagnostics, 1).msg == "the source was released here");
+}
+
+fn mixed_parameter_origins_keep_their_element_types() void {
+    string[2] lines = {
+        "fn wide(i64* first, u8* second) i64* { return first; }",
+        "fn byte(i64* first, u8* second) u8* { return second; }",
+    };
+    string[2] names = {"wide", "byte"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[1] none = {};
+    u32 mut i = 0;
+    while (i < 2) {
+        fir.func* body = context->closure[i];
+        summary.candidate proposed = infer.suggest(body, none[..]);
+        assert(proposed.origin == i + 1);
+        assert(summary.validate(body, proposed, none[..]).outcome == model.outcome.proved);
+        model.result wrong = summary.validate(body, summary.candidate{body, 2 - i}, none[..]);
+        assert(wrong.outcome == model.outcome.incomplete);
+        assert(wrong.reason == model.reason.invalid_candidate);
+        i += 1;
+    }
+}
+
+fn mixed_call_arguments_keep_the_returned_allocation() void {
+    string[14] lines = {
+        "fn wide(i64* first, u8* second) i64* { return first; }",
+        "fn byte(i64* first, u8* second) u8* { return second; }",
+        "fn main() i32 {",
+        "    i64 mut* own first = new(i64);",
+        "    u8 mut* own second = new(u8);",
+        "    i64* large = wide(first, second);",
+        "    u8* small = byte(first, second);",
+        "    i64 large_value = *large;",
+        "    del(first);",
+        "    u8 small_value = *small;",
+        "    del(second);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[3] names = {"main", "wide", "byte"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 5);
+}
+
+fn a_typed_access_requires_the_original_allocation_type() void {
+    string[9] lines = {
+        "fn main() i32 {",
+        "    i64 mut* own wide = new(i64);",
+        "    u64 mut* own unsigned_wide = new(u64);",
+        "    u8 mut* own byte = new(u8);",
+        "    del(wide);",
+        "    del(unsigned_wide);",
+        "    del(byte);",
+        "    return 0;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    replay.state mut* own flow = new(replay.state);
+    defer del(flow);
+    flow->issued = 1;
+    u32 mut matched = 0;
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        types.node* ty = fir.local_at(body, i)->ty;
+        if (fir.local_at(body, i)->kind == fir.local_kind.lk_named && model.reference(ty)) {
+            flow->slots[i] = replay.cell{true, true, 1};
+            if (matched == 0) {
+                flow->allocations[1] = replay.allocation{.live = true, .ty = ty->elem};
+            }
+            fir.place selected = fir.place_deref(body, fir.place_local(i));
+            bool checked = replay.access(body, selected, flow, diag.loc{}, false);
+            assert(checked == (matched == 0));
+            if (matched != 0) {
+                assert(flow->result.outcome == model.outcome.incomplete);
+                assert(flow->result.reason == model.reason.unsupported);
+            }
+            matched += 1;
+        }
+        i += 1;
+    }
+    assert(matched == 3);
+}
+
+fn reinterpretation_stays_outside_the_typed_direct_proof() void {
+    string[8] lines = {
+        "fn main() i32 {",
+        "    i64 mut* own owner = new(i64);",
+        "    u8* bytes = cast(owner, u8*);",
+        "    u8 answer = *bytes;",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[1] none = {};
+    model.result verdict = replay.walk(context->closure[0], none[..]);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 3);
+}
+
+fn non_integer_types_stay_outside_the_scalar_predicate() void {
+    types.table mut* own tt = types.table_make();
+    defer types.table_drop_made(move(tt));
+    prim.prim_kind[4] excluded = {prim.prim_kind.prim_bool, prim.prim_kind.prim_char,
+        prim.prim_kind.prim_f32, prim.prim_kind.prim_f64};
+    for (prim.prim_kind kind : excluded) {
+        assert(!model.scalar(types.type_prim(tt, kind)));
+    }
+    assert(!model.scalar(types.type_void(tt)));
+    assert(!model.scalar(null));
+}
+
+fn main() i32 {
+    for (string name : INTEGERS) {
+        direct_result(name, false);
+        direct_result(name, true);
+    }
+    mixed_parameter_origins_keep_their_element_types();
+    mixed_call_arguments_keep_the_returned_allocation();
+    a_typed_access_requires_the_original_allocation_type();
+    reinterpretation_stays_outside_the_typed_direct_proof();
+    non_integer_types_stay_outside_the_scalar_predicate();
+    println("matched 8 live and 8 stale integer borrows");
+    return 0;
+}
