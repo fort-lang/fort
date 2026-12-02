@@ -763,6 +763,9 @@ came here.
   The foreign preservation premise keeps validated caller identities and release history.
   Owner transfers, reference results, variable arguments, and normal exit remain incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
+  Replay keeps the original integer element type beside each allocation identity.
+  A direct typed access requires that exact element type for its width, alignment, and extent.
+  The integer scalar predicate excludes boolean branch facts and pointer reinterpretation.
   Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`

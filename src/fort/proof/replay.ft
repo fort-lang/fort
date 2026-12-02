@@ -17,6 +17,7 @@ struct allocation {
     bool live;
     diag.loc created;
     diag.loc released;
+    types.node* ty;
 }
 
 struct state {
@@ -71,6 +72,11 @@ fn access(fir.func* body, fir.place at, state mut* flow, diag.loc location, bool
     u32 identity = flow->slots[at.local].identity;
     if (!live(flow, identity, location)) {
         return false;
+    }
+    // One typed allocation provides exactly one object of the original element type.
+    types.node* ty = flow->allocations[identity].ty;
+    if (ty == null || !types.type_equal(ty, fir.place_type(body, at))) {
+        return refuse(flow, model.reason.unsupported, location);
     }
     if (read) {
         flow->result.source = flow->allocations[identity].created;
@@ -205,7 +211,7 @@ fn reference_value(fir.func* body, fir.rvalue value, types.node* target, state m
         }
         flow->issued += 1;
         *binding = flow->issued;
-        flow->allocations[*binding] = allocation{.live = true, .created = at};
+        flow->allocations[*binding] = allocation{.live = true, .created = at, .ty = value.ty};
         return true;
     }
     if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
