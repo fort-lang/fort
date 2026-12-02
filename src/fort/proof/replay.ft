@@ -146,7 +146,28 @@ fn foreign_call(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) 
     return true;
 }
 
+fn integer32_pair(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.ops_len != 2) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        if (!model.integer32(fir.operand_type(body, item))) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        if (!scalar_operand(body, item, flow, at)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
 fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.kind == fir.rvalue_kind.rv_add || value.kind == fir.rvalue_kind.rv_sub) {
+        return integer32_pair(body, value, flow, at);
+    }
     if (value.kind == fir.rvalue_kind.rv_call) {
         if (value.callee == fir.callee_kind.cl_fn) {
             return refuse(flow, model.reason.missing_summary, at);
@@ -157,6 +178,31 @@ fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) 
         return refuse(flow, model.reason.unsupported, at);
     }
     return scalar_operand(body, fir.rvalue_operand(body, value, 0), flow, at);
+}
+
+fn boolean_operand(fir.func* body, fir.operand item, state mut* flow, diag.loc at) bool {
+    if (!boolean.is_type(fir.operand_type(body, item))) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    if (item.kind == fir.operand_kind.ok_const &&
+        (item.value.kind == fir.const_kind.ck_bool || item.value.kind == fir.const_kind.ck_zero)) {
+        return true;
+    }
+    if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place)) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    return readable(flow, item.place.local) || refuse(flow, model.reason.unavailable, at);
+}
+
+fn boolean_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.kind == fir.rvalue_kind.rv_add_overflows ||
+        value.kind == fir.rvalue_kind.rv_sub_overflows) {
+        return integer32_pair(body, value, flow, at);
+    }
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    return boolean_operand(body, fir.rvalue_operand(body, value, 0), flow, at);
 }
 
 fn code_operand(fir.func* body, fir.operand item, state* flow) ast.sym* {
@@ -413,8 +459,8 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@
             }
         } else if (boolean.is_type(ty)) {
             u8 value = boolean.value(body, stmt->value, flow->booleans[..]);
-            if (value == 0) {
-                return refuse(flow, model.reason.unsupported, location);
+            if (value == 0 && !boolean_value(body, stmt->value, flow, location)) {
+                return false;
             }
             flow->booleans[at.local] = value;
         } else if (!model.scalar(ty)) {
@@ -505,6 +551,12 @@ fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
             }
             cursor = next - 1;
             continue;
+        } else if (term.kind == fir.term_kind.tk_check &&
+            term.check == fir.check_kind.chk_overflow) {
+            if (!boolean_operand(body, term.cond, &flow, term.loc)) {
+                return flow.result;
+            }
+            // Release mode removes this guard. Its continuation supplies no ownership fact.
         } else if (term.kind != fir.term_kind.tk_goto) {
             return model.missing(model.reason.unsupported, term.loc);
         }
