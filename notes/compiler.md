@@ -1653,6 +1653,13 @@ came here.
   storage that holds it. A store through a view can make a span own its storage; the rule then
   keeps the fact, and the store is an access to dead storage (the group `VIEWS` of the test).
 
+- **Prepared body IDs follow final FIR module order** (D17.22). `proof.program.collect` keeps
+  bodies in a FIR module. Preparation derives body pointers after the final insertion, because
+  module growth can move function records. The prepared input keeps the verifier runtime premises
+  and uses checked symbols to resolve direct calls. Preparation rejects a call label that differs
+  from its checked symbol kind. Target resolution reads a call from its prepared body, block, and
+  statement indices. An arbitrary rvalue supplies no target.
+
 ## 7. The runtime and the standard library
 
 - **`std.rt.regrow` takes the pointer and the length of the span, and no span** (D12.2,

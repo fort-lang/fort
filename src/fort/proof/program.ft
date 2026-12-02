@@ -1,0 +1,246 @@
+/// Prepares unchanged FIR bodies for a whole-program proof input.
+import fort.ast;
+import fort.check;
+import fort.diag;
+import fort.fir;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.gen;
+import fort.modules;
+import fort.proof;
+import fort.proof.model;
+
+enum failure_kind {
+    none,
+    lowering,
+    identity,
+    invalid_fir,
+}
+
+struct failure {
+    failure_kind kind;
+    ast.sym* symbol;
+    diag.loc at;
+    fir_lower.report lowering;
+    fir_verify.violation violation;
+}
+
+/// Body IDs are indices in `code.funcs`. Prepare derives `refs` after the final insertion.
+/// Keep the prepared module unchanged while a proof consumes it.
+struct input {
+    fir.module code;
+    fir_verify.runtime rt;
+    fir.func* mut@ own refs;
+    bool ready;
+}
+
+fn make() input mut* own {
+    return new(input);
+}
+
+fn drop(input mut prepared) void {
+    del(prepared.refs);
+    fir.module_drop(move(prepared.code));
+}
+
+fn drop_made(input mut* own prepared) void {
+    input kept = move(*prepared);
+    del(prepared);
+    drop(move(kept));
+}
+
+fn calls_hold(fir.func* body, failure mut* why) bool {
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        u32 mut k = 0;
+        while (k < fir.block_statement_count(body, b)) {
+            fir.statement* stmt = fir.block_statement(body, b, k);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee != fir.callee_kind.cl_value) {
+                ast.sym* symbol = stmt->value.callee_sym;
+                ast.sym_kind expected = stmt->value.callee == fir.callee_kind.cl_extern
+                    ? ast.sym_kind.s_extern_fn : ast.sym_kind.s_fn;
+                if (symbol == null || symbol->error || symbol->kind != expected) {
+                    *why = failure{.kind = failure_kind.identity, .symbol = symbol,
+                        .at = stmt->loc};
+                    return false;
+                }
+            }
+            k += 1;
+        }
+        b += 1;
+    }
+    return true;
+}
+
+fn inspect(fir.func* body, fir_verify.runtime* rt, failure mut* why) bool {
+    ast.sym* symbol = body->sym;
+    diag.loc mut at = {};
+    if (symbol != null) {
+        at = symbol->decl;
+    }
+    if (symbol == null || symbol->error || symbol->kind != ast.sym_kind.s_fn ||
+        body->ty != symbol->ty) {
+        *why = failure{.kind = failure_kind.identity, .symbol = symbol, .at = at};
+        return false;
+    }
+    if (!proof.signature_holds(body) || fir.block_count(body) == 0) {
+        *why = failure{.kind = failure_kind.invalid_fir, .symbol = symbol, .at = at};
+        return false;
+    }
+    if (!calls_hold(body, why)) {
+        return false;
+    }
+    fir_verify.violation mut problem = {};
+    if (fir_verify.find_violation(body, rt, &problem)) {
+        at = proof.invalid_location(body, problem);
+        if (at.file.len == 0) {
+            at = symbol->decl;
+        }
+        *why = failure{.kind = failure_kind.invalid_fir, .symbol = symbol, .at = at,
+            .violation = problem};
+        return false;
+    }
+    return true;
+}
+
+/// Replaces the previous input. Failure publishes no body references.
+/// The first failure follows function order, then the verifier's rule order.
+fn prepare(fir.module code, fir_verify.runtime rt, input mut* out, failure mut* why) bool {
+    drop(move(*out));
+    out->code = move(code);
+    out->rt = rt;
+    *why = failure{};
+    u64 mut i = 0;
+    while (i < out->code.funcs.len) {
+        fir.func* body = fir.module_function_at(&out->code, i);
+        ast.sym* symbol = body->sym;
+        if (!inspect(body, &out->rt, why)) {
+            return false;
+        }
+        u64 mut j = 0;
+        while (j < i) {
+            if (out->code.funcs.items[j].sym == symbol) {
+                *why = failure{.kind = failure_kind.identity, .symbol = symbol,
+                    .at = symbol->decl};
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    del(out->refs);
+    out->refs = new(fir.func*, out->code.funcs.len);
+    i = 0;
+    while (i < out->refs.len) {
+        out->refs[i] = fir.module_function_at(&out->code, i);
+        i += 1;
+    }
+    out->ready = true;
+    return true;
+}
+
+fn append(check.checker mut* ck, ast.node* decl, fir_verify.runtime* rt,
+    fir.module mut* code, failure mut* why) bool {
+    ast.sym* symbol = decl->sym;
+    fir.func mut* own body = fir.func_make();
+    defer fir.func_drop_made(move(body));
+    fir_lower.report mut problem = {};
+    if (!fir_lower.lower_function(ck, decl, body, &problem)) {
+        *why = failure{.kind = failure_kind.lowering, .symbol = symbol,
+            .at = problem.at, .lowering = problem};
+        return false;
+    }
+    if (!inspect(body, rt, why)) {
+        return false;
+    }
+    fir.module_add_function(code, move(*body));
+    return true;
+}
+
+/// Collects checked definitions in program order. It stops at the first lowering failure.
+/// Preparation verifies the collected bodies before it supplies any body references.
+fn collect(check.checker mut* ck, modules.module_set* set, fir_verify.runtime rt,
+    input mut* out, failure mut* why) bool {
+    drop(move(*out));
+    *why = failure{};
+    gen.node_ref_vec mut decls = {};
+    defer del(decls.items);
+    fir_lower.program_functions(set, &decls);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    u64 mut i = 0;
+    while (i < decls.len) {
+        if (!append(ck, gen.refs_at(&decls, i), &rt, code, why)) {
+            return false;
+        }
+        i += 1;
+    }
+    return prepare(move(*code), rt, out, why);
+}
+
+fn bodies(input* prepared) fir.func*@ {
+    if (!prepared->ready) {
+        return prepared->refs[0..0];
+    }
+    return prepared->refs[..];
+}
+
+/// A missing symbol returns the body count, which is not a valid body ID.
+fn find(input* prepared, ast.sym* symbol) u64 {
+    fir.func*@ refs = bodies(prepared);
+    u64 mut i = 0;
+    while (i < refs.len) {
+        if (refs[i]->sym == symbol) {
+            return i;
+        }
+        i += 1;
+    }
+    return refs.len;
+}
+
+enum boundary {
+    invalid,
+    fort_body,
+    foreign,
+    missing,
+    indirect,
+}
+
+struct target {
+    boundary kind;
+    u64 body;
+}
+
+/// Resolves a call at a prepared operation location. An invalid location gives no target.
+/// An unresolved fort call gains no foreign premise.
+fn resolve(input* prepared, u64 body, u32 block, u32 position) target {
+    fir.func*@ refs = bodies(prepared);
+    if (!prepared->ready || body >= refs.len || block >= fir.block_count(refs[body]) ||
+        position >= fir.block_statement_count(refs[body], block)) {
+        return target{.kind = boundary.invalid};
+    }
+    fir.statement* stmt = fir.block_statement(refs[body], block, position);
+    if (stmt->kind != fir.stmt_kind.st_assign || stmt->value.kind != fir.rvalue_kind.rv_call) {
+        return target{.kind = boundary.invalid};
+    }
+    fir.rvalue* call = &stmt->value;
+    if (call->callee == fir.callee_kind.cl_value) {
+        return target{.kind = boundary.indirect};
+    }
+    if (call->callee == fir.callee_kind.cl_extern) {
+        return target{.kind = boundary.foreign};
+    }
+    u64 id = find(prepared, call->callee_sym);
+    if (id == bodies(prepared).len) {
+        return target{.kind = boundary.missing};
+    }
+    return target{boundary.fort_body, id};
+}
+
+/// Runs the current proof on these exact bodies and runtime premises.
+/// Preparation grants no permission to rewrite a check.
+fn prove(input* prepared, u64 entry) model.result {
+    return proof.prove(bodies(prepared), entry, &prepared->rt);
+}

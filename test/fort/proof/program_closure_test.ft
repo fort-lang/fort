@@ -1,0 +1,57 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| collection entry ok
+/// Measures collection of a checked source closure.
+/// Optional arguments give the standard root, source root, and entry.
+import check_env;
+import fort.check_stmt;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.gen;
+import fort.modules;
+import modules_env;
+import fort.proof.program;
+import fort.session;
+
+fn collect(check_env.env mut* context, bool counts) void {
+    gen.node_ref_vec mut decls = {};
+    defer del(decls.items);
+    fir_lower.program_functions(&context->m.set, &decls);
+    u64 definitions = decls.len;
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    fir_verify.runtime rt = fir_verify.runtime_of(&context->ck);
+    if (!program.collect(&context->ck, &context->m.set, rt, prepared, &why)) {
+        eprintln("preparation failed at ", why.at.file, ':', why.at.line, ':', why.at.col);
+        panic("source closure preparation failed");
+    }
+    assert(program.bodies(prepared).len == definitions);
+    if (counts) {
+        println("definitions=", definitions);
+        println("prepared=", program.bodies(prepared).len);
+    }
+}
+
+fn main(string@ args) i32 {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    if (args.len == 1) {
+        modules_env.std_dir(&context->m, "std");
+        assert(check_env.check_src(context, "fn main() i32 { return 0; }\n"));
+        collect(context, false);
+        println("collection entry ok");
+        return 0;
+    }
+    assert(args.len == 4);
+    session.config_set(&context->m.s, "target_os", "macos");
+    session.config_set(&context->m.s, "target_arch", "aarch64");
+    session.config_set(&context->m.s, "target_abi", "");
+    modules.set_std_dir(&context->m.set, args[1]);
+    modules.add_root(&context->m.set, args[2]);
+    assert(modules.load(&context->m.s, &context->m.set, args[3]));
+    assert(check_stmt.check_program(&context->ck, &context->m.set));
+    collect(context, true);
+    return 0;
+}

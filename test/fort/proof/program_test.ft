@@ -1,0 +1,479 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| program preparation ok
+/// Checks body identities, call boundaries, verifier failures, and unchanged proof inputs.
+import fort.ast;
+import check_env;
+import fort.diag;
+import fort.fir;
+import fort.fir_lower;
+import fort.fir_print;
+import fort.fir_verify;
+import fort.gen;
+import heap;
+import lower_env;
+import fort.modules;
+import modules_env;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.program;
+import std.strbuf;
+
+struct work {
+    strbuf.str_buf text;
+    strbuf.str_buf other;
+    gen.node_ref_vec decls;
+}
+
+fn drop_work(work mut* own scratch) void {
+    strbuf.str_buf text = move(scratch->text);
+    strbuf.str_buf other = move(scratch->other);
+    del(scratch->decls.items);
+    del(scratch);
+    strbuf.drop(move(text));
+    strbuf.drop(move(other));
+}
+
+fn lower(lower_env.env mut* context, string@ names) fir.module mut* own {
+    fir.module mut* own code = fir.module_make();
+    program.failure mut why = {};
+    u64 mut i = 0;
+    while (i < names.len) {
+        assert(program.append(&context->c.ck, lower_env.decl(context, names[i]),
+            &context->rt, code, &why));
+        i += 1;
+    }
+    return code;
+}
+
+fn empty_inputs_and_replacement() void {
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.prepare(fir.module_new(), fir_verify.runtime{}, prepared, &why));
+    assert(prepared->ready && program.bodies(prepared).len == 0);
+    assert(program.find(prepared, null) == 0);
+    model.result verdict = program.prove(prepared, 0);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.body_identity);
+    assert(program.prepare(fir.module_new(), fir_verify.runtime{}, prepared, &why));
+    assert(prepared->ready && program.bodies(prepared).len == 0);
+}
+
+fn checked_symbols_distinguish_calls() void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    modules_env.std_dir(&context->m, "std");
+    modules_env.root(&context->m, ".");
+    check_env.add3(context, "left.ft", "$if (true) {\n",
+        "fn same(i32* value) i32* { return value; }\n",
+        "} else { fn ignored() void {} }\n");
+    check_env.add(context, "right.ft", "fn same(i32* value) i32* { return value; }\n");
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    strbuf.append(&scratch->text, "\x2f/! fort interface 1\n\x2f/! library lib\n");
+    strbuf.append(&scratch->text, "\x2f/! module lib.api\n");
+    strbuf.append(&scratch->text, "fn missing(i32* value) i32*;\n");
+    assert(modules.use_library(&context->m.s, &context->m.set, "lib", "lib/interface.ft",
+        strbuf.view(&scratch->text)));
+    strbuf.clear(&scratch->text);
+    string[14] source = {
+        "import extern;",
+        "import left;",
+        "import right;",
+        "import lib.api;",
+        "extern fn foreign(i32* value) i32*;",
+        "fn main() i32 {",
+        "    i32 value = 7;",
+        "    left.same(&value);",
+        "    right.same(&value);",
+        "    api.missing(&value);",
+        "    foreign(&value);",
+        "    return 0;",
+        "}",
+        "fn indirect(fn (i32*) i32* callback, i32* value) i32* { return callback(value); }",
+    };
+    for (string line : source) {
+        strbuf.append(&scratch->text, line);
+        strbuf.push(&scratch->text, '\n');
+    }
+    if (!check_env.check_src(context, strbuf.view(&scratch->text))) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the call fixture does not check");
+    }
+    fir_verify.runtime rt = fir_verify.runtime_of(&context->ck);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set, rt, prepared, &why));
+    fir.func*@ refs = program.bodies(prepared);
+    assert(refs.len == 4);
+    assert(refs[0]->sym->name == "same" && refs[1]->sym->name == "same");
+    assert(refs[0]->sym != refs[1]->sym);
+    assert(refs[0]->sym->owner->name == "left" && refs[1]->sym->owner->name == "right");
+    fir.func* entry = refs[2];
+    assert(entry->sym->name == "main");
+    u32 mut calls = 0;
+    u32 mut foreign_block = 0;
+    u32 mut foreign_position = 0;
+    u32 mut b = 0;
+    while (b < fir.block_count(entry)) {
+        u32 mut k = 0;
+        while (k < fir.block_statement_count(entry, b)) {
+            fir.statement* stmt = fir.block_statement(entry, b, k);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                program.target resolved = program.resolve(prepared, 2, b, k);
+                assert(stmt->loc.line == 8 + calls && stmt->loc.col > 0);
+                assert(stmt->loc.file == entry->sym->decl.file);
+                if (calls < 2) {
+                    assert(resolved.kind == program.boundary.fort_body);
+                    assert(resolved.body == cast(calls, u64));
+                    assert(refs[resolved.body]->sym == stmt->value.callee_sym);
+                } else if (calls == 2) {
+                    assert(resolved.kind == program.boundary.missing);
+                    assert(stmt->value.callee_sym->kind == ast.sym_kind.s_fn);
+                } else {
+                    assert(resolved.kind == program.boundary.foreign);
+                    assert(stmt->value.callee_sym->kind == ast.sym_kind.s_extern_fn);
+                    foreign_block = b;
+                    foreign_position = k;
+                }
+                calls += 1;
+            }
+            k += 1;
+        }
+        b += 1;
+    }
+    assert(calls == 4);
+    assert(program.resolve(prepared, 3, 0, 0).kind == program.boundary.indirect);
+    assert(program.resolve(prepared, 4, 0, 0).kind == program.boundary.invalid);
+    assert(program.resolve(prepared, 2, fir.block_count(entry), 0).kind ==
+        program.boundary.invalid);
+    assert(program.resolve(prepared, 2, 0, fir.block_statement_count(entry, 0)).kind ==
+        program.boundary.invalid);
+    assert(program.resolve(prepared, 2, 0, 0).kind == program.boundary.invalid);
+    program.input mut* own unprepared = program.make();
+    defer program.drop_made(move(unprepared));
+    assert(program.append(&context->ck,
+        check_env.node_in_main(context, ast.ast_kind.k_fn_decl, "main"), &rt,
+        &unprepared->code, &why));
+    assert(unprepared->code.funcs.len == 1);
+    assert(fir.block_statement(&unprepared->code.funcs.items[0], foreign_block,
+        foreign_position)->value.callee == fir.callee_kind.cl_extern);
+    assert(program.resolve(unprepared, 0, foreign_block, foreign_position).kind ==
+        program.boundary.invalid);
+}
+
+fn growth_keeps_final_body_ids() void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    modules_env.std_dir(&context->m, "std");
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    u64 mut n = 0;
+    while (n < 64) {
+        strbuf.append(&scratch->text, "fn body_");
+        strbuf.append_u64(&scratch->text, n);
+        strbuf.append(&scratch->text, "() void {}\n");
+        n += 1;
+    }
+    strbuf.append(&scratch->text, "fn main() i32 { return 0; }\n");
+    assert(check_env.check_src(context, strbuf.view(&scratch->text)));
+    fir_lower.program_functions(&context->m.set, &scratch->decls);
+    assert(scratch->decls.len == 65);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    fir_verify.runtime rt = fir_verify.runtime_of(&context->ck);
+    program.failure mut why = {};
+    assert(program.append(&context->ck, gen.refs_at(&scratch->decls, 0), &rt, code, &why));
+    ast.sym* early = code->funcs.items[0].sym;
+    u64 first_capacity = code->funcs.items.len;
+    n = 1;
+    while (n < scratch->decls.len) {
+        assert(program.append(&context->ck, gen.refs_at(&scratch->decls, n), &rt, code, &why));
+        n += 1;
+    }
+    assert(code->funcs.items.len > first_capacity);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    assert(program.prepare(move(*code), rt, prepared, &why));
+    assert(program.bodies(prepared).len == 65);
+    assert(program.find(prepared, early) == 0);
+    assert(program.bodies(prepared)[0]->sym == early);
+    assert(program.bodies(prepared)[64]->sym->name == "main");
+    model.result verdict = program.prove(prepared, 64);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+}
+
+fn rejected_inputs_publish_no_bodies() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[3] source = {"fn main() i32 {", "    return 0;", "}"};
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    string[1] names = {"main"};
+    fir.module mut* own initial = lower(context, names[..]);
+    defer fir.module_drop_made(move(initial));
+    assert(program.prepare(move(*initial), context->rt, prepared, &why));
+    assert(program.bodies(prepared).len == 1);
+    string[2] duplicate = {"main", "main"};
+    fir.module mut* own code = lower(context, duplicate[..]);
+    defer fir.module_drop_made(move(code));
+    assert(!program.prepare(move(*code), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.identity && why.at.line == 1);
+    assert(!prepared->ready && program.bodies(prepared).len == 0);
+    fir.module mut* own broken = lower(context, names[..]);
+    defer fir.module_drop_made(move(broken));
+    fir.block_mut(&broken->funcs.items[0], 0)->term =
+        fir.term_unreachable(diag.loc{.file = "original.ft", .line = 17, .col = 9}, 1);
+    assert(!program.prepare(move(*broken), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_fir);
+    assert(why.violation.rule == fir_verify.RULE_V9);
+    assert(why.at.file == "original.ft" && why.at.line == 17 && why.at.col == 9);
+    assert(program.bodies(prepared).len == 0);
+    fir.module mut* own signature = lower(context, names[..]);
+    defer fir.module_drop_made(move(signature));
+    signature->funcs.items[0].locals.items[0].number = 1;
+    assert(!program.prepare(move(*signature), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_fir && why.at.line == 1);
+    fir.module mut* own missing = lower(context, names[..]);
+    defer fir.module_drop_made(move(missing));
+    missing->funcs.items[0].sym = null;
+    assert(!program.prepare(move(*missing), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.identity && program.bodies(prepared).len == 0);
+    fir.module mut* own mismatch = lower(context, names[..]);
+    defer fir.module_drop_made(move(mismatch));
+    mismatch->funcs.items[0].ty = null;
+    assert(!program.prepare(move(*mismatch), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.identity && why.at.line == 1);
+    fir.module mut* own no_blocks = lower(context, names[..]);
+    defer fir.module_drop_made(move(no_blocks));
+    assert(no_blocks->funcs.items[0].blocks.len == 1);
+    fir.local_vec signature_locals = move(no_blocks->funcs.items[0].locals);
+    fir.func_free(&no_blocks->funcs.items[0]);
+    no_blocks->funcs.items[0].locals = move(signature_locals);
+    assert(proof.signature_holds(&no_blocks->funcs.items[0]));
+    assert(fir.block_count(&no_blocks->funcs.items[0]) == 0);
+    assert(!program.prepare(move(*no_blocks), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_fir && program.bodies(prepared).len == 0);
+}
+
+fn first_verifier_failure_precedes_later_lowering_failure() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[6] source = {
+        "fn first(i32 value) i32 {",
+        "    return value + 1;",
+        "}",
+        "fn later() void {",
+        "    println(7);",
+        "}",
+    };
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(!program.collect(&context->c.ck, &context->c.m.set, context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_fir && why.symbol->name == "first");
+    assert(why.violation.rule == fir_verify.RULE_V7 && why.at.line == 2);
+    assert(program.bodies(prepared).len == 0);
+}
+
+fn runtime_premises_keep_the_original_checks() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[4] source = {
+        "fn main() i32 {",
+        "    i32 value = 1;",
+        "    return value + 1;",
+        "}",
+    };
+    lower_env.check_lines(context, source[..], false);
+    fir_verify.runtime mut rt = context->rt;
+    fir_verify.excuse_mode(&rt, true, true);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->c.ck, &context->c.m.set, rt, prepared, &why));
+    u64 mut k = 0;
+    while (k < fir_verify.CHECK_KINDS) {
+        assert(prepared->rt.entry[k] == rt.entry[k]);
+        assert(prepared->rt.excused[k] == rt.excused[k]);
+        k += 1;
+    }
+    assert(program.bodies(prepared).len == 1);
+    fir.func* body = program.bodies(prepared)[0];
+    u32 mut b = 0;
+    u32 mut checks = 0;
+    while (b < fir.block_count(body)) {
+        fir.terminator term = fir.block_at(body, b)->term;
+        if (term.kind == fir.term_kind.tk_check) {
+            assert(term.check == fir.check_kind.chk_overflow);
+            assert(term.loc.line == 3);
+            checks += 1;
+        }
+        b += 1;
+    }
+    assert(checks == 1);
+}
+
+fn a_call_cannot_change_the_foreign_boundary() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[5] source = {
+        "fn helper() i32 { return 1; }",
+        "fn main() i32 {",
+        "    return helper();",
+        "}",
+        "",
+    };
+    lower_env.check_lines(context, source[..], false);
+    string[1] names = {"main"};
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    u32 mut variant = 0;
+    while (variant < 2) {
+        fir.module mut* own code = lower(context, names[..]);
+        defer fir.module_drop_made(move(code));
+        fir.statement mut* call = &code->funcs.items[0].blocks.items[0].statements.items[0];
+        assert(call->value.kind == fir.rvalue_kind.rv_call);
+        if (variant == 0) {
+            call->value.callee = fir.callee_kind.cl_extern;
+        } else {
+            call->value.callee_sym = null;
+        }
+        assert(!program.prepare(move(*code), context->rt, prepared, &why));
+        assert(why.kind == program.failure_kind.identity && why.at.line == 3);
+        assert(program.bodies(prepared).len == 0);
+        variant += 1;
+    }
+}
+
+fn runtime_symbols_remain_bound_to_prepared_bodies() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] source = {"fn main() i32 { i32 value = 1; return value + 1; }"};
+    lower_env.check_lines(context, source[..], true);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->c.ck, &context->c.m.set, context->rt, prepared, &why));
+    assert(program.bodies(prepared).len == 21);
+    u64 mut k = 0;
+    u64 mut entries = 0;
+    while (k < fir_verify.CHECK_KINDS) {
+        ast.sym* symbol = context->rt.entry[k];
+        assert(prepared->rt.entry[k] == symbol);
+        if (symbol != null) {
+            u64 id = program.find(prepared, symbol);
+            assert(id < program.bodies(prepared).len);
+            assert(program.bodies(prepared)[id]->sym == symbol);
+            entries += 1;
+        }
+        k += 1;
+    }
+    assert(entries == 10);
+}
+
+fn first_lowering_failure_keeps_its_location() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[8] source = {
+        "fn first() void {}",
+        "fn broken() void {",
+        "    println(7);",
+        "}",
+        "fn later() void {",
+        "    println(true);",
+        "}",
+        "",
+    };
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(!program.collect(&context->c.ck, &context->c.m.set, context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.lowering && why.symbol->name == "broken");
+    assert(why.at.line == 3 && why.at.col > 0 && why.at.file.len > 0);
+    assert(why.lowering.entry == "print_i64");
+    assert(program.bodies(prepared).len == 0);
+}
+
+fn proof_reads_the_prepared_body() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] source = {"fn main() i32 { return 0; }"};
+    lower_env.check_lines(context, source[..], false);
+    string[1] names = {"main"};
+    fir.module mut* own code = lower(context, names[..]);
+    defer fir.module_drop_made(move(code));
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    fir_print.print_function(&code->funcs.items[0], &scratch->text);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+    model.result verdict = program.prove(prepared, 0);
+    assert(verdict.outcome == model.outcome.proved);
+    fir_print.print_function(program.bodies(prepared)[0], &scratch->other);
+    assert(strbuf.view(&scratch->text) == strbuf.view(&scratch->other));
+    // A changed body cannot use the earlier verifier result.
+    fir.block_mut(&prepared->code.funcs.items[0], 0)->term =
+        fir.term_unreachable(diag.loc{.file = "changed.ft", .line = 6, .col = 2}, 1);
+    model.result changed = program.prove(prepared, 0);
+    assert(changed.outcome == model.outcome.incomplete);
+    assert(changed.reason == model.reason.invalid_fir && changed.at.line == 6);
+    assert(program.prepare(fir.module_new(), context->rt, prepared, &why));
+    assert(prepared->ready && program.bodies(prepared).len == 0);
+}
+
+fn release_round(lower_env.env mut* context, bool duplicate) void {
+    string[2] names = {"main", "main"};
+    u64 count = duplicate ? 2 : 1;
+    fir.module mut* own code = lower(context, names[0..count]);
+    defer fir.module_drop_made(move(code));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    bool accepted = program.prepare(move(*code), context->rt, prepared, &why);
+    assert(accepted != duplicate);
+    assert(program.prepare(fir.module_new(), context->rt, prepared, &why));
+}
+
+fn successful_and_failed_inputs_release_their_allocations() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] source = {"fn main() i32 { return 0; }"};
+    lower_env.check_lines(context, source[..], false);
+    u64 early = heap.live_view();
+    u64 mut round = 0;
+    while (round < 64) {
+        release_round(context, round % 2 == 0);
+        assert(heap.live_view() == early);
+        round += 1;
+    }
+}
+
+fn main() i32 {
+    empty_inputs_and_replacement();
+    checked_symbols_distinguish_calls();
+    growth_keeps_final_body_ids();
+    u64 early = heap.live_view();
+    rejected_inputs_publish_no_bodies();
+    assert(heap.live_view() == early);
+    first_lowering_failure_keeps_its_location();
+    first_verifier_failure_precedes_later_lowering_failure();
+    runtime_premises_keep_the_original_checks();
+    a_call_cannot_change_the_foreign_boundary();
+    runtime_symbols_remain_bound_to_prepared_bodies();
+    proof_reads_the_prepared_body();
+    successful_and_failed_inputs_release_their_allocations();
+    println("program preparation ok");
+    return 0;
+}
