@@ -1,0 +1,205 @@
+/// Validates finite ownership invariants against unchanged verified FIR.
+import fort.diag;
+import fort.fir;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.loops.transfer;
+import fort.proof.model;
+import fort.types;
+
+fn cycle(fir.func* body, u32 block, u8 mut@ colors) bool {
+    if (colors[block] == 1) {
+        return true;
+    }
+    if (colors[block] == 2) {
+        return false;
+    }
+    colors[block] = 1;
+    fir.terminator term = fir.block_at(body, block)->term;
+    u32 mut edge = 0;
+    u32 mut target = 0;
+    while (fir.term_targets(body, &term, edge, &target)) {
+        if (cycle(body, target, colors)) {
+            return true;
+        }
+        edge += 1;
+    }
+    colors[block] = 2;
+    return false;
+}
+
+// The proof driver verifies the body before selection.
+fn selected(fir.func* body) bool {
+    bool mut has_boolean = false;
+    bool mut has_allocation = false;
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        has_boolean = has_boolean || state.boolean(fir.local_at(body, i)->ty);
+        i += 1;
+    }
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            has_allocation = has_allocation ||
+                (stmt->kind == fir.stmt_kind.st_assign &&
+                 stmt->value.kind == fir.rvalue_kind.rv_alloc);
+            i += 1;
+        }
+        block += 1;
+    }
+    if (!has_boolean || !has_allocation) {
+        return false;
+    }
+    u8[model.MAX_BLOCKS] mut colors = {};
+    return cycle(body, 0, colors[..]);
+}
+
+fn supported(fir.func* body) model.result {
+    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+        return model.missing(model.reason.limit, model.location(body));
+    }
+    if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
+        return model.missing(model.reason.unsupported, model.location(body));
+    }
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        types.node* ty = fir.local_at(body, i)->ty;
+        if (!model.scalar(ty) && !model.reference(ty) && !state.boolean(ty)) {
+            return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
+        }
+        i += 1;
+    }
+    u32 mut allocations = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+                allocations += 1;
+                if (allocations > 1) {
+                    return model.missing(model.reason.limit, stmt->loc);
+                }
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    return transfer.success();
+}
+
+fn valid_anchors(fir.func* body, state.frame* before) bool {
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        state.cell item = before->slots[i];
+        if (item.source == state.source.retired) {
+            if (item.released_block >= fir.block_count(body) ||
+                item.released_position >= fir.block_statement_count(body, item.released_block) ||
+                fir.block_statement(body, item.released_block,
+                    item.released_position)->kind != fir.stmt_kind.st_del) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// The caller supplies verified FIR. Candidate facts never supply verification evidence.
+fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) model.result {
+    diag.loc at = model.location(body);
+    if (proposed->body != body) {
+        return model.missing(model.reason.body_identity, at);
+    }
+    if (bounds.states == 0 || bounds.states > state.MAX_STATES || bounds.work > state.MAX_WORK ||
+        proposed->len > bounds.states) {
+        return model.missing(model.reason.limit, at);
+    }
+    if (proposed->len == 0 || cast(proposed->len, u64) > proposed->entries.len) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    model.result shape = supported(body);
+    if (shape.outcome != model.outcome.proved) {
+        return shape;
+    }
+    u32 mut i = 0;
+    while (i < proposed->len) {
+        state.entry* item = &proposed->entries[i];
+        if (item->block >= fir.block_count(body) || !state.coherent(body, &item->before) ||
+            !valid_anchors(body, &item->before)) {
+            return model.missing(model.reason.invalid_candidate, at);
+        }
+        i += 1;
+    }
+    state.frame mut flow = {};
+    u32 mut index = state.find(proposed, 0, &flow, fir.local_count(body));
+    if (index == proposed->len) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    bool[state.MAX_STATES] mut visited = {};
+    u32 mut checked_states = 0;
+    u32 mut work = bounds.work;
+    while (!visited[index]) {
+        visited[index] = true;
+        checked_states += 1;
+        u32 cursor = proposed->entries[index].block;
+        // Start from the established edge state, not from untrusted candidate contents.
+        u32 mut target = model.MAX_BLOCKS;
+        model.result checked = transfer.block(body, cursor, &flow, &work, &target);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        if (target == model.MAX_BLOCKS) {
+            break;
+        }
+        index = state.find(proposed, target, &flow, fir.local_count(body));
+        if (index == proposed->len) {
+            return model.missing(model.reason.invalid_candidate,
+                fir.block_at(body, cursor)->term.loc);
+        }
+    }
+    if (checked_states != proposed->len) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    model.result mut verdict = transfer.success();
+    if (flow.read_source) {
+        u32 mut block = 0;
+        while (block < fir.block_count(body)) {
+            i = 0;
+            while (i < fir.block_statement_count(body, block)) {
+                fir.statement* stmt = fir.block_statement(body, block, i);
+                if (stmt->kind == fir.stmt_kind.st_assign &&
+                    stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+                    verdict.source = stmt->loc;
+                }
+                i += 1;
+            }
+            block += 1;
+        }
+    }
+    return verdict;
+}
+
+// The proof driver verifies the body and all closure summaries before this call.
+fn prove(fir.func* body) model.result {
+    state.limits bounds = state.default_limits();
+    model.result shape = supported(body);
+    if (shape.outcome != model.outcome.proved) {
+        return shape;
+    }
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer drop_candidate(move(proposed));
+    if (proposed->failure.outcome == model.outcome.incomplete &&
+        proposed->failure.reason != model.reason.none) {
+        return proposed->failure;
+    }
+    return validate(body, proposed, bounds);
+}
+
+fn drop_candidate(state.candidate mut* own proposed) void {
+    del(proposed->entries);
+    del(proposed);
+}

@@ -1,0 +1,230 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| loop obligations, unsupported effects, and limits ok
+/// Checks ownership obligations and incomplete proof at the loop boundaries.
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.proof;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.model;
+import proof_env;
+import proof_loop_env;
+
+fn expect(string@ lines, model.outcome expected, model.reason why, u32 line) void {
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines, names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (verdict.outcome != expected || verdict.reason != why || verdict.at.line != line) {
+        eprintln("loop boundary result ", cast(verdict.outcome, u32), ", reason ",
+            cast(verdict.reason, u32), ", line ", verdict.at.line);
+    }
+    assert(verdict.outcome == expected && verdict.reason == why && verdict.at.line == line);
+}
+
+fn exits_and_overwrites_keep_owner_obligations() void {
+    string[9] exit_owner = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(exit_owner[..], model.outcome.violation, model.reason.owner_obligation, 8);
+    string[8] overwrite = {
+        "fn main() i32 {",
+        "    bool again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(overwrite[..], model.outcome.incomplete, model.reason.limit, 5);
+    // The allocation temporary creates a second live instance before the overwrite check.
+    // The one-instance representation refuses before it can merge their obligations.
+    string[9] empty_release = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); del(owner); del(owner);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(empty_release[..], model.outcome.proved, model.reason.none, 0);
+    string[9] self_move = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); owner = move(owner); del(owner);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(self_move[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn unsupported_effects_cannot_prove_edges() void {
+    string[10] arithmetic = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut number = 0;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); del(owner);",
+        "        number = number + 1; again = false;",
+        "    }",
+        "    return number;",
+        "}",
+    };
+    expect(arithmetic[..], model.outcome.incomplete, model.reason.unsupported, 7);
+    string[10] two_sites = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); del(owner);",
+        "        owner = new(i32); del(owner);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(two_sites[..], model.outcome.incomplete, model.reason.limit, 6);
+    string[9] bad_access = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); del(owner);",
+        "        i32 value = *owner; again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(bad_access[..], model.outcome.violation, model.reason.empty_source, 6);
+}
+
+fn work_and_state_limits_remain_incomplete() void {
+    proof_env.env mut* own context = proof_loop_env.make(2, true, true);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    model.result work = loops.validate(body, proposed, state.limits{state.MAX_STATES, 0});
+    assert(work.outcome == model.outcome.incomplete && work.reason == model.reason.limit);
+    state.candidate mut* own small = infer.suggest(body, state.limits{1, state.MAX_WORK});
+    defer loops.drop_candidate(move(small));
+    assert(small->failure.outcome == model.outcome.incomplete &&
+        small->failure.reason == model.reason.limit);
+    assert(loops.validate(body, small, bounds).reason == model.reason.invalid_candidate);
+    state.candidate mut* own no_work = infer.suggest(body, state.limits{state.MAX_STATES, 0});
+    defer loops.drop_candidate(move(no_work));
+    assert(no_work->failure.outcome == model.outcome.incomplete &&
+        no_work->failure.reason == model.reason.limit);
+    u32 count = proposed->len;
+    proposed->len = 0;
+    assert(loops.validate(body, proposed, bounds).reason == model.reason.invalid_candidate);
+    proposed->len = count;
+    assert(loops.validate(body, proposed, state.limits{0, state.MAX_WORK}).reason ==
+        model.reason.limit);
+    proposed->len = state.MAX_STATES + 1;
+    assert(loops.validate(body, proposed, bounds).reason == model.reason.limit);
+    proposed->len = count;
+    fir.func* identity = proposed->body;
+    proposed->body = null;
+    assert(loops.validate(body, proposed, bounds).reason == model.reason.body_identity);
+    proposed->body = identity;
+    state.frame initial = proposed->entries[0].before;
+    proposed->entries[0].before.live = true;
+    assert(loops.validate(body, proposed, bounds).reason == model.reason.invalid_candidate);
+    proposed->entries[0].before = initial;
+    proposed->entries[0].block = fir.block_count(body);
+    assert(loops.validate(body, proposed, bounds).reason == model.reason.invalid_candidate);
+}
+
+fn invalid_fir_cannot_enter_the_loop_checker() void {
+    proof_env.env mut* own context = proof_loop_env.make(2, true, true);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    body->blocks.items[0].terminated = false;
+    model.result invalid = proof_env.prove(context);
+    assert(invalid.outcome == model.outcome.incomplete &&
+        invalid.reason == model.reason.invalid_fir);
+}
+
+
+fn unavailable_boolean_facts_cannot_remove_an_edge() void {
+    proof_env.env mut* own context = proof_loop_env.make(0, false, false);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.terminator original = body->blocks.items[2].term;
+    assert(original.kind == fir.term_kind.tk_switch && original.loc.line == 8);
+    u32 unknown = fir.local_add(body, fir.operand_type(body, original.cond),
+        fir.local_kind.lk_named, null, original.loc);
+    body->blocks.items[2].term.cond = fir.operand_copy(fir.place_local(unknown));
+    model.result missing = proof_env.prove(context);
+    assert(missing.outcome == model.outcome.incomplete &&
+        missing.reason == model.reason.unavailable);
+    assert(missing.at.line == 8);
+}
+
+fn calls_without_a_loop_model_remain_incomplete() void {
+    string[10] lines = {
+        "fn choose(i32* value) i32* { return value; }",
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        i32* view = choose(owner); del(owner); again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 7);
+}
+
+fn an_unmodeled_trap_supplies_no_exit_fact() void {
+    proof_env.env mut* own context = proof_loop_env.make(2, true, true);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    body->blocks.items[2].term.kind = fir.term_kind.tk_trap;
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+    model.result missing = loops.validate(body, proposed, bounds);
+    assert(missing.outcome == model.outcome.incomplete &&
+        missing.reason == model.reason.unsupported);
+    assert(missing.at.line == 8);
+}
+
+fn main() i32 {
+    exits_and_overwrites_keep_owner_obligations();
+    unsupported_effects_cannot_prove_edges();
+    work_and_state_limits_remain_incomplete();
+    invalid_fir_cannot_enter_the_loop_checker();
+    unavailable_boolean_facts_cannot_remove_an_edge();
+    calls_without_a_loop_model_remain_incomplete();
+    an_unmodeled_trap_supplies_no_exit_fact();
+    println("loop obligations, unsupported effects, and limits ok");
+    return 0;
+}

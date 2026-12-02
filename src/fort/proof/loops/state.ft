@@ -1,0 +1,116 @@
+/// Keeps current and retired sources separate across repeated allocation instances.
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof.model;
+import fort.types;
+
+u32 MAX_STATES = 512;
+u32 MAX_WORK = 65536;
+
+enum source { empty, current, retired }
+
+struct cell {
+    bool active;
+    bool initialized;
+    bool bit;
+    source source;
+    u32 released_block;
+    u32 released_position;
+}
+
+struct frame {
+    cell[model.MAX_LOCALS] slots;
+    bool live;
+    bool read_source;
+}
+
+struct entry {
+    u32 block;
+    frame before;
+}
+
+struct candidate {
+    fir.func* body;
+    entry mut@ own entries;
+    u32 len;
+    model.result failure;
+}
+
+struct limits {
+    u32 states;
+    u32 work;
+}
+
+fn default_limits() limits {
+    return limits{MAX_STATES, MAX_WORK};
+}
+
+fn boolean(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_prim &&
+        ty->prim == prim.prim_kind.prim_bool;
+}
+
+fn equal(frame* left, frame* right, u32 locals) bool {
+    if (left->live != right->live || left->read_source != right->read_source) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < locals) {
+        cell a = left->slots[i];
+        cell b = right->slots[i];
+        if (a.active != b.active || a.initialized != b.initialized || a.bit != b.bit ||
+            a.source != b.source || a.released_block != b.released_block ||
+            a.released_position != b.released_position) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn find(candidate* proposed, u32 block, frame* before, u32 locals) u32 {
+    u32 mut i = 0;
+    while (i < proposed->len) {
+        if (proposed->entries[i].block == block &&
+            equal(&proposed->entries[i].before, before, locals)) {
+            return i;
+        }
+        i += 1;
+    }
+    return proposed->len;
+}
+
+fn coherent(fir.func* body, frame* before) bool {
+    u32 mut owners = 0;
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        cell item = before->slots[i];
+        types.node* ty = fir.local_at(body, i)->ty;
+        if (item.source != source.empty && (!item.active || !item.initialized ||
+            !model.reference(ty))) {
+            return false;
+        }
+        if (item.source == source.current && !before->live) {
+            return false;
+        }
+        if (model.reference(ty) && ty->is_own) {
+            if (item.source == source.retired) {
+                return false;
+            }
+            if (item.source == source.current) {
+                owners += 1;
+            }
+        }
+        i += 1;
+    }
+    return owners == (before->live ? 1 : 0);
+}
+
+fn charge(u32 mut* remaining, diag.loc at) model.result {
+    if (*remaining == 0) {
+        return model.missing(model.reason.limit, at);
+    }
+    *remaining -= 1;
+    return model.result{.outcome = model.outcome.proved};
+}

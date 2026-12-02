@@ -1,0 +1,140 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| loop outcomes: 5 accept, 1 released source
+//| repeating loop invariant and candidate checks ok
+/// Checks loop entry, back edges, exits, and retired allocation sources.
+import fort.diag;
+import fort.fir;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.loops.transfer;
+import fort.proof.model;
+import proof_env;
+import proof_loop_env;
+
+fn six_finite_outcomes_match() void {
+    u32 mut accepted = 0;
+    u32 mut rejected = 0;
+    u32 mut iterations = 0;
+    while (iterations < 3) {
+        u32 mut order = 0;
+        while (order < 2) {
+            proof_env.env mut* own context = proof_loop_env.make(iterations, order == 1, false);
+            assert(loops.selected(context->closure[0]));
+            model.result verdict = proof_env.prove(context);
+            if (iterations == 2 && order == 0) {
+                assert(verdict.outcome == model.outcome.violation);
+                assert(verdict.reason == model.reason.released_source);
+                assert(verdict.at.line == 11 && verdict.related.line == 13);
+                assert(verdict.at.file.len > 0 && verdict.at.col > 0 && verdict.related.col > 0);
+                diag.sink mut* own reports = diag.make();
+                model.report(verdict, reports);
+                assert(diag.record_count(reports) == 2);
+                assert(diag.record_at(reports, 0).loc.line == 11);
+                assert(diag.record_at(reports, 1).loc.line == 13);
+                diag.drop_made(move(reports));
+                rejected += 1;
+            } else {
+                if (verdict.outcome != model.outcome.proved) {
+                    eprintln("unexpected loop result at ", verdict.at.line,
+                        ", reason ", cast(verdict.reason, u32));
+                }
+                assert(verdict.outcome == model.outcome.proved);
+                if (iterations == 2) {
+                    assert(verdict.source.line == 9);
+                }
+                accepted += 1;
+            }
+            proof_env.drop_made(move(context));
+            order += 1;
+        }
+        iterations += 1;
+    }
+    assert(accepted == 5 && rejected == 1);
+    println("loop outcomes: 5 accept, 1 released source");
+}
+
+fn repeating_loop_checks_its_back_edge() void {
+    proof_env.env mut* own context = proof_loop_env.make(2, true, true);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(proposed->failure.reason == model.reason.none);
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    u32 mut removed = 0;
+    u32 mut i = 0;
+    while (i < proposed->len) {
+        bool mut retired = false;
+        u32 mut slot = 0;
+        while (slot < fir.local_count(body)) {
+            retired = retired || proposed->entries[i].before.slots[slot].source ==
+                state.source.retired;
+            slot += 1;
+        }
+        // The condition block is the header. Remove its retired-source alternatives.
+        fir.terminator term = fir.block_at(body, proposed->entries[i].block)->term;
+        if (retired && term.kind == fir.term_kind.tk_switch && term.loc.line == 8) {
+            proposed->len -= 1;
+            proposed->entries[i] = proposed->entries[proposed->len];
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    assert(removed > 0);
+    model.result missing = loops.validate(body, proposed, bounds);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.invalid_candidate);
+}
+
+fn an_extra_state_cannot_supply_a_violation() void {
+    proof_env.env mut* own context = proof_loop_env.make(0, false, false);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    u32 mut read_block = model.MAX_BLOCKS;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            if (fir.block_statement(body, block, i)->loc.line == 11) {
+                read_block = block;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(read_block < fir.block_count(body));
+    state.frame mut forged = {};
+    u32 mut slot = 0;
+    while (slot < fir.local_count(body)) {
+        forged.slots[slot] = state.cell{.active = true, .initialized = true};
+        slot += 1;
+    }
+    u32 mut work = state.MAX_WORK;
+    u32 mut target = model.MAX_BLOCKS;
+    model.result unsafe_read = transfer.block(body, read_block, &forged, &work, &target);
+    assert(unsafe_read.outcome == model.outcome.violation &&
+        unsafe_read.reason == model.reason.empty_source);
+    proposed->entries[proposed->len] = state.entry{read_block, forged};
+    proposed->len += 1;
+    model.result extra = loops.validate(body, proposed, bounds);
+    assert(extra.outcome == model.outcome.incomplete &&
+        extra.reason == model.reason.invalid_candidate);
+}
+
+fn main() i32 {
+    six_finite_outcomes_match();
+    repeating_loop_checks_its_back_edge();
+    an_extra_state_cannot_supply_a_violation();
+    println("repeating loop invariant and candidate checks ok");
+    return 0;
+}
