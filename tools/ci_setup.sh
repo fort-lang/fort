@@ -83,15 +83,17 @@ apt_unpack() {
     apt_get 120 install -y -q --no-install-recommends "$@"
 }
 
-# skip_azure_mirror: remove the azure mirror from the mirror list of the runner image.
-# The list names http://azure.archive.ubuntu.com, then https://archive.ubuntu.com, then
-# https://security.ubuntu.com. apt goes to the next mirror only when a mirror fails, not
-# when it is slow. On a list with no azure line this function does nothing.
+# use_fallback_mirrors: remove Azure lines and replace regional EC2 Ubuntu archive URIs.
+# Keep metadata after each URI. Leave unrelated lines and missing files unchanged.
 # APT_MIRROR_LIST names the list; a test sets it.
-skip_azure_mirror() {
+use_fallback_mirrors() {
     local list=${APT_MIRROR_LIST:-/etc/apt/apt-mirrors.txt}
-    if [ -f "$list" ] && grep -q 'azure\.archive\.ubuntu\.com' "$list"; then
-        sudo sed -i '/azure\.archive\.ubuntu\.com/d' "$list"
+    local ec2='^https?://[a-z0-9-]+\.ec2\.archive\.ubuntu\.com/ubuntu/?([[:space:]]|$)'
+    if [ -f "$list" ] && {
+        grep -q 'azure\.archive\.ubuntu\.com' "$list" || grep -Eq "$ec2" "$list"
+    }; then
+        sudo sed -E -i -e '/azure\.archive\.ubuntu\.com/d' \
+            -e "s@$ec2@https://archive.ubuntu.com/ubuntu/\1@" "$list"
         echo "ci_setup.sh: the mirror list is now:" >&2
         cat "$list" >&2
     fi
@@ -103,7 +105,8 @@ setup_linux() {
         packages+=(clang-format-18 clang-tidy-18)
     fi
     # The first download uses the runner's mirror list for at most 30 seconds.
-    # After a failure, skip the azure mirror and allow 3 fallback downloads of 180 seconds.
+    # After a failure, remove Azure lines and replace EC2 archive URIs with the official archive.
+    # Allow 3 fallback downloads of 180 seconds.
     # apt keeps finished files and resumes partial files in its cache between attempts.
     # Each attempt refreshes the package index. Each apt-get call has a time bound.
     # Include the 10-second KILL delay in each bound: 70 + 40 s for the first fetch,
@@ -113,7 +116,7 @@ setup_linux() {
     local start=$SECONDS
     if ! apt_fetch 30 "${packages[@]}"; then
         echo "ci_setup.sh: the download from the first mirror failed or took more than 30 s" >&2
-        skip_azure_mirror
+        use_fallback_mirrors
         retry 3 apt_fetch 180 "${packages[@]}"
     fi
     retry 2 apt_unpack "${packages[@]}"
