@@ -1,0 +1,53 @@
+/// Identifies admitted foreign declarations for the bounded scalar call transfer.
+import fort.ast;
+import fort.fir;
+import fort.prim;
+import fort.types;
+
+fn scalar(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_prim &&
+        ty->prim == prim.prim_kind.prim_i32;
+}
+
+fn borrowed(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own && scalar(ty->elem);
+}
+
+/// The caller supplies FIR from a checked program and verifies its operands separately.
+fn admitted(fir.rvalue value) bool {
+    if (value.kind != fir.rvalue_kind.rv_call || value.callee != fir.callee_kind.cl_extern) {
+        return false;
+    }
+    ast.sym* symbol = value.callee_sym;
+    if (symbol == null || symbol->error || symbol->kind != ast.sym_kind.s_extern_fn ||
+        symbol->ty == null || symbol->ty->kind != types.type_kind.k_fn || symbol->node == null) {
+        return false;
+    }
+    ast.node* decl = symbol->node;
+    return decl->kind == ast.ast_kind.k_fn_decl && (decl->flags & ast.FLAG_EXTERN) != 0 &&
+        cast(decl->sym, ast.sym*) == symbol && decl->ty == symbol->ty && decl->b == null;
+}
+
+/// Owner transfers, foreign references, variable arguments, and process exits need other models.
+fn returning(fir.rvalue value) bool {
+    if (!admitted(value)) {
+        return false;
+    }
+    ast.sym* symbol = value.callee_sym;
+    if (symbol->ty->is_noreturn || !scalar(symbol->ty->elem) ||
+        (symbol->node->flags & ast.FLAG_VARIADIC) != 0 ||
+        cast(value.ops_len, u64) != symbol->ty->params.len ||
+        symbol->name == "exit" || symbol->name == "_Exit" ||
+        symbol->name == "_exit" || symbol->name == "quick_exit") {
+        return false;
+    }
+    u64 mut i = 0;
+    while (i < symbol->ty->params.len) {
+        types.node* target = symbol->ty->params[i];
+        if (!scalar(target) && !borrowed(target)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}

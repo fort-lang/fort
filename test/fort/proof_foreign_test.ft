@@ -1,0 +1,367 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| foreign scalar arguments ok
+/// Checks known fort operands at returning foreign calls. Rejected bodies never execute.
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.proof.foreign;
+import fort.proof.model;
+import proof_env;
+
+fn expect(string@ lines, model.outcome expected, model.reason why, u32 line) model.result {
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines, names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result mut verdict = proof_env.prove(context);
+    assert(verdict.outcome == expected && verdict.reason == why);
+    if (line != 0) {
+        assert(verdict.at.line == line);
+    }
+    // The environment owns the location strings. Keep only their numeric positions.
+    verdict.at.file = "";
+    verdict.related.file = "";
+    verdict.source.file = "";
+    return verdict;
+}
+
+fn a_live_borrow_needs_no_foreign_body() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn ownership_probe_read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 19;",
+        "    i32* view = owner;",
+        "    i32 result = ownership_probe_read(view);",
+        "    del(owner);",
+        "    return result;",
+        "}",
+    };
+    expect(lines[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn empty_and_scalar_arguments_need_no_source() void {
+    string[5] empty = {
+        "import extern;",
+        "extern fn ownership_probe_empty(i32* value) i32;",
+        "fn main() i32 {",
+        "    return ownership_probe_empty(null);",
+        "}",
+    };
+    expect(empty[..], model.outcome.proved, model.reason.none, 0);
+    string[5] scalar = {
+        "import extern;",
+        "extern fn abs(i32 value) i32;",
+        "fn main() i32 {",
+        "    return abs(-7);",
+        "}",
+    };
+    expect(scalar[..], model.outcome.proved, model.reason.none, 0);
+    string[8] copied = {
+        "import extern;",
+        "extern fn read(i32* value, i32 number) i32;",
+        "fn main() i32 {",
+        "    i32* empty = null;",
+        "    i32 number = 7;",
+        "    return read(empty, number);",
+        "}",
+        "",
+    };
+    expect(copied[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn a_released_argument_keeps_its_release_location() void {
+    string[9] lines = {
+        "import extern;",
+        "extern fn ownership_probe_read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 19;",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return ownership_probe_read(view);",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 8 && verdict.related.line == 7);
+    assert(verdict.at.file.len > 0 && verdict.at.col > 0 && verdict.related.col > 0);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diag.record_count(diagnostics) == 2 && diagnostics->errors == 1);
+    assert(diag.record_at(diagnostics, 0).loc.line == 8);
+    assert(diag.record_at(diagnostics, 1).loc.line == 7);
+}
+
+fn arguments_follow_fir_order() void {
+    string[11] lines = {
+        "import extern;",
+        "extern fn read(i32* first, i32* second) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    i32* first = left;",
+        "    i32* second = right;",
+        "    del(left);",
+        "    del(right);",
+        "    return read(first, second);",
+        "}",
+    };
+    model.result verdict = expect(lines[..], model.outcome.violation,
+        model.reason.released_source, 10);
+    assert(verdict.related.line == 8);
+}
+
+fn returning_preserves_the_original_source() void {
+    string[12] lines = {
+        "import extern;",
+        "extern fn read(i32* first, i32* second, i32 number) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    i32 ignored = read(owner, view, *view);",
+        "    i32 result = *view;",
+        "    del(owner);",
+        "    return result;",
+        "}",
+        "",
+        "",
+    };
+    model.result mut verdict = expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    assert(verdict.source.line == 4);
+    string[13] stale = {
+        "import extern;",
+        "extern fn read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own mut owner = new(i32);",
+        "    i32* view = owner;",
+        "    i32 ignored = read(view);",
+        "    del(owner);",
+        "    owner = new(i32);",
+        "    i32 result = *view;",
+        "    del(owner);",
+        "    return result;",
+        "}",
+        "",
+    };
+    verdict = expect(stale[..], model.outcome.violation, model.reason.released_source, 9);
+    assert(verdict.related.line == 7);
+}
+
+fn a_foreign_call_does_not_empty_an_owner() void {
+    string[7] lines = {
+        "import extern;",
+        "extern fn read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 result = read(owner);",
+        "    return result;",
+        "}",
+    };
+    expect(lines[..], model.outcome.violation, model.reason.owner_obligation, 6);
+}
+
+fn an_unrelated_dead_source_stays_dead() void {
+    string[12] lines = {
+        "import extern;",
+        "extern fn read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own first = new(i32);",
+        "    i32* view = first;",
+        "    del(first);",
+        "    i32 mut* own second = new(i32);",
+        "    i32 ignored = read(second);",
+        "    i32 result = *view;",
+        "    del(second);",
+        "    return result;",
+        "}",
+    };
+    model.result verdict = expect(lines[..], model.outcome.violation,
+        model.reason.released_source, 9);
+    assert(verdict.related.line == 6);
+}
+
+fn normal_exit_stays_incomplete() void {
+    string[6] lines = {
+        "import extern;",
+        "extern fn exit(i32 code) noreturn;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    exit(0);",
+        "}",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 5);
+    string[5] returning = {
+        "import extern;",
+        "extern fn exit(i32 code) i32;",
+        "fn main() i32 {",
+        "    return exit(0);",
+        "}",
+    };
+    expect(returning[..], model.outcome.incomplete, model.reason.unsupported, 4);
+}
+
+fn a_missing_fort_body_has_no_foreign_premise() void {
+    string[4] lines = {
+        "fn read(i32 value) i32 { return value; }",
+        "fn main() i32 {",
+        "    return read(7);",
+        "}",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.missing_summary, 3);
+}
+
+fn a_foreign_call_in_an_unmodeled_summary_is_incomplete() void {
+    string[11] lines = {
+        "import extern;",
+        "extern fn read(i32* value) i32;",
+        "fn wrap(i32* value) i32* {",
+        "    i32 ignored = read(value);",
+        "    return value;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 4);
+}
+
+fn owner_transfers_and_borrowed_results_stay_incomplete() void {
+    string[7] owner = {
+        "import extern;",
+        "extern fn consume(i32* own value) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return consume(move(owner));",
+        "}",
+        "",
+    };
+    expect(owner[..], model.outcome.incomplete, model.reason.unsupported, 5);
+    string[8] borrowed = {
+        "import extern;",
+        "extern fn read(i32* value) i32*;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = read(owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    expect(borrowed[..], model.outcome.incomplete, model.reason.unsupported, 5);
+    string[7] result = {
+        "import extern;",
+        "extern fn create() i32 mut* own;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = create();",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    expect(result[..], model.outcome.incomplete, model.reason.unsupported, 4);
+}
+
+fn variable_arguments_and_other_types_stay_incomplete() void {
+    string[5] variable = {
+        "import extern;",
+        "extern fn read(i32 number, ...) i32;",
+        "fn main() i32 {",
+        "    return read(7);",
+        "}",
+    };
+    expect(variable[..], model.outcome.incomplete, model.reason.unsupported, 4);
+    string[5] wide = {
+        "import extern;",
+        "extern fn read(u64 number) i32;",
+        "fn main() i32 {",
+        "    return read(7);",
+        "}",
+    };
+    expect(wide[..], model.outcome.incomplete, model.reason.unsupported, 4);
+}
+
+fn call_declaration(fir.func mut* body) fir.statement mut* {
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        u64 mut i = 0;
+        while (i < body->blocks.items[b].statements.len) {
+            fir.statement mut* stmt = &body->blocks.items[b].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                return stmt;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    panic("expected one call");
+}
+
+fn incorrect_call_kinds_supply_no_foreign_evidence() void {
+    string[5] lines = {
+        "import extern;",
+        "extern fn read(i32 number) i32;",
+        "fn main() i32 {",
+        "    return read(7);",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.statement mut* stmt = call_declaration(&context->bodies[0]);
+    assert(foreign.admitted(stmt->value) && foreign.returning(stmt->value));
+    stmt->value.callee = fir.callee_kind.cl_fn;
+    assert(!foreign.admitted(stmt->value));
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+    stmt->value.callee = fir.callee_kind.cl_extern;
+    ast.sym* original = stmt->value.callee_sym;
+    ast.sym mut changed = *original;
+    changed.kind = ast.sym_kind.s_fn;
+    stmt->value.callee_sym = &changed;
+    assert(!foreign.admitted(stmt->value));
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+    changed = *original;
+    changed.error = true;
+    assert(!foreign.admitted(stmt->value));
+    changed = *original;
+    changed.node = null;
+    assert(!foreign.admitted(stmt->value));
+    stmt->value.callee_sym = original;
+    stmt->value.ops_len = 0;
+    model.result invalid = proof_env.prove(context);
+    assert(invalid.outcome == model.outcome.incomplete &&
+        invalid.reason == model.reason.invalid_fir);
+    stmt->value.ops_len = 1;
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn main() i32 {
+    a_live_borrow_needs_no_foreign_body();
+    empty_and_scalar_arguments_need_no_source();
+    a_released_argument_keeps_its_release_location();
+    arguments_follow_fir_order();
+    returning_preserves_the_original_source();
+    a_foreign_call_does_not_empty_an_owner();
+    an_unrelated_dead_source_stays_dead();
+    normal_exit_stays_incomplete();
+    a_missing_fort_body_has_no_foreign_premise();
+    a_foreign_call_in_an_unmodeled_summary_is_incomplete();
+    owner_transfers_and_borrowed_results_stay_incomplete();
+    variable_arguments_and_other_types_stay_incomplete();
+    incorrect_call_kinds_supply_no_foreign_evidence();
+    println("foreign scalar arguments ok");
+    return 0;
+}

@@ -4,6 +4,7 @@ import fort.diag;
 import fort.fir;
 import fort.proof.model;
 import fort.proof.summary;
+import fort.proof.foreign;
 import fort.types;
 
 struct cell {
@@ -77,11 +78,7 @@ fn access(fir.func* body, fir.place at, state mut* flow, diag.loc location, bool
     return true;
 }
 
-fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
-    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
-        return refuse(flow, model.reason.unsupported, at);
-    }
-    fir.operand item = fir.rvalue_operand(body, value, 0);
+fn scalar_operand(fir.func* body, fir.operand item, state mut* flow, diag.loc at) bool {
     if (!model.scalar(fir.operand_type(body, item))) {
         return refuse(flow, model.reason.unsupported, at);
     }
@@ -98,6 +95,58 @@ fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) 
         return readable(flow, item.place.local) || refuse(flow, model.reason.unavailable, at);
     }
     return access(body, item.place, flow, at, true);
+}
+
+/// The foreign preservation premise keeps the caller's validated identities and facts.
+fn foreign_call(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (!foreign.returning(value)) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        types.node* target = value.callee_sym->ty->params[i];
+        if (!types.type_assignable(target, fir.operand_type(body, item))) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
+        if (model.scalar(target)) {
+            if (!scalar_operand(body, item, flow, at)) {
+                return false;
+            }
+        } else if (item.kind == fir.operand_kind.ok_const) {
+            if (item.value.kind != fir.const_kind.ck_null &&
+                item.value.kind != fir.const_kind.ck_zero) {
+                return refuse(flow, model.reason.unsupported, at);
+            }
+        } else {
+            if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
+                !model.reference(fir.operand_type(body, item))) {
+                return refuse(flow, model.reason.unsupported, at);
+            }
+            if (!readable(flow, item.place.local)) {
+                return refuse(flow, model.reason.unavailable, at);
+            }
+            u32 identity = flow->slots[item.place.local].identity;
+            if (identity != 0 && !live(flow, identity, at)) {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.kind == fir.rvalue_kind.rv_call) {
+        if (value.callee == fir.callee_kind.cl_fn) {
+            return refuse(flow, model.reason.missing_summary, at);
+        }
+        return foreign_call(body, value, flow, at);
+    }
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    return scalar_operand(body, fir.rvalue_operand(body, value, 0), flow, at);
 }
 
 fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
