@@ -665,10 +665,14 @@ without a rewrite.
   242.8 and 231.8 s as whole programs, and `fort-modules-libraries` took 117.1 s cold and
   85.3 s warm, because each test compiles its entry unit alone.
 - `bootstrap0.yml`'s job `unit` runs the label `bootstrap0` under 8 presets on each Linux
-  runner and 6 on macOS (T-266): `debug`, `release`, `asan-debug`, `asan-release`,
+  runner: `debug`, `release`, `asan-debug`, `asan-release`,
   `ubsan-debug`, `ubsan-release`, `msan-debug` and `msan-release`. Darwin has no msan. tsan
   stays out of CI (the user, T-261). The sanitizer flags set no `-O` level, so the build type
-  decides it.
+  decides it. On macOS, `checks-darwin` runs format and lint with one Debug configuration.
+  The lint step runs after a format failure if configuration succeeds and the job is not cancelled.
+  The job `unit-darwin` runs the 6 presets without msan after one tool setup.
+  A failed preset stops its remaining commands but permits later presets to run.
+  The job fails after the loop if a preset fails.
 - The runners are `ubuntu-24.04`, `ubuntu-latest` and `macos-latest`. Each Linux job runs on
   the two Ubuntu images. `ubuntu-24.04` is the release of the VM of section 1, and
   `ubuntu-latest` is Ubuntu 26.04 (`resolute`), the image that GitHub gives by default. The two
