@@ -706,8 +706,13 @@ without a rewrite.
 - So `tools/ci_setup.sh` downloads first and unpacks after. Each `apt-get` call ends a stalled
   connection after 30 s, retries it 3 times, and runs under `sudo timeout -k 10 <bound>`, so
   the signal goes to `apt-get` and not to `sudo`. The first download uses the list of the
-  image and has a bound of 30 s. If it fails, the script deletes the azure line from the list,
-  and uses the remaining mirrors for at most 3 downloads with a bound of 180 s. Then it unpacks
+  image and has a bound of 30 s. After failure, the script deletes Azure lines from the list.
+  It replaces regional EC2 Ubuntu archive URIs with `https://archive.ubuntu.com/ubuntu/`.
+  It preserves metadata after each URI and leaves unrelated lines unchanged.
+  Jobs 143316515081 and 143316519851 exhausted 3 attempts on the same EC2 endpoint.
+  The fallback changes that endpoint before the next package index update.
+  The script keeps source suites, keyrings, and signature verification unchanged.
+  It uses the changed list for at most 3 downloads with a bound of 180 s. Then it unpacks
   from the apt cache at most 2 times with a bound of 120 s. Each `apt-get update` has a bound
   of 60 s and may fail or only warn, because an old index often still holds the packages. Each
   unpack first runs `dpkg --configure -a` with a bound of 60 s, because a timeout during an
