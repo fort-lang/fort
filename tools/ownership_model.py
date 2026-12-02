@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+"""Execute a typed ownership program with concrete storage and allocation identities.
+
+This module uses no compiler code. It models typed leaves, rather than bytes or FIR.
+Build a Program from Layout, Function, Block, and Slot values. Call run(program).
+The test suite gives complete examples, including calls and projected fields.
+
+A layout lists its scalar and reference leaves. A path selects a leaf or a record.
+Local and Global select fixed storage. Deref follows the reference value at execution time.
+Store holds its destination before it evaluates its operand. Copy preserves its source.
+Move clears its source. Lend keeps the allocation identity without its ownership.
+Address borrows fixed storage. Allocate creates a fresh heap identity in an empty owner.
+Release ends that identity. It does nothing when its owner is empty.
+
+Call holds its destination before it evaluates arguments from left to right.
+Store and Call check the held destination again before they install the value.
+Function results are void or one scalar leaf at the root path, including reference leaves.
+Validation rejects aggregate result layouts before execution. Aggregate out-parameters remain valid.
+An Edge executes its operations before it enters its target block. These operations can
+represent deferred work. Abort ends the run without cleanup checks.
+
+Normal exit checks owners and escaping frame borrows. It also checks all live allocations.
+Return validates outward reference slots that the call or its nested calls change.
+It also validates borrowed leaves in returned and retained owned subtrees.
+It checks result provenance before the result store and retained state after that store.
+Result records the first failure, its site, observations, and allocation identities.
+Unsupported input and exhausted fuel cannot produce a normal outcome.
+Raw bytes, extern calls, symbolic inference, and FIR integration are outside this API.
+Block-local storage ends and byte windows need later model extensions.
+"""
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+Path = tuple[str | int, ...]
+
+
+class Kind(Enum):
+    SCALAR = "scalar"
+    OWNER = "owner"
+    BORROW = "borrow"
+
+
+class Region(Enum):
+    FRAME = "frame"
+    GLOBAL = "global"
+    HEAP = "heap"
+
+
+class Status(Enum):
+    NORMAL = "normal"
+    ABORT = "abort"
+    VIOLATION = "violation"
+    INVALID = "invalid"
+    UNSUPPORTED = "unsupported"
+    INCONCLUSIVE = "inconclusive"
+
+
+class Category(Enum):
+    OVERWRITE = "overwrite"
+    LEAK = "leak"
+    DANGLING = "dangling-reference"
+    NULL = "null-reference"
+    ESCAPE = "frame-borrow-escape"
+    CYCLE = "ownership-cycle"
+    INVALID_RELEASE = "invalid-release"
+    READ_ONLY = "read-only-storage"
+    TYPE = "type-mismatch"
+    PROGRAM = "invalid-program"
+    UNSUPPORTED = "unsupported-operation"
+    FUEL = "fuel-exhausted"
+
+
+@dataclass(frozen=True)
+class Leaf:
+    path: Path
+    kind: Kind
+    target: str | None = None
+    mutable: bool = False
+
+
+@dataclass(frozen=True)
+class Layout:
+    name: str
+    leaves: tuple[Leaf, ...]
+
+
+@dataclass(frozen=True)
+class Slot:
+    name: str
+    layout: str
+    writable: bool = True
+
+
+@dataclass(frozen=True)
+class Local:
+    name: str
+    path: Path = ()
+
+
+@dataclass(frozen=True)
+class Global:
+    name: str
+    path: Path = ()
+
+
+@dataclass(frozen=True)
+class Deref:
+    reference: "Place"
+    path: Path = ()
+
+
+Place = Local | Global | Deref
+
+
+@dataclass(frozen=True)
+class Copy:
+    source: Place
+
+
+@dataclass(frozen=True)
+class Move:
+    source: Place
+
+
+@dataclass(frozen=True)
+class Lend:
+    source: Place
+
+
+@dataclass(frozen=True)
+class Address:
+    source: Place
+
+
+@dataclass(frozen=True)
+class Zero:
+    pass
+
+
+@dataclass(frozen=True)
+class Literal:
+    value: int | bool
+
+
+Operand = Copy | Move | Lend | Address | Zero | Literal
+
+
+@dataclass(frozen=True)
+class Store:
+    destination: Place
+    value: Operand
+
+
+@dataclass(frozen=True)
+class Allocate:
+    destination: Place
+
+
+@dataclass(frozen=True)
+class Release:
+    owner: Place
+
+
+@dataclass(frozen=True)
+class Read:
+    source: Place
+
+
+@dataclass(frozen=True)
+class Call:
+    function: str
+    arguments: tuple[Operand, ...] = ()
+    destination: Place | None = None
+
+
+Operation = Store | Allocate | Release | Read | Call
+
+
+@dataclass(frozen=True)
+class Edge:
+    target: str
+    operations: tuple[Operation, ...] = ()
+
+
+@dataclass(frozen=True)
+class Jump:
+    edge: Edge
+
+
+@dataclass(frozen=True)
+class Branch:
+    condition: Place
+    yes: Edge
+    no: Edge
+
+
+@dataclass(frozen=True)
+class Return:
+    value: Operand | None = None
+
+
+@dataclass(frozen=True)
+class Abort:
+    pass
+
+
+Terminator = Jump | Branch | Return | Abort
+
+
+@dataclass(frozen=True)
+class Block:
+    name: str
+    operations: tuple[Operation, ...]
+    terminator: Terminator
+
+
+@dataclass(frozen=True)
+class Function:
+    name: str
+    blocks: tuple[Block, ...]
+    parameters: tuple[Slot, ...] = ()
+    locals: tuple[Slot, ...] = ()
+    result: str | None = None
+    entry: str = "entry"
+
+
+@dataclass(frozen=True)
+class Program:
+    layouts: tuple[Layout, ...]
+    functions: tuple[Function, ...]
+    globals: tuple[Slot, ...] = ()
+    entry: str = "main"
+
+
+@dataclass(frozen=True)
+class Target:
+    region: Region
+    identity: int
+    slot: str = ""
+    path: Path = ()
+
+
+@dataclass(frozen=True)
+class OwnerValue:
+    target: Target | None = None
+
+
+@dataclass(frozen=True)
+class BorrowValue:
+    target: Target | None = None
+
+
+Atom = int | bool | OwnerValue | BorrowValue
+
+
+@dataclass(frozen=True)
+class Site:
+    function: str
+    block: str
+    operation: int
+
+
+@dataclass(frozen=True)
+class Failure:
+    category: Category
+    site: Site | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    site: Site
+    leaves: tuple[tuple[Path, Atom], ...]
+
+
+@dataclass(frozen=True)
+class Allocation:
+    identity: int
+    layout: str
+    live: bool
+
+
+@dataclass(frozen=True)
+class Result:
+    status: Status
+    failure: Failure | None
+    steps: int
+    observations: tuple[Observation, ...]
+    allocations: tuple[Allocation, ...]
+
+
+@dataclass
+class _Storage:
+    target: Target
+    layout: str
+    leaves: dict[Path, Leaf]
+    values: dict[Path, Atom]
+    writable: bool = True
+    live: bool = True
+
+
+@dataclass
+class _Access:
+    storage: _Storage
+    path: Path
+    writable: bool
+    can_empty: bool
+
+    def target(self):
+        base = self.storage.target
+        return Target(base.region, base.identity, base.slot, self.path)
+
+
+@dataclass
+class _Value:
+    leaves: dict[Path, Leaf]
+    values: dict[Path, Atom]
+
+
+@dataclass
+class _Frame:
+    identity: int
+    function: Function
+    slots: dict[str, _Storage]
+    destination: _Access | None
+    block: str = ""
+    operations: tuple[Operation, ...] = ()
+    position: int = 0
+    terminator: Terminator | None = None
+    edge_target: str | None = None
+    writes: set[Target] = field(default_factory=set)
+    call_site: Site | None = None
+
+
+class _Stop(Exception):
+    def __init__(self, status, category, detail):
+        self.status = status
+        self.category = category
+        self.detail = detail
+
+
+def _stop(category, detail, status=Status.VIOLATION):
+    raise _Stop(status, category, detail)
+
+
+def _invalid(detail, category=Category.PROGRAM):
+    _stop(category, detail, Status.INVALID)
+
+
+def _unsupported(value):
+    _stop(Category.UNSUPPORTED, type(value).__name__, Status.UNSUPPORTED)
+
+
+def _zero(leaf):
+    if leaf.kind is Kind.OWNER:
+        return OwnerValue()
+    if leaf.kind is Kind.BORROW:
+        return BorrowValue()
+    return 0
+
+
+class _Machine:
+    def __init__(self, program, fuel):
+        self.program = program
+        self.fuel = fuel
+        self.steps = 0
+        self.site = None
+        self.layouts = {}
+        self.functions = {}
+        self.storage = {}
+        self.frames = []
+        self.observations = []
+        self.next_frame = 1
+        self.next_allocation = 1
+
+    def validate(self):
+        if not isinstance(self.program, Program):
+            _unsupported(self.program)
+        if type(self.fuel) is not int or self.fuel < 0:
+            _invalid("fuel must be a nonnegative integer")
+        self.layouts = self._index(self.program.layouts)
+        self.functions = self._index(self.program.functions)
+        for layout in self.layouts.values():
+            paths = []
+            for leaf in layout.leaves:
+                self._path(leaf.path)
+                if not isinstance(leaf.kind, Kind):
+                    _unsupported(leaf.kind)
+                if any(p[:len(leaf.path)] == leaf.path or leaf.path[:len(p)] == p
+                       for p in paths):
+                    _invalid("layout leaves overlap")
+                paths.append(leaf.path)
+                if leaf.kind is Kind.SCALAR:
+                    if leaf.target is not None or leaf.mutable:
+                        _invalid("a scalar leaf has reference qualifiers")
+                elif leaf.target not in self.layouts:
+                    _invalid("a reference has no target layout")
+        self._slots(self.program.globals)
+        if self.program.entry not in self.functions:
+            _invalid("entry function is absent")
+        if self.functions[self.program.entry].parameters:
+            _invalid("entry function has parameters")
+        for function in self.functions.values():
+            self._slots(function.parameters + function.locals)
+            if function.result is not None and function.result not in self.layouts:
+                _invalid("result layout is absent")
+            if function.result is not None:
+                leaves = self.layouts[function.result].leaves
+                if len(leaves) != 1 or leaves[0].path != ():
+                    _stop(Category.UNSUPPORTED, "aggregate results need caller return storage",
+                          Status.UNSUPPORTED)
+            blocks = self._index(function.blocks)
+            if function.entry not in blocks:
+                _invalid("entry block is absent")
+            for block in blocks.values():
+                self._operations(block.operations)
+                term = block.terminator
+                if isinstance(term, Jump):
+                    edges = (term.edge,)
+                elif isinstance(term, Branch):
+                    edges = (term.yes, term.no)
+                elif isinstance(term, (Return, Abort)):
+                    edges = ()
+                else:
+                    _unsupported(term)
+                if isinstance(term, Branch):
+                    self._place(term.condition)
+                if isinstance(term, Return) and term.value is not None:
+                    self._operand(term.value)
+                for edge in edges:
+                    if edge.target not in blocks:
+                        _invalid("edge target is absent")
+                    self._operations(edge.operations)
+
+    @staticmethod
+    def _index(items):
+        result = {}
+        for item in items:
+            if not item.name or item.name in result:
+                _invalid("names must be nonempty and distinct")
+            result[item.name] = item
+        return result
+
+    def _slots(self, slots):
+        for slot in self._index(slots).values():
+            if slot.layout not in self.layouts:
+                _invalid("slot layout is absent")
+
+    def _operations(self, operations):
+        for operation in operations:
+            if not isinstance(operation, (Store, Allocate, Release, Read, Call)):
+                _unsupported(operation)
+            if isinstance(operation, Call) and operation.function not in self.functions:
+                _invalid("callee is absent")
+            if isinstance(operation, Store):
+                self._place(operation.destination)
+                self._operand(operation.value)
+            elif isinstance(operation, Allocate):
+                self._place(operation.destination)
+            elif isinstance(operation, Release):
+                self._place(operation.owner)
+            elif isinstance(operation, Read):
+                self._place(operation.source)
+            elif isinstance(operation, Call):
+                for operand in operation.arguments:
+                    self._operand(operand)
+                if operation.destination is not None:
+                    self._place(operation.destination)
+
+    def _place(self, place):
+        if not isinstance(place, (Local, Global, Deref)):
+            _unsupported(place)
+        self._path(place.path)
+        if isinstance(place, Deref):
+            self._place(place.reference)
+
+    def _operand(self, operand):
+        if isinstance(operand, (Copy, Move, Lend, Address)):
+            self._place(operand.source)
+        elif not isinstance(operand, (Zero, Literal)):
+            _unsupported(operand)
+
+    @staticmethod
+    def _path(path):
+        if not isinstance(path, tuple) or any(
+                not ((type(p) is str and p) or (type(p) is int and p >= 0)) for p in path):
+            _invalid("a path needs nonempty names or nonnegative indices")
+
+    def _make_storage(self, target, layout, writable=True):
+        leaves = {leaf.path: leaf for leaf in self.layouts[layout].leaves}
+        storage = _Storage(target, layout, leaves,
+                           {path: _zero(leaf) for path, leaf in leaves.items()}, writable)
+        self.storage[(target.region, target.identity, target.slot)] = storage
+        return storage
+
+    def _select(self, leaves, prefix):
+        self._path(prefix)
+        selected = {path[len(prefix):]: Leaf(path[len(prefix):], leaf.kind,
+                                            leaf.target, leaf.mutable)
+                    for path, leaf in leaves.items() if path[:len(prefix)] == prefix}
+        if not selected and (prefix or leaves):
+            _invalid("projection is absent")
+        return selected
+
+    def _schema(self, access):
+        return self._select(access.storage.leaves, access.path)
+
+    def _target(self, target):
+        storage = self.storage.get((target.region, target.identity, target.slot))
+        if storage is None or not storage.live:
+            _stop(Category.DANGLING, "reference target is not live")
+        access = _Access(storage, target.path, storage.writable, storage.writable)
+        self._schema(access)
+        return access
+
+    def _resolve(self, place):
+        if isinstance(place, Local):
+            storage = self.frames[-1].slots.get(place.name)
+            if storage is None:
+                _invalid("local slot is absent")
+            access = _Access(storage, place.path, storage.writable, True)
+        elif isinstance(place, Global):
+            storage = self.storage.get((Region.GLOBAL, 0, place.name))
+            if storage is None:
+                _invalid("global slot is absent")
+            access = _Access(storage, place.path, storage.writable, storage.writable)
+        elif isinstance(place, Deref):
+            reference = self._load(self._resolve(place.reference))
+            leaf, atom = self._reference(reference)
+            if atom.target is None:
+                _stop(Category.NULL, "dereference needs a nonzero reference")
+            access = self._target(atom.target)
+            access.path += place.path
+            access.writable = access.writable and leaf.mutable
+            access.can_empty = access.writable
+        else:
+            _unsupported(place)
+        if not access.storage.live:
+            _stop(Category.DANGLING, "place storage is not live")
+        self._schema(access)
+        return access
+
+    @staticmethod
+    def _reference(value):
+        if set(value.leaves) != {()} or value.leaves[()].kind is Kind.SCALAR:
+            _invalid("operation needs one reference leaf", Category.TYPE)
+        return value.leaves[()], value.values[()]
+
+    def _load(self, access):
+        leaves = self._schema(access)
+        values = {path: access.storage.values[access.path + path] for path in leaves}
+        value = _Value(leaves, values)
+        self._check_value(value)
+        return value
+
+    def _check_value(self, value):
+        for path, leaf in value.leaves.items():
+            atom = value.values[path]
+            if leaf.kind is Kind.SCALAR or atom.target is None:
+                continue
+            access = self._target(atom.target)
+            expected = {part.path: part for part in self.layouts[leaf.target].leaves}
+            if self._schema(access) != expected:
+                _invalid("reference target layout differs", Category.TYPE)
+            if leaf.kind is Kind.OWNER and (
+                    atom.target.region is not Region.HEAP or atom.target.path):
+                _stop(Category.INVALID_RELEASE, "owner does not name an allocation start")
+
+    def _evaluate(self, operand, expected):
+        if isinstance(operand, Zero):
+            return _Value(expected, {path: _zero(leaf) for path, leaf in expected.items()})
+        if isinstance(operand, Literal):
+            if type(operand.value) not in (int, bool) or len(expected) != 1 or () not in expected:
+                _invalid("literal needs one scalar leaf", Category.TYPE)
+            if expected[()].kind is not Kind.SCALAR:
+                _invalid("literal needs a scalar destination", Category.TYPE)
+            return _Value(expected, {(): operand.value})
+        if isinstance(operand, (Copy, Move, Lend, Address)):
+            access = self._resolve(operand.source)
+        else:
+            _unsupported(operand)
+        if isinstance(operand, Address):
+            if set(expected) != {()} or expected[()].kind is not Kind.BORROW:
+                _invalid("address needs a borrow destination", Category.TYPE)
+            leaf = expected[()]
+            target = {part.path: part for part in self.layouts[leaf.target].leaves}
+            if self._schema(access) != target or (leaf.mutable and not access.writable):
+                _invalid("address type or mutability differs", Category.TYPE)
+            return _Value(expected, {(): BorrowValue(access.target())})
+        value = self._load(access)
+        if isinstance(operand, Lend):
+            leaf, atom = self._reference(value)
+            if set(expected) != {()} or expected[()].kind is not Kind.BORROW:
+                _invalid("lend needs a borrow destination", Category.TYPE)
+            out = expected[()]
+            if out.target != leaf.target or (out.mutable and not leaf.mutable):
+                _invalid("lend type or mutability differs", Category.TYPE)
+            return _Value(expected, {(): BorrowValue(atom.target)})
+        if value.leaves != expected:
+            _invalid("transfer layouts differ", Category.TYPE)
+        owning = any(leaf.kind is Kind.OWNER for leaf in value.leaves.values())
+        if isinstance(operand, Copy) and owning:
+            _invalid("copy cannot duplicate an owner", Category.TYPE)
+        if isinstance(operand, Move):
+            if not owning:
+                _invalid("move needs an owning value", Category.TYPE)
+            if not access.can_empty:
+                _stop(Category.READ_ONLY, "move needs mutable access")
+            for path, leaf in value.leaves.items():
+                access.storage.values[access.path + path] = _zero(leaf)
+        return value
+
+    def _store(self, destination, value):
+        access = destination
+        if not access.storage.live:
+            _stop(Category.DANGLING, "held destination storage is not live")
+        if not access.writable:
+            _stop(Category.READ_ONLY, "store needs writable storage")
+        if self._schema(access) != value.leaves:
+            _invalid("store layouts differ", Category.TYPE)
+        self._check_value(value)
+        for path, leaf in value.leaves.items():
+            old = access.storage.values[access.path + path]
+            if leaf.kind is Kind.OWNER and old.target is not None:
+                _stop(Category.OVERWRITE, "destination owner is not empty")
+        if access.storage.target.region is Region.HEAP:
+            self._check_cycle(access.storage.target, value)
+        for path, atom in value.values.items():
+            full_path = access.path + path
+            access.storage.values[full_path] = atom
+            if value.leaves[path].kind in (Kind.OWNER, Kind.BORROW):
+                base = access.storage.target
+                target = Target(base.region, base.identity, base.slot, full_path)
+                for frame in self.frames:
+                    if base.region is not Region.FRAME or base.identity != frame.identity:
+                        frame.writes.add(target)
+
+    def _check_cycle(self, destination, value):
+        pending = [atom.target for path, atom in value.values.items()
+                   if value.leaves[path].kind is Kind.OWNER and atom.target is not None]
+        seen = set()
+        while pending:
+            target = pending.pop()
+            if target == destination:
+                _stop(Category.CYCLE, "store creates an ownership cycle")
+            if target in seen:
+                continue
+            seen.add(target)
+            storage = self._target(target).storage
+            pending.extend(atom.target for path, atom in storage.values.items()
+                           if storage.leaves[path].kind is Kind.OWNER and atom.target is not None)
+
+    def _enter(self, function, arguments, destination):
+        if len(arguments) != len(function.parameters):
+            _invalid("call argument count differs")
+        frame = _Frame(self.next_frame, function, {}, destination, call_site=self.site)
+        self.next_frame += 1
+        for slot in function.parameters + function.locals:
+            target = Target(Region.FRAME, frame.identity, slot.name)
+            frame.slots[slot.name] = self._make_storage(target, slot.layout, slot.writable)
+        for slot, value in zip(function.parameters, arguments):
+            storage = frame.slots[slot.name]
+            storage.values.update(value.values)
+        self.frames.append(frame)
+        self._block(frame, function.entry)
+
+    @staticmethod
+    def _block(frame, name):
+        block = next(block for block in frame.function.blocks if block.name == name)
+        frame.block = block.name
+        frame.operations = block.operations
+        frame.position = 0
+        frame.terminator = block.terminator
+        frame.edge_target = None
+
+    @staticmethod
+    def _edge(frame, edge):
+        frame.block += "->" + edge.target
+        frame.operations = edge.operations
+        frame.position = 0
+        frame.edge_target = edge.target
+
+    @staticmethod
+    def _check_empty(storage):
+        for path, leaf in storage.leaves.items():
+            if leaf.kind is Kind.OWNER and storage.values[path].target is not None:
+                _stop(Category.LEAK, "storage ends with a nonempty owner")
+
+    def _check_return(self, frame, result):
+        if result is not None:
+            self._check_export(result, frame, set())
+        for storage in frame.slots.values():
+            self._check_empty(storage)
+
+    def _end_frame(self, frame):
+        seen = set()
+        for target in sorted(frame.writes, key=lambda t: (t.region.value, t.identity, t.slot,
+                                                         repr(t.path))):
+            storage = self.storage[(target.region, target.identity, target.slot)]
+            if storage.live:
+                value = self._load(_Access(storage, target.path, False, False))
+                self._check_export(value, frame, seen)
+        values = []
+        for storage in self.storage.values():
+            if storage.live and not (
+                    storage.target.region is Region.FRAME and
+                    storage.target.identity == frame.identity):
+                values.append(_Value(storage.leaves, storage.values))
+        for value in values:
+            for atom in value.values.values():
+                if isinstance(atom, BorrowValue) and atom.target is not None and (
+                        atom.target.region is Region.FRAME and
+                        atom.target.identity == frame.identity):
+                    _stop(Category.ESCAPE, "borrow survives its source frame")
+        for storage in frame.slots.values():
+            storage.live = False
+
+    def _check_export(self, value, frame, seen):
+        pending = [value]
+        while pending:
+            value = pending.pop()
+            self._check_value(value)
+            for atom in value.values.values():
+                if isinstance(atom, BorrowValue) and atom.target is not None and (
+                        atom.target.region is Region.FRAME and
+                        atom.target.identity == frame.identity):
+                    _stop(Category.ESCAPE, "owned subtree borrows the ending frame")
+                if isinstance(atom, OwnerValue) and atom.target is not None and (
+                        atom.target not in seen):
+                    seen.add(atom.target)
+                    storage = self._target(atom.target).storage
+                    pending.append(_Value(storage.leaves, storage.values))
+
+    def _operation(self, operation):
+        if isinstance(operation, Store):
+            destination = self._resolve(operation.destination)
+            expected = self._schema(destination)
+            value = self._evaluate(operation.value, expected)
+            self._store(destination, value)
+        elif isinstance(operation, Allocate):
+            destination = self._resolve(operation.destination)
+            expected = self._schema(destination)
+            if set(expected) != {()} or expected[()].kind is not Kind.OWNER:
+                _invalid("allocation needs an owner destination", Category.TYPE)
+            target = Target(Region.HEAP, self.next_allocation)
+            self.next_allocation += 1
+            self._make_storage(target, expected[()].target)
+            self._store(destination, _Value(expected, {(): OwnerValue(target)}))
+        elif isinstance(operation, Release):
+            access = self._resolve(operation.owner)
+            if not access.can_empty:
+                _stop(Category.READ_ONLY, "release needs mutable access")
+            value = self._load(access)
+            leaf, atom = self._reference(value)
+            if leaf.kind is not Kind.OWNER:
+                _invalid("release needs an owner", Category.TYPE)
+            if atom.target is not None:
+                target = self._target(atom.target).storage
+                self._check_empty(target)
+                target.live = False
+            access.storage.values[access.path] = OwnerValue()
+        elif isinstance(operation, Read):
+            value = self._load(self._resolve(operation.source))
+            self.observations.append(Observation(self.site, tuple(value.values.items())))
+        elif isinstance(operation, Call):
+            function = self.functions[operation.function]
+            if len(operation.arguments) != len(function.parameters):
+                _invalid("call argument count differs")
+            if (function.result is None) != (operation.destination is None):
+                _invalid("call result destination differs")
+            destination = None
+            if operation.destination is not None:
+                destination = self._resolve(operation.destination)
+                expected = {leaf.path: leaf for leaf in self.layouts[function.result].leaves}
+                if self._schema(destination) != expected:
+                    _invalid("call result layout differs", Category.TYPE)
+            arguments = []
+            for operand, slot in zip(operation.arguments, function.parameters):
+                expected = {leaf.path: leaf for leaf in self.layouts[slot.layout].leaves}
+                arguments.append(self._evaluate(operand, expected))
+            self._enter(function, arguments, destination)
+        else:
+            _unsupported(operation)
+
+    def execute(self):
+        self.validate()
+        for slot in self.program.globals:
+            self._make_storage(Target(Region.GLOBAL, 0, slot.name), slot.layout, slot.writable)
+        self._enter(self.functions[self.program.entry], [], None)
+        while self.frames:
+            frame = self.frames[-1]
+            if frame.position == len(frame.operations) and frame.edge_target is not None:
+                self._block(frame, frame.edge_target)
+            self.site = Site(frame.function.name, frame.block, frame.position)
+            if self.steps == self.fuel:
+                _stop(Category.FUEL, "execution fuel is exhausted", Status.INCONCLUSIVE)
+            self.steps += 1
+            if frame.position < len(frame.operations):
+                operation = frame.operations[frame.position]
+                frame.position += 1
+                self._operation(operation)
+                continue
+            term = frame.terminator
+            if isinstance(term, Jump):
+                self._edge(frame, term.edge)
+            elif isinstance(term, Branch):
+                value = self._load(self._resolve(term.condition))
+                if set(value.leaves) != {()} or value.leaves[()].kind is not Kind.SCALAR:
+                    _invalid("branch needs one scalar leaf", Category.TYPE)
+                self._edge(frame, term.yes if value.values[()] else term.no)
+            elif isinstance(term, Abort):
+                return Status.ABORT
+            elif isinstance(term, Return):
+                result = None
+                if frame.function.result is not None:
+                    if term.value is None:
+                        _invalid("return value is absent")
+                    expected = {leaf.path: leaf for leaf in
+                                self.layouts[frame.function.result].leaves}
+                    result = self._evaluate(term.value, expected)
+                elif term.value is not None:
+                    _invalid("void return has a value")
+                self._check_return(frame, result)
+                self.frames.pop()
+                return_site = self.site
+                if self.frames and result is not None:
+                    self.site = frame.call_site
+                    self._store(frame.destination, result)
+                self.site = return_site
+                self._end_frame(frame)
+            else:
+                _unsupported(term)
+        for storage in self.storage.values():
+            if storage.live:
+                self._check_empty(storage)
+                if storage.target.region is Region.HEAP:
+                    _stop(Category.LEAK, "normal exit leaves a live allocation")
+        return Status.NORMAL
+
+    def result(self, status, failure=None):
+        allocations = tuple(Allocation(storage.target.identity, storage.layout, storage.live)
+                            for storage in self.storage.values()
+                            if storage.target.region is Region.HEAP)
+        return Result(status, failure, self.steps, tuple(self.observations), allocations)
+
+
+def run(program: Program, *, fuel: int = 10000) -> Result:
+    """Execute one concrete run. Fuel counts operations and terminators, including callee work."""
+    machine = _Machine(program, fuel)
+    try:
+        return machine.result(machine.execute())
+    except _Stop as stop:
+        failure = Failure(stop.category, machine.site, stop.detail)
+        return machine.result(stop.status, failure)
