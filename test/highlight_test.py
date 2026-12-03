@@ -6,10 +6,8 @@ fixtures, declaration tables, and maintained fort sources.
 """
 
 import dataclasses
-import inspect
 import json
 import re
-import sys
 import unittest
 from pathlib import Path
 
@@ -31,6 +29,7 @@ LSP_TESTS_DIR = ROOT / "test" / "lsp"
 TTY_DIR = ROOT / "test" / "tty"
 LIBRARY_TESTS_DIR = ROOT / "test" / "library"
 OWNERSHIP_PROOF_DIR = ROOT / "test" / "ownership_proof" / "programs"
+OWNERSHIP_REGROW_DIR = ROOT / "test" / "ownership_proof" / "regrow"
 EDITOR_FIXTURE_DIR = ROOT / "editors" / "vscode" / "test" / "fixtures"
 
 # Every directory of fort the grammar is held over. `src/fort` is the only one
@@ -46,6 +45,7 @@ CORPUS_DIRS = (
     TTY_DIR,
     LIBRARY_TESTS_DIR,
     OWNERSHIP_PROOF_DIR,
+    OWNERSHIP_REGROW_DIR,
 )
 # The least number of `.ft` each of those directories holds. A directory grows,
 # so its own test asserts a floor. No test asserts the exact total.
@@ -65,6 +65,7 @@ CORPUS_MINIMUMS = {
     TTY_DIR: 2,
     LIBRARY_TESTS_DIR: 1,
     OWNERSHIP_PROOF_DIR: 6,
+    OWNERSHIP_REGROW_DIR: 5,
 }
 # The `.ft` of the repository that are deliberately outside the corpus, each
 # because it is meant to hold a lexical error.
@@ -800,6 +801,9 @@ class CorpusTest(unittest.TestCase):
 
     def test_every_ownership_proof_program_spells_correctly(self):
         self.check_directory(OWNERSHIP_PROOF_DIR)
+
+    def test_the_regrow_programs_spell_correctly(self):
+        self.check_directory(OWNERSHIP_REGROW_DIR)
 
     def test_the_corpus_walk_holds_no_duplicate(self):
         """Each file reaches exactly one of the tests above.

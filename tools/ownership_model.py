@@ -16,6 +16,10 @@ Address borrows fixed storage. Allocate creates a fresh heap identity in an empt
 Release ends that identity. It does nothing when its owner is empty.
 Live starts a fresh zeroed instance of a scoped local. Dead checks its owners and ends it.
 Other locals and parameters keep their storage for the call.
+Regrow moves its source before it evaluates its count. Its result uses a registered array layout.
+It moves typed elements into fresh storage and empties old owner leaves before release (D12.2).
+Allocation history records owners in slots or in transit. A missing location means transit.
+Release history keeps the retired storage contents. It also names the release operation.
 
 Call holds its destination before it evaluates arguments from left to right.
 Store and Call check the held destination again before they install the value.
@@ -37,7 +41,7 @@ Index checks bounds before it checks source liveness. Length reads only the avai
 Programs sequence calls before Index or Span to model explicit index and bound effects.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 
@@ -72,6 +76,9 @@ class Category(Enum):
     DANGLING = "dangling-reference"
     NULL = "null-reference"
     BOUNDS = "bounds"
+    ALLOC_COUNT = "negative-allocation-count"
+    REGROW_COUNT = "regrow-count-below-length"
+    ALLOC_SIZE = "allocation-size-overflow"
     ESCAPE = "frame-borrow-escape"
     CYCLE = "ownership-cycle"
     INVALID_RELEASE = "invalid-release"
@@ -177,7 +184,13 @@ class Length:
     source: Place
 
 
-Operand = Copy | Move | Lend | Address | Zero | Literal | Span | Length
+@dataclass(frozen=True)
+class Regrow:
+    source: Move
+    count: "Operand"
+
+
+Operand = Copy | Move | Lend | Address | Zero | Literal | Span | Length | Regrow
 
 
 @dataclass(frozen=True)
@@ -342,12 +355,23 @@ class Allocation:
 
 
 @dataclass(frozen=True)
+class OwnershipEvent:
+    action: str
+    allocation: int
+    site: Site
+    source: Target | None = None
+    destination: Target | None = None
+    contents: tuple[tuple[Path, Atom], ...] = ()
+
+
+@dataclass(frozen=True)
 class Result:
     status: Status
     failure: Failure | None
     steps: int
     observations: tuple[Observation, ...]
     allocations: tuple[Allocation, ...]
+    history: tuple[OwnershipEvent, ...] = ()
 
 
 @dataclass
@@ -433,6 +457,7 @@ class _Machine:
         self.storage = {}
         self.frames = []
         self.observations = []
+        self.history = []
         self.next_frame = 1
         self.next_allocation = 1
         self.next_local = 1
@@ -450,8 +475,7 @@ class _Machine:
                 self._path(leaf.path)
                 if not isinstance(leaf.kind, Kind):
                     _unsupported(leaf.kind)
-                if any(p[:len(leaf.path)] == leaf.path or leaf.path[:len(p)] == p
-                       for p in paths):
+                if any(p[: len(leaf.path)] == leaf.path or leaf.path[: len(p)] == p for p in paths):
                     _invalid("layout leaves overlap")
                 paths.append(leaf.path)
                 if leaf.kind is Kind.SCALAR:
@@ -473,8 +497,11 @@ class _Machine:
                 element = self.layouts[layout.element]
                 if element.element is not None:
                     _stop(Category.UNSUPPORTED, "nested array layouts", Status.UNSUPPORTED)
-                leaves = tuple(Leaf((index,) + leaf.path, leaf.kind, leaf.target, leaf.mutable)
-                               for index in range(layout.length) for leaf in element.leaves)
+                leaves = tuple(
+                    Leaf((index,) + leaf.path, leaf.kind, leaf.target, leaf.mutable)
+                    for index in range(layout.length)
+                    for leaf in element.leaves
+                )
                 if layout.leaves != leaves:
                     _invalid("array leaves differ from the element layout")
         self._slots(self.program.globals)
@@ -572,6 +599,11 @@ class _Machine:
                 self._bound(operand.lower)
                 if operand.upper is not None:
                     self._bound(operand.upper)
+        elif isinstance(operand, Regrow):
+            if not isinstance(operand.source, Move):
+                _invalid("regrow source needs a move", Category.TYPE)
+            self._operand(operand.source)
+            self._operand(operand.count)
         elif not isinstance(operand, (Zero, Literal)):
             _unsupported(operand)
 
@@ -582,7 +614,8 @@ class _Machine:
     @staticmethod
     def _path(path):
         if not isinstance(path, tuple) or any(
-                not ((type(p) is str and p) or (type(p) is int and p >= 0)) for p in path):
+            not ((type(p) is str and p) or (type(p) is int and p >= 0)) for p in path
+        ):
             _invalid("a path needs nonempty names or nonnegative indices")
 
     def _make_storage(self, target, layout, writable=True):
@@ -594,20 +627,41 @@ class _Machine:
 
     def _select(self, leaves, prefix):
         self._path(prefix)
-        selected = {path[len(prefix):]: Leaf(path[len(prefix):], leaf.kind,
-                                            leaf.target, leaf.mutable)
-                    for path, leaf in leaves.items() if path[:len(prefix)] == prefix}
+        selected = {
+            path[len(prefix) :]: Leaf(path[len(prefix) :], leaf.kind, leaf.target, leaf.mutable)
+            for path, leaf in leaves.items()
+            if path[: len(prefix)] == prefix
+        }
         if not selected and (prefix or leaves):
             _invalid("projection is absent")
         return selected
 
     def _schema(self, access):
+        layout = self.layouts[access.storage.layout]
+        if (
+            layout.element is not None
+            and len(access.path) == 1
+            and type(access.path[0]) is int
+            and 0 <= access.path[0] < layout.length
+            and not self.layouts[layout.element].leaves
+        ):
+            return {}
         return self._select(access.storage.leaves, access.path)
 
     def _target(self, target):
         storage = self.storage.get(target.storage_key())
         if storage is None or not storage.live:
-            _stop(Category.DANGLING, "reference target is not live")
+            detail = f"reference target is not live: {target!r}"
+            releases = [
+                event
+                for event in self.history
+                if event.action == "release"
+                and event.allocation == target.identity
+                and target.region is Region.HEAP
+            ]
+            if releases:
+                detail += f"; release at {releases[-1].site!r}"
+            _stop(Category.DANGLING, detail)
         access = _Access(storage, target.path, storage.writable, storage.writable)
         self._schema(access)
         return access
@@ -679,7 +733,8 @@ class _Machine:
             if self._schema(access) != expected:
                 _invalid("reference target layout differs", Category.TYPE)
             if leaf.kind is Kind.OWNER and (
-                    atom.target.region is not Region.HEAP or atom.target.path):
+                atom.target.region is not Region.HEAP or atom.target.path
+            ):
                 _stop(Category.INVALID_RELEASE, "owner does not name an allocation start")
 
     def _integer(self, bound):
@@ -703,8 +758,11 @@ class _Machine:
         if access.path or array.element != leaf.target:
             _invalid("span source needs its array layout", Category.TYPE)
         width = self.layouts[leaf.target].width
-        if (atom.start % width or atom.stop % width or
-                not 0 <= atom.start <= atom.stop <= array.length * width):
+        if (
+            atom.start % width
+            or atom.stop % width
+            or not 0 <= atom.start <= atom.stop <= array.length * width
+        ):
             _invalid("span byte window differs from its source", Category.TYPE)
         return width
 
@@ -731,6 +789,8 @@ class _Machine:
         return Leaf((), Kind.SPAN, array.element, leaf.mutable), span, width
 
     def _evaluate(self, operand, expected):
+        if isinstance(operand, Regrow):
+            return self._regrow(operand, expected)
         if isinstance(operand, Length):
             _, atom, width = self._span_header(self._resolve(operand.source))
             return self._evaluate(Literal((atom.stop - atom.start) // width), expected)
@@ -790,9 +850,92 @@ class _Machine:
                 _invalid("move needs an owning value", Category.TYPE)
             if not access.can_empty:
                 _stop(Category.READ_ONLY, "move needs mutable access")
+            self._transfer(value, source=access.target())
             for path, leaf in value.leaves.items():
                 access.storage.values[access.path + path] = _zero(leaf)
         return value
+
+    def _transfer(self, value, *, source=None, destination=None):
+        for path, leaf in value.leaves.items():
+            atom = value.values[path]
+            if leaf.kind is Kind.OWNER and atom.target is not None:
+                before = None if source is None else replace(source, path=source.path + path)
+                after = (
+                    None
+                    if destination is None
+                    else replace(destination, path=destination.path + path)
+                )
+                self.history.append(
+                    OwnershipEvent("transfer", atom.target.identity, self.site, before, after)
+                )
+
+    def _allocate(self, layout):
+        target = Target(Region.HEAP, self.next_allocation)
+        self.next_allocation += 1
+        self._make_storage(target, layout)
+        self.history.append(OwnershipEvent("allocate", target.identity, self.site))
+        return target
+
+    def _retire(self, storage, source=None):
+        self._check_empty(storage)
+        storage.live = False
+        self.history.append(
+            OwnershipEvent(
+                "release",
+                storage.target.identity,
+                self.site,
+                source,
+                contents=tuple(storage.values.items()),
+            )
+        )
+
+    def _regrow(self, operand, expected):
+        source = self._resolve(operand.source.source)
+        schema = self._schema(source)
+        if set(schema) != {()} or schema[()].kind is not Kind.OWNER:
+            _invalid("regrow needs one owning reference", Category.TYPE)
+        leaf = schema[()]
+        old_layout = self.layouts[leaf.target]
+        if not leaf.mutable or old_layout.element is None:
+            _invalid("regrow needs a mutable owned array", Category.TYPE)
+        value = self._evaluate(operand.source, schema)
+        old = value.values[()].target
+        count_value = self._evaluate(operand.count, {(): Leaf((), Kind.SCALAR)})
+        count = count_value.values[()]
+        if type(count) is not int:
+            _invalid("regrow count needs an integer", Category.TYPE)
+        length = old_layout.length if old is not None else 0
+        if count < 0:
+            _stop(Category.ALLOC_COUNT, f"alloc_count {count}", Status.ABORT)
+        if count < length:
+            _stop(Category.REGROW_COUNT, f"regrow {count} {length}", Status.ABORT)
+        width = self.layouts[old_layout.element].width
+        if count * width > (1 << 64) - 1:
+            _stop(Category.ALLOC_SIZE, "allocation size overflow", Status.ABORT)
+        if set(expected) != {()} or expected[()].kind is not Kind.OWNER:
+            _invalid("regrow needs one owning result", Category.TYPE)
+        out = expected[()]
+        new_layout = self.layouts[out.target]
+        if (
+            not out.mutable
+            or new_layout.element != old_layout.element
+            or new_layout.length != count
+        ):
+            _invalid("regrow result needs its concrete array layout", Category.TYPE)
+        fresh = self._allocate(out.target)
+        if old is not None:
+            storage = self._target(old).storage
+            for index in range(length):
+                before = _Access(storage, (index,), True, True)
+                element = self._load(before)
+                self._transfer(element, source=before.target())
+                for path, part in element.leaves.items():
+                    if part.kind is Kind.OWNER:
+                        storage.values[(index,) + path] = OwnerValue()
+                after = _Access(self._target(fresh).storage, (index,), True, True)
+                self._store(after, element)
+            self._retire(storage)
+        return _Value(expected, {(): OwnerValue(fresh)})
 
     def _store(self, destination, value):
         access = destination
@@ -809,6 +952,7 @@ class _Machine:
                 _stop(Category.OVERWRITE, "destination owner is not empty")
         if access.storage.target.region is Region.HEAP:
             self._check_cycle(access.storage.target, value)
+        self._transfer(value, destination=access.target())
         for path, atom in value.values.items():
             full_path = access.path + path
             access.storage.values[full_path] = atom
@@ -820,8 +964,11 @@ class _Machine:
                         frame.writes.add(target)
 
     def _check_cycle(self, destination, value):
-        pending = [atom.target for path, atom in value.values.items()
-                   if value.leaves[path].kind is Kind.OWNER and atom.target is not None]
+        pending = [
+            atom.target
+            for path, atom in value.values.items()
+            if value.leaves[path].kind is Kind.OWNER and atom.target is not None
+        ]
         seen = set()
         while pending:
             target = pending.pop()
@@ -831,8 +978,11 @@ class _Machine:
                 continue
             seen.add(target)
             storage = self._target(target).storage
-            pending.extend(atom.target for path, atom in storage.values.items()
-                           if storage.leaves[path].kind is Kind.OWNER and atom.target is not None)
+            pending.extend(
+                atom.target
+                for path, atom in storage.values.items()
+                if storage.leaves[path].kind is Kind.OWNER and atom.target is not None
+            )
 
     def _enter(self, function, arguments, destination):
         if len(arguments) != len(function.parameters):
@@ -847,6 +997,7 @@ class _Machine:
         for slot, value in zip(function.parameters, arguments):
             storage = frame.slots[slot.name]
             storage.values.update(value.values)
+            self._transfer(value, destination=storage.target)
         self.frames.append(frame)
         self._block(frame, function.entry)
 
@@ -904,14 +1055,19 @@ class _Machine:
         values = []
         for storage in self.storage.values():
             if storage.live and not (
-                    storage.target.region is Region.FRAME and
-                    storage.target.identity == frame.identity):
+                storage.target.region is Region.FRAME and storage.target.identity == frame.identity
+            ):
                 values.append(_Value(storage.leaves, storage.values))
         for value in values:
             for atom in value.values.values():
-                if isinstance(atom, (BorrowValue, SpanValue)) and atom.target is not None and (
-                        atom.target.region is Region.FRAME and
-                        atom.target.identity == frame.identity):
+                if (
+                    isinstance(atom, (BorrowValue, SpanValue))
+                    and atom.target is not None
+                    and (
+                        atom.target.region is Region.FRAME
+                        and atom.target.identity == frame.identity
+                    )
+                ):
                     _stop(Category.ESCAPE, "borrow survives its source frame")
         for storage in frame.slots.values():
             storage.live = False
@@ -922,12 +1078,20 @@ class _Machine:
             value = pending.pop()
             self._check_value(value)
             for atom in value.values.values():
-                if isinstance(atom, (BorrowValue, SpanValue)) and atom.target is not None and (
-                        atom.target.region is Region.FRAME and
-                        atom.target.identity == frame.identity):
+                if (
+                    isinstance(atom, (BorrowValue, SpanValue))
+                    and atom.target is not None
+                    and (
+                        atom.target.region is Region.FRAME
+                        and atom.target.identity == frame.identity
+                    )
+                ):
                     _stop(Category.ESCAPE, "owned subtree borrows the ending frame")
-                if isinstance(atom, OwnerValue) and atom.target is not None and (
-                        atom.target not in seen):
+                if (
+                    isinstance(atom, OwnerValue)
+                    and atom.target is not None
+                    and (atom.target not in seen)
+                ):
                     seen.add(atom.target)
                     storage = self._target(atom.target).storage
                     pending.append(_Value(storage.leaves, storage.values))
@@ -966,9 +1130,7 @@ class _Machine:
             expected = self._schema(destination)
             if set(expected) != {()} or expected[()].kind is not Kind.OWNER:
                 _invalid("allocation needs an owner destination", Category.TYPE)
-            target = Target(Region.HEAP, self.next_allocation)
-            self.next_allocation += 1
-            self._make_storage(target, expected[()].target)
+            target = self._allocate(expected[()].target)
             self._store(destination, _Value(expected, {(): OwnerValue(target)}))
         elif isinstance(operation, Release):
             access = self._resolve(operation.owner)
@@ -980,8 +1142,7 @@ class _Machine:
                 _invalid("release needs an owner", Category.TYPE)
             if atom.target is not None:
                 target = self._target(atom.target).storage
-                self._check_empty(target)
-                target.live = False
+                self._retire(target, access.target())
             access.storage.values[access.path] = OwnerValue()
         elif isinstance(operation, Read):
             value = self._load(self._resolve(operation.source))
@@ -1042,8 +1203,9 @@ class _Machine:
                 if frame.function.result is not None:
                     if term.value is None:
                         _invalid("return value is absent")
-                    expected = {leaf.path: leaf for leaf in
-                                self.layouts[frame.function.result].leaves}
+                    expected = {
+                        leaf.path: leaf for leaf in self.layouts[frame.function.result].leaves
+                    }
                     result = self._evaluate(term.value, expected)
                 elif term.value is not None:
                     _invalid("void return has a value")
@@ -1061,10 +1223,14 @@ class _Machine:
         return Status.NORMAL
 
     def result(self, status, failure=None):
-        allocations = tuple(Allocation(storage.target.identity, storage.layout, storage.live)
-                            for storage in self.storage.values()
-                            if storage.target.region is Region.HEAP)
-        return Result(status, failure, self.steps, tuple(self.observations), allocations)
+        allocations = tuple(
+            Allocation(storage.target.identity, storage.layout, storage.live)
+            for storage in self.storage.values()
+            if storage.target.region is Region.HEAP
+        )
+        return Result(
+            status, failure, self.steps, tuple(self.observations), allocations, tuple(self.history)
+        )
 
 
 def run(program: Program, *, fuel: int = 10000) -> Result:

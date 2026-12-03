@@ -1798,7 +1798,8 @@ bullet at a time and without a rewrite.
   project writes**, which must tokenize with no `invalid.` scope and no unscoped character, so a
   new file the grammar mishandles fails here. `CORPUS_DIRS` is that list -- `test/lang/run`,
   `test/lang/programs`, `std`, `src/fort`, `src/lsp`, `test/fort` (its `support/` included),
-  `test/lsp` and `test/tty`.
+  `test/lsp`, `test/tty`, `test/library`, `test/ownership_proof/programs`, and
+  `test/ownership_proof/regrow`.
   T-145 added two net test programs and routed them into the grammar corpus; since 2026-09-25
   `run/ffi/013` and `run/stdlib/118` hold the C layout and the errno values on both targets.
   No test asserts the exact number of files; `CORPUS_MINIMUMS` gives each directory a floor.
