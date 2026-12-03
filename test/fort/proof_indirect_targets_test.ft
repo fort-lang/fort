@@ -1,0 +1,141 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| finite target validation and boundaries ok
+/// Checks missing cases, branch bindings, code identity, and unavailable fort summaries.
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import fort.proof.targets;
+import proof_env;
+import proof_indirect_env;
+
+fn candidates_cover_both_return_edges() void {
+    proof_env.env mut* own context = proof_indirect_env.make(0);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[3];
+    targets.candidate original = targets.suggest(body);
+    assert(original.case_count == 2);
+    assert(original.targets[0] == context->closure[2]->sym);
+    assert(original.targets[1] == context->closure[1]->sym);
+    assert(targets.validate(body, original).outcome == model.outcome.proved);
+    targets.candidate mut proposed = original;
+    proposed.case_count = 1;
+    assert(targets.validate(body, proposed).reason == model.reason.invalid_candidate);
+    proposed = original;
+    proposed.targets[1] = null;
+    assert(targets.validate(body, proposed).reason == model.reason.invalid_candidate);
+    proposed = original;
+    proposed.targets[1] = proposed.targets[0];
+    assert(targets.validate(body, proposed).reason == model.reason.invalid_candidate);
+    proposed = original;
+    proposed.targets[0] = original.targets[1];
+    proposed.targets[1] = original.targets[0];
+    assert(targets.validate(body, proposed).reason == model.reason.invalid_candidate);
+    proposed = original;
+    proposed.body = context->closure[1];
+    assert(targets.validate(body, proposed).reason == model.reason.body_identity);
+}
+
+fn changed_return_edges_require_new_validation() void {
+    proof_env.env mut* own context = proof_indirect_env.make(0);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[3];
+    targets.candidate original = targets.suggest(body);
+    u32 mut changed = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut position = 0;
+        while (position < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, position);
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->place.local == 0 &&
+                stmt->value.kind == fir.rvalue_kind.rv_use && stmt->value.ops_len == 1) {
+                fir.operand item = fir.rvalue_operand(body, stmt->value, 0);
+                if (item.kind == fir.operand_kind.ok_const &&
+                    item.value.kind == fir.const_kind.ck_fn &&
+                    item.value.sym == original.targets[1]) {
+                    body->ops.items[stmt->value.ops_first] =
+                        fir.operand_const(fir.const_fn(original.targets[0]));
+                    changed += 1;
+                }
+            }
+            position += 1;
+        }
+        block += 1;
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(targets.validate(body, original).reason == model.reason.invalid_candidate);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn unresolved_target_reports_the_indirect_call() void {
+    proof_env.env mut* own context = proof_indirect_env.make(0);
+    defer proof_env.drop_made(move(context));
+    // The helper still names pick_left. A signature alone cannot supply its body proof.
+    fir.func*[3] closure = {context->closure[0], context->closure[2], context->closure[3]};
+    model.result verdict = proof.prove(closure[..], 0, &context->lower->rt);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 15);
+}
+
+fn helper_effects_and_case_limits_need_proof() void {
+    string[9] lines = {
+        "fn pick(i32* first, i32* second) i32* { return first; }",
+        "i32 mut observed = 0;",
+        "fn effect(bool side) fn (i32*, i32*) i32* {",
+        "    observed = 1;",
+        "    if (side) { return pick; }",
+        "    return pick;",
+        "}",
+        "fn wide(bool a, bool b, bool c) fn (i32*, i32*) i32* { return pick; }",
+        "fn entry() i32 { return 0; }",
+    };
+    string[4] names = {"entry", "pick", "effect", "wide"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    targets.candidate guessed = targets.suggest(context->closure[2]);
+    assert(guessed.targets[0] != null && guessed.targets[1] != null);
+    model.result effect = targets.validate(context->closure[2], guessed);
+    assert(effect.outcome == model.outcome.incomplete && effect.at.line == 4);
+    targets.candidate wide = targets.suggest(context->closure[3]);
+    assert(wide.case_count == 0);
+    assert(targets.validate(context->closure[3], wide).reason == model.reason.invalid_candidate);
+}
+
+fn unrelated_release_conditions_keep_all_choices() void {
+    proof_env.env mut* own context = proof_indirect_env.make(4);
+    defer proof_env.drop_made(move(context));
+    summary.relation[4] mut known = {};
+    proof_indirect_env.derive(context, known[..]);
+    u32 mut accepted = 0;
+    u32 mut rejected = 0;
+    u32 mut input = 0;
+    while (input < 4) {
+        model.result verdict = replay.walk_case(context->closure[0], known[..], input);
+        if (input == 0 || input == 3) {
+            assert(verdict.outcome == model.outcome.proved);
+            accepted += 1;
+        } else {
+            assert(verdict.outcome == model.outcome.violation);
+            assert(verdict.reason == model.reason.released_source);
+            assert(verdict.at.line == 17 && verdict.related.line == 16);
+            rejected += 1;
+        }
+        input += 1;
+    }
+    assert(accepted == 2 && rejected == 2);
+    assert(proof_env.prove(context).outcome == model.outcome.violation);
+}
+
+fn main() i32 {
+    candidates_cover_both_return_edges();
+    changed_return_edges_require_new_validation();
+    unresolved_target_reports_the_indirect_call();
+    helper_effects_and_case_limits_need_proof();
+    unrelated_release_conditions_keep_all_choices();
+    println("finite target validation and boundaries ok");
+    return 0;
+}

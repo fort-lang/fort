@@ -1,4 +1,5 @@
-/// Replays the selected entry with fresh allocation identities and checked direct-call results.
+/// Replays the selected entry with fresh allocation identities and checked call results.
+import fort.ast;
 import fort.consts;
 import fort.diag;
 import fort.fir;
@@ -25,6 +26,7 @@ struct state {
     cell[model.MAX_LOCALS] slots;
     allocation[model.MAX_ALLOCATIONS + 1] allocations;
     u8[model.MAX_LOCALS] booleans;
+    ast.sym*[model.MAX_LOCALS] targets;
     u32 issued;
     model.result result;
 }
@@ -157,20 +159,75 @@ fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) 
     return scalar_operand(body, fir.rvalue_operand(body, value, 0), flow, at);
 }
 
-fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
-    diag.loc at, u32 mut* binding) bool {
-    if (value.callee != fir.callee_kind.cl_fn) {
-        return refuse(flow, model.reason.unsupported, at);
+fn code_operand(fir.func* body, fir.operand item, state* flow) ast.sym* {
+    if (fir.operand_type(body, item)->kind != types.type_kind.k_fn) {
+        return null;
+    }
+    if (item.kind == fir.operand_kind.ok_const && item.value.kind == fir.const_kind.ck_fn) {
+        ast.sym* symbol = item.value.sym;
+        if (symbol != null && !symbol->error && symbol->kind == ast.sym_kind.s_fn) {
+            return symbol;
+        }
+    } else if (item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
+        readable(flow, item.place.local)) {
+        return flow->targets[item.place.local];
+    }
+    return null;
+}
+
+fn code_value(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known) ast.sym* {
+    if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
+        return code_operand(body, fir.rvalue_operand(body, value, 0), flow);
+    }
+    if (value.kind != fir.rvalue_kind.rv_call || value.callee != fir.callee_kind.cl_fn) {
+        return null;
     }
     summary.relation checked = summary.find(known, value.callee_sym);
+    if (checked.body == null || checked.body->ty != value.callee_sym->ty ||
+        cast(value.ops_len, u64) != checked.body->ty->params.len) {
+        return null;
+    }
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        if (!boolean.is_type(checked.body->ty->params[i]) ||
+            (item.kind != fir.operand_kind.ok_const &&
+                (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
+                    !readable(flow, item.place.local)))) {
+            return null;
+        }
+        i += 1;
+    }
+    u32 selected = boolean.binding(body, value, flow->booleans[..]);
+    if (selected == 0 || selected > checked.case_count) {
+        return null;
+    }
+    return checked.targets[selected - 1];
+}
+
+fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
+    diag.loc at, u32 mut* binding) bool {
+    fir.rvalue mut call = value;
+    if (call.callee == fir.callee_kind.cl_value) {
+        ast.sym* symbol = code_operand(body, call.callee_op, flow);
+        if (symbol == null || !types.type_equal(symbol->ty, fir.callee_type(body, call))) {
+            return refuse(flow, model.reason.missing_summary, at);
+        }
+        call.callee = fir.callee_kind.cl_fn;
+        call.callee_sym = symbol;
+    }
+    if (call.callee != fir.callee_kind.cl_fn) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    summary.relation checked = summary.find(known, call.callee_sym);
     if (checked.body == null ||
-        checked.body->ty != value.callee_sym->ty ||
+        checked.body->ty != call.callee_sym->ty ||
         cast(value.ops_len, u64) != checked.body->ty->params.len) {
         return refuse(flow, model.reason.missing_summary, at);
     }
     u32 mut origin = checked.origin;
     if (checked.case_count != 0) {
-        u32 selected = boolean.binding(body, value, flow->booleans[..]);
+        u32 selected = boolean.binding(body, call, flow->booleans[..]);
         if (selected == 0 || selected > checked.case_count) {
             return refuse(flow, model.reason.unsupported, at);
         }
@@ -285,6 +342,7 @@ fn storage(fir.func* body, fir.statement* stmt, state mut* flow) bool {
     bool initialized = starts && flow->slots[slot].initialized;
     flow->slots[slot] = cell{starts, initialized, 0};
     flow->booleans[slot] = 0;
+    flow->targets[slot] = null;
     return true;
 }
 
@@ -340,7 +398,13 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@
             return true;
         }
         u32 mut binding = 0;
-        if (model.reference(ty)) {
+        if (ty->kind == types.type_kind.k_fn) {
+            ast.sym* symbol = code_value(body, stmt->value, flow, known);
+            if (symbol == null || !types.type_equal(symbol->ty, ty)) {
+                return refuse(flow, model.reason.missing_summary, location);
+            }
+            flow->targets[at.local] = symbol;
+        } else if (model.reference(ty)) {
             if (!reference_value(body, stmt->value, ty, flow, known, location, &binding)) {
                 return false;
             }
@@ -364,9 +428,9 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@
 }
 
 /// The proof driver verifies FIR and validates `known` before this walk.
-fn walk(fir.func* body, summary.relation@ known) model.result {
+fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
     diag.loc at = model.location(body);
-    if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
+    if (!model.scalar(body->ty->elem) || input >= boolean.count(body)) {
         return model.missing(model.reason.unsupported, at);
     }
     if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
@@ -374,10 +438,20 @@ fn walk(fir.func* body, summary.relation@ known) model.result {
     }
     state mut flow = {};
     flow.result = model.missing(model.reason.unsupported, at);
-    u32 mut i = 0;
+    boolean.seed(body, input, flow.booleans[..]);
+    u32 mut i = 1;
+    while (cast(i, u64) <= body->ty->params.len) {
+        if (!boolean.is_type(body->ty->params[i - 1])) {
+            return model.missing(model.reason.unsupported, at);
+        }
+        flow.slots[i] = cell{true, true, 0};
+        i += 1;
+    }
+    i = 0;
     while (i < fir.local_count(body)) {
         types.node* ty = fir.local_at(body, i)->ty;
-        if (!model.scalar(ty) && !model.reference(ty) && !boolean.is_type(ty)) {
+        if (!model.scalar(ty) && !model.reference(ty) && !boolean.is_type(ty) &&
+            ty->kind != types.type_kind.k_fn) {
             return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
         }
         i += 1;
@@ -420,10 +494,42 @@ fn walk(fir.func* body, summary.relation@ known) model.result {
                 violate(&flow, model.reason.owner_obligation, term.loc);
                 return flow.result;
             }
+        } else if (term.kind == fir.term_kind.tk_switch) {
+            if (term.cond.kind == fir.operand_kind.ok_copy &&
+                (!model.direct(body, term.cond.place) || !readable(&flow, term.cond.place.local))) {
+                return model.missing(model.reason.unavailable, term.loc);
+            }
+            u32 next = boolean.target(body, term, flow.booleans[..]);
+            if (next == 0) {
+                return model.missing(model.reason.unsupported, term.loc);
+            }
+            cursor = next - 1;
+            continue;
         } else if (term.kind != fir.term_kind.tk_goto) {
             return model.missing(model.reason.unsupported, term.loc);
         }
         cursor = term.target;
     }
     return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}
+
+/// An unconditioned entry checks the complete boolean input product with fresh states.
+fn walk(fir.func* body, summary.relation@ known) model.result {
+    u32 cases = boolean.count(body);
+    if (cases == 0) {
+        return model.missing(model.reason.unsupported, model.location(body));
+    }
+    model.result mut verdict = {};
+    u32 mut input = 0;
+    while (input < cases) {
+        model.result checked = walk_case(body, known, input);
+        if (checked.outcome == model.outcome.violation) {
+            return checked;
+        }
+        if (input == 0 || verdict.outcome == model.outcome.proved) {
+            verdict = checked;
+        }
+        input += 1;
+    }
+    return verdict;
 }
