@@ -784,6 +784,14 @@ set_tests_properties(ownership_model_spans PROPERTIES
     LABELS "fort;unit"
     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
+# Check regrow transfers, retired storage, and count failure order.
+add_test(NAME ownership_model_regrow
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_regrow_test.py"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ownership_model_regrow PROPERTIES
+    LABELS "fort;unit"
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # Run the independent concrete ownership model without compiler state.
 add_test(NAME ownership_model
     COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_test.py"
