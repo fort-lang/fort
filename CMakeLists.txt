@@ -800,6 +800,14 @@ set_tests_properties(ownership_model_exit PROPERTIES
     LABELS "fort;unit"
     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
+# Check local storage instances and scope exits without compiler state.
+add_test(NAME ownership_model_scope
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_scope_test.py"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ownership_model_scope PROPERTIES
+    LABELS "fort;unit"
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # Hold the text that std/linux/os.ft and std/darwin/os.ft share after their marker line equal.
 add_test(NAME std_os_shared
     COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/std_os_shared_test.py"
