@@ -1716,6 +1716,10 @@ came here.
   and uses checked symbols to resolve direct calls. Preparation rejects a call label that differs
   from its checked symbol kind. Target resolution reads a call from its prepared body, block, and
   statement indices. An arbitrary rvalue supplies no target.
+  The emitted wrapper and executable input read one ordered plan (D11.6).
+  The binder checks each target's symbol, exact fort type, and prepared body position.
+  Allocation, release, and retained overflow checks use the emitter's runtime names.
+  The binding keeps the FIR operation position and source location. It supplies only a target.
   The input also retains selected module data with checked symbols, types, folded values,
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row

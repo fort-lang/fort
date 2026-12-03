@@ -1,0 +1,54 @@
+/// Selects the checked entry for executable emission and FIR execution.
+import fort.ast;
+import fort.modules;
+import fort.types;
+
+fn main_takes_args(ast.sym* entry) bool {
+    return entry->ty->params.len == 1;
+}
+
+fn find_main(ast.node* list) ast.node* {
+    u64 mut i = 0;
+    while (list != null && i < ast.ast_len(list)) {
+        ast.node* decl = ast.ast_child(list, i);
+        i += 1;
+        if (decl->kind == ast.ast_kind.k_compile_if) {
+            ast.node* found = find_main_node(decl);
+            if (found != null) {
+                return found;
+            }
+        } else if (decl->kind == ast.ast_kind.k_fn_decl && decl->sym != null
+                   && !decl->sym->error && decl->sym->ty != null
+                   && decl->sym->ty->kind == types.type_kind.k_fn
+                   && decl->sym->name == "main") {
+            return decl;
+        }
+    }
+    return null;
+}
+
+fn find_main_node(ast.node* decl) ast.node* {
+    ast.node* mut current = decl;
+    while (current != null && current->kind == ast.ast_kind.k_compile_if) {
+        if ((current->flags & ast.FLAG_SELECT_THEN) != 0) {
+            return find_main(current->b);
+        }
+        if (current->c == null) {
+            return null;
+        }
+        if (current->c->kind != ast.ast_kind.k_compile_if) {
+            return find_main(current->c);
+        }
+        current = current->c;
+    }
+    return null;
+}
+
+fn selected(modules.module_set* set) ast.sym* {
+    modules.module* entry = modules.entry(set);
+    if (entry == null || entry->ast == null) {
+        return null;
+    }
+    ast.node* main_decl = find_main(entry->ast);
+    return main_decl == null ? null : main_decl->sym;
+}
