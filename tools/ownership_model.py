@@ -18,6 +18,7 @@ Function results are void or one scalar leaf at the root path, including referen
 Validation rejects aggregate result layouts before execution. Aggregate out-parameters remain valid.
 An Edge executes its operations before it enters its target block. These operations can
 represent deferred work. Abort ends the run without cleanup checks.
+ProcessExit checks all live storage after runtime cleanup. It does not run pending frame cleanup.
 
 Normal exit checks owners and escaping frame borrows. It also checks all live allocations.
 Return validates outward reference slots that the call or its nested calls change.
@@ -206,7 +207,12 @@ class Abort:
     pass
 
 
-Terminator = Jump | Branch | Return | Abort
+@dataclass(frozen=True)
+class ProcessExit:
+    pass
+
+
+Terminator = Jump | Branch | Return | Abort | ProcessExit
 
 
 @dataclass(frozen=True)
@@ -421,7 +427,7 @@ class _Machine:
                     edges = (term.edge,)
                 elif isinstance(term, Branch):
                     edges = (term.yes, term.no)
-                elif isinstance(term, (Return, Abort)):
+                elif isinstance(term, (Return, Abort, ProcessExit)):
                     edges = ()
                 else:
                     _unsupported(term)
@@ -686,7 +692,22 @@ class _Machine:
     def _check_empty(storage):
         for path, leaf in storage.leaves.items():
             if leaf.kind is Kind.OWNER and storage.values[path].target is not None:
-                _stop(Category.LEAK, "storage ends with a nonempty owner")
+                atom = storage.values[path]
+                _stop(
+                    Category.LEAK,
+                    f"storage ends with a nonempty owner at {storage.target!r}, "
+                    f"leaf {path!r}, allocation {atom.target.identity}",
+                )
+
+    def _check_process_exit(self):
+        for storage in self.storage.values():
+            if storage.live:
+                self._check_empty(storage)
+        for storage in self.storage.values():
+            if storage.live and storage.target.region is Region.HEAP:
+                _stop(
+                    Category.LEAK, f"normal exit leaves live allocation {storage.target.identity}"
+                )
 
     def _check_return(self, frame, result):
         if result is not None:
@@ -812,6 +833,9 @@ class _Machine:
                 self._edge(frame, term.yes if value.values[()] else term.no)
             elif isinstance(term, Abort):
                 return Status.ABORT
+            elif isinstance(term, ProcessExit):
+                self._check_process_exit()
+                return Status.NORMAL
             elif isinstance(term, Return):
                 result = None
                 if frame.function.result is not None:
@@ -832,11 +856,7 @@ class _Machine:
                 self._end_frame(frame)
             else:
                 _unsupported(term)
-        for storage in self.storage.values():
-            if storage.live:
-                self._check_empty(storage)
-                if storage.target.region is Region.HEAP:
-                    _stop(Category.LEAK, "normal exit leaves a live allocation")
+        self._check_process_exit()
         return Status.NORMAL
 
     def result(self, status, failure=None):
