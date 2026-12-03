@@ -14,8 +14,8 @@ Release ends that identity. It does nothing when its owner is empty.
 
 Call holds its destination before it evaluates arguments from left to right.
 Store and Call check the held destination again before they install the value.
-Function results are void or one scalar leaf at the root path, including reference leaves.
-Validation rejects aggregate result layouts before execution. Aggregate out-parameters remain valid.
+Function results are void or a complete typed layout, including aggregate and zero-leaf layouts.
+Call checks the result layout before it evaluates arguments or enters the callee.
 An Edge executes its operations before it enters its target block. These operations can
 represent deferred work. Abort ends the run without cleanup checks.
 ProcessExit checks all live storage after runtime cleanup. It does not run pending frame cleanup.
@@ -412,11 +412,6 @@ class _Machine:
             self._slots(function.parameters + function.locals)
             if function.result is not None and function.result not in self.layouts:
                 _invalid("result layout is absent")
-            if function.result is not None:
-                leaves = self.layouts[function.result].leaves
-                if len(leaves) != 1 or leaves[0].path != ():
-                    _stop(Category.UNSUPPORTED, "aggregate results need caller return storage",
-                          Status.UNSUPPORTED)
             blocks = self._index(function.blocks)
             if function.entry not in blocks:
                 _invalid("entry block is absent")
