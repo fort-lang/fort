@@ -5,6 +5,7 @@ import fort.check;
 import fort.consts;
 import fort.containers;
 import fort.diag;
+import fort.exec_entry;
 import fort.flt;
 import fort.modules;
 import fort.prim;
@@ -1578,6 +1579,19 @@ fn function_end(emitter mut* g) void {
 // The byte the process status keeps, which is `status & 0xFF`.
 u64 STATUS_MASK = 255;
 
+// The rt_none step calls the checked fort entry.
+runtime_sig.rt_entry[4] MAIN_CALLS = {
+    runtime_sig.rt_entry.rt_args_init,
+    runtime_sig.rt_entry.rt_args,
+    runtime_sig.rt_entry.rt_none,
+    runtime_sig.rt_entry.rt_shutdown,
+};
+
+fn main_call_name(u64 index) string {
+    runtime_sig.rt_entry step = MAIN_CALLS[index];
+    return step == runtime_sig.rt_entry.rt_none ? "" : runtime_sig.rt_entry_name(step);
+}
+
 /// Writes `@main`, the C entry point that the start-up code calls, for the entry module's `main`
 /// `main_sym`. It takes C's `argc` and `argv` and returns C's `int`.
 // It is a definition of this module like any other and carries `dso_local` and `#0`. It calls
@@ -1598,45 +1612,39 @@ fn gen_main(emitter mut* g, ast.sym* main_sym) void {
     strbuf.append(&g->allocas, ", align ");
     strbuf.append_u64(&g->allocas, SPAN_ALIGN);
     strbuf.push(&g->allocas, '\n');
-    // Each argument list ends in a block of its own, so that its buffer goes back right after its
-    // call. A release at the exit moved the program break of driver_lifetime_emitter_test.ft
-    // under glibc 2.43, with no byte kept.
-    {
-        gen_args mut* own init_args = gen_args_make();
-        defer gen_args_drop_made(move(init_args));
-        gen_args_add(init_args, gen_literal(g, "i32", "%argc"));
-        gen_args_add(init_args, gen_literal(g, "ptr", "%argv"));
-        gen_call_rt(g, runtime_sig.rt_entry.rt_args_init, init_args);
-    }
-    // The hidden result pointer carries `sret`, as it does at every aggregate call.
-    {
-        gen_args mut* own args_args = gen_args_make();
-        defer gen_args_drop_made(move(args_args));
-        gen_args_add_ext(args_args, span, "sret(%fort.span)");
-        gen_call_rt(g, runtime_sig.rt_entry.rt_args, args_args);
-    }
-    // The program's `main` takes the span at `%args` when it declares the parameter. The span is
-    // the caller-made copy of an aggregate argument, so the callee uses it in place.
     gen_val mut status = gen_val{};
-    {
-        gen_args mut* own main_args = gen_args_make();
-        defer gen_args_drop_made(move(main_args));
-        // made after main_args, because prover.prove_uses takes each call as a change of `s`, and
-        // in a block of its own, so that its `del` comes before the drop of main_args
-        {
+    u64 mut i = 0;
+    while (i < MAIN_CALLS.len) {
+        runtime_sig.rt_entry call = MAIN_CALLS[i];
+        // Release the argument buffer after its call.
+        gen_args mut* own args = gen_args_make();
+        defer gen_args_drop_made(move(args));
+        switch (call) {
+        case runtime_sig.rt_entry.rt_args_init:
+            gen_args_add(args, gen_literal(g, "i32", "%argc"));
+            gen_args_add(args, gen_literal(g, "ptr", "%argv"));
+            gen_call_rt(g, call, args);
+        case runtime_sig.rt_entry.rt_args:
+            // Pass the hidden result pointer of the aggregate result.
+            gen_args_add_ext(args, span, "sret(%fort.span)");
+            gen_call_rt(g, call, args);
+        case runtime_sig.rt_entry.rt_none:
+            bool takes_args = exec_entry.main_takes_args(main_sym);
             signature mut s = signature_of(g, main_sym->ty, null);
             defer del(s.params);
-            if (s.params.len == 1) {
-                gen_args_add_ext(main_args, span, s.params[0].attr);
+            if (takes_args) {
+                // The span in this frame is the caller-made argument copy.
+                gen_args_add_ext(args, span, s.params[0].attr);
             }
             gen_val callee = gen_literal(g, "ptr", gen_symbol_ref(g, main_sym));
-            status = gen_call_sig(g, &s, callee, false, main_args);
+            status = gen_call_sig(g, &s, callee, false, args);
+        case runtime_sig.rt_entry.rt_shutdown:
+            gen_call_rt(g, call, args);
+        default:
+            // panic-coverage: unreachable: read: the cases cover immutable MAIN_CALLS (D5.1).
+            panic("invalid executable entry call");
         }
-    }
-    {
-        gen_args mut* own shutdown_args = gen_args_make();
-        defer gen_args_drop_made(move(shutdown_args));
-        gen_call_rt(g, runtime_sig.rt_entry.rt_shutdown, shutdown_args);
+        i += 1;
     }
     gen_val masked = gen_binary(g, "and", status, gen_const_unsigned(g, "i32", STATUS_MASK));
     strbuf.append(&g->body, "  ret i32 ");

@@ -1,0 +1,202 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| executable entry binding ok
+import check_env;
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.modules;
+import fort.proof.program;
+import fort.types;
+import library_env;
+import lower_env;
+import modules_env;
+import std.strbuf;
+
+string[5] START = {
+    "fn args_init(i32 argc, char* mut* argv) void {}",
+    "fn args() string@ { string@ empty = {}; return empty; }",
+    "fn shutdown() void {}",
+    "fn alloc(u64 size, u64 count, char* file, u32 line, u32 col) void mut* { return null; }",
+    "fn release(void* p, char* file, u32 line, u32 col) void {}",
+};
+
+string[7] SOURCE = {
+    "fn sample(i32 n) i32 {",
+    "    i32 mut* own slot = new(i32);",
+    "    *slot = n + 1;",
+    "    i32 value = *slot;",
+    "    del(slot);",
+    "    return value;",
+    "}",
+};
+
+fn add_runtime(modules_env.env mut* context, string path, bool with_checks) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (string line : START) {
+        strbuf.append(&text, line);
+        strbuf.push(&text, '\n');
+    }
+    if (with_checks) {
+        for (string line : lower_env.RUNTIME) {
+            strbuf.append(&text, line);
+            strbuf.push(&text, '\n');
+        }
+    }
+    modules_env.add(context, path, strbuf.view(&text));
+}
+
+fn verify_site(program.input* prepared, program.runtime_target edge, string name, u64 id,
+    u32 block, u32 position, diag.loc at) void {
+    assert(edge.binding.kind == program.boundary.fort_body && edge.call == name);
+    assert(edge.caller == id && edge.block == block && edge.position == position);
+    assert(edge.at.file == at.file && edge.at.line == at.line && edge.at.col == at.col);
+    ast.sym* symbol = program.bodies(prepared)[edge.binding.body]->sym;
+    assert(symbol->owner->name == "std.rt" && symbol->name == name["std.rt.".len..]);
+}
+
+fn check_operations(check_env.env mut* context, program.input mut* prepared) void {
+    ast.sym* symbol = check_env.node_in_main(context, ast.ast_kind.k_fn_decl, "sample")->sym;
+    u64 id = program.find(prepared, symbol);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 mut allocations = 0;
+    u32 mut releases = 0;
+    u32 mut overflow = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        u32 count = fir.block_statement_count(body, b);
+        for (u32 mut i = 0; i < count; i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            program.runtime_target edge = program.statement_runtime(prepared, &context->ck, id,
+                b, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+                verify_site(prepared, edge, "std.rt.alloc", id, b, i, stmt->loc);
+                assert(edge.at.line == 2);
+                assert(program.statement_runtime(prepared, null, id, b, i).binding.kind ==
+                    program.boundary.missing);
+                allocations += 1;
+            } else if (stmt->kind == fir.stmt_kind.st_del) {
+                verify_site(prepared, edge, "std.rt.release", id, b, i, stmt->loc);
+                assert(edge.at.line == 5);
+                releases += 1;
+            } else {
+                assert(edge.binding.kind == program.boundary.invalid);
+            }
+        }
+        assert(program.statement_runtime(prepared, &context->ck, id, b, count).binding.kind ==
+            program.boundary.invalid);
+        program.runtime_target edge = program.terminator_runtime(prepared, &context->ck, id,
+            b, false);
+        assert(program.terminator_runtime(prepared, &context->ck, id, b, true).binding.kind ==
+            program.boundary.invalid);
+        fir.terminator term = fir.block_at(body, b)->term;
+        if (term.kind == fir.term_kind.tk_check && term.check == fir.check_kind.chk_overflow) {
+            verify_site(prepared, edge, "std.rt.fail_overflow", id, b, count, term.loc);
+            assert(edge.at.line == 3);
+            assert(program.terminator_runtime(prepared, null, id, b, false).binding.kind ==
+                program.boundary.missing);
+            u64 key = cast(term.check, u64);
+            ast.sym* reported = prepared->rt.entry[key];
+            prepared->rt.entry[key] = null;
+            assert(program.terminator_runtime(prepared, &context->ck, id, b, false).binding.kind ==
+                program.boundary.missing);
+            prepared->rt.entry[key] = reported;
+            fir.block_mut(body, b)->term = fir.term_fail(term.check, term.args_first,
+                term.args_len, term.loc, term.stmt);
+            program.runtime_target failed =
+                program.terminator_runtime(prepared, &context->ck, id, b, true);
+            verify_site(prepared, failed, "std.rt.fail_overflow", id, b, count, term.loc);
+            fir.block_mut(body, b)->term = term;
+            overflow += 1;
+        } else {
+            assert(edge.binding.kind == program.boundary.invalid);
+        }
+    }
+    assert(allocations == 1 && releases == 1 && overflow == 1);
+}
+
+fn add_source(check_env.env mut* context, bool takes_args) void {
+    strbuf.str_buf mut scratch = strbuf.create();
+    defer del(scratch.data);
+    for (string line : SOURCE) {
+        strbuf.append(&scratch, line);
+        strbuf.push(&scratch, '\n');
+    }
+    if (takes_args) {
+        strbuf.append(&scratch, "$if (false) { fn main() i32 { return 0; } } else {\n");
+        strbuf.append(&scratch, "    fn main(string@ argv) i32 { return sample(2); }\n}\n");
+    } else {
+        strbuf.append(&scratch, "fn main() i32 { return sample(2); }\n");
+    }
+    check_env.add(context, "main.ft", strbuf.view(&scratch));
+}
+
+fn check_executable(bool takes_args) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    modules_env.std_dir_without_runtime(&context->m, "std");
+    add_runtime(&context->m, "std/rt.ft", true);
+    add_source(context, takes_args);
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the entry fixture does not check");
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    program.executable_entry sequence =
+        program.bind_executable(prepared, &context->ck, &context->m.set);
+    assert(sequence.valid && sequence.takes_args == takes_args);
+    assert(!program.bind_executable(prepared, null, &context->m.set).valid);
+    fir.func*@ refs = program.bodies(prepared);
+    string[4] names = {"args_init", "args", "main", "shutdown"};
+    for (u64 mut i = 0; i < names.len; i += 1) {
+        ast.sym* symbol = refs[sequence.bodies[i]]->sym;
+        assert(symbol->name == names[i]);
+        assert(symbol->owner->name == (i == 2 ? "main" : "std.rt"));
+    }
+    u64 shutdown = sequence.bodies[3];
+    fir.func* original = refs[shutdown];
+    prepared->refs[shutdown] = null;
+    assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    prepared->refs[shutdown] = refs[sequence.bodies[0]];
+    assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    prepared->refs[shutdown] = original;
+
+    fir.func mut* entry = &prepared->code.funcs.items[sequence.bodies[2]];
+    types.node* signature = entry->ty;
+    entry->ty = original->ty;
+    assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    entry->ty = signature;
+    assert(program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    check_operations(context, prepared);
+}
+
+fn check_library() void {
+    library_env.env mut* own context = library_env.make();
+    defer library_env.drop_made(move(context));
+    add_runtime(&context->m, "lib/rt.ft", false);
+    library_env.add(context, "lib/main.ft", "fn main() i32 { return 23; }\n");
+    assert(library_env.build(context, "std", "lib"));
+    assert(modules.entry(&context->m.set) == null);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    assert(program.bodies(prepared).len == 6);
+    assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+}
+
+fn main() i32 {
+    check_executable(false);
+    check_executable(true);
+    check_library();
+    println("executable entry binding ok");
+    return 0;
+}

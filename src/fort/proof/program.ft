@@ -2,14 +2,18 @@
 import fort.ast;
 import fort.check;
 import fort.diag;
+import fort.exec_entry;
 import fort.fir;
 import fort.fir_lower;
+import fort.fir_llvm;
 import fort.fir_verify;
 import fort.gen;
 import fort.modules;
+import fort.prim;
 import fort.proof;
 import fort.proof.data;
 import fort.proof.model;
+import fort.types;
 
 enum failure_kind {
     none,
@@ -218,6 +222,134 @@ fn find(input* prepared, ast.sym* symbol) u64 {
     return refs.len;
 }
 
+/// Body IDs follow the emitted wrapper order.
+struct executable_entry {
+    u64[4] bodies;
+    bool takes_args;
+    bool valid;
+}
+
+fn location_params(types.table mut* tt, types.node* mut@ params) void {
+    params[0] = types.type_ptr(tt, types.type_prim(tt, prim.prim_kind.prim_char), false, false);
+    params[1] = types.type_prim(tt, prim.prim_kind.prim_u32);
+    params[2] = params[1];
+}
+
+fn args_type(types.table mut* tt) types.node* {
+    return types.type_span(tt, types.type_string(tt, false), false, false);
+}
+
+fn expected_entry_type(types.table mut* tt, string name, bool takes_args) types.node* {
+    types.node*[2] mut params = {};
+    types.node* nothing = types.type_void(tt);
+    if (name == "std.rt.args_init") {
+        types.node* character = types.type_prim(tt, prim.prim_kind.prim_char);
+        types.node* item = types.type_ptr(tt, character, false, false);
+        params[0] = types.type_prim(tt, prim.prim_kind.prim_i32);
+        params[1] = types.type_ptr(tt, item, false, true);
+        return types.type_fn(tt, nothing, params[..], false);
+    }
+    if (name == "std.rt.args") {
+        return types.type_fn(tt, args_type(tt), params[..0], false);
+    }
+    if (name == "std.rt.shutdown") {
+        return types.type_fn(tt, nothing, params[..0], false);
+    }
+    if (name == "") {
+        if (takes_args) {
+            params[0] = args_type(tt);
+        }
+        types.node* integer = types.type_prim(tt, prim.prim_kind.prim_i32);
+        return types.type_fn(tt, integer, params[..(takes_args ? 1 : 0)], false);
+    }
+    return null;
+}
+
+fn expected_operation_type(types.table mut* tt, string name) types.node* {
+    types.node*[5] mut params = {};
+    if (name == "std.rt.alloc") {
+        params[0] = types.type_prim(tt, prim.prim_kind.prim_u64);
+        params[1] = params[0];
+        location_params(tt, params[2..]);
+        return types.type_fn(tt, types.type_voidptr(tt, false, true), params[..], false);
+    }
+    types.node* nothing = types.type_void(tt);
+    if (name == "std.rt.release") {
+        params[0] = types.type_voidptr(tt, false, false);
+        location_params(tt, params[1..4]);
+        return types.type_fn(tt, nothing, params[..4], false);
+    }
+    if (name == "std.rt.fail_overflow") {
+        location_params(tt, params[..3]);
+        return types.type_fn(tt, nothing, params[..3], true);
+    }
+    return null;
+}
+
+fn runtime_symbol(check.checker* ck, string name) ast.sym* {
+    string prefix = "std.rt.";
+    if (ck == null || name.len <= prefix.len || name[..prefix.len] != prefix) {
+        return null;
+    }
+    return fir_lower.runtime_fn(ck, name[prefix.len..]);
+}
+
+fn body_at(input* prepared, u64 id) fir.func* {
+    fir.func*@ refs = bodies(prepared);
+    if (id >= refs.len || refs.len != prepared->code.funcs.len) {
+        return null;
+    }
+    fir.func* body = fir.module_function_at(&prepared->code, id);
+    return refs[id] == body ? body : null;
+}
+
+// A missing or changed definition returns the count, which is not a body ID.
+fn checked_target(input* prepared, ast.sym* symbol, types.node* expected) u64 {
+    u64 count = bodies(prepared).len;
+    if (symbol == null || symbol->error || symbol->kind != ast.sym_kind.s_fn ||
+        symbol->ty == null || expected == null || !types.type_equal(symbol->ty, expected)) {
+        return count;
+    }
+    for (u64 mut id = 0; id < count; id += 1) {
+        fir.func* body = body_at(prepared, id);
+        if (body != null && body->sym == symbol && body->ty == symbol->ty) {
+            return id;
+        }
+    }
+    return count;
+}
+
+/// Resolves the emitted wrapper from a checked executable set. A library has no entry module.
+fn bind_executable(input* prepared, check.checker mut* ck, modules.module_set* set)
+    executable_entry {
+    string[4] expected_order = {"std.rt.args_init", "std.rt.args", "", "std.rt.shutdown"};
+    if (ck == null || prepared->initial.checked != cast(ck, check.checker*) || ck->set != set ||
+        gen.MAIN_CALLS.len != expected_order.len) {
+        return executable_entry{};
+    }
+    ast.sym* selected = exec_entry.selected(set);
+    if (selected == null) {
+        return executable_entry{};
+    }
+    executable_entry mut out = {.takes_args = exec_entry.main_takes_args(selected)};
+    u64 missing = bodies(prepared).len;
+    for (u64 mut i = 0; i < expected_order.len; i += 1) {
+        string name = gen.main_call_name(i);
+        if (name != expected_order[i]) {
+            return executable_entry{};
+        }
+        ast.sym* symbol = name == "" ? selected : runtime_symbol(ck, name);
+        types.node* expected = expected_entry_type(&ck->types, name, out.takes_args);
+        u64 id = checked_target(prepared, symbol, expected);
+        if (id == missing) {
+            return executable_entry{};
+        }
+        out.bodies[i] = id;
+    }
+    out.valid = true;
+    return out;
+}
+
 enum boundary {
     invalid,
     fort_body,
@@ -229,6 +361,73 @@ enum boundary {
 struct target {
     boundary kind;
     u64 body;
+}
+
+/// A runtime binding keeps the source body, block, and operation index.
+struct runtime_target {
+    target binding;
+    string call;
+    diag.loc at;
+    u64 caller;
+    u32 block;
+    u32 position;
+}
+
+fn runtime_edge(input* prepared, check.checker mut* ck, runtime_target mut site, string name,
+    ast.sym* symbol) runtime_target {
+    u64 missing = bodies(prepared).len;
+    u64 mut id = missing;
+    if (ck != null && prepared->initial.checked == cast(ck, check.checker*) && site.call == name) {
+        types.node* expected = expected_operation_type(&ck->types, name);
+        id = checked_target(prepared, symbol, expected);
+    }
+    site.binding = target{id == missing ? boundary.missing : boundary.fort_body, id};
+    return site;
+}
+
+/// Resolves the allocation or release that a prepared statement emits.
+fn statement_runtime(input* prepared, check.checker mut* ck, u64 body, u32 block,
+    u32 position) runtime_target {
+    fir.func* caller = body_at(prepared, body);
+    if (caller == null || block >= fir.block_count(caller) ||
+        position >= fir.block_statement_count(caller, block)) {
+        return runtime_target{};
+    }
+    fir.statement* stmt = fir.block_statement(caller, block, position);
+    runtime_target mut site = {.at = stmt->loc, .caller = body, .block = block,
+        .position = position};
+    if (stmt->kind == fir.stmt_kind.st_assign && stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+        site.call = fir_llvm.allocation_entry_name();
+        return runtime_edge(prepared, ck, site, "std.rt.alloc", runtime_symbol(ck, site.call));
+    }
+    if (stmt->kind == fir.stmt_kind.st_del) {
+        site.call = fir_llvm.release_entry_name();
+        return runtime_edge(prepared, ck, site, "std.rt.release", runtime_symbol(ck, site.call));
+    }
+    return runtime_target{};
+}
+
+/// Resolves retained overflow failures. The terminator follows the block's statements.
+fn terminator_runtime(input* prepared, check.checker mut* ck, u64 body, u32 block,
+    bool release) runtime_target {
+    fir.func* caller = body_at(prepared, body);
+    if (caller == null || block >= fir.block_count(caller)) {
+        return runtime_target{};
+    }
+    fir.terminator term = fir.block_at(caller, block)->term;
+    if (term.check != fir.check_kind.chk_overflow ||
+        (term.kind != fir.term_kind.tk_fail && (term.kind != fir.term_kind.tk_check ||
+         fir.term_removable(term.check, release)))) {
+        return runtime_target{};
+    }
+    string name = fir_llvm.check_entry_name(term.check);
+    ast.sym* mut symbol = prepared->rt.entry[cast(term.check, u64)];
+    if (symbol != runtime_symbol(ck, name)) {
+        symbol = null;
+    }
+    runtime_target site = {.call = name, .at = term.loc, .caller = body, .block = block,
+        .position = fir.block_statement_count(caller, block)};
+    return runtime_edge(prepared, ck, site, "std.rt.fail_overflow", symbol);
 }
 
 /// Resolves a call at a prepared operation location. An invalid location gives no target.
