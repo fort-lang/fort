@@ -5,6 +5,7 @@ import fort.fir;
 import fort.fir_verify;
 import fort.proof.infer;
 import fort.proof.model;
+import fort.proof.owner;
 import fort.proof.replay;
 import fort.proof.summary;
 import fort.proof.foreign;
@@ -126,13 +127,27 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     if (!verified.valid) {
         return verified.failure;
     }
+    owner.relation[model.MAX_FUNCTIONS] mut owners = {};
+    u64 mut owned_count = 0;
+    u64 mut index = 0;
+    while (index < bodies.len) {
+        if (index != entry && owner.signature(bodies[index])) {
+            owner.candidate proposed = owner.suggest(bodies[index]);
+            model.result checked = replay.validate_owner(bodies[index], proposed, &owners[index]);
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
+            }
+            owned_count += 1;
+        }
+        index += 1;
+    }
     summary.relation[model.MAX_FUNCTIONS] mut known = {};
-    u64 mut remaining = bodies.len - 1;
+    u64 mut remaining = bodies.len - 1 - owned_count;
     while (remaining > 0) {
         bool mut progress = false;
         u64 mut i = 0;
         while (i < bodies.len) {
-            if (i != entry && known[i].body == null) {
+            if (i != entry && known[i].body == null && owners[i].body == null) {
                 summary.candidate proposed = infer.suggest(bodies[i], known[0..bodies.len]);
                 if (proposed.origin != 0) {
                     model.result checked = summary.validate(bodies[i], proposed,
@@ -150,12 +165,12 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
         if (!progress) {
             i = 0;
             while (i < bodies.len) {
-                if (i != entry && known[i].body == null) {
+                if (i != entry && known[i].body == null && owners[i].body == null) {
                     return first_missing(bodies[i], known[0..bodies.len]);
                 }
                 i += 1;
             }
         }
     }
-    return replay.walk(bodies[entry], known[0..bodies.len]);
+    return replay.walk_with_owners(bodies[entry], known[0..bodies.len], owners[0..bodies.len]);
 }

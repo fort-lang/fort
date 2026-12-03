@@ -1,0 +1,224 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| owning call summaries and boundaries ok
+/// Checks owner certificate mutations, empty inputs, and caller identity binding.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.owner;
+import fort.proof.replay;
+import proof_env;
+
+fn owner_candidates_require_complete_ordered_effects() void {
+    string[8] lines = {
+        "fn pass(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value);",
+        "    value = new(i32);",
+        "    return move(value);",
+        "}",
+        "fn other(i32 mut* own value) i32 mut* own { return move(value); }",
+        "",
+    };
+    string[3] names = {"pass", "replace", "other"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    fir.func* body = context->closure[1];
+    owner.candidate proposed = owner.suggest(body);
+    assert(proposed.complete && proposed.result_identity == 2 && proposed.releases_input);
+    owner.relation mut checked = {};
+    assert(replay.validate_owner(body, proposed, &checked).outcome == model.outcome.proved);
+    assert(checked.body == body && checked.replaces && checked.released.line == 3);
+    assert(checked.created.line == 4);
+    owner.candidate mut changed = proposed;
+    changed.releases_input = false;
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    changed = proposed;
+    changed.result_identity = 1;
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    changed = proposed;
+    changed.complete = false;
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    // An omitted release and a duplicated move do not match the verified operations.
+    changed = proposed;
+    changed.operations[0] = proposed.operations[1];
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    changed = proposed;
+    changed.operations[changed.count - 1] = changed.operations[changed.count - 2];
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    changed = proposed;
+    changed.count -= 1;
+    assert(replay.validate_owner(body, changed, &checked).reason == model.reason.invalid_candidate);
+    changed = proposed;
+    changed.count = owner.MAX_OPERATIONS + 1;
+    assert(replay.validate_owner(body, changed, &checked).outcome == model.outcome.incomplete);
+    fir.func* passed = context->closure[0];
+    owner.candidate unchanged = owner.suggest(passed);
+    assert(unchanged.complete && unchanged.result_identity == 1 && !unchanged.releases_input);
+    assert(replay.validate_owner(passed, unchanged, &checked).outcome == model.outcome.proved);
+    assert(!checked.replaces);
+    assert(replay.validate_owner(context->closure[2], unchanged, &checked).reason ==
+        model.reason.body_identity);
+}
+
+fn a_changed_body_needs_new_validation() void {
+    string[5] lines = {
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value);",
+        "    value = new(i32);",
+        "    return move(value);",
+        "}",
+    };
+    string[1] names = {"replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    owner.candidate proposed = owner.suggest(body);
+    owner.relation mut checked = {};
+    assert(replay.validate_owner(body, proposed, &checked).outcome == model.outcome.proved);
+    // Keep valid FIR while removing the release. The old input owner remains live.
+    fir.statement saved = body->blocks.items[0].statements.items[0];
+    body->blocks.items[0].statements.items[0] = fir.stmt_assign(fir.place_local(1),
+        fir.rvalue_use(body, fir.operand_move(fir.place_local(1))), saved.loc, saved.stmt);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(replay.validate_owner(body, proposed, &checked).outcome != model.outcome.proved);
+    body->blocks.items[0].statements.items[0] = saved;
+    assert(replay.validate_owner(body, proposed, &checked).outcome == model.outcome.proved);
+}
+
+fn empty_arguments_keep_their_release_obligation_empty() void {
+    string[11] lines = {
+        "fn pass(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value); value = new(i32); return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut value = null;",
+        "    value = pass(move(value));",
+        "    value = replace(move(value));",
+        "    del(value);",
+        "    return 0;",
+        "}",
+    };
+    string[3] names = {"main", "pass", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn returned_replacements_keep_a_fresh_source() void {
+    string[13] lines = {
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value);",
+        "    value = new(i32);",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut value = new(i32);",
+        "    value = replace(move(value));",
+        "    i32* view = value;",
+        "    i32 answer = *view;",
+        "    del(value);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 3);
+}
+
+fn unknown_calls_and_owning_callee_calls_remain_incomplete() void {
+    string[8] lines = {
+        "fn pass(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn wrap(i32 mut* own value) i32 mut* own { return pass(move(value)); }",
+        "fn main() i32 {",
+        "    i32 mut* own value = new(i32);",
+        "    i32 mut* own returned = wrap(move(value));",
+        "    del(returned);",
+        "    return 0;",
+        "}",
+    };
+    string[1] entry = {"main"};
+    proof_env.env mut* own missing = proof_env.make(lines[..], entry[..]);
+    defer proof_env.drop_made(move(missing));
+    model.result absent = proof_env.prove(missing);
+    assert(absent.outcome == model.outcome.incomplete &&
+        absent.reason == model.reason.missing_summary && absent.at.line == 5);
+    string[3] names = {"main", "wrap", "pass"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+}
+
+fn an_owner_body_cannot_hide_an_input_access() void {
+    string[9] lines = {
+        "fn write(i32 mut* own value) i32 mut* own {",
+        "    *value = 13;",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own empty = null;",
+        "    i32 mut* own result = write(move(empty));",
+        "    del(result); return 0;",
+        "}",
+    };
+    string[2] names = {"main", "write"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete &&
+        verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+}
+
+fn a_symbolic_owner_obligation_does_not_prove_an_empty_input_violation() void {
+    string[10] lines = {
+        "fn replace(i32 mut* own value) i32 mut* own {",
+        "    i32 mut* own saved = move(value);",
+        "    return new(i32);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own empty = null;",
+        "    i32 mut* own returned = replace(move(empty));",
+        "    del(returned);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[1];
+    owner.candidate proposed = owner.suggest(body);
+    assert(proposed.complete && proposed.result_identity == 2 && !proposed.releases_input);
+    owner.relation mut checked = {};
+    model.result symbolic = replay.validate_owner(body, proposed, &checked);
+    assert(symbolic.outcome == model.outcome.incomplete);
+    assert(symbolic.reason == model.reason.invalid_candidate && symbolic.at.line == 3);
+    assert(checked.body == null);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.invalid_candidate && verdict.at.line == 3);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diag.record_count(diagnostics) == 1 && diagnostics->errors == 1);
+    diag.record error = diag.record_at(diagnostics, 0);
+    assert(error.loc.line == 3 &&
+        error.msg == "ownership proof is incomplete for this operation");
+}
+
+fn main() i32 {
+    a_symbolic_owner_obligation_does_not_prove_an_empty_input_violation();
+    an_owner_body_cannot_hide_an_input_access();
+    owner_candidates_require_complete_ordered_effects();
+    a_changed_body_needs_new_validation();
+    empty_arguments_keep_their_release_obligation_empty();
+    returned_replacements_keep_a_fresh_source();
+    unknown_calls_and_owning_callee_calls_remain_incomplete();
+    println("owning call summaries and boundaries ok");
+    return 0;
+}

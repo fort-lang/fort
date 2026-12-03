@@ -756,6 +756,11 @@ came here.
   `p` in `check(overwrite: p)` is the one read with `is_use` false (`spec/fir.md` 14), so an
   ownership analysis such as T-182 skips it, and V12 and V13 test every read. The pointers that
   the address of `p` loads come before it as uses (T-259): skip the test and not those loads.
+- **Owning scalar calls preserve allocation identities** (D17.22).
+  The replay transfer rules check each complete callee operation certificate.
+  The checker requires one returned owner and no other live allocation obligation.
+  Caller replay moves the argument before applying the checked release and fresh allocation effects.
+  It checks the actual destination after those effects. Borrows retain their original identities.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
