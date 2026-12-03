@@ -782,7 +782,8 @@ came here.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
   The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
   The foreign preservation premise keeps validated caller identities and release history.
-  Owner transfers, reference results, variable arguments, and normal exit remain incomplete.
+  The scalar body path leaves owner transfers, reference results, variable arguments, and
+  explicit process exit incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
   Replay keeps the original integer element type beside each allocation identity.
   A direct typed access requires that exact element type for its width, alignment, and extent.
@@ -812,11 +813,24 @@ came here.
   Replay derives transfer facts at those positions. A candidate supplies no source liveness.
   `proof.span.window` checks exact narrowed byte windows against their reaching windows.
   A header length stays available after its designated allocation retires.
-  Bounds failure aborts the path. Bounds success does not establish source liveness.
+  A bounds failure ends the body-only path with abort. A passed check gives no liveness fact.
   This path supports integer spans, exact nonnegative bounds, and acyclic direct calls.
   Unknown bounds, unsupported effects, and recursive calls give incomplete proof.
   Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replayed statements.
   Each body certificate permits 1,024 statements and terminators together.
+- **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).
+  `proof.program.prove_executable` starts from checked initial module data.
+  It tracks supported own pointer and span globals in the same storage table as frame slots.
+  An address held for a global store keeps the identity of that slot.
+  The terminating call checks its status operand before it checks the live owner slots.
+  Caller frames keep their owner slots while they wait for the call.
+  The replay stops before any pending result store or deferred release.
+  The exact checked `std.libc` exit declarations supply normal exit. Its abort declaration supplies
+  abort with no cleanup obligation. Other nonreturning declarations and traps give incomplete proof.
+  The replay checks the selected shutdown operations before the terminal call.
+  A failed check needs a proof of its runtime path.
+  An ordinary entry return needs the emitted wrapper proof.
+  Full runtime startup and flush operations need separate proof support.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`
   whose arms lend takes the lent type and a copy fills it, and an owning `?:` or `cast` is read by
