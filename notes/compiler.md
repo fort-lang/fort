@@ -796,6 +796,21 @@ came here.
   Flat borrowed `i32*` fields are supported. Other field layouts give incomplete proof.
   The field path permits 16 fields and 256 certificate operations per body.
   Replay stops with incomplete proof after 16,384 statements and terminators across calls.
+- **Span proof reads a stored header after its bound calls** (D6.3, D17.22).
+  `proof.span` gives each local header separate storage from its designated allocation.
+  Borrowed parameters copy references and keep those header identities.
+  An indirect typed header store replaces its contents without reading the former borrow.
+  The call boundary checks borrowed arguments before the callee starts, including an aborting callee.
+  A void call keeps its effects and requires no result storage.
+  `proof.span.certificate` checks each proposed statement and terminator position against verified FIR.
+  Replay derives transfer facts at those positions. A candidate supplies no source liveness.
+  `proof.span.window` checks exact narrowed byte windows against their reaching windows.
+  A header length stays available after its designated allocation retires.
+  Bounds failure aborts the path. Bounds success does not establish source liveness.
+  This path supports integer spans, exact nonnegative bounds, and acyclic direct calls.
+  Unknown bounds, unsupported effects, and recursive calls give incomplete proof.
+  Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replayed statements.
+  Each body certificate permits 1,024 statements and terminators together.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`
   whose arms lend takes the lent type and a copy fills it, and an owning `?:` or `cast` is read by

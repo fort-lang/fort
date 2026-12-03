@@ -1,0 +1,63 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| span call arguments precede abort
+/// Checks borrowed arguments before an aborting direct callee starts.
+import fort.proof.model;
+import proof_env;
+
+fn aborting_call(bool pointer, bool returns_void, bool stale) void {
+    string[12] mut lines = {
+        "fn consume(i32@ value) u64 {",
+        "    assert(false);",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    i32@ marker = {};",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    i32@ view = owner;",
+        "    del(owner);",
+        "    u64 result = consume(view);",
+        "    return 0;",
+        "}",
+    };
+    if (pointer) {
+        lines[0] = "fn consume(i32* value) u64 {";
+        lines[6] = "    i32 mut* own owner = new(i32);";
+        lines[7] = "    i32* view = owner;";
+    }
+    if (returns_void) {
+        lines[0] = pointer ? "fn consume(i32* value) void {" :
+            "fn consume(i32@ value) void {";
+        lines[2] = "    return;";
+        lines[9] = "    consume(view);";
+    }
+    if (!stale) {
+        lines[8] = "";
+    }
+    string[2] names = {"main", "consume"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (stale) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 10 && verdict.related.line == 9);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.reason == model.reason.none);
+    }
+}
+
+fn main() i32 {
+    aborting_call(false, false, true);
+    aborting_call(false, true, true);
+    aborting_call(true, false, true);
+    aborting_call(true, true, true);
+    aborting_call(false, false, false);
+    aborting_call(false, true, false);
+    aborting_call(true, false, false);
+    aborting_call(true, true, false);
+    println("span call arguments precede abort");
+    return 0;
+}

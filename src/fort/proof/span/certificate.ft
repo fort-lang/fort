@@ -1,0 +1,77 @@
+/// Checks the position of each proposed operation against unchanged verified FIR.
+import fort.fir;
+import fort.proof.model;
+
+u32 MAX_OPERATIONS = 1024;
+
+struct operation {
+    fir.statement* statement;
+    fir.terminator* edge;
+}
+
+struct candidate {
+    fir.func* body;
+    operation[MAX_OPERATIONS] operations;
+    u32 count;
+    bool complete;
+}
+
+fn suggest(fir.func* body) candidate {
+    candidate mut proposed = {.body = body};
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut position = 0;
+        while (position <= fir.block_statement_count(body, block)) {
+            if (proposed.count == MAX_OPERATIONS) {
+                return proposed;
+            }
+            operation mut item = {};
+            if (position == fir.block_statement_count(body, block)) {
+                item.edge = &fir.block_at(body, block)->term;
+            } else {
+                item.statement = fir.block_statement(body, block, position);
+            }
+            proposed.operations[proposed.count] = item;
+            proposed.count += 1;
+            position += 1;
+        }
+        block += 1;
+    }
+    proposed.complete = true;
+    return proposed;
+}
+
+/// A candidate supplies no transfer facts. Replay derives them at these checked FIR positions.
+fn validate(fir.func* body, candidate proposed) model.result {
+    if (proposed.body != body) {
+        return model.missing(model.reason.body_identity, model.location(body));
+    }
+    if (!proposed.complete || proposed.count > MAX_OPERATIONS) {
+        return model.missing(model.reason.invalid_candidate, model.location(body));
+    }
+    u32 mut count = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut position = 0;
+        while (position <= fir.block_statement_count(body, block)) {
+            bool edge = position == fir.block_statement_count(body, block);
+            if (count >= proposed.count ||
+                (edge && (proposed.operations[count].edge != &fir.block_at(body, block)->term ||
+                          proposed.operations[count].statement != null)) ||
+                (!edge && (proposed.operations[count].statement !=
+                           fir.block_statement(body, block, position) ||
+                           proposed.operations[count].edge != null))) {
+                return model.missing(model.reason.invalid_candidate,
+                    edge ? fir.block_at(body, block)->term.loc :
+                    fir.block_statement(body, block, position)->loc);
+            }
+            count += 1;
+            position += 1;
+        }
+        block += 1;
+    }
+    if (count != proposed.count) {
+        return model.missing(model.reason.invalid_candidate, model.location(body));
+    }
+    return model.result{.outcome = model.outcome.proved};
+}
