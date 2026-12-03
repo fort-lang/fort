@@ -710,25 +710,174 @@ class ControlFlowTest(ModelTest):
         self.assertEqual(result.steps, 1)
 
 
-class InputBoundaryTest(ModelTest):
-    def test_aggregate_results_are_unsupported_before_any_operation_runs(self):
-        for layout in ("pair", "array", "borrow_record", "unit"):
-            with self.subTest(layout=layout):
-                aggregate = function("aggregate", slots=(m.Slot("value", layout),), result=layout,
-                                     end=m.Return(m.Move(m.Local("value"))))
-                value = program((m.Allocate(m.Local("p")),
-                                 m.Call("aggregate", destination=m.Local("out"))),
-                                slots=(m.Slot("p", "owner"), m.Slot("out", layout)),
-                                functions=(aggregate,))
-                result = self.failure(value, m.Category.UNSUPPORTED, m.Status.UNSUPPORTED)
-                self.assertEqual(result.steps, 0)
-                self.assertEqual(result.allocations, ())
+class AggregateResultTest(ModelTest):
+    layouts = LAYOUTS + (
+        m.Layout("box", (m.Leaf(("view",), m.Kind.BORROW, "int"),)),
+        m.Layout("box_ref", (m.Leaf((), m.Kind.BORROW, "box", True),)),
+        m.Layout(
+            "owned_box",
+            (m.Leaf(("item",), m.Kind.OWNER, "int", True), m.Leaf(("view",), m.Kind.BORROW, "int")),
+        ),
+    )
 
-    def test_uncalled_aggregate_result_is_also_unsupported(self):
-        unused = function("unused", result="pair", end=m.Return(m.Zero()))
-        result = self.failure(program(functions=(unused,)),
-                              m.Category.UNSUPPORTED, m.Status.UNSUPPORTED)
-        self.assertEqual(result.steps, 0)
+    def borrowed_result(self, case):
+        left, right = m.Local("left"), m.Local("right")
+        result, other = m.Local("result"), m.Local("other")
+        saved_view = m.Local("saved", ("view",))
+        operations = [
+            m.Allocate(left),
+            m.Allocate(right),
+            m.Store(m.Deref(left), m.Literal(13)),
+            m.Store(m.Deref(right), m.Literal(17)),
+        ]
+        if case in ("same_output", "separate_output"):
+            parameters = (
+                m.Slot("out", "box_ref"),
+                m.Slot("value", "view"),
+                m.Slot("replacement", "view"),
+            )
+            out = result if case == "same_output" else other
+            arguments = (m.Address(out), m.Lend(left), m.Lend(right))
+            deferred = m.Store(m.Deref(m.Local("out"), ("view",)), m.Copy(m.Local("replacement")))
+            operations.extend((m.Call("select", arguments, result), m.Release(right)))
+            read_from = result if case == "same_output" else other
+            operations.append(m.Read(m.Deref(m.Local(read_from.name, ("view",)))))
+        else:
+            parameters = (m.Slot("value", "view"), m.Slot("owned", "owner"))
+            source = left if case == "different_source" else right
+            arguments = (m.Lend(source), m.Move(right))
+            deferred = m.Release(m.Local("owned"))
+            operations.append(m.Call("select", arguments, result))
+            if case == "different_source":
+                operations.append(m.Read(m.Deref(m.Local("result", ("view",)))))
+        operations.append(m.Release(left))
+        callee = m.Function(
+            "select",
+            (
+                m.Block(
+                    "entry",
+                    (m.Store(saved_view, m.Copy(m.Local("value"))),),
+                    m.Jump(m.Edge("return", (deferred,))),
+                ),
+                m.Block("return", (), m.Return(m.Copy(m.Local("saved")))),
+            ),
+            parameters=parameters,
+            locals=(m.Slot("saved", "box"),),
+            result="box",
+        )
+        main = function(
+            "main",
+            operations,
+            slots=(
+                m.Slot("left", "owner"),
+                m.Slot("right", "owner"),
+                m.Slot("result", "box"),
+                m.Slot("other", "box"),
+            ),
+        )
+        return m.Program(self.layouts, (main, callee))
+
+    def owning_result(self, case):
+        saved_owner = m.Local("saved", ("item",))
+        result_owner = m.Local("result", ("item",))
+        if case == "owned_view_escapes":
+            view_source = m.Address(m.Local("temporary"))
+        else:
+            view_source = m.Lend(saved_owner)
+        callee = function(
+            "make",
+            (
+                m.Allocate(saved_owner),
+                m.Store(m.Deref(saved_owner), m.Literal(13)),
+                m.Store(m.Local("saved", ("view",)), view_source),
+            ),
+            slots=(m.Slot("saved", "owned_box"), m.Slot("temporary", "int")),
+            result="owned_box",
+            end=m.Return(m.Move(m.Local("saved"))),
+        )
+        operations = [m.Allocate(result_owner)] if case == "owned_leaf_overwrite" else []
+        operations.extend(
+            (
+                m.Call("make", destination=m.Local("result")),
+                m.Read(m.Deref(m.Local("result", ("view",)))),
+                m.Release(result_owner),
+            )
+        )
+        main = function("main", operations, slots=(m.Slot("result", "owned_box"),))
+        return m.Program(self.layouts, (main, callee))
+
+    def test_result_replaces_the_deferred_write_to_the_same_output(self):
+        result = self.normal(self.borrowed_result("same_output"))
+        self.assertEqual(atoms(result), [{(): 13}])
+        self.assertEqual(
+            result.allocations, (m.Allocation(1, "int", False), m.Allocation(2, "int", False))
+        )
+
+    def test_separate_output_keeps_the_deferred_write_origin(self):
+        result = self.failure(self.borrowed_result("separate_output"), m.Category.DANGLING)
+        self.assertEqual(result.failure.site, m.Site("main", "entry", 6))
+
+    def test_deferred_release_of_a_different_source_keeps_the_result_live(self):
+        result = self.normal(self.borrowed_result("different_source"))
+        self.assertEqual(atoms(result), [{(): 13}])
+        self.assertEqual(
+            result.allocations, (m.Allocation(1, "int", False), m.Allocation(2, "int", False))
+        )
+
+    def test_deferred_release_invalidates_the_saved_result_at_outward_transfer(self):
+        result = self.failure(self.borrowed_result("retired_source"), m.Category.DANGLING)
+        self.assertEqual(result.failure.site, m.Site("select", "return", 0))
+        self.assertEqual(result.observations, ())
+
+    def test_moved_result_keeps_its_owned_allocation_and_borrowed_field(self):
+        result = self.normal(self.owning_result("owned_view_lives"))
+        self.assertEqual(atoms(result), [{(): 13}])
+        self.assertEqual(result.allocations, (m.Allocation(1, "int", False),))
+
+    def test_result_store_rejects_a_live_owner_in_the_destination(self):
+        result = self.failure(self.owning_result("owned_leaf_overwrite"), m.Category.OVERWRITE)
+        self.assertEqual(result.failure.site, m.Site("main", "entry", 1))
+
+    def test_moved_result_cannot_borrow_the_ending_frame(self):
+        result = self.failure(self.owning_result("owned_view_escapes"), m.Category.ESCAPE)
+        self.assertEqual(result.failure.site, m.Site("make", "entry", 3))
+
+
+class InputBoundaryTest(ModelTest):
+    def test_equal_leaf_count_with_a_different_result_layout_rejects_before_the_call(self):
+        aggregate = function(
+            "aggregate",
+            (m.Read(m.Local("value")),),
+            parameters=(m.Slot("owner", "owner"),),
+            slots=(m.Slot("value", "borrow_record"),),
+            result="borrow_record",
+            end=m.Return(m.Copy(m.Local("value"))),
+        )
+        result = self.failure(
+            program(
+                (m.Call("aggregate", (m.Copy(m.Local("owner")),), m.Local("out")),),
+                slots=(m.Slot("out", "view"), m.Slot("owner", "owner")),
+                functions=(aggregate,),
+            ),
+            m.Category.TYPE,
+            m.Status.INVALID,
+        )
+        self.assertEqual(result.failure.site, m.Site("main", "entry", 0))
+        self.assertEqual(result.failure.detail, "call result layout differs")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.observations, ())
+
+    def test_zero_leaf_result_uses_caller_storage(self):
+        aggregate = function("aggregate", result="unit", end=m.Return(m.Zero()))
+        result = self.normal(
+            program(
+                (m.Call("aggregate", destination=m.Local("out")), m.Read(m.Local("out"))),
+                slots=(m.Slot("out", "unit"),),
+                functions=(aggregate,),
+            )
+        )
+        self.assertEqual(atoms(result), [{}])
+        self.assertEqual(result.allocations, ())
 
     def test_aggregate_out_parameter_keeps_field_and_move_operations(self):
         fill = function("fill", (
