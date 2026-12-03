@@ -2,6 +2,7 @@
 import fort.diag;
 import fort.fir;
 import fort.prim;
+import fort.proof.field.summary as field_summary;
 import fort.proof.model;
 import fort.types;
 
@@ -14,6 +15,7 @@ struct cell {
     bool active;
     bool initialized;
     bool bit;
+    bool object;
     source source;
     u32 released_block;
     u32 released_position;
@@ -23,6 +25,10 @@ struct frame {
     cell[model.MAX_LOCALS] slots;
     bool live;
     bool read_source;
+    cell field;
+    bool object_ended;
+    u32 ended_block;
+    u32 ended_position;
 }
 
 struct entry {
@@ -51,17 +57,30 @@ fn boolean(types.node* ty) bool {
         ty->prim == prim.prim_kind.prim_bool;
 }
 
+fn structure(types.node* ty) bool {
+    return field_summary.is_structure(ty) && fir.struct_field_count(ty) == 1 &&
+        fir.struct_field_type(ty, 0)->elem->prim == prim.prim_kind.prim_i32;
+}
+
+fn object_reference(types.node* ty) bool {
+    return field_summary.is_reference(ty) && structure(ty->elem);
+}
+
+fn same_cell(cell a, cell b) bool {
+    return a.active == b.active && a.initialized == b.initialized && a.bit == b.bit &&
+        a.object == b.object && a.source == b.source && a.released_block == b.released_block &&
+        a.released_position == b.released_position;
+}
+
 fn equal(frame* left, frame* right, u32 locals) bool {
-    if (left->live != right->live || left->read_source != right->read_source) {
+    if (left->live != right->live || left->read_source != right->read_source ||
+        !same_cell(left->field, right->field) || left->object_ended != right->object_ended ||
+        left->ended_block != right->ended_block || left->ended_position != right->ended_position) {
         return false;
     }
     u32 mut i = 0;
     while (i < locals) {
-        cell a = left->slots[i];
-        cell b = right->slots[i];
-        if (a.active != b.active || a.initialized != b.initialized || a.bit != b.bit ||
-            a.source != b.source || a.released_block != b.released_block ||
-            a.released_position != b.released_position) {
+        if (!same_cell(left->slots[i], right->slots[i])) {
             return false;
         }
         i += 1;
@@ -82,11 +101,29 @@ fn find(candidate* proposed, u32 block, frame* before, u32 locals) u32 {
 }
 
 fn coherent(fir.func* body, frame* before) bool {
+    if (before->field.object || before->field.bit ||
+        (before->object_ended && before->field.active) ||
+        (before->field.source != source.empty &&
+         (!before->field.active || !before->field.initialized)) ||
+        (before->field.source == source.current && !before->live)) {
+        return false;
+    }
     u32 mut owners = 0;
+    u32 mut objects = 0;
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         cell item = before->slots[i];
         types.node* ty = fir.local_at(body, i)->ty;
+        if (structure(ty)) {
+            objects += 1;
+            if (item.active != before->field.active ||
+                item.initialized != before->field.initialized) {
+                return false;
+            }
+        }
+        if (item.object && (!item.active || !item.initialized || !object_reference(ty))) {
+            return false;
+        }
         if (item.source != source.empty && (!item.active || !item.initialized ||
             !model.reference(ty))) {
             return false;
@@ -104,7 +141,9 @@ fn coherent(fir.func* body, frame* before) bool {
         }
         i += 1;
     }
-    return owners == (before->live ? 1 : 0);
+    cell empty = {};
+    return owners == (before->live ? 1 : 0) && objects <= 1 &&
+        (objects != 0 || (same_cell(before->field, empty) && !before->object_ended));
 }
 
 fn charge(u32 mut* remaining, diag.loc at) model.result {
@@ -112,5 +151,38 @@ fn charge(u32 mut* remaining, diag.loc at) model.result {
         return model.missing(model.reason.limit, at);
     }
     *remaining -= 1;
+    return model.result{.outcome = model.outcome.proved};
+}
+
+fn failure(model.reason why, diag.loc at) model.result {
+    return model.result{.outcome = model.outcome.violation, .reason = why, .at = at};
+}
+
+fn check_source(fir.func* body, cell item, frame* flow, diag.loc at) model.result {
+    if (item.source == source.empty) {
+        return failure(model.reason.empty_source, at);
+    }
+    if (item.source == source.retired) {
+        model.result mut failed = failure(model.reason.released_source, at);
+        failed.related = fir.block_statement(body, item.released_block,
+            item.released_position)->loc;
+        u32 mut block = 0;
+        while (block < fir.block_count(body)) {
+            u32 mut position = 0;
+            while (position < fir.block_statement_count(body, block)) {
+                fir.statement* stmt = fir.block_statement(body, block, position);
+                if (stmt->kind == fir.stmt_kind.st_assign &&
+                    stmt->value.kind == fir.rvalue_kind.rv_alloc) {
+                    failed.source = stmt->loc;
+                }
+                position += 1;
+            }
+            block += 1;
+        }
+        return failed;
+    }
+    if (!flow->live) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
     return model.result{.outcome = model.outcome.proved};
 }

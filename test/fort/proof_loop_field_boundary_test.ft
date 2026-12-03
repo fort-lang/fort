@@ -1,0 +1,425 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| loop field candidates, calls, and boundaries ok
+/// Checks field writes, reaching paths, parameter cells, and unsupported combined effects.
+import fort.fir;
+import fort.proof;
+import fort.proof.field.inference;
+import fort.proof.field.summary as field_summary;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.loops.transfer;
+import fort.proof.model;
+import fort.proof.summary;
+import proof_env;
+import proof_loop_field_env;
+
+fn certify(proof_env.env* context) field_summary.relation {
+    field_summary.relation[1] fields = {};
+    summary.relation[1] scalar = {};
+    fir.func* called = context->closure[1];
+    field_summary.candidate proposed = inference.suggest(called, fields[..], scalar[..]);
+    assert(field_summary.validate(called, proposed, fields[..], scalar[..]).outcome ==
+        model.outcome.proved);
+    return field_summary.relation{called};
+}
+
+fn a_header_cannot_omit_the_retired_field() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {certify(context)};
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, fields[..]);
+    defer loops.drop_candidate(move(proposed));
+    assert(loops.validate_with_fields(body, proposed, bounds, fields[..]).outcome ==
+        model.outcome.proved);
+    u32 mut removed = 0;
+    u32 mut i = 0;
+    while (i < proposed->len) {
+        fir.terminator term = fir.block_at(body, proposed->entries[i].block)->term;
+        if (proposed->entries[i].before.field.source == state.source.retired &&
+            term.kind == fir.term_kind.tk_switch && term.loc.line == 14) {
+            proposed->len -= 1;
+            proposed->entries[i] = proposed->entries[proposed->len];
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    assert(removed == 2);
+    model.result missing = loops.validate_with_fields(body, proposed, bounds, fields[..]);
+    assert(missing.outcome == model.outcome.incomplete &&
+        missing.reason == model.reason.invalid_candidate);
+}
+
+fn a_certificate_cannot_skip_the_callee_write() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {};
+    summary.relation[1] scalar = {};
+    fir.func* called = context->closure[1];
+    field_summary.candidate mut proposed = inference.suggest(called, fields[..], scalar[..]);
+    assert(proposed.complete && proposed.count == 1);
+    proposed.count = 0;
+    model.result missing = field_summary.validate(called, proposed, fields[..], scalar[..]);
+    assert(missing.outcome == model.outcome.incomplete &&
+        missing.reason == model.reason.invalid_candidate && missing.at.line == 4);
+}
+
+fn a_changed_callee_cannot_reuse_the_old_loop_candidate() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] mut fields = {certify(context)};
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, fields[..]);
+    defer loops.drop_candidate(move(proposed));
+    fir.statement mut* write = &context->bodies[1].blocks.items[0].statements.items[0];
+    write->value = fir.rvalue_use(&context->bodies[1],
+        fir.operand_const(fir.const_null(fir.place_type(context->closure[1], write->place))));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    fields[0] = certify(context);
+    model.result changed = loops.validate_with_fields(body, proposed, bounds, fields[..]);
+    assert(changed.outcome == model.outcome.incomplete &&
+        changed.reason == model.reason.invalid_candidate);
+}
+
+fn an_extra_candidate_cannot_supply_a_violation() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(0);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {certify(context)};
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, fields[..]);
+    defer loops.drop_candidate(move(proposed));
+    u32 mut read_block = model.MAX_BLOCKS;
+    u32 mut release_block = model.MAX_BLOCKS;
+    u32 mut release_position = 0;
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 18) {
+                read_block = block;
+            }
+            if (stmt->kind == fir.stmt_kind.st_del) {
+                release_block = block;
+                release_position = i;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    assert(read_block < fir.block_count(body) && release_block < fir.block_count(body));
+    state.frame mut forged = {};
+    u32 mut slot = 0;
+    while (slot < fir.local_count(body)) {
+        forged.slots[slot] = state.cell{.active = true, .initialized = true};
+        slot += 1;
+    }
+    forged.field = state.cell{.active = true, .initialized = true,
+        .source = state.source.retired, .released_block = release_block,
+        .released_position = release_position};
+    assert(state.coherent(body, &forged));
+    u32 mut work = state.MAX_WORK;
+    u32 mut target = model.MAX_BLOCKS;
+    model.result unsafe_read = transfer.block_with_fields(body, read_block, &forged,
+        &work, &target, fields[..]);
+    assert(unsafe_read.outcome == model.outcome.violation &&
+        unsafe_read.reason == model.reason.released_source);
+    proposed->entries[proposed->len] = state.entry{read_block, forged};
+    proposed->len += 1;
+    model.result extra = loops.validate_with_fields(body, proposed, bounds, fields[..]);
+    assert(extra.outcome == model.outcome.incomplete &&
+        extra.reason == model.reason.invalid_candidate);
+}
+
+fn expect(string@ lines, string@ names, model.outcome expected, model.reason why,
+    u32 line) void {
+    proof_env.env mut* own context = proof_env.make(lines, names);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (verdict.outcome != expected || verdict.reason != why || verdict.at.line != line) {
+        eprintln("loop boundary at ", verdict.at.line, ", reason ", cast(verdict.reason, u32));
+    }
+    assert(verdict.outcome == expected && verdict.reason == why && verdict.at.line == line);
+}
+
+fn a_parameter_cell_does_not_change_the_caller_alias() void {
+    string[15] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* mut p, box mut* actual, i32* v) void { p = actual; p->view = v; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    box mut* absent = null;",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        publish(absent, &item, owner);",
+        "        del(owner); again = false;",
+        "    }",
+        "    absent->view = null;",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    expect(lines[..], names[..], model.outcome.violation, model.reason.empty_source, 13);
+}
+
+fn unsupported_callee_effects_remain_incomplete() void {
+    string[12] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32 mut* v) void { p->view = v; *v = 7; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); publish(&item, owner);",
+        "        del(owner); again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    expect(lines[..], names[..], model.outcome.incomplete, model.reason.unsupported, 2);
+}
+
+fn a_live_owner_prevents_normal_exit() void {
+    string[12] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); publish(&item, owner);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    expect(lines[..], names[..], model.outcome.violation, model.reason.owner_obligation, 11);
+}
+
+fn callee_operations_count_against_the_loop_work_limit() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {certify(context)};
+    state.limits mut bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_with_fields(context->closure[0],
+        bounds, fields[..]);
+    defer loops.drop_candidate(move(proposed));
+    u32 mut needed = 0;
+    u32 mut i = 0;
+    while (i < proposed->len) {
+        needed += fir.block_statement_count(context->closure[0], proposed->entries[i].block) + 1;
+        i += 1;
+    }
+    bounds.work = needed;
+    model.result missing = loops.validate_with_fields(context->closure[0], proposed, bounds,
+        fields[..]);
+    assert(missing.outcome == model.outcome.incomplete && missing.reason == model.reason.limit);
+}
+
+fn refreshing_the_field_does_not_revive_a_saved_borrow() void {
+    string[21] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    bool mut second = false;",
+        "    i32* mut saved = null;",
+        "    i32 mut sum = 0;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        publish(&item, owner);",
+        "        if (second) { sum = *saved; }",
+        "        saved = item.view;",
+        "        del(owner);",
+        "        again = !second;",
+        "        second = true;",
+        "    }",
+        "    return sum;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "publish"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation &&
+        verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 13 && verdict.related.line == 15 && verdict.source.line == 11);
+}
+
+fn a_callee_read_still_checks_the_retired_field() void {
+    string[19] lines = {
+        "struct box { i32* view; }",
+        "fn inspect(box* p) void { i32* saved = p->view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    bool mut second = false;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        if (second) { inspect(&item); }",
+        "        publish(&item, owner);",
+        "        del(owner);",
+        "        again = !second;",
+        "        second = true;",
+        "    }",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[3] names = {"main", "publish", "inspect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation &&
+        verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 2 && verdict.related.line == 13 && verdict.source.line == 10);
+}
+
+fn nested_calls_keep_the_actual_field() void {
+    string[15] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn wrap(box mut* mut p, box mut* actual, i32* v) void { p = actual; publish(p, v); }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    i32 mut sum = 0;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); wrap(null, &item, owner);",
+        "        sum = *item.view; del(owner);",
+        "        again = false;",
+        "    }",
+        "    return sum;",
+        "}",
+    };
+    string[3] names = {"main", "wrap", "publish"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 10);
+}
+
+fn a_new_container_instance_needs_more_proof() void {
+    string[16] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    bool mut second = false;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        box mut item = {};",
+        "        owner = new(i32); publish(&item, owner);",
+        "        del(owner);",
+        "        again = !second;",
+        "        second = true;",
+        "    }",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "publish"};
+    expect(lines[..], names[..], model.outcome.incomplete, model.reason.unsupported, 8);
+}
+
+fn two_fields_need_more_proof() void {
+    string[12] lines = {
+        "struct box { i32* view; i32* other; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); publish(&item, owner);",
+        "        del(owner); again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    expect(lines[..], names[..], model.outcome.incomplete, model.reason.unsupported, 4);
+}
+
+fn a_trap_cannot_supply_a_loop_exit_fact() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {certify(context)};
+    state.limits bounds = state.default_limits();
+    fir.func mut* body = &context->bodies[0];
+    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, fields[..]);
+    defer loops.drop_candidate(move(proposed));
+    assert(body->blocks.items[2].term.loc.line == 14);
+    body->blocks.items[2].term.kind = fir.term_kind.tk_trap;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result missing = loops.validate_with_fields(body, proposed, bounds, fields[..]);
+    assert(missing.outcome == model.outcome.incomplete &&
+        missing.reason == model.reason.unsupported && missing.at.line == 14);
+}
+
+fn an_ended_container_does_not_follow_the_allocation() void {
+    string[16] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* p, i32* v) void { p->view = v; }",
+        "fn main() i32 {",
+        "    box mut* mut alias = null;",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32);",
+        "        {",
+        "            box mut item = {}; publish(&item, owner); alias = &item;",
+        "        }",
+        "        i32 value = *alias->view;",
+        "        del(owner); again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation &&
+        verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 12 && verdict.related.line == 11);
+}
+
+fn main() i32 {
+    a_header_cannot_omit_the_retired_field();
+    a_certificate_cannot_skip_the_callee_write();
+    a_changed_callee_cannot_reuse_the_old_loop_candidate();
+    an_extra_candidate_cannot_supply_a_violation();
+    a_parameter_cell_does_not_change_the_caller_alias();
+    unsupported_callee_effects_remain_incomplete();
+    a_live_owner_prevents_normal_exit();
+    callee_operations_count_against_the_loop_work_limit();
+    refreshing_the_field_does_not_revive_a_saved_borrow();
+    a_callee_read_still_checks_the_retired_field();
+    nested_calls_keep_the_actual_field();
+    a_new_container_instance_needs_more_proof();
+    two_fields_need_more_proof();
+    a_trap_cannot_supply_a_loop_exit_fact();
+    an_ended_container_does_not_follow_the_allocation();
+    println("loop field candidates, calls, and boundaries ok");
+    return 0;
+}

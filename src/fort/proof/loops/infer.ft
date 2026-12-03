@@ -1,10 +1,12 @@
 /// Proposes reachable block alternatives within explicit state and work limits.
 import fort.fir;
+import fort.proof.field.summary as field_summary;
 import fort.proof.loops.state;
 import fort.proof.loops.transfer;
 import fort.proof.model;
 
-fn suggest(fir.func* body, state.limits bounds) state.candidate mut* own {
+fn suggest_with_fields(fir.func* body, state.limits bounds,
+    field_summary.relation@ known) state.candidate mut* own {
     state.candidate mut* own proposed = new(state.candidate);
     proposed->body = body;
     if (bounds.states == 0 || bounds.states > state.MAX_STATES || bounds.work > state.MAX_WORK ||
@@ -25,7 +27,8 @@ fn suggest(fir.func* body, state.limits bounds) state.candidate mut* own {
         proposed->entries[proposed->len] = state.entry{cursor, flow};
         proposed->len += 1;
         u32 mut target = model.MAX_BLOCKS;
-        model.result checked = transfer.block(body, cursor, &flow, &work, &target);
+        model.result checked = transfer.block_with_fields(body, cursor, &flow, &work,
+            &target, known);
         if (checked.outcome == model.outcome.incomplete) {
             proposed->failure = checked;
             return move(proposed);
@@ -37,4 +40,9 @@ fn suggest(fir.func* body, state.limits bounds) state.candidate mut* own {
         cursor = target;
     }
     return move(proposed);
+}
+
+fn suggest(fir.func* body, state.limits bounds) state.candidate mut* own {
+    field_summary.relation@ known = {};
+    return suggest_with_fields(body, bounds, known[..]);
 }

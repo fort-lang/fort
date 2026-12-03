@@ -769,8 +769,14 @@ came here.
   the initial state and each back edge. The checker follows established states from the real entry.
   Candidate membership checks each edge without supplying its transfer facts. Extra unreachable
   candidates cannot supply a violation witness. Limits and unsupported operations give incomplete proof.
-  `proof.prove` selects this path after FIR verification for a single-body cyclic closure with boolean
-  state. Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
+  `proof.prove` selects this path after FIR verification for a cyclic entry with boolean state.
+  It validates the direct callee certificates before loop inference and checking.
+  Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
+  The field loop path checks the same finite state after each checked void call and at each loop edge.
+  It supports one named container with one borrowed `i32*` field. Parameter cells remain separate.
+  Release retires both field and local sources. A field replacement reads no prior borrow.
+  Repeated container storage entry stays incomplete.
+  This path has no fresh local storage identities.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).

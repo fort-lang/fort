@@ -1,6 +1,7 @@
 /// Validates finite ownership invariants against unchanged verified FIR.
 import fort.diag;
 import fort.fir;
+import fort.proof.field.summary as field_summary;
 import fort.proof.loops.infer;
 import fort.proof.loops.state;
 import fort.proof.loops.transfer;
@@ -64,9 +65,18 @@ fn supported(fir.func* body) model.result {
         return model.missing(model.reason.unsupported, model.location(body));
     }
     u32 mut i = 0;
+    u32 mut objects = 0;
     while (i < fir.local_count(body)) {
         types.node* ty = fir.local_at(body, i)->ty;
-        if (!model.scalar(ty) && !model.reference(ty) && !state.boolean(ty)) {
+        if (state.structure(ty)) {
+            objects += 1;
+            if (objects > 1 || fir.local_at(body, i)->kind != fir.local_kind.lk_named) {
+                return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
+            }
+        }
+        if (!model.scalar(ty) && !model.reference(ty) && !state.boolean(ty) &&
+            !state.structure(ty) && !state.object_reference(ty) &&
+            ty->kind != types.type_kind.k_void) {
             return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
         }
         i += 1;
@@ -91,17 +101,30 @@ fn supported(fir.func* body) model.result {
     return transfer.success();
 }
 
+fn release_anchor(fir.func* body, state.cell item) bool {
+    return item.source != state.source.retired ||
+        (item.released_block < fir.block_count(body) &&
+         item.released_position < fir.block_statement_count(body, item.released_block) &&
+         fir.block_statement(body, item.released_block,
+             item.released_position)->kind == fir.stmt_kind.st_del);
+}
+
 fn valid_anchors(fir.func* body, state.frame* before) bool {
+    if (!release_anchor(body, before->field)) {
+        return false;
+    }
+    if (before->object_ended && (before->ended_block >= fir.block_count(body) ||
+        before->ended_position >= fir.block_statement_count(body, before->ended_block) ||
+        fir.block_statement(body, before->ended_block,
+            before->ended_position)->kind != fir.stmt_kind.st_dead ||
+        !state.structure(fir.local_at(body, fir.block_statement(body, before->ended_block,
+            before->ended_position)->local)->ty))) {
+        return false;
+    }
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
-        state.cell item = before->slots[i];
-        if (item.source == state.source.retired) {
-            if (item.released_block >= fir.block_count(body) ||
-                item.released_position >= fir.block_statement_count(body, item.released_block) ||
-                fir.block_statement(body, item.released_block,
-                    item.released_position)->kind != fir.stmt_kind.st_del) {
-                return false;
-            }
+        if (!release_anchor(body, before->slots[i])) {
+            return false;
         }
         i += 1;
     }
@@ -109,7 +132,8 @@ fn valid_anchors(fir.func* body, state.frame* before) bool {
 }
 
 /// The caller supplies verified FIR. Candidate facts never supply verification evidence.
-fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) model.result {
+fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits bounds,
+    field_summary.relation@ known) model.result {
     diag.loc at = model.location(body);
     if (proposed->body != body) {
         return model.missing(model.reason.body_identity, at);
@@ -148,7 +172,8 @@ fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) mode
         u32 cursor = proposed->entries[index].block;
         // Start from the established edge state, not from untrusted candidate contents.
         u32 mut target = model.MAX_BLOCKS;
-        model.result checked = transfer.block(body, cursor, &flow, &work, &target);
+        model.result checked = transfer.block_with_fields(body, cursor, &flow, &work,
+            &target, known);
         if (checked.outcome != model.outcome.proved) {
             return checked;
         }
@@ -184,22 +209,32 @@ fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) mode
 }
 
 // The proof driver verifies the body and all closure summaries before this call.
-fn prove(fir.func* body) model.result {
+fn prove_with_fields(fir.func* body, field_summary.relation@ known) model.result {
     state.limits bounds = state.default_limits();
     model.result shape = supported(body);
     if (shape.outcome != model.outcome.proved) {
         return shape;
     }
-    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, known);
     defer drop_candidate(move(proposed));
     if (proposed->failure.outcome == model.outcome.incomplete &&
         proposed->failure.reason != model.reason.none) {
         return proposed->failure;
     }
-    return validate(body, proposed, bounds);
+    return validate_with_fields(body, proposed, bounds, known);
 }
 
 fn drop_candidate(state.candidate mut* own proposed) void {
     del(proposed->entries);
     del(proposed);
+}
+
+fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) model.result {
+    field_summary.relation@ known = {};
+    return validate_with_fields(body, proposed, bounds, known[..]);
+}
+
+fn prove(fir.func* body) model.result {
+    field_summary.relation@ known = {};
+    return prove_with_fields(body, known[..]);
 }
