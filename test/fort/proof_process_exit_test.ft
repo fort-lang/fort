@@ -1,0 +1,166 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| process exit proof ok
+import check_env;
+import fort.diag;
+import fort.fir_verify;
+import fort.proof.model;
+import fort.proof.program;
+import lower_env;
+import modules_env;
+import std.str;
+import std.strbuf;
+
+string[5] RUNTIME = {
+    "import std.libc;",
+    "i32 mut@ own mut args_store = {};",
+    "fn init_args() void { del(args_store); args_store = new(i32, 1); }",
+    "fn flush_all() void {}",
+    "fn exit(i32 code) noreturn { shutdown(); libc.exit(code & 255); }",
+};
+
+string SHUTDOWN = "fn shutdown() void { flush_all(); del(args_store); }\n";
+
+string[1] ABORT = {"fn finish() noreturn { libc.abort(); }"};
+string[1] EXIT = {"fn finish() noreturn { rt.exit(21); }"};
+
+fn append_lines(strbuf.str_buf mut* out, string@ lines) void {
+    u64 mut i = 0;
+    while (i < lines.len) {
+        strbuf.append(out, lines[i]);
+        strbuf.push(out, '\n');
+        i += 1;
+    }
+}
+
+fn prepare_sources(check_env.env mut* context, string@ helpers, string entry,
+    string shutdown) void {
+    check_env.add3(context, "std/libc.ft", "extern fn exit(i32 code) noreturn;\n",
+        "extern fn _exit(i32 code) noreturn; extern fn abort() noreturn;\n",
+        "extern fn unknown_stop() noreturn;\n");
+    strbuf.str_buf mut text = strbuf.create();
+    append_lines(&text, RUNTIME[..]);
+    strbuf.append(&text, shutdown);
+    append_lines(&text, lower_env.RUNTIME[..]);
+    check_env.add(context, "std/rt.ft", strbuf.view(&text));
+    modules_env.std_dir_without_runtime(&context->m, "std");
+    strbuf.clear(&text);
+    strbuf.append(&text, "import extern; import std.rt; import std.libc;\n");
+    append_lines(&text, helpers);
+    strbuf.append(&text, entry);
+    check_env.add(context, "main.ft", strbuf.view(&text));
+    del(text.data);
+}
+
+fn expect(string@ helpers, string entry, string shutdown, model.outcome expected,
+    model.termination ending, u32 owner_line, string owner_file) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    prepare_sources(context, helpers, entry, shutdown);
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("process exit source does not check");
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    fir_verify.runtime rt = fir_verify.runtime_of(&context->ck);
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set, rt, prepared, &why));
+    u64 mut entry_index = 0;
+    while (program.bodies(prepared)[entry_index]->sym->name != "main") {
+        entry_index += 1;
+    }
+    model.result verdict = program.prove_executable(prepared, entry_index);
+    if (verdict.outcome != expected || verdict.termination != ending) {
+        eprintln("proof outcome ", verdict.outcome, ", reason ", verdict.reason, ", termination ",
+            verdict.termination, ", source ", verdict.at.file, " ", verdict.at.line);
+    }
+    assert(verdict.outcome == expected && verdict.termination == ending);
+    if (expected == model.outcome.violation) {
+        assert(verdict.reason == model.reason.owner_obligation);
+        assert(str.ends_with(verdict.at.file, "std/rt.ft") && verdict.at.line == 5);
+        assert(verdict.related.line == owner_line);
+        assert(str.ends_with(verdict.related.file, owner_file));
+        diag.sink mut* own output = diag.make();
+        defer diag.drop_made(move(output));
+        model.report(verdict, output);
+        assert(diag.record_count(output) == 2);
+        assert(diag.record_at(output, 0).msg == "ownership proof found an outstanding owner");
+        assert(diag.record_at(output, 1).msg == "the outstanding owner is here");
+    }
+}
+
+fn checks_active_owners_at_exit() void {
+    expect(EXIT[..], "fn main() i32 { i32 mut* own item = new(i32); finish(); }\n",
+        SHUTDOWN, model.outcome.violation, model.termination.none, 3, "main.ft");
+    string[2] middle = {EXIT[0],
+        "fn stop() noreturn { i32 mut* own item = new(i32); finish(); }"};
+    expect(middle[..],
+        "fn main() i32 { stop(); }\n",
+        SHUTDOWN, model.outcome.violation, model.termination.none, 3, "main.ft");
+    string[1] final = {"fn finish() noreturn { i32 mut* own item = new(i32); rt.exit(21); }"};
+    expect(final[..],
+        "fn main() i32 { finish(); }\n",
+        SHUTDOWN, model.outcome.violation, model.termination.none, 2, "main.ft");
+    string[2] global_owner = {"i32 mut* own mut stored = null;", EXIT[0]};
+    expect(global_owner[..],
+        "fn main() i32 { del(stored); stored = new(i32); finish(); }\n",
+        SHUTDOWN, model.outcome.violation, model.termination.none, 2, "main.ft");
+}
+
+fn applies_only_completed_defers() void {
+    expect(EXIT[..],
+        "fn main() i32 { i32 mut* own item = new(i32); defer del(item); finish(); }\n",
+        SHUTDOWN, model.outcome.violation, model.termination.none, 3, "main.ft");
+    string[2] completed = {
+        "fn prep() void { i32 mut* own item = new(i32); defer del(item); }", EXIT[0]};
+    expect(completed[..],
+        "fn main() i32 { prep(); finish(); }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+}
+
+fn stops_before_a_pending_result() void {
+    string[2] helpers = {"fn finish() i32* { rt.exit(21); }",
+        "fn stop() i32* { return finish(); }"};
+    expect(helpers[..],
+        "fn main() i32 { i32* output = stop(); return *output; }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+}
+
+fn checks_runtime_cleanup() void {
+    expect(EXIT[..], "fn main() i32 { rt.init_args(); finish(); }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+    expect(EXIT[..], "fn main() i32 { rt.init_args(); finish(); }\n",
+        "fn shutdown() void { flush_all(); }\n",
+        model.outcome.violation, model.termination.none, 2, "std/rt.ft");
+    expect(EXIT[..0], "fn main() i32 { rt.init_args(); return 0; }\n",
+        SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+}
+
+fn identifies_only_bound_terminal_calls() void {
+    expect(EXIT[..0], "fn main() i32 { libc._exit(-238); }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+    expect(EXIT[..0], "fn main() i32 { i32 code = 21; i32* p = &code; rt.exit(*p); }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+    expect(ABORT[..],
+        "fn main() i32 { i32 mut* own item = new(i32); rt.init_args(); finish(); }\n",
+        SHUTDOWN, model.outcome.proved, model.termination.abort, 0, "");
+    string[1] local = {"extern fn exit(i32 code) noreturn;"};
+    expect(local[..],
+        "fn main() i32 { i32 mut* own item = new(i32); exit(0); }\n",
+        SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+    expect(local[..0],
+        "fn main() i32 { i32 mut* own item = new(i32); libc.unknown_stop(); }\n",
+        SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+}
+
+fn main() i32 {
+    checks_active_owners_at_exit();
+    applies_only_completed_defers();
+    stops_before_a_pending_result();
+    checks_runtime_cleanup();
+    identifies_only_bound_terminal_calls();
+    println("process exit proof ok");
+    return 0;
+}
