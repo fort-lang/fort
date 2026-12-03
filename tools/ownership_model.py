@@ -6,6 +6,9 @@ Build a Program from Layout, Function, Block, and Slot values. Call run(program)
 The test suite gives complete examples, including calls and projected fields.
 
 A layout lists its scalar and reference leaves. A path selects a leaf or a record.
+An array layout names its element layout and length. Element width gives its byte stride.
+SpanValue offsets count bytes from the start of the source array. Its stop offset is exclusive.
+Span creates or narrows a borrowed window. Index selects a typed element within that window.
 Local and Global select fixed storage. Deref follows the reference value at execution time.
 Store holds its destination before it evaluates its operand. Copy preserves its source.
 Move clears its source. Lend keeps the allocation identity without its ownership.
@@ -27,7 +30,10 @@ It checks result provenance before the result store and retained state after tha
 Result records the first failure, its site, observations, and allocation identities.
 Unsupported input and exhausted fuel cannot produce a normal outcome.
 Raw bytes, extern calls, symbolic inference, and FIR integration are outside this API.
-Block-local storage ends and byte windows need later model extensions.
+Span headers retain byte windows separately from their source storage.
+Index checks bounds before it checks source liveness. Length reads only the available header.
+Programs sequence calls before Index or Span to model explicit index and bound effects.
+Block-local storage ends and raw byte access need later model extensions.
 """
 
 from dataclasses import dataclass, field
@@ -41,6 +47,7 @@ class Kind(Enum):
     SCALAR = "scalar"
     OWNER = "owner"
     BORROW = "borrow"
+    SPAN = "span"
 
 
 class Region(Enum):
@@ -63,6 +70,7 @@ class Category(Enum):
     LEAK = "leak"
     DANGLING = "dangling-reference"
     NULL = "null-reference"
+    BOUNDS = "bounds"
     ESCAPE = "frame-borrow-escape"
     CYCLE = "ownership-cycle"
     INVALID_RELEASE = "invalid-release"
@@ -85,6 +93,9 @@ class Leaf:
 class Layout:
     name: str
     leaves: tuple[Leaf, ...]
+    width: int = 1
+    element: str | None = None
+    length: int = 0
 
 
 @dataclass(frozen=True)
@@ -112,7 +123,14 @@ class Deref:
     path: Path = ()
 
 
-Place = Local | Global | Deref
+@dataclass(frozen=True)
+class Index:
+    span: "Place"
+    index: "int | Place"
+    path: Path = ()
+
+
+Place = Local | Global | Deref | Index
 
 
 @dataclass(frozen=True)
@@ -145,7 +163,19 @@ class Literal:
     value: int | bool
 
 
-Operand = Copy | Move | Lend | Address | Zero | Literal
+@dataclass(frozen=True)
+class Span:
+    source: Place
+    lower: int | Place = 0
+    upper: int | Place | None = None
+
+
+@dataclass(frozen=True)
+class Length:
+    source: Place
+
+
+Operand = Copy | Move | Lend | Address | Zero | Literal | Span | Length
 
 
 @dataclass(frozen=True)
@@ -258,7 +288,14 @@ class BorrowValue:
     target: Target | None = None
 
 
-Atom = int | bool | OwnerValue | BorrowValue
+@dataclass(frozen=True)
+class SpanValue:
+    target: Target | None = None
+    start: int = 0
+    stop: int = 0
+
+
+Atom = int | bool | OwnerValue | BorrowValue | SpanValue
 
 
 @dataclass(frozen=True)
@@ -364,6 +401,8 @@ def _zero(leaf):
         return OwnerValue()
     if leaf.kind is Kind.BORROW:
         return BorrowValue()
+    if leaf.kind is Kind.SPAN:
+        return SpanValue()
     return 0
 
 
@@ -403,6 +442,24 @@ class _Machine:
                         _invalid("a scalar leaf has reference qualifiers")
                 elif leaf.target not in self.layouts:
                     _invalid("a reference has no target layout")
+        for layout in self.layouts.values():
+            if type(layout.width) is not int or layout.width <= 0:
+                _invalid("layout width must be a positive integer")
+            if type(layout.length) is not int or layout.length < 0:
+                _invalid("array length must be a nonnegative integer")
+            if layout.element is None:
+                if layout.length:
+                    _invalid("array length needs an element layout")
+            else:
+                if layout.element not in self.layouts:
+                    _invalid("array element layout is absent")
+                element = self.layouts[layout.element]
+                if element.element is not None:
+                    _stop(Category.UNSUPPORTED, "nested array layouts", Status.UNSUPPORTED)
+                leaves = tuple(Leaf((index,) + leaf.path, leaf.kind, leaf.target, leaf.mutable)
+                               for index in range(layout.length) for leaf in element.leaves)
+                if layout.leaves != leaves:
+                    _invalid("array leaves differ from the element layout")
         self._slots(self.program.globals)
         if self.program.entry not in self.functions:
             _invalid("entry function is absent")
@@ -471,17 +528,30 @@ class _Machine:
                     self._place(operation.destination)
 
     def _place(self, place):
-        if not isinstance(place, (Local, Global, Deref)):
+        if not isinstance(place, (Local, Global, Deref, Index)):
             _unsupported(place)
         self._path(place.path)
         if isinstance(place, Deref):
             self._place(place.reference)
+        elif isinstance(place, Index):
+            self._place(place.span)
+            self._bound(place.index)
 
     def _operand(self, operand):
         if isinstance(operand, (Copy, Move, Lend, Address)):
             self._place(operand.source)
+        elif isinstance(operand, (Span, Length)):
+            self._place(operand.source)
+            if isinstance(operand, Span):
+                self._bound(operand.lower)
+                if operand.upper is not None:
+                    self._bound(operand.upper)
         elif not isinstance(operand, (Zero, Literal)):
             _unsupported(operand)
+
+    def _bound(self, bound):
+        if type(bound) is not int:
+            self._place(bound)
 
     @staticmethod
     def _path(path):
@@ -536,6 +606,19 @@ class _Machine:
             access.path += place.path
             access.writable = access.writable and leaf.mutable
             access.can_empty = access.writable
+        elif isinstance(place, Index):
+            header = self._resolve(place.span)
+            index = self._integer(place.index)
+            leaf, atom, width = self._span_header(header)
+            self._bounds(index, index + 1, (atom.stop - atom.start) // width)
+            if atom.target is None:
+                _stop(Category.NULL, "index needs a nonzero source")
+            access = self._target(atom.target)
+            access.path += (atom.start // width + index,) + place.path
+            access.writable = access.writable and leaf.mutable
+            header_layout = self.layouts[header.storage.layout]
+            direct_array = not header.path and header_layout.element is not None
+            access.can_empty = header.can_empty if direct_array else access.writable
         else:
             _unsupported(place)
         if not access.storage.live:
@@ -545,15 +628,16 @@ class _Machine:
 
     @staticmethod
     def _reference(value):
-        if set(value.leaves) != {()} or value.leaves[()].kind is Kind.SCALAR:
+        if set(value.leaves) != {()} or value.leaves[()].kind not in (Kind.OWNER, Kind.BORROW):
             _invalid("operation needs one reference leaf", Category.TYPE)
         return value.leaves[()], value.values[()]
 
-    def _load(self, access):
+    def _load(self, access, *, check_references=True):
         leaves = self._schema(access)
         values = {path: access.storage.values[access.path + path] for path in leaves}
         value = _Value(leaves, values)
-        self._check_value(value)
+        if check_references:
+            self._check_value(value)
         return value
 
     def _check_value(self, value):
@@ -562,6 +646,9 @@ class _Machine:
             if leaf.kind is Kind.SCALAR or atom.target is None:
                 continue
             access = self._target(atom.target)
+            if leaf.kind is Kind.SPAN:
+                self._span_window(leaf, atom, access)
+                continue
             expected = {part.path: part for part in self.layouts[leaf.target].leaves}
             if self._schema(access) != expected:
                 _invalid("reference target layout differs", Category.TYPE)
@@ -569,7 +656,75 @@ class _Machine:
                     atom.target.region is not Region.HEAP or atom.target.path):
                 _stop(Category.INVALID_RELEASE, "owner does not name an allocation start")
 
+    def _integer(self, bound):
+        if type(bound) is int:
+            return bound
+        value = self._load(self._resolve(bound))
+        if set(value.leaves) != {()} or value.leaves[()].kind is not Kind.SCALAR:
+            _invalid("bound needs one scalar leaf", Category.TYPE)
+        atom = value.values[()]
+        if type(atom) is not int:
+            _invalid("bound needs an integer", Category.TYPE)
+        return atom
+
+    @staticmethod
+    def _bounds(lower, upper, length):
+        if not 0 <= lower <= upper <= length:
+            _stop(Category.BOUNDS, "access is outside the span window")
+
+    def _span_window(self, leaf, atom, access):
+        array = self.layouts[access.storage.layout]
+        if access.path or array.element != leaf.target:
+            _invalid("span source needs its array layout", Category.TYPE)
+        width = self.layouts[leaf.target].width
+        if (atom.start % width or atom.stop % width or
+                not 0 <= atom.start <= atom.stop <= array.length * width):
+            _invalid("span byte window differs from its source", Category.TYPE)
+        return width
+
+    def _span_header(self, access):
+        array = self.layouts[access.storage.layout]
+        if not access.path and array.element is not None:
+            width = self.layouts[array.element].width
+            leaf = Leaf((), Kind.SPAN, array.element, access.writable)
+            return leaf, SpanValue(access.target(), 0, array.length * width), width
+        value = self._load(access, check_references=False)
+        if set(value.leaves) != {()}:
+            _invalid("span header needs one reference leaf", Category.TYPE)
+        leaf, atom = value.leaves[()], value.values[()]
+        if leaf.kind is Kind.SPAN:
+            return leaf, atom, self.layouts[leaf.target].width
+        if leaf.kind not in (Kind.OWNER, Kind.BORROW):
+            _invalid("operation needs a span header", Category.TYPE)
+        array = self.layouts[leaf.target]
+        if array.element is None:
+            _invalid("span source needs an array", Category.TYPE)
+        self._check_value(value)
+        width = self.layouts[array.element].width
+        span = SpanValue(atom.target, 0, array.length * width if atom.target is not None else 0)
+        return Leaf((), Kind.SPAN, array.element, leaf.mutable), span, width
+
     def _evaluate(self, operand, expected):
+        if isinstance(operand, Length):
+            _, atom, width = self._span_header(self._resolve(operand.source))
+            return self._evaluate(Literal((atom.stop - atom.start) // width), expected)
+        if isinstance(operand, Span):
+            source = self._resolve(operand.source)
+            lower = self._integer(operand.lower)
+            upper = None if operand.upper is None else self._integer(operand.upper)
+            leaf, atom, width = self._span_header(source)
+            length = (atom.stop - atom.start) // width
+            upper = length if upper is None else upper
+            self._bounds(lower, upper, length)
+            if set(expected) != {()} or expected[()].kind is not Kind.SPAN:
+                _invalid("slice needs a span destination", Category.TYPE)
+            out = expected[()]
+            if out.target != leaf.target or (out.mutable and not leaf.mutable):
+                _invalid("slice type or mutability differs", Category.TYPE)
+            window = SpanValue(atom.target, atom.start + lower * width, atom.start + upper * width)
+            value = _Value(expected, {(): window})
+            self._check_value(value)
+            return value
         if isinstance(operand, Zero):
             return _Value(expected, {path: _zero(leaf) for path, leaf in expected.items()})
         if isinstance(operand, Literal):
@@ -631,7 +786,7 @@ class _Machine:
         for path, atom in value.values.items():
             full_path = access.path + path
             access.storage.values[full_path] = atom
-            if value.leaves[path].kind in (Kind.OWNER, Kind.BORROW):
+            if value.leaves[path].kind in (Kind.OWNER, Kind.BORROW, Kind.SPAN):
                 base = access.storage.target
                 target = Target(base.region, base.identity, base.slot, full_path)
                 for frame in self.frames:
@@ -726,7 +881,7 @@ class _Machine:
                 values.append(_Value(storage.leaves, storage.values))
         for value in values:
             for atom in value.values.values():
-                if isinstance(atom, BorrowValue) and atom.target is not None and (
+                if isinstance(atom, (BorrowValue, SpanValue)) and atom.target is not None and (
                         atom.target.region is Region.FRAME and
                         atom.target.identity == frame.identity):
                     _stop(Category.ESCAPE, "borrow survives its source frame")
@@ -739,7 +894,7 @@ class _Machine:
             value = pending.pop()
             self._check_value(value)
             for atom in value.values.values():
-                if isinstance(atom, BorrowValue) and atom.target is not None and (
+                if isinstance(atom, (BorrowValue, SpanValue)) and atom.target is not None and (
                         atom.target.region is Region.FRAME and
                         atom.target.identity == frame.identity):
                     _stop(Category.ESCAPE, "owned subtree borrows the ending frame")
