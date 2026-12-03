@@ -1704,6 +1704,15 @@ came here.
   symbols. Unknown origin tags supply no incoming facts. Static provenance support does not
   establish general global effects or allocation-bearing library state.
 
+- **Finite code results keep boolean cases** (D17.22). `proof.targets` proposes a code symbol
+  for each boolean input case. Its checker validates the complete return path for each case.
+  The checker rejects missing targets, changed branch bindings, and unsupported helper effects.
+  The helper accepts at most four cases and supplies no data access right.
+  `proof.replay` checks each boolean entry case with a separate allocation state.
+  A function value keeps its code symbol apart from allocation identities.
+  An indirect call binds the selected target's checked result origin to the actual arguments.
+  Missing target bodies give incomplete proof at the indirect call.
+
 ## 7. The runtime and the standard library
 
 - **`std.rt.regrow` takes the pointer and the length of the span, and no span** (D12.2,

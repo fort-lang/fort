@@ -1,0 +1,220 @@
+/// Proposes finite code results and checks each boolean input against the verified helper body.
+import fort.ast;
+import fort.fir;
+import fort.proof.boolean;
+import fort.proof.model;
+import fort.proof.summary;
+import fort.types;
+
+struct candidate {
+    fir.func* body;
+    ast.sym*[4] targets;
+    u32 case_count;
+}
+
+struct slot {
+    bool active;
+    bool initialized;
+    ast.sym* code;
+}
+
+fn count(fir.func* body) u32 {
+    if (body->ty->elem->kind != types.type_kind.k_fn) {
+        return 0;
+    }
+    u64 mut i = 0;
+    while (i < body->ty->params.len) {
+        if (!boolean.is_type(body->ty->params[i])) {
+            return 0;
+        }
+        i += 1;
+    }
+    return boolean.count(body);
+}
+
+fn code(fir.func* body, fir.operand item, slot@ slots) ast.sym* {
+    if (fir.operand_type(body, item)->kind != types.type_kind.k_fn) {
+        return null;
+    }
+    if (item.kind == fir.operand_kind.ok_const && item.value.kind == fir.const_kind.ck_fn) {
+        ast.sym* symbol = item.value.sym;
+        if (symbol != null && !symbol->error && symbol->kind == ast.sym_kind.s_fn) {
+            return symbol;
+        }
+    } else if (item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place)) {
+        slot kept = slots[item.place.local];
+        if (kept.active && kept.initialized) {
+            return kept.code;
+        }
+    }
+    return null;
+}
+
+/// Inference follows definitions. It does not prove that the helper has no memory effects.
+fn guess(fir.func* body, u32 input) ast.sym* {
+    slot[model.MAX_LOCALS] mut slots = {};
+    u8[model.MAX_LOCALS] mut values = {};
+    boolean.seed(body, input, values[..]);
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
+                u32 local = stmt->place.local;
+                ast.sym* mut symbol = null;
+                if (stmt->value.kind == fir.rvalue_kind.rv_use && stmt->value.ops_len == 1) {
+                    symbol = code(body, fir.rvalue_operand(body, stmt->value, 0), slots[..]);
+                }
+                slots[local] = slot{true, true, symbol};
+                values[local] = boolean.value(body, stmt->value, values[..]);
+            } else if (stmt->kind == fir.stmt_kind.st_live ||
+                stmt->kind == fir.stmt_kind.st_dead) {
+                slots[stmt->local] = slot{};
+                values[stmt->local] = 0;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            return slots[0].code;
+        }
+        if (term.kind == fir.term_kind.tk_goto) {
+            cursor = term.target;
+        } else if (term.kind == fir.term_kind.tk_switch) {
+            u32 next = boolean.target(body, term, values[..]);
+            if (next == 0) {
+                return null;
+            }
+            cursor = next - 1;
+        } else {
+            return null;
+        }
+    }
+    return null;
+}
+
+fn suggest(fir.func* body) candidate {
+    candidate mut proposed = {.body = body, .case_count = count(body)};
+    u32 mut input = 0;
+    while (input < proposed.case_count) {
+        proposed.targets[input] = guess(body, input);
+        input += 1;
+    }
+    return proposed;
+}
+
+fn available(fir.func* body, fir.operand item, slot@ slots) bool {
+    return item.kind == fir.operand_kind.ok_const ||
+        (item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
+            slots[item.place.local].active && slots[item.place.local].initialized);
+}
+
+fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ values) bool {
+    if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
+        u32 local = stmt->local;
+        bool starts = stmt->kind == fir.stmt_kind.st_live;
+        if (local == 0 || slots[local].active == starts) {
+            return false;
+        }
+        slots[local] = slot{.active = starts};
+        values[local] = 0;
+        return true;
+    }
+    if (stmt->kind != fir.stmt_kind.st_assign || !model.direct(body, stmt->place) ||
+        stmt->value.ops_len != 1) {
+        return false;
+    }
+    u32 local = stmt->place.local;
+    if (fir.local_at(body, local)->kind == fir.local_kind.lk_named && !slots[local].active) {
+        return false;
+    }
+    fir.operand item = fir.rvalue_operand(body, stmt->value, 0);
+    if (!available(body, item, slots[..])) {
+        return false;
+    }
+    types.node* ty = fir.place_type(body, stmt->place);
+    if (boolean.is_type(ty)) {
+        u8 value = boolean.value(body, stmt->value, values[..]);
+        if (value == 0) {
+            return false;
+        }
+        values[local] = value;
+        slots[local] = slot{true, true, null};
+        return true;
+    }
+    if (ty->kind == types.type_kind.k_fn && stmt->value.kind == fir.rvalue_kind.rv_use) {
+        ast.sym* symbol = code(body, item, slots[..]);
+        if (symbol == null || !types.type_equal(symbol->ty, ty)) {
+            return false;
+        }
+        slots[local] = slot{true, true, symbol};
+        return true;
+    }
+    return false;
+}
+
+/// Each case must match its return edge. No candidate can omit a reaching boolean value.
+fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
+    slot[model.MAX_LOCALS] mut slots = {};
+    u8[model.MAX_LOCALS] mut values = {};
+    boolean.seed(body, input, values[..]);
+    u32 mut i = 1;
+    while (cast(i, u64) <= body->ty->params.len) {
+        slots[i] = slot{true, true, null};
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!statement(body, stmt, slots[..], values[..])) {
+                return model.missing(model.reason.unsupported, stmt->loc);
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (expected == null || !slots[0].initialized || slots[0].code != expected) {
+                return model.missing(model.reason.invalid_candidate, term.loc);
+            }
+            return model.result{.outcome = model.outcome.proved};
+        }
+        if (term.kind == fir.term_kind.tk_goto) {
+            cursor = term.target;
+        } else if (term.kind == fir.term_kind.tk_switch && available(body, term.cond, slots[..])) {
+            u32 next = boolean.target(body, term, values[..]);
+            if (next == 0) {
+                return model.missing(model.reason.unsupported, term.loc);
+            }
+            cursor = next - 1;
+        } else {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+    }
+    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+}
+
+fn validate(fir.func* body, candidate proposed) model.result {
+    if (proposed.body != body) {
+        return model.missing(model.reason.body_identity, model.location(body));
+    }
+    u32 cases = count(body);
+    if (cases == 0 || proposed.case_count != cases) {
+        return model.missing(model.reason.invalid_candidate, model.location(body));
+    }
+    u32 mut input = 0;
+    while (input < cases) {
+        model.result checked = check_case(body, input, proposed.targets[input]);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        input += 1;
+    }
+    return model.result{.outcome = model.outcome.proved};
+}

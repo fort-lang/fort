@@ -1,4 +1,4 @@
-/// Proves one parameterless entry with checked direct calls or a finite loop invariant.
+/// Proves one scalar entry with checked calls, finite boolean inputs, or a finite loop invariant.
 /// This package does not publish a whole-program proof or change the compiler CLI.
 import fort.diag;
 import fort.fir;
@@ -12,6 +12,7 @@ import fort.proof.model;
 import fort.proof.recursion;
 import fort.proof.replay;
 import fort.proof.summary;
+import fort.proof.targets;
 import fort.proof.foreign;
 import fort.types;
 import fort.proof.raw;
@@ -157,6 +158,19 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
         u64 mut i = 0;
         while (i < bodies.len) {
             if (i != entry && known[i].body == null && fields[i].body == null) {
+                if (bodies[i]->ty->elem->kind == types.type_kind.k_fn) {
+                    targets.candidate proposed = targets.suggest(bodies[i]);
+                    model.result checked = targets.validate(bodies[i], proposed);
+                    if (checked.outcome != model.outcome.proved) {
+                        return checked;
+                    }
+                    known[i] = summary.relation{.body = bodies[i],
+                        .case_count = proposed.case_count, .targets = proposed.targets};
+                    remaining -= 1;
+                    progress = true;
+                    i += 1;
+                    continue;
+                }
                 if (field_mode && bodies[i]->ty->elem->kind == types.type_kind.k_void) {
                     field_summary.candidate proposed = inference.suggest(bodies[i],
                         fields[0..bodies.len], known[0..bodies.len]);
