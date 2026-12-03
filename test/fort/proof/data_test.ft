@@ -1,0 +1,374 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| module data ok
+/// Checks module data identities, initializer origins, interfaces, and initialization boundaries.
+import fort.ast;
+import check_env;
+import fort.consts;
+import fort.fir;
+import fort.fir_verify;
+import fort.gen_fir;
+import gen_env;
+import heap;
+import lower_env;
+import fort.modules;
+import modules_env;
+import fort.proof.data;
+import fort.proof.program;
+import std.str;
+import std.strbuf;
+import fort.types;
+
+fn collect(lower_env.env mut* context, program.input mut* prepared) void {
+    program.failure mut why = {};
+    if (!program.collect(&context->c.ck, &context->c.m.set, context->rt, prepared, &why)) {
+        eprintln("module data failure ", cast(why.initial.kind, i32), " at ", why.at.file,
+            ':', why.at.line, ':', why.at.col);
+        panic("module data preparation failed");
+    }
+}
+
+fn row(program.input* prepared, ast.sym* symbol) u64 {
+    u64 id = data.find(&prepared->code, symbol);
+    assert(id < prepared->initial.rows.len);
+    assert(prepared->initial.rows[id].symbol == symbol);
+    return id;
+}
+
+fn one(program.input* prepared, ast.sym* symbol) data.leaf {
+    u64 id = row(prepared, symbol);
+    data.storage stored = prepared->initial.rows[id];
+    assert(stored.count == 1);
+    data.leaf value = prepared->initial.leaves[stored.first];
+    assert(value.storage == id && value.offset == 0 && value.ty == symbol->ty);
+    return value;
+}
+
+fn initializers_keep_their_origins() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[17] source = {
+        "struct pair { i32* first; i32* second; i32* own owner; }",
+        "i32 BASE = 7;",
+        "i32* STATIC = &BASE;",
+        "i32* ALIAS = STATIC;",
+        "string TEXT = \"bytes\";",
+        "string SAME = \"bytes\";",
+        "string EMPTY_TEXT = \"\";",
+        "string mut zero_text = {};",
+        "i32* mut empty = null;",
+        "pair mut values = {.second = &BASE};",
+        "(i32* own)[2] mut owners = {};",
+        "string[2] WORDS = {\"first\", \"second\"};",
+        "string[2] COPIED = WORDS;",
+        "fn target() void {}",
+        "fn () void CALLBACK = target;",
+        "fn main() i32 { return BASE; }",
+        "",
+    };
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    collect(context, prepared);
+    assert(prepared->code.globals.len == 13 && prepared->initial.rows.len == 13);
+    assert(prepared->initial.len == 17);
+    ast.sym* base = check_env.sym_main(&context->c, "BASE");
+    ast.sym* alias = check_env.sym_main(&context->c, "ALIAS");
+    data.leaf borrowed = one(prepared, alias);
+    assert(borrowed.kind == data.origin.global && borrowed.source == base && borrowed.bytes == 4);
+    assert(one(prepared, check_env.sym_main(&context->c, "STATIC")).source == base);
+    data.leaf literal = one(prepared, check_env.sym_main(&context->c, "TEXT"));
+    data.leaf same = one(prepared, check_env.sym_main(&context->c, "SAME"));
+    assert(literal.kind == data.origin.literal && literal.bytes == 5);
+    assert(same.kind == data.origin.literal && literal.literal != same.literal);
+    data.leaf empty_text = one(prepared, check_env.sym_main(&context->c, "EMPTY_TEXT"));
+    assert(empty_text.kind == data.origin.literal && empty_text.bytes == 0);
+    assert(one(prepared, check_env.sym_main(&context->c, "zero_text")).kind == data.origin.empty);
+    data.storage words = prepared->initial.rows[row(prepared,
+        check_env.sym_main(&context->c, "WORDS"))];
+    data.storage copied = prepared->initial.rows[row(prepared,
+        check_env.sym_main(&context->c, "COPIED"))];
+    data.leaf word = prepared->initial.leaves[words.first];
+    data.leaf copy = prepared->initial.leaves[copied.first];
+    assert(word.literal == copy.literal && word.literal_storage != copy.literal_storage);
+    assert(one(prepared, check_env.sym_main(&context->c, "empty")).kind == data.origin.empty);
+    u64 pair_id = row(prepared, check_env.sym_main(&context->c, "values"));
+    data.storage pair_row = prepared->initial.rows[pair_id];
+    assert(pair_row.count == 3);
+    assert(prepared->initial.leaves[pair_row.first].kind == data.origin.empty);
+    data.leaf second = prepared->initial.leaves[pair_row.first + 1];
+    assert(second.offset == types.field_at(pair_row.ty, 1).at);
+    assert(second.kind == data.origin.global && second.source == base);
+    assert(prepared->initial.leaves[pair_row.first + 2].ty->is_own);
+    assert(prepared->initial.leaves[pair_row.first + 2].kind == data.origin.empty);
+    u64 owner_id = row(prepared, check_env.sym_main(&context->c, "owners"));
+    data.storage owner_row = prepared->initial.rows[owner_id];
+    assert(owner_row.count == 2);
+    assert(prepared->initial.leaves[owner_row.first].kind == data.origin.empty);
+    assert(prepared->initial.leaves[owner_row.first + 1].offset == 8);
+    assert(prepared->initial.leaves[owner_row.first + 1].kind == data.origin.empty);
+    data.leaf callback = one(prepared, check_env.sym_main(&context->c, "CALLBACK"));
+    assert(callback.kind == data.origin.code && callback.bytes == 0);
+    assert(callback.source == cast(check_env.sym_main(&context->c, "target"), ast.sym*));
+    data.failure mut why = {};
+    assert(data.validate(&prepared->initial, &prepared->code,
+        prepared->initial.leaves[0..prepared->initial.len], &why));
+    data.state mut* own flow = data.make_state();
+    defer data.drop_made_state(move(flow));
+    assert(data.start(&prepared->initial, &prepared->code, true, flow, &why));
+    assert(data.accepts(&prepared->initial, flow));
+    assert(data.incoming(&prepared->initial, flow).len == 17);
+    data.leaf mut@ own forged = new(data.leaf, prepared->initial.len);
+    defer del(forged);
+    u64 mut i = 0;
+    while (i < forged.len) {
+        forged[i] = prepared->initial.leaves[i];
+        i += 1;
+    }
+    u64 slot = prepared->initial.rows[row(prepared, alias)].first;
+    data.leaf original = forged[slot];
+    forged[slot] = data.leaf{.storage = original.storage, .offset = original.offset,
+        .ty = original.ty};
+    assert(!data.validate(&prepared->initial, &prepared->code, forged[..], &why));
+    assert(why.kind == data.failure_kind.initializer && why.symbol == alias);
+    forged[slot] = original;
+    forged[slot].source = alias;
+    assert(!data.validate(&prepared->initial, &prepared->code, forged[..], &why));
+    assert(!data.validate(&prepared->initial, &prepared->code, forged[0..forged.len - 1], &why));
+    forged[slot] = original;
+    forged[slot + 1] = original;
+    assert(!data.validate(&prepared->initial, &prepared->code, forged[..], &why));
+}
+
+fn add_interface(check_env.env mut* context) void {
+    strbuf.str_buf mut text = {};
+    defer del(text.data);
+    strbuf.append(&text, "\x2f/! fort interface 1\n\x2f/! library lib\n");
+    strbuf.append(&text, "\x2f/! module lib.api\ni32 mut value = 0;\n");
+    strbuf.append(&text, "i32* mut pointer = null;\ni32 LIMIT = 9;\n");
+    assert(modules.use_library(&context->m.s, &context->m.set, "lib", "lib/interface.ft",
+        strbuf.view(&text)));
+}
+
+fn selected_definitions_and_interfaces() void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    modules_env.std_dir(&context->m, "std");
+    modules_env.root(&context->m, ".");
+    check_env.add3(context, "left.ft", "$if (false) { i32 IGNORED = 0; }\n",
+        "else $if (true) { i32 VALUE = 1; }\n", "else { i32 IGNORED = 2; }\n");
+    check_env.add(context, "right.ft", "i32 VALUE = 3;\n");
+    add_interface(context);
+    if (!check_env.check_src(context,
+        "import left; import right; import lib.api; fn main() i32 { return api.value; }\n")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the interface fixture does not check");
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set, fir_verify.runtime_of(&context->ck),
+        prepared, &why));
+    assert(prepared->initial.rows.len == 5 && prepared->code.globals.len == 5);
+    ast.sym* left = check_env.sym_of(context, "left", "VALUE");
+    ast.sym* right = check_env.sym_of(context, "right", "VALUE");
+    assert(left != right && left->name == right->name);
+    assert(row(prepared, left) != row(prepared, right));
+    assert(prepared->initial.rows[row(prepared, left)].unit->path == "left");
+    assert(prepared->initial.rows[row(prepared, right)].unit->path == "right");
+    u64 mut i = 0;
+    u64 mut interfaces = 0;
+    while (i < prepared->initial.rows.len) {
+        data.storage stored = prepared->initial.rows[i];
+        assert(stored.symbol->name != "IGNORED");
+        if (stored.unit->interface) {
+            assert(stored.init == null && stored.count == 0);
+            assert(prepared->code.globals.items[i].init == null);
+            assert(prepared->code.globals.items[i].value.kind == consts.cval_kind.cv_none);
+            interfaces += 1;
+        }
+        i += 1;
+    }
+    assert(interfaces == 3);
+    data.state mut* own flow = data.make_state();
+    defer data.drop_made_state(move(flow));
+    data.failure mut initial = {};
+    // An interface without a checked protocol supplies no executable start state.
+    assert(!data.start(&prepared->initial, &prepared->code, false, flow, &initial));
+    assert(!data.start(&prepared->initial, &prepared->code, true, flow, &initial));
+    assert(!flow->started);
+}
+
+fn reject_changed_rows(lower_env.env mut* context, u32 variant) void {
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    data.collect(&context->c.ck, &context->c.m.set, code);
+    assert(code->globals.len == 2);
+    if (variant == 0) {
+        code->globals.items[1] = code->globals.items[0];
+    } else if (variant == 1) {
+        code->globals.len -= 1;
+    } else if (variant == 2) {
+        code->globals.items[0].ty = code->globals.items[1].ty;
+    } else if (variant == 3) {
+        code->globals.items[1].init = null;
+    } else if (variant == 4) {
+        code->globals.items[1].init = code->globals.items[0].init;
+    } else {
+        code->globals.items[0].value = consts.cv_from_i64(999);
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(!program.prepare_checked(&context->c.ck, move(*code), context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_data);
+    assert(!prepared->ready && !prepared->initial.ready && program.bodies(prepared).len == 0);
+}
+
+fn malformed_data_publishes_no_facts() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[3] source = {"i32 mut base = 1;", "i32* POINTER = &base;",
+        "fn main() i32 { return base; }"};
+    lower_env.check_lines(context, source[..], false);
+    u64 early = heap.live_view();
+    u32 mut variant = 0;
+    while (variant < 6) {
+        reject_changed_rows(context, variant);
+        assert(heap.live_view() == early);
+        variant += 1;
+    }
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
+        &context->rt, code, &why));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    assert(!program.prepare(move(*code), context->rt, prepared, &why));
+    assert(why.initial.kind == data.failure_kind.reference && why.at.line == 3);
+    assert(!prepared->ready && program.bodies(prepared).len == 0);
+}
+
+fn start_once_and_keep_incoming_state() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[3] source = {"i32 BASE = 1;", "i32* mut pointer = &BASE;",
+        "fn main() i32 { return BASE; }"};
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    collect(context, prepared);
+    data.state mut* own flow = data.make_state();
+    defer data.drop_made_state(move(flow));
+    data.failure mut why = {};
+    assert(!data.start(&prepared->initial, &prepared->code, false, flow, &why));
+    assert(data.incoming(&prepared->initial, flow).len == 0);
+    assert(data.start(&prepared->initial, &prepared->code, true, flow, &why));
+    assert(data.incoming(&prepared->initial, flow).len == 1);
+    assert(data.accepts(&prepared->initial, flow));
+    assert(flow->slots[0].kind == data.origin.global);
+    // The caller supplies a checked empty borrow for the next call.
+    data.leaf old = flow->slots[0];
+    flow->slots[0] = data.leaf{.storage = old.storage, .offset = old.offset, .ty = old.ty};
+    assert(data.incoming(&prepared->initial, flow)[0].kind == data.origin.empty);
+    assert(!data.start(&prepared->initial, &prepared->code, true, flow, &why));
+    assert(data.incoming(&prepared->initial, flow)[0].kind == data.origin.empty);
+    assert(prepared->initial.leaves[0].kind == data.origin.global);
+    assert(data.accepts(&prepared->initial, flow));
+    flow->slots[0].offset = 1;
+    assert(!data.accepts(&prepared->initial, flow));
+    assert(data.incoming(&prepared->initial, flow).len == 0);
+}
+
+fn malformed_code_origins_publish_no_facts() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[4] source = {"fn target() void {}", "fn other() void {}",
+        "fn () void CALLBACK = target;", "fn main() i32 { return 0; }"};
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    collect(context, prepared);
+    data.state mut* own flow = data.make_state();
+    defer data.drop_made_state(move(flow));
+    data.failure mut why = {};
+    assert(data.start(&prepared->initial, &prepared->code, true, flow, &why));
+    assert(flow->slots.len == 1);
+    data.leaf canonical = flow->slots[0];
+    flow->slots[0].kind = cast(4, data.origin);
+    assert(!data.accepts(&prepared->initial, flow));
+    assert(data.incoming(&prepared->initial, flow).len == 0);
+    flow->slots[0] = canonical;
+    ast.sym mut copied = *canonical.source;
+    flow->slots[0].source = &copied;
+    assert(!data.accepts(&prepared->initial, flow));
+    assert(data.incoming(&prepared->initial, flow).len == 0);
+    flow->slots[0] = canonical;
+    assert(data.accepts(&prepared->initial, flow));
+    flow->slots[0].source = check_env.sym_main(&context->c, "other");
+    assert(data.accepts(&prepared->initial, flow));
+    assert(data.incoming(&prepared->initial, flow).len == 1);
+    ast.sym* callback = check_env.sym_main(&context->c, "CALLBACK");
+    ast.node mut* init = callback->node->b;
+    init->sym = &copied;
+    program.input mut* own malformed = program.make();
+    defer program.drop_made(move(malformed));
+    program.failure mut problem = {};
+    assert(!program.collect(&context->c.ck, &context->c.m.set, context->rt, malformed, &problem));
+    assert(problem.kind == program.failure_kind.invalid_data);
+    assert(problem.initial.kind == data.failure_kind.initializer);
+    assert(!malformed->ready && !malformed->initial.ready);
+    init->sym = check_env.sym_main(&context->c, "target");
+}
+
+fn emitter_and_preparation_share_selection() void {
+    gen_env.env mut* own context = gen_env.make();
+    defer gen_env.drop_made(move(context));
+    strbuf.append(&context->buf, "$if (false) { i32 IGNORED = 1; }\n");
+    strbuf.append(&context->buf, "else $if (true) { i32 KEPT = 7; }\n");
+    strbuf.append(&context->buf, "else { i32 IGNORED = 2; }\n");
+    strbuf.append(&context->buf, "$if (false) { i32 ABSENT = 3; }\n");
+    strbuf.append(&context->buf, "fn main() i32 { return KEPT; }\n");
+    assert(gen_env.open_module(context, strbuf.view(&context->buf)));
+    assert(gen_fir.gen_program(&context->g, &context->c.ck, &context->c.m.set));
+    string text = gen_env.module_text(context);
+    assert(str.find(text, "@\"main.KEPT\" = dso_local constant i32 7") >= 0);
+    assert(str.find(text, "IGNORED") < 0 && str.find(text, "ABSENT") < 0);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->c.ck, &context->c.m.set,
+        fir_verify.runtime_of(&context->c.ck), prepared, &why));
+    assert(prepared->initial.rows.len == 1 && prepared->code.globals.len == 1);
+    assert(prepared->initial.rows[0].symbol->name == "KEPT");
+}
+
+fn reference_limit_keeps_proof_incomplete() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[2] source = {"(i32*)[65537] mut pointers = {};", "fn main() i32 { return 0; }"};
+    lower_env.check_lines(context, source[..], false);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(!program.collect(&context->c.ck, &context->c.m.set, context->rt, prepared, &why));
+    assert(why.kind == program.failure_kind.invalid_data);
+    assert(why.initial.kind == data.failure_kind.limit);
+    assert(!prepared->ready && !prepared->initial.ready && program.bodies(prepared).len == 0);
+}
+
+fn main() i32 {
+    u64 early = heap.live_view();
+    initializers_keep_their_origins();
+    selected_definitions_and_interfaces();
+    malformed_data_publishes_no_facts();
+    start_once_and_keep_incoming_state();
+    reference_limit_keeps_proof_incomplete();
+    emitter_and_preparation_share_selection();
+    malformed_code_origins_publish_no_facts();
+    assert(heap.live_view() == early);
+    println("module data ok");
+    return 0;
+}
