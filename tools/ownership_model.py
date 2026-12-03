@@ -14,6 +14,8 @@ Store holds its destination before it evaluates its operand. Copy preserves its 
 Move clears its source. Lend keeps the allocation identity without its ownership.
 Address borrows fixed storage. Allocate creates a fresh heap identity in an empty owner.
 Release ends that identity. It does nothing when its owner is empty.
+Live starts a fresh zeroed instance of a scoped local. Dead checks its owners and ends it.
+Other locals and parameters keep their storage for the call.
 
 Call holds its destination before it evaluates arguments from left to right.
 Store and Call check the held destination again before they install the value.
@@ -33,7 +35,6 @@ Raw bytes, extern calls, symbolic inference, and FIR integration are outside thi
 Span headers retain byte windows separately from their source storage.
 Index checks bounds before it checks source liveness. Length reads only the available header.
 Programs sequence calls before Index or Span to model explicit index and bound effects.
-Block-local storage ends and raw byte access need later model extensions.
 """
 
 from dataclasses import dataclass, field
@@ -103,6 +104,7 @@ class Slot:
     name: str
     layout: str
     writable: bool = True
+    scoped: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,7 +208,17 @@ class Call:
     destination: Place | None = None
 
 
-Operation = Store | Allocate | Release | Read | Call
+@dataclass(frozen=True)
+class Live:
+    slot: str
+
+
+@dataclass(frozen=True)
+class Dead:
+    slot: str
+
+
+Operation = Store | Allocate | Release | Read | Call | Live | Dead
 
 
 @dataclass(frozen=True)
@@ -276,6 +288,10 @@ class Target:
     identity: int
     slot: str = ""
     path: Path = ()
+    instance: int = 0
+
+    def storage_key(self):
+        return (self.region, self.identity, self.slot, self.instance)
 
 
 @dataclass(frozen=True)
@@ -353,7 +369,7 @@ class _Access:
 
     def target(self):
         base = self.storage.target
-        return Target(base.region, base.identity, base.slot, self.path)
+        return Target(base.region, base.identity, base.slot, self.path, base.instance)
 
 
 @dataclass
@@ -419,6 +435,7 @@ class _Machine:
         self.observations = []
         self.next_frame = 1
         self.next_allocation = 1
+        self.next_local = 1
 
     def validate(self):
         if not isinstance(self.program, Program):
@@ -461,12 +478,16 @@ class _Machine:
                 if layout.leaves != leaves:
                     _invalid("array leaves differ from the element layout")
         self._slots(self.program.globals)
+        if any(slot.scoped for slot in self.program.globals):
+            _invalid("global storage starts with the program")
         if self.program.entry not in self.functions:
             _invalid("entry function is absent")
         if self.functions[self.program.entry].parameters:
             _invalid("entry function has parameters")
         for function in self.functions.values():
             self._slots(function.parameters + function.locals)
+            if any(slot.scoped for slot in function.parameters):
+                _invalid("parameter storage starts with the call")
             if function.result is not None and function.result not in self.layouts:
                 _invalid("result layout is absent")
             blocks = self._index(function.blocks)
@@ -505,11 +526,16 @@ class _Machine:
         for slot in self._index(slots).values():
             if slot.layout not in self.layouts:
                 _invalid("slot layout is absent")
+            if type(slot.scoped) is not bool:
+                _invalid("scoped must be a boolean")
 
     def _operations(self, operations):
         for operation in operations:
-            if not isinstance(operation, (Store, Allocate, Release, Read, Call)):
+            if not isinstance(operation, (Store, Allocate, Release, Read, Call, Live, Dead)):
                 _unsupported(operation)
+            if isinstance(operation, (Live, Dead)) and (
+                    type(operation.slot) is not str or not operation.slot):
+                _invalid("scope operation needs a local name")
             if isinstance(operation, Call) and operation.function not in self.functions:
                 _invalid("callee is absent")
             if isinstance(operation, Store):
@@ -563,7 +589,7 @@ class _Machine:
         leaves = {leaf.path: leaf for leaf in self.layouts[layout].leaves}
         storage = _Storage(target, layout, leaves,
                            {path: _zero(leaf) for path, leaf in leaves.items()}, writable)
-        self.storage[(target.region, target.identity, target.slot)] = storage
+        self.storage[target.storage_key()] = storage
         return storage
 
     def _select(self, leaves, prefix):
@@ -579,7 +605,7 @@ class _Machine:
         return self._select(access.storage.leaves, access.path)
 
     def _target(self, target):
-        storage = self.storage.get((target.region, target.identity, target.slot))
+        storage = self.storage.get(target.storage_key())
         if storage is None or not storage.live:
             _stop(Category.DANGLING, "reference target is not live")
         access = _Access(storage, target.path, storage.writable, storage.writable)
@@ -593,7 +619,7 @@ class _Machine:
                 _invalid("local slot is absent")
             access = _Access(storage, place.path, storage.writable, True)
         elif isinstance(place, Global):
-            storage = self.storage.get((Region.GLOBAL, 0, place.name))
+            storage = self.storage.get(Target(Region.GLOBAL, 0, place.name).storage_key())
             if storage is None:
                 _invalid("global slot is absent")
             access = _Access(storage, place.path, storage.writable, storage.writable)
@@ -788,7 +814,7 @@ class _Machine:
             access.storage.values[full_path] = atom
             if value.leaves[path].kind in (Kind.OWNER, Kind.BORROW, Kind.SPAN):
                 base = access.storage.target
-                target = Target(base.region, base.identity, base.slot, full_path)
+                target = Target(base.region, base.identity, base.slot, full_path, base.instance)
                 for frame in self.frames:
                     if base.region is not Region.FRAME or base.identity != frame.identity:
                         frame.writes.add(target)
@@ -814,6 +840,8 @@ class _Machine:
         frame = _Frame(self.next_frame, function, {}, destination, call_site=self.site)
         self.next_frame += 1
         for slot in function.parameters + function.locals:
+            if slot.scoped:
+                continue
             target = Target(Region.FRAME, frame.identity, slot.name)
             frame.slots[slot.name] = self._make_storage(target, slot.layout, slot.writable)
         for slot, value in zip(function.parameters, arguments):
@@ -868,8 +896,8 @@ class _Machine:
     def _end_frame(self, frame):
         seen = set()
         for target in sorted(frame.writes, key=lambda t: (t.region.value, t.identity, t.slot,
-                                                         repr(t.path))):
-            storage = self.storage[(target.region, target.identity, target.slot)]
+                                                         t.instance, repr(t.path))):
+            storage = self.storage[target.storage_key()]
             if storage.live:
                 value = self._load(_Access(storage, target.path, False, False))
                 self._check_export(value, frame, seen)
@@ -904,8 +932,31 @@ class _Machine:
                     storage = self._target(atom.target).storage
                     pending.append(_Value(storage.leaves, storage.values))
 
+    def _scope(self, operation):
+        frame = self.frames[-1]
+        name = operation.slot
+        slot = next((slot for slot in frame.function.locals
+                     if slot.name == name and slot.scoped), None)
+        if slot is None:
+            _invalid("scope operation needs a scoped local")
+        active = frame.slots.get(name)
+        if isinstance(operation, Live):
+            if active is not None:
+                _invalid("declaration already has live storage")
+            target = Target(Region.FRAME, frame.identity, name, instance=self.next_local)
+            self.next_local += 1
+            frame.slots[name] = self._make_storage(target, slot.layout, slot.writable)
+        else:
+            if active is None:
+                _invalid("local has no active declaration")
+            self._check_empty(active)
+            active.live = False
+            del frame.slots[name]
+
     def _operation(self, operation):
-        if isinstance(operation, Store):
+        if isinstance(operation, (Live, Dead)):
+            self._scope(operation)
+        elif isinstance(operation, Store):
             destination = self._resolve(operation.destination)
             expected = self._schema(destination)
             value = self._evaluate(operation.value, expected)
