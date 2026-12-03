@@ -1,0 +1,584 @@
+/// Retains checked module data and validates its initial reference leaves.
+import fort.ast;
+import fort.check;
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.gen;
+import fort.gen_data;
+import fort.lexer;
+import fort.modules;
+import fort.types;
+
+u64 MAX_LEAVES = 65536;
+u64 MAX_DEPTH = 256;
+
+enum failure_kind { none, identity, initializer, reference, limit }
+struct failure {
+    failure_kind kind;
+    ast.sym* symbol;
+    diag.loc at;
+}
+
+enum origin { empty, global, literal, code }
+
+/// `storage` and `offset` select a reference slot. Origins never use runtime address bits.
+/// A literal identity includes its destination slot. The emitter creates each literal separately.
+struct leaf {
+    u64 storage;
+    u64 offset;
+    types.node* ty;
+    origin kind;
+    ast.sym* source;
+    ast.node* literal;
+    u64 literal_storage;
+    u64 literal_offset;
+    u64 bytes;
+}
+
+struct storage {
+    modules.module* unit;
+    ast.sym* symbol;
+    types.node* ty;
+    ast.node* init;
+    u64 first;
+    u64 count;
+}
+
+/// The checker and module set stay unchanged until this table ends.
+struct table {
+    check.checker* checked;
+    storage mut@ own rows;
+    leaf mut@ own leaves;
+    u64 len;
+    bool ready;
+}
+
+fn drop(table mut kept) void {
+    del(kept.rows);
+    del(kept.leaves);
+}
+
+fn make() table mut* own {
+    return new(table);
+}
+
+fn drop_made(table mut* own facts) void {
+    table kept = move(*facts);
+    del(facts);
+    drop(move(kept));
+}
+
+fn refuse(failure mut* why, failure_kind kind, ast.sym* symbol, diag.loc at) bool {
+    *why = failure{kind, symbol, at};
+    return false;
+}
+
+fn same_value(consts.cval left, consts.cval right) bool {
+    return left.kind == right.kind && left.neg == right.neg && left.mag == right.mag &&
+        left.str == right.str && left.fbits == right.fbits;
+}
+
+fn collect_list(check.checker* ck, modules.module* unit, ast.node* list,
+    fir.module mut* code) void {
+    u64 mut i = 0;
+    while (list != null && i < ast.ast_len(list)) {
+        ast.node* decl = ast.ast_child(list, i);
+        if (decl->kind == ast.ast_kind.k_compile_if) {
+            collect_list(ck, unit, fir_lower.selected_branch(decl), code);
+        } else if (decl->kind == ast.ast_kind.k_var_decl) {
+            ast.node* init = unit->interface ? null : decl->b;
+            consts.cval mut value = {};
+            if (init != null) {
+                value = check.check_node_value(ck, init);
+            }
+            fir.module_add_global(code, fir.global{decl->sym, decl->ty, value, init});
+        }
+        i += 1;
+    }
+}
+
+/// Uses the emitter's selected branches and checked initializer values.
+/// Interface rows deliberately carry no initializer, including folded interface constants.
+fn collect(check.checker* ck, modules.module_set* set, fir.module mut* code) void {
+    u64 mut i = 0;
+    while (i < modules.count(set)) {
+        modules.module* unit = modules.at(set, i);
+        collect_list(ck, unit, unit->ast, code);
+        i += 1;
+    }
+}
+
+fn has_symbol(check.checker* ck, ast.sym* symbol) bool {
+    if (ck == null || symbol == null) {
+        return false;
+    }
+    u64 mut i = 0;
+    while (i < check.check_sym_count(ck)) {
+        if (check.check_sym_at(ck, i) == symbol) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn unit_of(check.checker* ck, ast.sym* symbol) modules.module* {
+    if (ck == null || ck->set == null || symbol == null || symbol->owner == null) {
+        return null;
+    }
+    u64 mut i = 0;
+    while (i < modules.count(ck->set)) {
+        modules.module* unit = modules.at(ck->set, i);
+        if (symbol->owner->node == unit->ast && symbol->owner->name == unit->path) {
+            return unit;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn find(fir.module* code, ast.sym* symbol) u64 {
+    u64 mut i = 0;
+    while (i < code->globals.len) {
+        if (code->globals.items[i].sym == symbol) {
+            return i;
+        }
+        i += 1;
+    }
+    return code->globals.len;
+}
+
+fn has_place(fir.module* code, fir.place selected, diag.loc at, failure mut* why) bool {
+    if (selected.base == fir.base_kind.bk_global &&
+        (selected.global == null || find(code, selected.global) == code->globals.len)) {
+        return refuse(why, failure_kind.reference, selected.global, at);
+    }
+    return true;
+}
+
+fn has_operand(fir.module* code, fir.operand arg, diag.loc at, failure mut* why) bool {
+    return arg.kind == fir.operand_kind.ok_const || has_place(code, arg.place, at, why);
+}
+
+/// Checks global places after the FIR verifier checks their projected types.
+fn references_hold(fir.module* code, failure mut* why) bool {
+    u64 mut i = 0;
+    while (i < code->funcs.len) {
+        fir.func* body = &code->funcs.items[i];
+        u32 mut b = 0;
+        while (b < fir.block_count(body)) {
+            u32 mut k = 0;
+            while (k < fir.block_statement_count(body, b)) {
+                fir.statement* stmt = fir.block_statement(body, b, k);
+                if (stmt->kind == fir.stmt_kind.st_assign &&
+                    (!has_place(code, stmt->place, stmt->loc, why) ||
+                     ((stmt->value.kind == fir.rvalue_kind.rv_addr ||
+                       stmt->value.kind == fir.rvalue_kind.rv_slice) &&
+                      !has_place(code, stmt->value.place, stmt->loc, why)))) {
+                    return false;
+                }
+                u32 mut n = 0;
+                fir.operand mut arg = {};
+                while (fir.stmt_reads(body, stmt, n, &arg)) {
+                    if (!has_operand(code, arg, stmt->loc, why)) {
+                        return false;
+                    }
+                    n += 1;
+                }
+                k += 1;
+            }
+            fir.terminator* term = &fir.block_at(body, b)->term;
+            if (term->kind == fir.term_kind.tk_check_overwrite &&
+                !has_place(code, term->place, term->loc, why)) {
+                return false;
+            }
+            u32 mut n = 0;
+            fir.operand mut arg = {};
+            while (fir_verify.term_operand(body, term, n, &arg)) {
+                if (!has_operand(code, arg, term->loc, why)) {
+                    return false;
+                }
+                n += 1;
+            }
+            b += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn append(table mut* facts, leaf value, failure mut* why) bool {
+    if (facts->len >= MAX_LEAVES) {
+        return refuse(why, failure_kind.limit, facts->rows[value.storage].symbol,
+            facts->rows[value.storage].symbol->decl);
+    }
+    if (facts->len == facts->leaves.len) {
+        u64 capacity = fir.grown_capacity(facts->len, "proof.data.append: capacity overflow");
+        facts->leaves = regrow(move(facts->leaves), capacity);
+    }
+    facts->leaves[facts->len] = value;
+    facts->len += 1;
+    return true;
+}
+
+/// Derives one leaf from the same constant forms that `gen_data.const_value` emits.
+fn reference(check.checker* ck, fir.module* code, table mut* facts, leaf mut value,
+    ast.node* init, u64 depth, failure mut* why) bool {
+    if (init == null || (init->kind == ast.ast_kind.k_brace_init && ast.ast_len(init) == 0)) {
+        return append(facts, value, why);
+    }
+    if (depth >= MAX_DEPTH) {
+        return refuse(why, failure_kind.limit, facts->rows[value.storage].symbol, init->loc);
+    }
+    consts.cval folded = check.check_node_value(ck, init);
+    if (folded.kind == consts.cval_kind.cv_null) {
+        return append(facts, value, why);
+    }
+    if (folded.kind == consts.cval_kind.cv_str && !value.ty->is_own &&
+        (value.ty->kind == types.type_kind.k_string || value.ty->kind == types.type_kind.k_span)) {
+        value.kind = origin.literal;
+        value.literal = init;
+        value.literal_storage = value.storage;
+        value.literal_offset = value.offset;
+        value.bytes = folded.str.len;
+        return append(facts, value, why);
+    }
+    ast.sym* mut symbol = init->sym;
+    if (init->kind == ast.ast_kind.k_ident || init->kind == ast.ast_kind.k_field) {
+        if (has_symbol(ck, symbol) && symbol->kind == ast.sym_kind.s_fn &&
+            value.ty->kind == types.type_kind.k_fn && symbol->ty == init->ty) {
+            value.kind = origin.code;
+            value.source = symbol;
+            return append(facts, value, why);
+        }
+        if (symbol != null && symbol->kind == ast.sym_kind.s_const && symbol->node != null &&
+            find(code, symbol) < code->globals.len &&
+            unit_of(ck, symbol) != null && !unit_of(ck, symbol)->interface) {
+            return reference(ck, code, facts, value, symbol->node->b, depth + 1, why);
+        }
+    }
+    if (init->kind == ast.ast_kind.k_unary &&
+        cast(init->op, lexer.tok_kind) == lexer.tok_kind.amp && init->a != null) {
+        symbol = init->a->sym;
+        if (symbol != null && find(code, symbol) < code->globals.len &&
+            !value.ty->is_own && (value.ty->kind == types.type_kind.k_ptr ||
+                                value.ty->kind == types.type_kind.k_voidptr)) {
+            value.kind = origin.global;
+            value.source = symbol;
+            value.bytes = types.type_sizeof(symbol->ty);
+            return append(facts, value, why);
+        }
+    }
+    return refuse(why, failure_kind.initializer, facts->rows[value.storage].symbol, init->loc);
+}
+
+fn derive(check.checker* ck, fir.module* code, table mut* facts, u64 storage_id,
+    types.node* ty, ast.node* mut init, u64 offset, u64 depth, failure mut* why) bool {
+    if (depth >= MAX_DEPTH) {
+        return refuse(why, failure_kind.limit, facts->rows[storage_id].symbol,
+            facts->rows[storage_id].symbol->decl);
+    }
+    if (types.type_is_reference(ty) || ty->kind == types.type_kind.k_fn) {
+        return reference(ck, code, facts, leaf{.storage = storage_id, .offset = offset, .ty = ty},
+            init, depth, why);
+    }
+    u64 leaves = types.type_pointer_count(ty);
+    if (leaves == 0) {
+        return true;
+    }
+    if (leaves > MAX_LEAVES - facts->len) {
+        return refuse(why, failure_kind.limit, facts->rows[storage_id].symbol,
+            facts->rows[storage_id].symbol->decl);
+    }
+    if (init != null && (init->kind == ast.ast_kind.k_struct_lit ||
+                        init->kind == ast.ast_kind.k_array_lit)) {
+        init = init->b;
+    }
+    if (init != null && (init->kind == ast.ast_kind.k_ident ||
+                        init->kind == ast.ast_kind.k_field)) {
+        ast.sym* symbol = init->sym;
+        if (symbol == null || symbol->kind != ast.sym_kind.s_const || symbol->node == null ||
+            unit_of(ck, symbol) == null || unit_of(ck, symbol)->interface) {
+            return refuse(why, failure_kind.initializer, symbol, init->loc);
+        }
+        return derive(ck, code, facts, storage_id, ty, symbol->node->b, offset, depth + 1, why);
+    }
+    u64 count = ty->kind == types.type_kind.k_array ? ty->len : types.field_count(ty);
+    u64 mut i = 0;
+    while (i < count) {
+        types.node* element = ty->kind == types.type_kind.k_array
+            ? ty->elem : types.field_at(ty, i).ty;
+        u64 at = ty->kind == types.type_kind.k_array
+            ? i * types.type_sizeof(element) : types.field_at(ty, i).at;
+        ast.node* mut member = null;
+        if (init != null && (init->flags & ast.FLAG_DESIGNATED) != 0) {
+            u64 mut n = 0;
+            while (n < ast.ast_len(init)) {
+                ast.node* designator = ast.ast_child(init, n);
+                u64 mut index = 0;
+                if (!gen.gen_field_index(designator->sym, &index)) {
+                    return refuse(why, failure_kind.initializer,
+                        facts->rows[storage_id].symbol, designator->loc);
+                }
+                if (index == i) {
+                    member = designator->a;
+                    break;
+                }
+                n += 1;
+            }
+        } else if (init != null && i < ast.ast_len(init)) {
+            member = ast.ast_child(init, i);
+        }
+        if (!derive(ck, code, facts, storage_id, element, member, offset + at, depth + 1, why)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn initialize(check.checker* ck, fir.module* code, table mut* out, u64 storage_id,
+    fir.global supplied, failure mut* why) bool {
+    gen.emitter mut* own writer = gen.make(ck->sess, gen.gen_options{});
+    defer gen.drop_made(move(writer));
+    writer->ck = ck;
+    gen_data.const_value(writer, &writer->globals, supplied.ty, supplied.init);
+    if (writer->failed) {
+        return refuse(why, failure_kind.initializer, supplied.sym, supplied.sym->decl);
+    }
+    return derive(ck, code, out, storage_id, supplied.ty, supplied.init, 0, 0, why);
+}
+
+/// Binds rows to the complete checked declaration selection before it derives initial leaves.
+/// A null checker permits body-only fixtures with no global references.
+fn prepare(check.checker* ck, fir.module* code, table mut* out, failure mut* why) bool {
+    drop(move(*out));
+    return fill(ck, code, out, why);
+}
+
+fn fill(check.checker* ck, fir.module* code, table mut* out, failure mut* why) bool {
+    *why = failure{};
+    fir.module mut* own expected = fir.module_make();
+    defer fir.module_drop_made(move(expected));
+    if (ck != null && ck->set != null) {
+        collect(ck, ck->set, expected);
+    }
+    if (expected->globals.len != code->globals.len) {
+        u64 mut at = 0;
+        while (at < expected->globals.len && at < code->globals.len &&
+            expected->globals.items[at].sym == code->globals.items[at].sym) {
+            at += 1;
+        }
+        ast.sym* symbol = at < expected->globals.len
+            ? expected->globals.items[at].sym : code->globals.items[at].sym;
+        return refuse(why, failure_kind.identity, symbol,
+            symbol == null ? diag.loc{} : symbol->decl);
+    }
+    out->checked = ck;
+    del(out->rows);
+    out->rows = new(storage, code->globals.len);
+    u64 mut i = 0;
+    while (i < code->globals.len) {
+        fir.global supplied = code->globals.items[i];
+        fir.global checked = expected->globals.items[i];
+        ast.sym* symbol = supplied.sym;
+        if (symbol == null || symbol->error || symbol != checked.sym || symbol->ty == null ||
+            supplied.ty != symbol->ty || supplied.ty != checked.ty ||
+            (symbol->kind != ast.sym_kind.s_const && symbol->kind != ast.sym_kind.s_global) ||
+            supplied.init != checked.init || !same_value(supplied.value, checked.value)) {
+            diag.loc at = symbol == null ? diag.loc{} : symbol->decl;
+            return refuse(why, failure_kind.identity, symbol, at);
+        }
+        u64 mut j = 0;
+        while (j < i) {
+            if (out->rows[j].symbol == symbol) {
+                return refuse(why, failure_kind.identity, symbol, symbol->decl);
+            }
+            j += 1;
+        }
+        modules.module* unit = unit_of(ck, symbol);
+        if (unit == null || symbol->node == null || cast(symbol->node->sym, ast.sym*) != symbol ||
+            (!unit->interface && supplied.init == null)) {
+            return refuse(why, failure_kind.identity, symbol, symbol->decl);
+        }
+        out->rows[i] = storage{.unit = unit, .symbol = symbol, .ty = supplied.ty,
+            .init = supplied.init, .first = out->len};
+        if (!unit->interface) {
+            if (!initialize(ck, code, out, i, supplied, why)) {
+                return false;
+            }
+        }
+        out->rows[i].count = out->len - out->rows[i].first;
+        i += 1;
+    }
+    if (!references_hold(code, why)) {
+        return false;
+    }
+    out->ready = true;
+    return true;
+}
+
+fn same_leaf(leaf left, leaf right) bool {
+    return left.storage == right.storage && left.offset == right.offset && left.ty == right.ty &&
+        left.kind == right.kind && left.source == right.source && left.literal == right.literal &&
+        left.literal_storage == right.literal_storage &&
+        left.literal_offset == right.literal_offset && left.bytes == right.bytes;
+}
+
+/// Checks supplied initial facts against the retained checked declarations.
+/// It rejects invented emptiness, changed origins, and missing or duplicate leaves.
+fn validate(table* facts, fir.module* code, leaf@ candidate, failure mut* why) bool {
+    table mut* own expected = make();
+    defer drop_made(move(expected));
+    if (!facts->ready || !prepare(facts->checked, code, expected, why) ||
+        expected->len != candidate.len || facts->len != expected->len ||
+        facts->rows.len != expected->rows.len) {
+        return false;
+    }
+    u64 mut i = 0;
+    while (i < expected->rows.len) {
+        storage left = facts->rows[i];
+        storage right = expected->rows[i];
+        if (left.unit != right.unit || left.symbol != right.symbol || left.ty != right.ty ||
+            left.init != right.init || left.first != right.first || left.count != right.count) {
+            return refuse(why, failure_kind.identity, right.symbol, right.symbol->decl);
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < expected->len) {
+        if (!same_leaf(expected->leaves[i], candidate[i])) {
+            ast.sym* symbol = expected->rows[expected->leaves[i].storage].symbol;
+            return refuse(why, failure_kind.initializer, symbol, symbol->decl);
+        }
+        i += 1;
+    }
+    return true;
+}
+
+struct state {
+    table* input;
+    leaf mut@ own slots;
+    bool started;
+}
+
+fn drop_state(state mut kept) void {
+    del(kept.slots);
+}
+
+fn make_state() state mut* own {
+    return new(state);
+}
+
+fn drop_made_state(state mut* own flow) void {
+    state kept = move(*flow);
+    del(flow);
+    drop_state(move(kept));
+}
+
+/// Requires process start before runtime initialization. It cannot initialize a second call.
+/// A library call supplies its existing checked state instead of requesting initialization.
+fn start(table* facts, fir.module* code, bool executable_start, state mut* flow,
+    failure mut* why) bool {
+    if (!executable_start || flow->started || !facts->ready ||
+        !validate(facts, code, facts->leaves[0..facts->len], why)) {
+        return false;
+    }
+    u64 mut r = 0;
+    while (r < facts->rows.len) {
+        if (facts->rows[r].unit->interface) {
+            return refuse(why, failure_kind.initializer, facts->rows[r].symbol,
+                facts->rows[r].symbol->decl);
+        }
+        r += 1;
+    }
+    del(flow->slots);
+    flow->slots = new(leaf, facts->len);
+    u64 mut i = 0;
+    while (i < facts->len) {
+        flow->slots[i] = facts->leaves[i];
+        i += 1;
+    }
+    flow->input = facts;
+    flow->started = true;
+    return true;
+}
+
+/// Checks the supported incoming state. Allocation-bearing state needs a later proof protocol.
+/// This check validates state facts. The caller separately proves each state transition.
+fn accepts(table* facts, state* flow) bool {
+    if (!facts->ready || !flow->started || flow->input != facts || flow->slots.len != facts->len) {
+        return false;
+    }
+    u64 mut i = 0;
+    while (i < flow->slots.len) {
+        leaf value = flow->slots[i];
+        leaf initial = facts->leaves[i];
+        if (value.storage != initial.storage || value.offset != initial.offset ||
+            value.ty != initial.ty) {
+            return false;
+        }
+        if (value.kind == origin.empty) {
+            if (value.source != null || value.literal != null || value.bytes != 0 ||
+                value.literal_storage != 0 || value.literal_offset != 0) {
+                return false;
+            }
+        } else if (value.ty->is_own) {
+            return false;
+        } else if (value.kind == origin.global) {
+            bool mut found = false;
+            u64 mut r = 0;
+            while (r < facts->rows.len) {
+                if (value.source == facts->rows[r].symbol && !facts->rows[r].unit->interface &&
+                    value.bytes <= types.type_sizeof(facts->rows[r].ty)) {
+                    found = true;
+                }
+                r += 1;
+            }
+            if (!found || value.literal != null || value.literal_storage != 0 ||
+                value.literal_offset != 0 || (value.ty->kind != types.type_kind.k_ptr &&
+                                             value.ty->kind != types.type_kind.k_voidptr)) {
+                return false;
+            }
+        } else if (value.kind == origin.literal) {
+            bool mut found = false;
+            u64 mut k = 0;
+            while (k < facts->len) {
+                leaf source = facts->leaves[k];
+                if (source.kind == origin.literal && value.literal == source.literal &&
+                    value.literal_storage == source.literal_storage &&
+                    value.literal_offset == source.literal_offset && value.bytes == source.bytes) {
+                    found = true;
+                }
+                k += 1;
+            }
+            if (!found || value.source != null ||
+                (value.ty->kind != types.type_kind.k_string &&
+                 value.ty->kind != types.type_kind.k_span)) {
+                return false;
+            }
+        } else if (value.kind == origin.code) {
+            if (!has_symbol(facts->checked, value.source) || value.source->error ||
+                value.source->kind != ast.sym_kind.s_fn || value.ty->kind != types.type_kind.k_fn ||
+                !types.type_equal(value.source->ty, value.ty) || value.literal != null ||
+                value.bytes != 0 || value.literal_storage != 0 || value.literal_offset != 0) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// Returns checked incoming facts. It never reads a source initializer at a later call.
+fn incoming(table* facts, state* flow) leaf@ {
+    if (!accepts(facts, flow)) {
+        return flow->slots[0..0];
+    }
+    return flow->slots[..];
+}

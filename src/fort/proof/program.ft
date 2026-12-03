@@ -1,4 +1,4 @@
-/// Prepares unchanged FIR bodies for a whole-program proof input.
+/// Prepares unchanged FIR bodies and checked module data for a whole-program proof input.
 import fort.ast;
 import fort.check;
 import fort.diag;
@@ -8,6 +8,7 @@ import fort.fir_verify;
 import fort.gen;
 import fort.modules;
 import fort.proof;
+import fort.proof.data;
 import fort.proof.model;
 
 enum failure_kind {
@@ -15,6 +16,7 @@ enum failure_kind {
     lowering,
     identity,
     invalid_fir,
+    invalid_data,
 }
 
 struct failure {
@@ -23,6 +25,7 @@ struct failure {
     diag.loc at;
     fir_lower.report lowering;
     fir_verify.violation violation;
+    data.failure initial;
 }
 
 /// Body IDs are indices in `code.funcs`. Prepare derives `refs` after the final insertion.
@@ -30,6 +33,7 @@ struct failure {
 struct input {
     fir.module code;
     fir_verify.runtime rt;
+    data.table initial;
     fir.func* mut@ own refs;
     bool ready;
 }
@@ -40,6 +44,7 @@ fn make() input mut* own {
 
 fn drop(input mut prepared) void {
     del(prepared.refs);
+    data.drop(move(prepared.initial));
     fir.module_drop(move(prepared.code));
 }
 
@@ -108,6 +113,12 @@ fn inspect(fir.func* body, fir_verify.runtime* rt, failure mut* why) bool {
 /// Replaces the previous input. Failure publishes no body references.
 /// The first failure follows function order, then the verifier's rule order.
 fn prepare(fir.module code, fir_verify.runtime rt, input mut* out, failure mut* why) bool {
+    return prepare_checked(null, move(code), rt, out, why);
+}
+
+/// Retains the checked declaration selection and validates each initial reference leaf.
+fn prepare_checked(check.checker* ck, fir.module code, fir_verify.runtime rt,
+    input mut* out, failure mut* why) bool {
     drop(move(*out));
     out->code = move(code);
     out->rt = rt;
@@ -129,6 +140,12 @@ fn prepare(fir.module code, fir_verify.runtime rt, input mut* out, failure mut* 
             j += 1;
         }
         i += 1;
+    }
+    data.failure mut initial = {};
+    if (!data.prepare(ck, &out->code, &out->initial, &initial)) {
+        *why = failure{.kind = failure_kind.invalid_data, .symbol = initial.symbol,
+            .at = initial.at, .initial = initial};
+        return false;
     }
     del(out->refs);
     out->refs = new(fir.func*, out->code.funcs.len);
@@ -177,7 +194,8 @@ fn collect(check.checker mut* ck, modules.module_set* set, fir_verify.runtime rt
         }
         i += 1;
     }
-    return prepare(move(*code), rt, out, why);
+    data.collect(ck, set, code);
+    return prepare_checked(ck, move(*code), rt, out, why);
 }
 
 fn bodies(input* prepared) fir.func*@ {

@@ -5,14 +5,53 @@
 /// Measures collection of a checked source closure.
 /// Optional arguments give the standard root, source root, and entry.
 import check_env;
+import fort.ast;
 import fort.check_stmt;
 import fort.fir_lower;
 import fort.fir_verify;
 import fort.gen;
 import fort.modules;
 import modules_env;
+import fort.proof.data;
 import fort.proof.program;
 import fort.session;
+import fort.types;
+
+fn report_data(program.input* prepared) void {
+    println("prepared_globals=", prepared->code.globals.len);
+    u64 mut mutable_count = 0;
+    u64 mut immutable_count = 0;
+    u64 mut owners = 0;
+    u64 mut empty_owners = 0;
+    u64 mut i = 0;
+    while (i < prepared->initial.rows.len) {
+        data.storage stored = prepared->initial.rows[i];
+        if (stored.symbol->kind == ast.sym_kind.s_global) {
+            mutable_count += 1;
+        } else {
+            immutable_count += 1;
+        }
+        u64 owner_count = types.type_owner_count(stored.ty);
+        owners += owner_count;
+        if (owner_count > 0) {
+            println("owning_global=", stored.unit->path, '.', stored.symbol->name);
+        }
+        u64 mut k = 0;
+        while (k < stored.count) {
+            data.leaf initial = prepared->initial.leaves[stored.first + k];
+            if (initial.ty->is_own && initial.kind == data.origin.empty) {
+                empty_owners += 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    println("reference_leaves=", prepared->initial.len);
+    println("mutable=", mutable_count);
+    println("immutable=", immutable_count);
+    println("owner_leaves=", owners);
+    println("empty_owner_leaves=", empty_owners);
+}
 
 fn collect(check_env.env mut* context, bool counts) void {
     gen.node_ref_vec mut decls = {};
@@ -31,6 +70,7 @@ fn collect(check_env.env mut* context, bool counts) void {
     if (counts) {
         println("definitions=", definitions);
         println("prepared=", program.bodies(prepared).len);
+        report_data(prepared);
     }
 }
 

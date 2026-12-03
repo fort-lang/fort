@@ -1663,6 +1663,14 @@ came here.
   and uses checked symbols to resolve direct calls. Preparation rejects a call label that differs
   from its checked symbol kind. Target resolution reads a call from its prepared body, block, and
   statement indices. An arbitrary rvalue supplies no target.
+  The input also retains selected module data with checked symbols, types, folded values,
+  and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
+  validates candidate initializer facts. Initial literal identities include their storage row
+  and byte offset. Equal literal text does not merge identities. Interface rows supply no
+  initializer. Only executable start supplies initial storage facts, before runtime initialization.
+  Later calls use their checked incoming state. Incoming code origins name canonical checked
+  symbols. Unknown origin tags supply no incoming facts. Static provenance support does not
+  establish general global effects or allocation-bearing library state.
 
 ## 7. The runtime and the standard library
 
