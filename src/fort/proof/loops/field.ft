@@ -1,0 +1,311 @@
+/// Applies checked void field effects to the state that crosses each loop edge.
+import fort.diag;
+import fort.fir;
+import fort.proof.field.summary as field_summary;
+import fort.proof.loops.state;
+import fort.proof.model;
+import fort.types;
+
+fn success() model.result {
+    return model.result{.outcome = model.outcome.proved};
+}
+
+fn readable(state.frame* flow, u32 slot) bool {
+    return flow->slots[slot].active && flow->slots[slot].initialized;
+}
+
+fn container_type(fir.func* root) types.node* {
+    u32 mut slot = 0;
+    while (slot < fir.local_count(root)) {
+        types.node* ty = fir.local_at(root, slot)->ty;
+        if (state.structure(ty)) {
+            return ty;
+        }
+        slot += 1;
+    }
+    return null;
+}
+
+fn container(fir.func* root, state.frame* flow, types.node* ty, bool object,
+    diag.loc at) model.result {
+    if (!object) {
+        return state.failure(model.reason.empty_source, at);
+    }
+    if (!types.type_equal(container_type(root), ty)) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (!flow->field.active) {
+        if (!flow->object_ended) {
+            return model.missing(model.reason.unavailable, at);
+        }
+        model.result mut failed = state.failure(model.reason.released_source, at);
+        failed.related = fir.block_statement(root, flow->ended_block, flow->ended_position)->loc;
+        return failed;
+    }
+    if (!flow->field.initialized) {
+        return model.missing(model.reason.unavailable, at);
+    }
+    return success();
+}
+
+fn selects(fir.func* body, fir.place at) bool {
+    return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
+        (state.structure(fir.base_type(body, at)) ||
+         state.object_reference(fir.base_type(body, at)));
+}
+
+fn select(fir.func* root, fir.func* body, fir.place selected, state.frame* flow,
+    diag.loc at, bool mut* dereference) model.result {
+    if (!selects(body, selected)) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (!readable(flow, selected.local)) {
+        return model.missing(model.reason.unavailable, at);
+    }
+    types.node* mut ty = fir.base_type(body, selected);
+    u32 mut position = 0;
+    bool mut object = true;
+    if (state.object_reference(ty)) {
+        if (selected.proj_len == 0 ||
+            fir.place_projection(body, selected, 0).kind != fir.proj_kind.pj_deref) {
+            return model.missing(model.reason.unsupported, at);
+        }
+        position = 1;
+        object = flow->slots[selected.local].object;
+        ty = ty->elem;
+    } else if (body != root) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (position >= selected.proj_len ||
+        fir.place_projection(body, selected, position).kind != fir.proj_kind.pj_field ||
+        fir.place_projection(body, selected, position).field != 0) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    position += 1;
+    *dereference = position < selected.proj_len;
+    if (*dereference && (position + 1 != selected.proj_len ||
+        fir.place_projection(body, selected, position).kind != fir.proj_kind.pj_deref)) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    return container(root, flow, ty, object, at);
+}
+
+fn borrow(fir.func* root, fir.func* body, fir.operand item, state.frame* flow,
+    diag.loc at, state.cell mut* output) model.result {
+    if (!model.reference(fir.operand_type(body, item))) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (item.kind == fir.operand_kind.ok_const &&
+        (item.value.kind == fir.const_kind.ck_zero || item.value.kind == fir.const_kind.ck_null)) {
+        *output = state.cell{.active = true, .initialized = true};
+        return success();
+    }
+    if (item.kind != fir.operand_kind.ok_copy) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (model.direct(body, item.place)) {
+        if (!readable(flow, item.place.local)) {
+            return model.missing(model.reason.unavailable, at);
+        }
+        *output = flow->slots[item.place.local];
+    } else {
+        bool mut dereference = false;
+        model.result mut checked = select(root, body, item.place, flow, at, &dereference);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        if (dereference) {
+            return model.missing(model.reason.unsupported, at);
+        }
+        *output = flow->field;
+    }
+    if (output->source != state.source.empty) {
+        return state.check_source(root, *output, flow, at);
+    }
+    return success();
+}
+
+fn object_input(fir.func* root, fir.func* body, fir.operand item, state.frame* flow,
+    diag.loc at, bool mut* output) model.result {
+    if (!state.object_reference(fir.operand_type(body, item))) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (item.kind == fir.operand_kind.ok_const &&
+        (item.value.kind == fir.const_kind.ck_zero || item.value.kind == fir.const_kind.ck_null)) {
+        *output = false;
+        return success();
+    }
+    if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place)) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (!readable(flow, item.place.local)) {
+        return model.missing(model.reason.unavailable, at);
+    }
+    *output = flow->slots[item.place.local].object;
+    return *output ?
+        container(root, flow, fir.operand_type(body, item)->elem, true, at) : success();
+}
+
+fn object_value(fir.func* root, fir.func* body, fir.rvalue value, state.frame* flow,
+    diag.loc at, bool mut* output) model.result {
+    if (value.kind == fir.rvalue_kind.rv_addr && body == root &&
+        model.direct(body, value.place) && state.structure(fir.place_type(body, value.place)) &&
+        fir.local_at(body, value.place.local)->kind == fir.local_kind.lk_named &&
+        readable(flow, value.place.local)) {
+        *output = true;
+        return container(root, flow, fir.place_type(body, value.place), true, at);
+    }
+    if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
+        return object_input(root, body, fir.rvalue_operand(body, value, 0), flow, at, output);
+    }
+    return model.missing(model.reason.unsupported, at);
+}
+
+fn call(fir.func* root, fir.func* body, fir.rvalue value, state.frame mut* flow,
+    field_summary.relation@ known, u32 mut* work, u64 depth, diag.loc at,
+    bool mut* outward_write) model.result {
+    if (value.callee != fir.callee_kind.cl_fn || depth >= model.MAX_FUNCTIONS) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    if (value.callee_sym->ty->elem->kind != types.type_kind.k_void) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    fir.func* called = field_summary.find(known, value.callee_sym);
+    if (called == null) {
+        return model.missing(model.reason.missing_summary, at);
+    }
+    if (called->ty->elem->kind != types.type_kind.k_void ||
+        cast(value.ops_len, u64) != called->ty->params.len || called->ty != value.callee_sym->ty) {
+        return model.missing(model.reason.unsupported, at);
+    }
+    state.cell[model.MAX_LOCALS] mut arguments = {};
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        types.node* target = called->ty->params[i];
+        if (!types.type_assignable(target, fir.operand_type(body, item))) {
+            return model.missing(model.reason.unsupported, at);
+        }
+        model.result mut checked = success();
+        arguments[i + 1] = state.cell{.active = true, .initialized = true};
+        if (model.borrowed(target)) {
+            checked = borrow(root, body, item, flow, at, &arguments[i + 1]);
+        } else if (state.object_reference(target)) {
+            checked = object_input(root, body, item, flow, at, &arguments[i + 1].object);
+        } else {
+            return model.missing(model.reason.unsupported, at);
+        }
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        i += 1;
+    }
+    // Parameter cells copy values. The field stays in the caller's actual storage.
+    state.cell[model.MAX_LOCALS] saved = flow->slots;
+    flow->slots = arguments;
+    bool mut written = false;
+    model.result checked = walk(root, called, flow, known, work, depth + 1, &written);
+    flow->slots = saved;
+    *outward_write = *outward_write || written;
+    if (checked.outcome == model.outcome.proved && written &&
+        flow->field.source != state.source.empty) {
+        return state.check_source(root, flow->field, flow, at);
+    }
+    return checked;
+}
+
+fn apply(fir.func* root, fir.func* body, fir.statement* stmt, state.frame mut* flow,
+    field_summary.relation@ known, u32 mut* work, u64 depth, bool mut* written) model.result {
+    if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
+        if (stmt->local == 0 ||
+            (!model.borrowed(fir.local_at(body, stmt->local)->ty) &&
+             !state.object_reference(fir.local_at(body, stmt->local)->ty))) {
+            return model.missing(model.reason.unsupported, stmt->loc);
+        }
+        bool starts = stmt->kind == fir.stmt_kind.st_live;
+        if (starts == flow->slots[stmt->local].active) {
+            return model.missing(model.reason.unavailable, stmt->loc);
+        }
+        flow->slots[stmt->local] = state.cell{.active = starts};
+        return success();
+    }
+    if (stmt->kind != fir.stmt_kind.st_assign) {
+        return model.missing(model.reason.unsupported, stmt->loc);
+    }
+    types.node* ty = fir.place_type(body, stmt->place);
+    if (!model.direct(body, stmt->place)) {
+        bool mut dereference = false;
+        model.result mut checked = select(root, body, stmt->place, flow, stmt->loc, &dereference);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        if (dereference || !model.borrowed(ty) ||
+            stmt->value.kind != fir.rvalue_kind.rv_use || stmt->value.ops_len != 1) {
+            return model.missing(model.reason.unsupported, stmt->loc);
+        }
+        state.cell mut next = {};
+        checked = borrow(root, body, fir.rvalue_operand(body, stmt->value, 0), flow,
+            stmt->loc, &next);
+        if (checked.outcome == model.outcome.proved) {
+            flow->field = next;
+            *written = true;
+        }
+        return checked;
+    }
+    u32 slot = stmt->place.local;
+    if (fir.local_at(body, slot)->kind == fir.local_kind.lk_named && !flow->slots[slot].active) {
+        return model.missing(model.reason.unavailable, stmt->loc);
+    }
+    state.cell mut next = {.active = true, .initialized = true};
+    model.result mut checked = success();
+    if (stmt->value.kind == fir.rvalue_kind.rv_call && ty->kind == types.type_kind.k_void) {
+        checked = call(root, body, stmt->value, flow, known, work, depth, stmt->loc, written);
+    } else if (state.object_reference(ty)) {
+        checked = object_value(root, body, stmt->value, flow, stmt->loc, &next.object);
+    } else if (model.borrowed(ty) && stmt->value.kind == fir.rvalue_kind.rv_use &&
+        stmt->value.ops_len == 1) {
+        checked = borrow(root, body, fir.rvalue_operand(body, stmt->value, 0), flow,
+            stmt->loc, &next);
+    } else {
+        return model.missing(model.reason.unsupported, stmt->loc);
+    }
+    if (checked.outcome == model.outcome.proved) {
+        flow->slots[slot] = next;
+    }
+    return checked;
+}
+
+fn walk(fir.func* root, fir.func* body, state.frame mut* flow,
+    field_summary.relation@ known, u32 mut* work, u64 depth, bool mut* written) model.result {
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut cursor = 0;
+    while (!visited[cursor]) {
+        visited[cursor] = true;
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, cursor)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            model.result mut checked = state.charge(work, stmt->loc);
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
+            }
+            checked = apply(root, body, stmt, flow, known, work, depth, written);
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, cursor)->term;
+        model.result charged = state.charge(work, term.loc);
+        if (charged.outcome != model.outcome.proved) {
+            return charged;
+        }
+        if (term.kind == fir.term_kind.tk_return) {
+            return success();
+        }
+        if (term.kind != fir.term_kind.tk_goto) {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+        cursor = term.target;
+    }
+    return model.missing(model.reason.unsupported, model.location(body));
+}

@@ -1,0 +1,50 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| loop field outcomes: 5 accept, 1 released source, 1 invariant
+/// Checks the saved direct field calls against loop entry, edges, and diagnostics.
+import fort.diag;
+import fort.proof.model;
+import proof_env;
+import proof_loop_field_env;
+
+fn main() i32 {
+    u32 mut accepted = 0;
+    u32 mut rejected = 0;
+    u32 mut index = 0;
+    while (index < 7) {
+        proof_env.env mut* own context = proof_loop_field_env.make(index);
+        model.result verdict = proof_env.prove(context);
+        if (index == 5) {
+            assert(verdict.outcome == model.outcome.violation);
+            assert(verdict.reason == model.reason.released_source);
+            assert(verdict.at.line == 17 && verdict.related.line == 19 &&
+                verdict.source.line == 15);
+            assert(verdict.at.file.len > 0 && verdict.at.col > 0 && verdict.related.col > 0);
+            diag.sink mut* own reports = diag.make();
+            model.report(verdict, reports);
+            assert(diag.record_count(reports) == 2);
+            assert(diag.record_at(reports, 0).loc.line == 17);
+            assert(diag.record_at(reports, 1).loc.line == 19);
+            diag.drop_made(move(reports));
+            rejected += 1;
+        } else {
+            if (verdict.outcome != model.outcome.proved) {
+                eprintln("loop field case ", index, " at ", verdict.at.line,
+                    ", reason ", cast(verdict.reason, u32));
+            }
+            assert(verdict.outcome == model.outcome.proved);
+            if (index == 4 || index == 6) {
+                assert(verdict.source.line == 15);
+            }
+            if (index != 6) {
+                accepted += 1;
+            }
+        }
+        proof_env.drop_made(move(context));
+        index += 1;
+    }
+    assert(accepted == 5 && rejected == 1);
+    println("loop field outcomes: 5 accept, 1 released source, 1 invariant");
+    return 0;
+}
