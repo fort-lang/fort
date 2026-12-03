@@ -1,0 +1,716 @@
+/// Replays checked span header effects in FIR order through acyclic direct calls.
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof.access;
+import fort.proof.model;
+import fort.proof.span.certificate;
+import fort.proof.span.window;
+import fort.types;
+
+u32 MAX_STORAGE = 1024;
+u32 MAX_STEPS = 16384;
+u64 MAX_ELEMENTS = 4096;
+
+struct datum {
+    window.header header;
+    bool known;
+    u64 integer;
+}
+
+struct cell {
+    bool active;
+    u32 storage;
+}
+
+struct frame {
+    cell[model.MAX_LOCALS] slots;
+}
+
+struct source {
+    access.object storage;
+    bool allocation;
+    bool initialized;
+    datum value;
+    u32 written;
+    diag.loc created;
+    diag.loc retired;
+}
+
+struct state {
+    source[MAX_STORAGE + 1] sources;
+    types.table mut* own layouts;
+    bool[model.MAX_FUNCTIONS] visiting;
+    bool[model.MAX_FUNCTIONS] checked;
+    u32 issued;
+    u32 steps;
+    u32 writes;
+    bool aborted;
+    model.result result;
+}
+
+fn is_scalar(types.node* ty) bool {
+    return model.scalar(ty) || types.is_prim(ty, prim.prim_kind.prim_bool);
+}
+
+fn is_span(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_span && model.scalar(ty->elem);
+}
+
+fn is_reference(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr &&
+        (model.scalar(ty->elem) || (is_span(ty->elem) && !ty->is_own && !ty->elem->is_own));
+}
+
+fn is_supported(types.node* ty) bool {
+    return is_scalar(ty) || is_span(ty) || is_reference(ty) ||
+        ty->kind == types.type_kind.k_void;
+}
+
+fn required(fir.func*@ bodies) bool {
+    u64 mut index = 0;
+    while (index < bodies.len) {
+        fir.func* body = bodies[index];
+        u32 mut local = 0;
+        while (local < fir.local_count(body)) {
+            types.node* ty = fir.local_at(body, local)->ty;
+            if (is_span(ty) || (ty->kind == types.type_kind.k_ptr && is_span(ty->elem))) {
+                return true;
+            }
+            local += 1;
+        }
+        index += 1;
+    }
+    return false;
+}
+
+fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
+    flow->result.outcome = definite ? model.outcome.violation : model.outcome.incomplete;
+    flow->result.reason = why;
+    flow->result.at = at;
+    return false;
+}
+
+fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut* identity) bool {
+    if (flow->issued == MAX_STORAGE) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->issued += 1;
+    *identity = flow->issued;
+    flow->sources[*identity] = source{.storage = access.object{*identity, ty, true},
+        .allocation = allocation, .created = at};
+    return true;
+}
+
+fn available(frame* current, state* flow, u32 slot) bool {
+    return current->slots[slot].active &&
+        flow->sources[current->slots[slot].storage].initialized;
+}
+
+fn read_slot(frame* current, state* flow, u32 slot) datum {
+    return flow->sources[current->slots[slot].storage].value;
+}
+
+fn live(state mut* flow, access.fact value, diag.loc at) bool {
+    if (value.source == 0) {
+        return fail(flow, model.reason.empty_source, at, true);
+    }
+    if (value.source > flow->issued ||
+        !access.valid(flow->sources[value.source].storage, value)) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    if (!flow->sources[value.source].storage.live) {
+        flow->result.related = flow->sources[value.source].retired;
+        return fail(flow, model.reason.released_source, at, true);
+    }
+    return true;
+}
+
+fn use_value(state mut* flow, datum value, diag.loc at) bool {
+    return value.header.reference.source == 0 || live(flow, value.header.reference, at);
+}
+
+fn checked_access(state mut* flow, access.fact selected, types.node* ty, diag.loc at,
+    bool write) bool {
+    if (!live(flow, selected, at)) {
+        return false;
+    }
+    if (access.check(flow->sources[selected.source].storage, selected, types.type_sizeof(ty),
+        types.type_alignof(ty), write) != access.status.accepted) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (!write) {
+        flow->result.source = flow->sources[selected.source].created;
+    }
+    return true;
+}
+
+/// Select a header slot without reading the borrow that the slot contains.
+fn select_header(fir.func* body, fir.place selected_place, frame* current,
+    state mut* flow, diag.loc at, u32 mut* identity) bool {
+    if (selected_place.base != fir.base_kind.bk_local ||
+        selected_place.local >= fir.local_count(body) ||
+        selected_place.proj_len != 1 ||
+        fir.place_projection(body, selected_place, 0).kind != fir.proj_kind.pj_deref ||
+        !is_reference(fir.local_at(body, selected_place.local)->ty) ||
+        !is_span(fir.place_type(body, selected_place)) ||
+        !available(current, flow, selected_place.local)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    access.fact selected = read_slot(current, flow, selected_place.local).header.reference;
+    if (!checked_access(flow, selected, fir.place_type(body, selected_place), at, false)) {
+        return false;
+    }
+    if (selected.offset != 0 ||
+        !types.type_equal(flow->sources[selected.source].storage.layout,
+            fir.place_type(body, selected_place)) || flow->sources[selected.source].allocation) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    *identity = selected.source;
+    return true;
+}
+
+fn element(fir.func* body, fir.place selected_place, frame* current, state mut* flow,
+    diag.loc at, bool write, access.fact mut* selected) bool {
+    if (selected_place.base != fir.base_kind.bk_local ||
+        selected_place.local >= fir.local_count(body) ||
+        selected_place.proj_len != 1 || !is_span(fir.local_at(body, selected_place.local)->ty) ||
+        !available(current, flow, selected_place.local)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    fir.projection part = fir.place_projection(body, selected_place, 0);
+    if (part.kind != fir.proj_kind.pj_index ||
+        !available(current, flow, part.index)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    datum index = read_slot(current, flow, part.index);
+    window.header span_value = read_slot(current, flow, selected_place.local).header;
+    if (!index.known || index.integer >= span_value.length) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    types.node* ty = fir.place_type(body, selected_place);
+    u64 stride = types.type_sizeof(ty);
+    if (span_value.reference.source == 0 || span_value.reference.source > flow->issued ||
+        !window.valid(flow->sources[span_value.reference.source].storage, span_value, stride)) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    *selected = span_value.reference;
+    selected->offset += index.integer * stride;
+    return checked_access(flow, *selected, ty, at, write);
+}
+
+fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
+    diag.loc at, bool argument, datum mut* result) bool {
+    types.node* ty = fir.operand_type(body, item);
+    if (item.kind == fir.operand_kind.ok_const) {
+        if (item.value.kind == fir.const_kind.ck_zero ||
+            item.value.kind == fir.const_kind.ck_null) {
+            result->known = is_scalar(ty);
+            return is_supported(ty) || fail(flow, model.reason.unsupported, at, false);
+        }
+        if (item.value.kind == fir.const_kind.ck_bool) {
+            result->known = true;
+            result->integer = item.value.value.mag;
+            return true;
+        }
+        if (item.value.kind == fir.const_kind.ck_int && is_scalar(ty) &&
+            consts.cv_to_u64(item.value.value, &result->integer)) {
+            result->known = true;
+            return true;
+        }
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (item.kind != fir.operand_kind.ok_copy && item.kind != fir.operand_kind.ok_move) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (model.direct(body, item.place)) {
+        if (!available(current, flow, item.place.local)) {
+            return fail(flow, model.reason.unavailable, at, false);
+        }
+        *result = read_slot(current, flow, item.place.local);
+        if (!argument && !use_value(flow, *result, at)) {
+            return false;
+        }
+        if (item.kind == fir.operand_kind.ok_move) {
+            if (!ty->is_own) {
+                return fail(flow, model.reason.unsupported, at, false);
+            }
+            flow->sources[current->slots[item.place.local].storage].value = datum{};
+        }
+        return true;
+    }
+    if (item.kind != fir.operand_kind.ok_copy || item.place.proj_len != 1 ||
+        item.place.base != fir.base_kind.bk_local) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    fir.projection part = fir.place_projection(body, item.place, 0);
+    if (part.kind == fir.proj_kind.pj_field && part.field == 1 &&
+        is_span(fir.local_at(body, item.place.local)->ty)) {
+        if (!available(current, flow, item.place.local)) {
+            return fail(flow, model.reason.unavailable, at, false);
+        }
+        result->known = true;
+        result->integer = read_slot(current, flow, item.place.local).header.length;
+        return true;
+    }
+    if (is_span(ty)) {
+        u32 mut identity = 0;
+        if (!select_header(body, item.place, current, flow, at, &identity) ||
+            !flow->sources[identity].initialized) {
+            return false;
+        }
+        *result = flow->sources[identity].value;
+        return argument || use_value(flow, *result, at);
+    }
+    access.fact mut selected = {};
+    if (!model.scalar(ty)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    return element(body, item.place, current, flow, at, false, &selected);
+}
+
+fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
+    state mut* flow, diag.loc at, datum mut* returned) bool {
+    if (value.callee != fir.callee_kind.cl_fn) {
+        return fail(flow, model.reason.missing_summary, at, false);
+    }
+    u64 mut index = 0;
+    while (index < bodies.len && bodies[index]->sym != value.callee_sym) {
+        index += 1;
+    }
+    if (index == bodies.len || cast(value.ops_len, u64) != bodies[index]->ty->params.len) {
+        return fail(flow, model.reason.missing_summary, at, false);
+    }
+    datum[model.MAX_LOCALS] mut arguments = {};
+    u32 mut i = 0;
+    while (i < value.ops_len) {
+        types.node* target = bodies[index]->ty->params[i];
+        if (target->is_own || !is_supported(target)) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (!operand(body, fir.rvalue_operand(body, value, i), current, flow, at, true,
+            &arguments[i])) {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < value.ops_len) {
+        if (!use_value(flow, arguments[i], at)) {
+            return false;
+        }
+        i += 1;
+    }
+    if (!execute(bodies, index, arguments[0..value.ops_len], flow, returned)) {
+        return false;
+    }
+    if (flow->aborted) {
+        return true;
+    }
+    i = 0;
+    while (i < value.ops_len) {
+        if (!use_value(flow, arguments[i], at)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
+    frame mut* current, state mut* flow, diag.loc at, datum mut* result) bool {
+    if (expression.kind == fir.rvalue_kind.rv_call) {
+        return call(bodies, body, expression, current, flow, at, result);
+    }
+    if (expression.kind == fir.rvalue_kind.rv_addr && is_reference(target) &&
+        model.direct(body, expression.place) && is_span(fir.place_type(body, expression.place))) {
+        cell slot = current->slots[expression.place.local];
+        if (!slot.active || slot.storage == 0) {
+            return fail(flow, model.reason.unavailable, at, false);
+        }
+        result->header.reference = access.initial(flow->sources[slot.storage].storage);
+        return true;
+    }
+    if (expression.kind == fir.rvalue_kind.rv_alloc && is_reference(target) && target->is_own &&
+        model.scalar(expression.ty) && expression.ops_len == 1) {
+        datum mut count = {};
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+            &count) || !count.known || count.integer > MAX_ELEMENTS) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        types.node* layout = count.integer == 0 ? expression.ty :
+            types.type_array(flow->layouts, expression.ty, count.integer);
+        u32 mut identity = 0;
+        if (!fresh(flow, layout, true, at, &identity)) {
+            return false;
+        }
+        result->header.reference = access.initial(flow->sources[identity].storage);
+        result->header.reference.end = count.integer * types.type_sizeof(expression.ty);
+        return true;
+    }
+    if (expression.kind == fir.rvalue_kind.rv_aggregate && is_span(target) &&
+        expression.ops_len == 2) {
+        datum mut pointer = {};
+        datum mut length = {};
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+            &pointer) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
+            at, false, &length) || !length.known) {
+            return false;
+        }
+        result->header = window.header{pointer.header.reference, length.integer};
+        return result->header.reference.source != 0 &&
+            window.valid(flow->sources[result->header.reference.source].storage, result->header,
+                types.type_sizeof(target->elem));
+    }
+    if (expression.kind == fir.rvalue_kind.rv_slice && is_span(target) &&
+        model.direct(body, expression.place) && expression.ops_len == 2 &&
+        available(current, flow, expression.place.local)) {
+        datum mut lower = {};
+        datum mut upper = {};
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+            &lower) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
+            at, false, &upper) || !lower.known || !upper.known) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        window.header input = read_slot(current, flow, expression.place.local).header;
+        if (!use_value(flow, read_slot(current, flow, expression.place.local), at)) {
+            return false;
+        }
+        u64 stride = types.type_sizeof(target->elem);
+        if (input.reference.source == 0 ||
+            !window.valid(flow->sources[input.reference.source].storage, input, stride) ||
+            lower.integer > upper.integer || upper.integer > input.length) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        result->header = input;
+        result->header.reference.offset += lower.integer * stride;
+        result->header.reference.begin = result->header.reference.offset;
+        result->header.reference.end = input.reference.offset + upper.integer * stride;
+        result->header.length = upper.integer - lower.integer;
+        return window.narrow(flow->sources[input.reference.source].storage, input, stride,
+            lower.integer, upper.integer, result->header) ||
+            fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    if ((expression.kind == fir.rvalue_kind.rv_use ||
+         expression.kind == fir.rvalue_kind.rv_cast) && expression.ops_len == 1) {
+        fir.operand item = fir.rvalue_operand(body, expression, 0);
+        types.node* original = fir.operand_type(body, item);
+        if ((is_scalar(target) && !is_scalar(original)) ||
+            (is_span(target) && !is_span(original)) ||
+            (is_reference(target) && !is_reference(original)) ||
+            (target->is_own && (item.kind != fir.operand_kind.ok_move || !original->is_own) &&
+             item.kind != fir.operand_kind.ok_const) ||
+            (original->is_own && item.kind == fir.operand_kind.ok_move && !target->is_own) ||
+            (expression.kind == fir.rvalue_kind.rv_cast && !is_scalar(target))) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (!operand(body, item, current, flow, at, false, result)) {
+            return false;
+        }
+        if (expression.kind == fir.rvalue_kind.rv_cast && result->known) {
+            consts.cval mut converted = {};
+            if (!model.scalar(target) ||
+                !consts.cv_cast(consts.cv_from_u64(result->integer), target->prim, &converted) ||
+                !consts.cv_to_u64(converted, &result->integer)) {
+                return fail(flow, model.reason.unsupported, at, false);
+            }
+        }
+        return true;
+    }
+    if (expression.ops_len == 2 && is_scalar(target)) {
+        datum mut left = {};
+        datum mut right = {};
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+            &left) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
+            at, false, &right) || !left.known || !right.known) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        bool mut answer = false;
+        switch (expression.kind) {
+        case fir.rvalue_kind.rv_eq: answer = left.integer == right.integer; break;
+        case fir.rvalue_kind.rv_ne: answer = left.integer != right.integer; break;
+        case fir.rvalue_kind.rv_lt: answer = left.integer < right.integer; break;
+        case fir.rvalue_kind.rv_le: answer = left.integer <= right.integer; break;
+        case fir.rvalue_kind.rv_gt: answer = left.integer > right.integer; break;
+        case fir.rvalue_kind.rv_ge: answer = left.integer >= right.integer; break;
+        case fir.rvalue_kind.rv_or:
+            if (!types.is_prim(target, prim.prim_kind.prim_bool)) {
+                return fail(flow, model.reason.unsupported, at, false);
+            }
+            answer = left.integer != 0 || right.integer != 0;
+            break;
+        default: return fail(flow, model.reason.unsupported, at, false);
+        }
+        result->known = true;
+        result->integer = answer ? 1 : 0;
+        return true;
+    }
+    return fail(flow, model.reason.unsupported, at, false);
+}
+
+fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* flow) bool {
+    cell old = current->slots[stmt->local];
+    bool starts = stmt->kind == fir.stmt_kind.st_live;
+    if (stmt->local == 0 || starts == old.active) {
+        return fail(flow, model.reason.unavailable, stmt->loc, false);
+    }
+    if (!starts) {
+        if (fir.local_at(body, stmt->local)->ty->is_own &&
+            flow->sources[old.storage].value.header.reference.source != 0) {
+            return fail(flow, model.reason.owner_obligation, stmt->loc, true);
+        }
+        flow->sources[old.storage].storage.live = false;
+        flow->sources[old.storage].retired = stmt->loc;
+        current->slots[stmt->local] = cell{};
+        return true;
+    }
+    u32 mut identity = 0;
+    if (!fresh(flow, fir.local_at(body, stmt->local)->ty, false, stmt->loc, &identity)) {
+        return false;
+    }
+    current->slots[stmt->local] = cell{true, identity};
+    if (fir.local_at(body, stmt->local)->ty->is_own) {
+        flow->sources[identity].initialized = true;
+    }
+    return true;
+}
+
+fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* current,
+    state mut* flow) bool {
+    if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
+        return storage(body, stmt, current, flow);
+    }
+    types.node* target = fir.place_type(body, stmt->place);
+    bool direct = model.direct(body, stmt->place);
+    if (stmt->kind == fir.stmt_kind.st_del) {
+        if (!direct || !target->is_own || !available(current, flow, stmt->place.local)) {
+            return fail(flow, model.reason.unsupported, stmt->loc, false);
+        }
+        datum old = read_slot(current, flow, stmt->place.local);
+        if (old.header.reference.source != 0) {
+            if (!live(flow, old.header.reference, stmt->loc)) {
+                return false;
+            }
+            source selected = flow->sources[old.header.reference.source];
+            if (!selected.allocation || old.header.reference.offset != 0) {
+                return fail(flow, model.reason.unsupported, stmt->loc, false);
+            }
+            flow->sources[old.header.reference.source].storage.live = false;
+            flow->sources[old.header.reference.source].retired = stmt->loc;
+            flow->sources[current->slots[stmt->place.local].storage].value = datum{};
+        }
+        return true;
+    }
+    if (stmt->kind != fir.stmt_kind.st_assign) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
+    if (direct && !current->slots[stmt->place.local].active) {
+        // Lowering writes an empty owner before its live marker.
+        if (stmt->stmt == 0 && target->is_own && stmt->value.kind == fir.rvalue_kind.rv_use &&
+            stmt->value.ops_len == 1 &&
+            fir.rvalue_operand(body, stmt->value, 0).kind == fir.operand_kind.ok_const &&
+            fir.rvalue_operand(body, stmt->value, 0).value.kind == fir.const_kind.ck_zero) {
+            return true;
+        }
+        return fail(flow, model.reason.unavailable, stmt->loc, false);
+    }
+    u32 mut slot = direct ? current->slots[stmt->place.local].storage : 0;
+    access.fact mut selected = {};
+    bool header = !direct && is_span(target);
+    if (header) {
+        if (!select_header(body, stmt->place, current, flow, stmt->loc, &slot)) {
+            return false;
+        }
+    } else if (!direct && !element(body, stmt->place, current, flow, stmt->loc, true, &selected)) {
+        return false;
+    }
+    datum mut result = {};
+    if (!value(bodies, body, stmt->value, target, current, flow, stmt->loc, &result)) {
+        return false;
+    }
+    if (flow->aborted || (direct && target->kind == types.type_kind.k_void &&
+        stmt->value.kind == fir.rvalue_kind.rv_call)) {
+        return true;
+    }
+    if (direct || header) {
+        access.fact held = access.initial(flow->sources[slot].storage);
+        if (!live(flow, held, stmt->loc)) {
+            return false;
+        }
+        if (target->is_own && flow->sources[slot].value.header.reference.source != 0) {
+            return fail(flow, model.reason.owner_obligation, stmt->loc, true);
+        }
+        flow->sources[slot].initialized = true;
+        flow->sources[slot].value = result;
+        flow->writes += 1;
+        flow->sources[slot].written = flow->writes;
+        return true;
+    }
+    return checked_access(flow, selected, target, stmt->loc, true);
+}
+
+fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
+    datum mut* returned) bool {
+    fir.func* body = bodies[index];
+    if (flow->visiting[index] || body->ty->elem->is_own) {
+        return fail(flow, model.reason.unsupported, model.location(body), false);
+    }
+    flow->visiting[index] = true;
+    flow->checked[index] = true;
+    u32 boundary = flow->issued;
+    u32 writes = flow->writes;
+    frame mut* own current = new(frame);
+    defer del(current);
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        fir.local* local_at = fir.local_at(body, i);
+        if (!is_supported(local_at->ty)) {
+            return fail(flow, model.reason.unsupported, local_at->loc, false);
+        }
+        if (local_at->kind != fir.local_kind.lk_named) {
+            current->slots[i].active = true;
+            if (local_at->ty->kind != types.type_kind.k_void &&
+                !fresh(flow, local_at->ty, false, local_at->loc, &current->slots[i].storage)) {
+                return false;
+            }
+        }
+        if (i > 0 && cast(i, u64) <= arguments.len) {
+            u32 identity = current->slots[i].storage;
+            flow->sources[identity].initialized = true;
+            flow->sources[identity].value = arguments[i - 1];
+        }
+        i += 1;
+    }
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut block = 0;
+    while (!visited[block]) {
+        visited[block] = true;
+        i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            if (flow->steps == MAX_STEPS) {
+                return fail(flow, model.reason.limit,
+                    fir.block_statement(body, block, i)->loc, false);
+            }
+            flow->steps += 1;
+            if (!apply(bodies, body, fir.block_statement(body, block, i), current, flow)) {
+                return false;
+            }
+            if (flow->aborted) {
+                flow->visiting[index] = false;
+                return true;
+            }
+            i += 1;
+        }
+        fir.terminator term = fir.block_at(body, block)->term;
+        if (term.kind == fir.term_kind.tk_return) {
+            if (body->ty->elem->kind != types.type_kind.k_void) {
+                if (!available(current, flow, 0)) {
+                    return fail(flow, model.reason.unavailable, term.loc, false);
+                }
+                *returned = read_slot(current, flow, 0);
+            }
+            i = 0;
+            while (i < fir.local_count(body)) {
+                u32 identity = current->slots[i].storage;
+                if (identity != 0) {
+                    if (fir.local_at(body, i)->ty->is_own &&
+                        flow->sources[identity].value.header.reference.source != 0) {
+                        return fail(flow, model.reason.owner_obligation, term.loc, true);
+                    }
+                    flow->sources[identity].storage.live = false;
+                    flow->sources[identity].retired = term.loc;
+                }
+                i += 1;
+            }
+            if (!use_value(flow, *returned, term.loc)) {
+                return false;
+            }
+            // A call cannot retain a borrow into its ending frame.
+            u32 mut identity = 1;
+            while (identity <= boundary) {
+                source retained = flow->sources[identity];
+                if (retained.storage.live && retained.initialized && retained.written > writes &&
+                    !use_value(flow, retained.value, term.loc)) {
+                    return false;
+                }
+                identity += 1;
+            }
+            flow->visiting[index] = false;
+            return true;
+        }
+        if (term.kind == fir.term_kind.tk_check_overwrite) {
+            if (!model.direct(body, term.place) || !available(current, flow, term.place.local)) {
+                return fail(flow, model.reason.unsupported, term.loc, false);
+            }
+            if (read_slot(current, flow, term.place.local).header.reference.source != 0) {
+                return fail(flow, model.reason.owner_obligation, term.loc, true);
+            }
+        } else if (term.kind == fir.term_kind.tk_check) {
+            datum mut condition = {};
+            if (!operand(body, term.cond, current, flow, term.loc, false, &condition) ||
+                !condition.known) {
+                return fail(flow, model.reason.unsupported, term.loc, false);
+            }
+            bool failed = term.check == fir.check_kind.chk_user ? condition.integer == 0 :
+                condition.integer != 0;
+            if (failed) {
+                flow->aborted = true;
+                flow->visiting[index] = false;
+                return true;
+            }
+        } else if (term.kind != fir.term_kind.tk_goto) {
+            return fail(flow, model.reason.unsupported, term.loc, false);
+        }
+        block = term.target;
+    }
+    return fail(flow, model.reason.unsupported, fir.block_at(body, block)->term.loc, false);
+}
+
+/// The caller verifies the closure and keeps it unchanged until replay returns.
+fn walk(fir.func*@ bodies, u64 entry) model.result {
+    if (bodies[entry]->ty->params.len != 0 || !model.scalar(bodies[entry]->ty->elem)) {
+        return model.missing(model.reason.unsupported, model.location(bodies[entry]));
+    }
+    u64 mut index = 0;
+    while (index < bodies.len) {
+        fir.func* body = bodies[index];
+        certificate.candidate proposed = certificate.suggest(body);
+        model.result checked = certificate.validate(body, proposed);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        index += 1;
+    }
+    state mut* own flow = new(state);
+    defer del(flow);
+    types.table mut* own layouts = types.table_make();
+    del(flow->layouts);
+    flow->layouts = move(layouts);
+    defer types.table_drop_made(move(flow->layouts));
+    datum[1] arguments = {};
+    datum mut returned = {};
+    if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
+        return flow->result;
+    }
+    if (flow->aborted) {
+        return model.result{.outcome = model.outcome.proved};
+    }
+    index = 0;
+    while (index < bodies.len) {
+        if (!flow->checked[index]) {
+            return model.missing(model.reason.unsupported, model.location(bodies[index]));
+        }
+        index += 1;
+    }
+    u32 mut identity = 1;
+    while (identity <= flow->issued) {
+        if (flow->sources[identity].allocation && flow->sources[identity].storage.live) {
+            return model.result{.outcome = model.outcome.violation,
+                .reason = model.reason.owner_obligation, .at = model.location(bodies[entry])};
+        }
+        identity += 1;
+    }
+    flow->result.outcome = model.outcome.proved;
+    return flow->result;
+}

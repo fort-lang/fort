@@ -1,0 +1,87 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| void span calls keep their effects
+/// Checks direct and nested void effects without creating result storage.
+import fort.proof.model;
+import proof_env;
+
+fn header_effect(bool replace, bool wrapped, bool read_element) void {
+    string[17] mut lines = {
+        "fn replace(i32@ mut* out, i32@ fresh) void {",
+        "    *out = fresh;",
+        "}",
+        "fn wrap(i32@ mut* out, i32@ fresh) void { replace(out, fresh); }",
+        "fn main() i32 {",
+        "    i32 mut@ own left = new(i32, 1);",
+        "    i32 mut@ own right = new(i32, 2);",
+        "    right[1] = 23;",
+        "    i32@ mut view = left;",
+        "    del(left);",
+        "    replace(&view, right);",
+        "    assert(view.len == 2);",
+        "    i32 answer = view[1];",
+        "    del(right);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    if (wrapped) {
+        lines[10] = "    wrap(&view, right);";
+    }
+    if (!replace) {
+        lines[1] = "";
+        lines[11] = "    assert(view.len == 1);";
+        lines[12] = "    i32 answer = view[0];";
+    }
+    if (!read_element) {
+        lines[12] = "    i32 answer = cast(view.len, i32);";
+    }
+    string[3] names = {"main", "replace", "wrap"};
+    u64 count = wrapped ? 3 : 2;
+    proof_env.env mut* own context = proof_env.make(lines[..], names[0..count]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (!replace && read_element) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 13 && verdict.related.line == 10);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.reason == model.reason.none);
+        if (read_element) {
+            assert(verdict.source.line == 7);
+        }
+    }
+}
+
+fn no_argument_call() void {
+    string[8] lines = {
+        "fn noop() void {}",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    noop();",
+        "    i32 answer = owner[0];",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "noop"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved);
+    assert(verdict.source.line == 3);
+}
+
+fn main() i32 {
+    header_effect(true, false, true);
+    header_effect(true, true, true);
+    header_effect(false, false, false);
+    header_effect(false, true, false);
+    header_effect(false, false, true);
+    header_effect(false, true, true);
+    no_argument_call();
+    println("void span calls keep their effects");
+    return 0;
+}
