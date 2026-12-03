@@ -5,20 +5,25 @@
 /// Checks body identities, call boundaries, verifier failures, and unchanged proof inputs.
 import fort.ast;
 import check_env;
+import fort.consts;
 import fort.diag;
 import fort.fir;
 import fort.fir_lower;
+import fort.fir_passes;
 import fort.fir_print;
 import fort.fir_verify;
 import fort.gen;
 import heap;
 import lower_env;
 import fort.modules;
+import fort.owner.prover;
 import modules_env;
+import fort.prim;
 import fort.proof;
 import fort.proof.model;
 import fort.proof.program;
 import std.strbuf;
+import fort.types;
 
 struct work {
     strbuf.str_buf text;
@@ -57,6 +62,7 @@ fn empty_inputs_and_replacement() void {
     model.result verdict = program.prove(prepared, 0);
     assert(verdict.outcome == model.outcome.incomplete);
     assert(verdict.reason == model.reason.body_identity);
+    assert(program.build_mode(prepared, 0, false).reason == model.reason.body_identity);
     assert(program.prepare(fir.module_new(), fir_verify.runtime{}, prepared, &why));
     assert(prepared->ready && program.bodies(prepared).len == 0);
 }
@@ -461,6 +467,682 @@ fn successful_and_failed_inputs_release_their_allocations() void {
     }
 }
 
+string[7] EMPTY = {
+    "fn main() i32 {",
+    "    i32 mut* own mut p = new(i32);",
+    "    del(p);",
+    "    p = new(i32);",
+    "    del(p);",
+    "    return 0;",
+    "}",
+};
+
+string[7] FULL = {
+    "fn main() i32 {",
+    "    i32 mut* own mut p = new(i32);",
+    "    i32 unused = 0;",
+    "    p = new(i32);",
+    "    del(p);",
+    "    return 0;",
+    "}",
+};
+
+fn prepare_entry(lower_env.env mut* context, string@ source, program.input mut* prepared) void {
+    lower_env.check_lines(context, source, true);
+    string[1] names = {"main"};
+    fir.module mut* own code = lower(context, names[..]);
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+}
+
+fn check_count(fir.func* body, fir.term_kind kind) u32 {
+    u32 mut count = 0;
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        if (fir.block_at(body, b)->term.kind == kind) {
+            count += 1;
+        }
+        b += 1;
+    }
+    return count;
+}
+
+fn no_rewrite_in_mode(program.input mut* prepared, bool release, model.outcome expected_outcome,
+    model.reason expected_reason, u32 line) void {
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    fir_print.print_module(&prepared->code, &scratch->text);
+    model.result verdict = program.build_mode(prepared, 0, release);
+    if (verdict.outcome != expected_outcome || verdict.reason != expected_reason) {
+        eprintln("expected proof result ", expected_outcome, " ", expected_reason, ", got ",
+            verdict.outcome, " ", verdict.reason, " at ", verdict.at.line, ":", verdict.at.col);
+    }
+    assert(verdict.outcome == expected_outcome && verdict.reason == expected_reason);
+    if (line != 0) {
+        if (verdict.at.line != line) {
+            eprintln("expected proof location ", line, ", got ", verdict.at.line, ":",
+                verdict.at.col);
+        }
+        assert(verdict.at.line == line && verdict.at.col > 0 && verdict.at.file.len > 0);
+    }
+    fir_print.print_module(&prepared->code, &scratch->other);
+    assert(strbuf.view(&scratch->text) == strbuf.view(&scratch->other));
+}
+
+fn no_rewrite(program.input mut* prepared, model.outcome expected_outcome,
+    model.reason expected_reason, u32 line) void {
+    for (bool release : bool[2]{false, true}) {
+        no_rewrite_in_mode(prepared, release, expected_outcome, expected_reason, line);
+    }
+}
+
+fn fresh_facts_authorize_each_selected_check() void {
+    bool[2] modes = {false, true};
+    for (bool release : modes) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        prepare_entry(context, EMPTY[..], prepared);
+        fir.func mut* body = &prepared->code.funcs.items[0];
+        assert(fir.block_count(body) == 3);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 2);
+        bool[model.MAX_BLOCKS] mut facts = {};
+        u64 mut k = 0;
+        while (k < facts.len) {
+            facts[k] = true;
+            k += 1;
+        }
+        model.result verdict = proof.prove_checks(program.bodies(prepared), 0,
+            &prepared->rt, facts[..]);
+        assert(verdict.outcome == model.outcome.proved);
+        k = 0;
+        u64 mut justified = 0;
+        while (k < facts.len) {
+            bool overwrite = k < body->blocks.len &&
+                body->blocks.items[k].term.kind == fir.term_kind.tk_check_overwrite;
+            assert(facts[k] == overwrite);
+            if (facts[k]) {
+                justified += 1;
+            }
+            k += 1;
+        }
+        assert(justified == 2);
+        assert(proof.prove_checks(program.bodies(prepared), 0, &prepared->rt,
+            facts[0..1]).outcome == model.outcome.incomplete);
+        assert(!facts[0]);
+        // The shared rewrite must keep the legacy operation order and source positions.
+        string[1] names = {"main"};
+        fir.module mut* own legacy = lower(context, names[..]);
+        defer fir.module_drop_made(move(legacy));
+        prover.proof mut* own old = prover.prove_made(&legacy->funcs.items[0]);
+        defer prover.drop_made(move(old));
+        assert(!prover.has_error(old));
+        fir_passes.build_mode(&legacy->funcs.items[0], release, old);
+        assert(program.build_mode(prepared, 0, release).outcome ==
+            model.outcome.proved);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+        fir_verify.runtime strict = fir_verify.unexcused(&prepared->rt);
+        fir_verify.verify(body, &strict);
+        work mut* own scratch = new(work);
+        defer drop_work(move(scratch));
+        fir_print.print_function(body, &scratch->text);
+        fir_print.print_function(&legacy->funcs.items[0], &scratch->other);
+        assert(strbuf.view(&scratch->text) == strbuf.view(&scratch->other));
+        assert(fir.block_count(body) == 1);
+        u32 mut events = 0;
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, 0)) {
+            fir.statement* stmt = fir.block_statement(body, 0, i);
+            if (stmt->kind == fir.stmt_kind.st_del ||
+                (stmt->kind == fir.stmt_kind.st_assign &&
+                    stmt->value.kind == fir.rvalue_kind.rv_alloc)) {
+                assert(stmt->loc.line == events + 2 && stmt->loc.col > 0);
+                events += 1;
+            }
+            i += 1;
+        }
+        assert(events == 4);
+    }
+}
+
+fn equal_block_counts_and_changed_predecessors_supply_no_facts() void {
+    lower_env.env mut* own empty_context = lower_env.make();
+    defer lower_env.drop_made(move(empty_context));
+    program.input mut* own empty = program.make();
+    defer program.drop_made(move(empty));
+    prepare_entry(empty_context, EMPTY[..], empty);
+    assert(program.prove(empty, 0).outcome == model.outcome.proved);
+    lower_env.env mut* own full_context = lower_env.make();
+    defer lower_env.drop_made(move(full_context));
+    program.input mut* own full = program.make();
+    defer program.drop_made(move(full));
+    prepare_entry(full_context, FULL[..], full);
+    fir.func mut* body = &empty->code.funcs.items[0];
+    fir.func mut* occupied = &full->code.funcs.items[0];
+    assert(fir.block_count(body) == fir.block_count(occupied));
+    fir.func*@ refs = program.bodies(empty);
+    model.result debug = program.rewrite_overwrites(occupied, refs, 0, &empty->rt);
+    model.result release = program.rewrite_release(occupied, refs, 0, &empty->rt);
+    assert(debug.outcome == model.outcome.incomplete && debug.reason == model.reason.body_identity);
+    assert(release.outcome == model.outcome.incomplete &&
+        release.reason == model.reason.body_identity);
+    no_rewrite(full, model.outcome.violation, model.reason.owner_obligation, 4);
+    u32 mut removed = 0;
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        fir.block mut* current = fir.block_mut(body, b);
+        u64 mut i = 0;
+        while (i < current->statements.len) {
+            if (current->statements.items[i].kind == fir.stmt_kind.st_del &&
+                current->statements.items[i].loc.line == 3) {
+                u64 mut next = i + 1;
+                while (next < current->statements.len) {
+                    current->statements.items[next - 1] = current->statements.items[next];
+                    next += 1;
+                }
+                current->statements.len -= 1;
+                removed += 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    assert(removed == 1 && fir.block_count(body) == 3);
+    fir_verify.verify(body, &empty->rt);
+    no_rewrite(empty, model.outcome.violation, model.reason.owner_obligation, 4);
+    bool[model.MAX_BLOCKS] mut facts = {};
+    b = 0;
+    while (b < model.MAX_BLOCKS) {
+        facts[b] = true;
+        b += 1;
+    }
+    assert(proof.prove_checks(program.bodies(empty), 0, &empty->rt, facts[..]).outcome ==
+        model.outcome.violation);
+    b = 0;
+    while (b < model.MAX_BLOCKS) {
+        assert(!facts[b]);
+        b += 1;
+    }
+    full->refs[0] = body;
+    no_rewrite(full, model.outcome.incomplete, model.reason.body_identity, 0);
+    full->refs[0] = &full->code.funcs.items[0];
+}
+
+fn a_successful_entry_verdict_needs_each_operation_fact() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    prepare_entry(context, EMPTY[..], prepared);
+    fir.func mut* body = &prepared->code.funcs.items[0];
+    fir.terminator original = fir.block_at(body, 0)->term;
+    u32 isolated = fir.block_new(body);
+    u32 continuation = fir.block_new(body);
+    diag.loc at = diag.loc{.file = "isolated.ft", .line = 20, .col = 5};
+    fir.block_set_terminator(body, isolated,
+        fir.term_check_overwrite(original.place, continuation, at, 88));
+    fir.block_set_terminator(body, continuation, fir.term_return(at, 89));
+    fir_verify.verify(body, &prepared->rt);
+    bool[model.MAX_BLOCKS] mut facts = {};
+    assert(proof.prove_checks(program.bodies(prepared), 0, &prepared->rt, facts[..]).outcome ==
+        model.outcome.proved);
+    assert(facts[0] && !facts[isolated]);
+    no_rewrite(prepared, model.outcome.incomplete, model.reason.unsupported, 20);
+}
+
+fn incomplete_proofs_cannot_rewrite_an_earlier_check() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    string[8] source = {
+        "fn main() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    del(p);",
+        "    i32 value = 1;",
+        "    return value * value;",
+        "}",
+        "",
+        "",
+    };
+    prepare_entry(context, source[..], prepared);
+    assert(check_count(&prepared->code.funcs.items[0], fir.term_kind.tk_check_overwrite) == 1);
+    bool[model.MAX_BLOCKS] mut facts = {};
+    assert(proof.prove_checks(program.bodies(prepared), 0, &prepared->rt, facts[..]).outcome ==
+        model.outcome.incomplete);
+    u64 mut k = 0;
+    while (k < facts.len) {
+        assert(!facts[k]);
+        k += 1;
+    }
+    no_rewrite(prepared, model.outcome.incomplete, model.reason.unsupported, 5);
+    prepared->ready = false;
+    no_rewrite(prepared, model.outcome.incomplete, model.reason.body_identity, 0);
+}
+
+fn non_ownership_checks_keep_their_mode_rules() void {
+    bool[2] modes = {false, true};
+    for (bool release : modes) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        prepare_entry(context, EMPTY[..], prepared);
+        fir.func mut* body = &prepared->code.funcs.items[0];
+        u32 overflow = fir.block_new(body);
+        u32 division = fir.block_new(body);
+        u32 continuation = fir.block_new(body);
+        diag.loc at = diag.loc{.file = "mode.ft", .line = 20, .col = 5};
+        fir.operand condition = fir.operand_const(fir.const_bool(true));
+        fir.block_set_terminator(body, overflow, fir.term_check(condition,
+            fir.check_kind.chk_overflow, 0, 0, division, at, 88));
+        fir.block_set_terminator(body, division, fir.term_check(condition,
+            fir.check_kind.chk_div_zero, 0, 0, continuation, at, 89));
+        fir.block_set_terminator(body, continuation, fir.term_return(at, 90));
+        fir_verify.verify(body, &prepared->rt);
+        u64 kind = cast(fir.check_kind.chk_div_zero, u64);
+        ast.sym* entry = prepared->rt.entry[kind];
+        prepared->rt.entry[kind] = null;
+        prepared->rt.excused[kind] = true;
+        no_rewrite_in_mode(prepared, release, model.outcome.incomplete, model.reason.invalid_fir,
+            20);
+        prepared->rt.entry[kind] = entry;
+        assert(program.build_mode(prepared, 0, release).outcome == model.outcome.proved);
+        assert(prepared->rt.excused[kind]);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+        assert(check_count(body, fir.term_kind.tk_check) == (release ? 1 : 2));
+        u32 mut retained = 0;
+        u32 mut b = 0;
+        while (b < fir.block_count(body)) {
+            fir.terminator term = fir.block_at(body, b)->term;
+            if (term.kind == fir.term_kind.tk_check &&
+                term.check == fir.check_kind.chk_div_zero) {
+                assert(term.loc.file == at.file && term.loc.line == 20 && term.loc.col == 5);
+                assert(term.stmt == 89);
+                retained += 1;
+            }
+            b += 1;
+        }
+        assert(retained == 1);
+        fir_verify.runtime strict = fir_verify.unexcused(&prepared->rt);
+        fir_verify.verify(body, &strict);
+    }
+}
+
+fn overwrite_rewrite_uses_the_terminator_kind() void {
+    bool[2] modes = {false, true};
+    for (bool release : modes) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        prepare_entry(context, EMPTY[..], prepared);
+        fir.func mut* body = &prepared->code.funcs.items[0];
+        fir.block_mut(body, 0)->term.check = fir.check_kind.chk_overflow;
+        fir.block_mut(body, 1)->term.check = fir.check_kind.chk_shift;
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 2);
+        assert(program.build_mode(prepared, 0, release).outcome == model.outcome.proved);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+    }
+}
+
+fn invalid_shift_name_preserves_the_prepared_body() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    prepare_entry(context, EMPTY[..], prepared);
+    fir.func mut* body = &prepared->code.funcs.items[0];
+    u32 shift = fir.block_new(body);
+    u32 continuation = fir.block_new(body);
+    diag.loc at = diag.loc{.file = "mode.ft", .line = 20, .col = 5};
+    types.node* wide = types.type_prim(body->tt, prim.prim_kind.prim_i64);
+    u32 args = fir.operand_push(body, fir.operand_const(fir.const_int(wide,
+        consts.cv_from_i64(0))));
+    u32 name = fir.operand_push(body, fir.operand_const(fir.const_bytes("bool")));
+    fir.block_set_terminator(body, shift, fir.term_check(fir.operand_const(fir.const_bool(true)),
+        fir.check_kind.chk_shift, args, 2, continuation, at, 88));
+    fir.block_set_terminator(body, continuation, fir.term_return(at, 89));
+    fir.terminator mut* overwrite = &fir.block_mut(body, 0)->term;
+    assert(overwrite->kind == fir.term_kind.tk_check_overwrite);
+    overwrite->args_first = 4294967295;
+    overwrite->args_len = 1;
+    fir_verify.verify(body, &prepared->rt);
+    no_rewrite_in_mode(prepared, true, model.outcome.incomplete, model.reason.invalid_fir, 20);
+    body->ops.items[name] = fir.operand_const(fir.const_bytes("i32"));
+    u64 kind = cast(fir.check_kind.chk_shift, u64);
+    prepared->rt.entry[kind] = null;
+    types.node* narrow = types.type_prim(body->tt, prim.prim_kind.prim_i32);
+    fir.operand count = body->ops.items[args];
+    body->ops.items[args] = fir.operand_const(fir.const_int(narrow, consts.cv_from_i64(0)));
+    no_rewrite_in_mode(prepared, true, model.outcome.incomplete, model.reason.invalid_fir, 20);
+    body->ops.items[args] = count;
+    assert(program.build_mode(prepared, 0, true).outcome == model.outcome.proved);
+    assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+    assert(check_count(body, fir.term_kind.tk_check) == 0);
+}
+
+fn release_proves_the_guard_continuation(bool in_callee, bool retained) void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[2] source = {
+        "fn guarded() i32 { i32@ view = {}; return 17; }",
+        "fn main() i32 { return guarded(); }",
+    };
+    lower_env.check_lines(context, source[..], true);
+    string[2] names = {in_callee ? "main" : "guarded", "guarded"};
+    fir.module mut* own code = lower(context, names[..(in_callee ? 2 : 1)]);
+    defer fir.module_drop_made(move(code));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+
+    fir.func mut* guarded = &prepared->code.funcs.items[in_callee ? 1 : 0];
+    diag.loc at = diag.loc{.file = "release.ft", .line = 20, .col = 5};
+    diag.loc after = diag.loc{.file = "release.ft", .line = 21, .col = 5};
+    u32 mut next = fir.block_new(guarded);
+    types.node* wide = types.type_prim(guarded->tt, prim.prim_kind.prim_i64);
+    u32 args = fir.operand_push(guarded, fir.operand_const(fir.const_int(wide,
+        consts.cv_from_i64(32))));
+    fir.operand_push(guarded, fir.operand_const(fir.const_bytes("i32")));
+    fir.operand truth = fir.operand_const(fir.const_bool(true));
+    fir.block_mut(guarded, 0)->term =
+        fir.term_check(truth, fir.check_kind.chk_shift, args, 2, next, at, 88);
+    if (retained) {
+        u32 continued = fir.block_new(guarded);
+        fir.block_set_terminator(guarded, next,
+            fir.term_check(truth, fir.check_kind.chk_div_zero, 0, 0, continued, at, 88));
+        next = continued;
+    }
+    fir.operand number = fir.operand_const(fir.const_int(guarded->ty->elem,
+        consts.cv_from_i64(3)));
+    fir.rvalue multiply = fir.rvalue_binary(guarded, fir.rvalue_kind.rv_mul, number, number);
+    fir.block_append(guarded, next, fir.stmt_assign(fir.place_local(0), multiply, after, 89));
+    fir.block_set_terminator(guarded, next, fir.term_return(after, 90));
+    fir_verify.verify(guarded, &prepared->rt);
+    assert(check_count(guarded, fir.term_kind.tk_check_overwrite) == 0);
+
+    model.result debug = program.prove(prepared, 0);
+    assert(debug.outcome == model.outcome.proved && debug.termination == model.termination.abort);
+    if (retained) {
+        model.result trapped = program.build_mode(prepared, 0, true);
+        assert(trapped.outcome == model.outcome.proved &&
+            trapped.termination == model.termination.abort);
+        assert(check_count(guarded, fir.term_kind.tk_check) == (in_callee ? 2 : 1));
+        return;
+    }
+
+    no_rewrite_in_mode(prepared, true, model.outcome.incomplete, model.reason.unsupported, 21);
+    fir.rvalue simple = fir.rvalue_use(guarded, number);
+    fir.block_mut(guarded, next)->statements.items[0].value = simple;
+    model.result checked = program.build_mode(prepared, 0, true);
+    assert(checked.outcome == model.outcome.proved);
+    assert(checked.termination == model.termination.none);
+    assert(check_count(guarded, fir.term_kind.tk_check) == (in_callee ? 1 : 0));
+}
+
+fn release_checks_an_unused_borrow_read(bool expired) void {
+    string[9] mut lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    i32 value = *view;",
+        "    i32 seed = 1;",
+        "    return seed + 2;",
+        "}",
+        "",
+    };
+    if (!expired) {
+        lines[3] = "";
+        lines[5] = "    del(owner); i32 seed = 1;";
+    }
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    prepare_entry(context, lines[..], prepared);
+    fir.func mut* body = &prepared->code.funcs.items[0];
+    u32 mut changed = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement mut* stmt = &body->blocks.items[b].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 5) {
+                types.node* ty = fir.place_type(body, stmt->place);
+                u32 temporary = fir.local_add(body, ty, fir.local_kind.lk_temp, null, stmt->loc);
+                stmt->place = fir.place_local(temporary);
+                changed += 1;
+            }
+        }
+    }
+    assert(changed == 1 && program.has_release_guard(body));
+    fir_verify.verify(body, &prepared->rt);
+    if (expired) {
+        no_rewrite_in_mode(prepared, true, model.outcome.violation, model.reason.released_source,
+            5);
+        return;
+    }
+    assert(program.build_mode(prepared, 0, true).outcome == model.outcome.proved);
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            assert(stmt->kind != fir.stmt_kind.st_assign || stmt->loc.line != 5);
+        }
+    }
+}
+
+fn field_calls_keep_overwrite_facts_for_the_selected_entry() void {
+    bool[2] modes = {false, true};
+    for (bool release : modes) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        string[14] mut source = {
+            "struct ref_box { i32* view; }",
+            "fn stamp(ref_box mut* box, i32* value) void { box->view = value; }",
+            "fn main() i32 {",
+            "    i32 mut* own mut p = new(i32);",
+            "    *p = 23;",
+            "    ref_box mut box = {};",
+            "    stamp(&box, p);",
+            "    i32 value = *box.view;",
+            "    del(p);",
+            "    p = new(i32);",
+            "    del(p);",
+            "    return value;",
+            "}",
+            "",
+        };
+        string[2] names = {"main", "stamp"};
+        lower_env.check_lines(context, source[..], true);
+        fir.module mut* own code = lower(context, names[..]);
+        defer fir.module_drop_made(move(code));
+        program.failure mut why = {};
+        assert(program.prepare(move(*code), context->rt, prepared, &why));
+        fir.func mut* body = &prepared->code.funcs.items[0];
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 2);
+        bool[model.MAX_BLOCKS] mut facts = {};
+        model.result verdict = proof.prove_checks(program.bodies(prepared), 0,
+            &prepared->rt, facts[..]);
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 4);
+        u32 mut b = 0;
+        while (b < fir.block_count(body)) {
+            bool overwrite = fir.block_at(body, b)->term.kind == fir.term_kind.tk_check_overwrite;
+            assert(facts[b] == overwrite);
+            b += 1;
+        }
+        assert(program.build_mode(prepared, 0, release).outcome == model.outcome.proved);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+
+        source[8] = "    i32 unused = 0;";
+        lower_env.env mut* own full = lower_env.make();
+        defer lower_env.drop_made(move(full));
+        lower_env.check_lines(full, source[..], true);
+        fir.module mut* own invalid = lower(full, names[..]);
+        defer fir.module_drop_made(move(invalid));
+        assert(program.prepare(move(*invalid), full->rt, prepared, &why));
+        model.result rejected = proof.prove_checks(program.bodies(prepared), 0,
+            &prepared->rt, facts[..]);
+        assert(rejected.outcome == model.outcome.violation);
+        assert(rejected.reason == model.reason.owner_obligation && rejected.at.line == 10);
+        for (bool fact : facts[..]) {
+            assert(!fact);
+        }
+        no_rewrite_in_mode(prepared, release, model.outcome.violation,
+            model.reason.owner_obligation, 10);
+    }
+}
+
+fn overwrite_facts_cover_both_paths(bool foreign_input) void {
+    string[16] mut source = {
+        "",
+        "",
+        "fn main(bool left) i32 {",
+        "",
+        "    i32 mut* own mut value = new(i32);",
+        "    if (left) {",
+        "        del(value);",
+        "        value = new(i32);",
+        "        del(value);",
+        "    } else {",
+        "        del(value);",
+        "        value = new(i32);",
+        "        del(value);",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    if (foreign_input) {
+        source[0] = "import extern;";
+        source[1] = "extern fn source() i32*;";
+        source[2] = "fn main() i32 {";
+        source[3] = "    i32* pointer = source(); bool left = pointer == null;";
+    }
+    for (bool release : bool[2]{false, true}) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        prepare_entry(context, source[..], prepared);
+        assert(check_count(program.bodies(prepared)[0], fir.term_kind.tk_check_overwrite) == 3);
+        assert(program.build_mode(prepared, 0, release).outcome == model.outcome.proved);
+        assert(check_count(program.bodies(prepared)[0], fir.term_kind.tk_check_overwrite) == 0);
+    }
+    source[6] = "";
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    prepare_entry(context, source[..], prepared);
+    no_rewrite(prepared, model.outcome.violation, model.reason.owner_obligation, 8);
+}
+
+fn reaching_overwrites(string@ source, string@ names, u32 rejected_line, u32 count) void {
+    for (bool release : bool[2]{false, true}) {
+        lower_env.env mut* own context = lower_env.make();
+        defer lower_env.drop_made(move(context));
+        lower_env.check_lines(context, source, true);
+        fir.module mut* own code = lower(context, names);
+        defer fir.module_drop_made(move(code));
+        program.input mut* own prepared = program.make();
+        defer program.drop_made(move(prepared));
+        program.failure mut why = {};
+        assert(program.prepare(move(*code), context->rt, prepared, &why));
+        fir.func* body = program.bodies(prepared)[0];
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == count);
+        bool[model.MAX_BLOCKS] mut facts = {};
+        model.result verdict = proof.prove_checks(program.bodies(prepared), 0, &prepared->rt,
+            facts[..]);
+        if (rejected_line != 0) {
+            assert(verdict.outcome == model.outcome.violation && verdict.at.line == rejected_line);
+            assert(verdict.reason == model.reason.owner_obligation);
+            for (bool fact : facts[..]) {
+                assert(!fact);
+            }
+            no_rewrite_in_mode(prepared, release, verdict.outcome, verdict.reason, rejected_line);
+            continue;
+        }
+        assert(verdict.outcome == model.outcome.proved);
+        u32 mut reached = 0;
+        for (u32 mut b = 0; b < model.MAX_BLOCKS; b += 1) {
+            bool overwrite = b < fir.block_count(body) &&
+                fir.block_at(body, b)->term.kind == fir.term_kind.tk_check_overwrite;
+            assert(facts[b] == overwrite);
+            if (facts[b]) {
+                reached += 1;
+            }
+        }
+        assert(reached == count);
+        assert(program.build_mode(prepared, 0, release).outcome == model.outcome.proved);
+        assert(check_count(body, fir.term_kind.tk_check_overwrite) == 0);
+        fir.func*@ rewritten = program.bodies(prepared);
+        if (rewritten.len > 1) {
+            assert(check_count(rewritten[1], fir.term_kind.tk_check_overwrite) == 3);
+        }
+        fir_verify.runtime strict = fir_verify.unexcused(&prepared->rt);
+        fir_verify.verify(body, &strict);
+    }
+}
+
+fn mode_reaching_overwrites() void {
+    string[1] entry = {"main"};
+    string[9] mut loop_body = {
+        "fn main() i32 {",
+        "    bool mut again = true;",
+        "    i32 mut* own mut owner = null;",
+        "    while (again) {",
+        "        owner = new(i32); del(owner); del(owner);",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    reaching_overwrites(loop_body[..], entry[..], 0, 2);
+    loop_body[4] = "        owner = new(i32);";
+    reaching_overwrites(loop_body[..], entry[..], 8, 2);
+
+    string[2] closure = {"main", "cleanup"};
+    string[12] mut raw_body = {
+        "fn main() i32 {",
+        "    u32 word = 23; u32* view = &word;",
+        "    u32 mut* own mut owner = new(u32);",
+        "    *owner = *view;",
+        "    cleanup();",
+        "    del(owner);",
+        "    owner = new(u32);",
+        "    del(owner); return 0;",
+        "}",
+        "fn cleanup() void {",
+        "    i32 mut* own mut p = new(i32); del(p); p = new(i32); del(p); p = new(i32); del(p);",
+        "}",
+    };
+    reaching_overwrites(raw_body[..], closure[..], 0, 2);
+    raw_body[5] = "";
+    reaching_overwrites(raw_body[..], closure[..], 7, 2);
+
+    string[12] mut span_body = {
+        "fn main() i32 {",
+        "    i32 mut@ own mut owner = new(i32, 1);",
+        "    owner[0] = 23; i32 value = owner[0];",
+        "    cleanup();",
+        "    del(owner);",
+        "    owner = new(i32, 1);",
+        "    del(owner); i32 initial = 1; i32 sum = initial + 1; return value;",
+        "}",
+        "fn cleanup() void {",
+        "    i32 mut@ own mut p = new(i32, 1); del(p);",
+        "    p = new(i32, 1); del(p); p = new(i32, 1); del(p);",
+        "}",
+    };
+    reaching_overwrites(span_body[..], closure[..], 0, 2);
+    span_body[4] = "";
+    reaching_overwrites(span_body[..], closure[..], 6, 2);
+}
+
 fn main() i32 {
     empty_inputs_and_replacement();
     checked_symbols_distinguish_calls();
@@ -475,6 +1157,25 @@ fn main() i32 {
     runtime_symbols_remain_bound_to_prepared_bodies();
     proof_reads_the_prepared_body();
     successful_and_failed_inputs_release_their_allocations();
+    u64 before_rewrites = heap.live_view();
+    fresh_facts_authorize_each_selected_check();
+    equal_block_counts_and_changed_predecessors_supply_no_facts();
+    a_successful_entry_verdict_needs_each_operation_fact();
+    incomplete_proofs_cannot_rewrite_an_earlier_check();
+    non_ownership_checks_keep_their_mode_rules();
+    release_checks_an_unused_borrow_read(true);
+    release_checks_an_unused_borrow_read(false);
+    overwrite_rewrite_uses_the_terminator_kind();
+    invalid_shift_name_preserves_the_prepared_body();
+    for (bool in_callee : bool[2]{false, true}) {
+        release_proves_the_guard_continuation(in_callee, false);
+        release_proves_the_guard_continuation(in_callee, true);
+    }
+    field_calls_keep_overwrite_facts_for_the_selected_entry();
+    overwrite_facts_cover_both_paths(false);
+    overwrite_facts_cover_both_paths(true);
+    mode_reaching_overwrites();
+    assert(heap.live_view() == before_rewrites);
     println("program preparation ok");
     return 0;
 }

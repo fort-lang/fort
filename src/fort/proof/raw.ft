@@ -32,6 +32,7 @@ struct state {
     source[MAX_STORAGE + 1] sources;
     bool mut@ visiting;
     bool mut@ checked;
+    model.overwrite_facts overwrites;
     u64 depth;
     u32 issued;
     u32 steps;
@@ -449,6 +450,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             if (current->slots[term.place.local].value.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
+            model.record_overwrite(flow->overwrites, body, block);
         } else if (term.kind != fir.term_kind.tk_goto) {
             return fail(flow, model.reason.unsupported, term.loc, false);
         }
@@ -458,7 +460,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
 }
 
 /// The caller verifies this closure. This path publishes no reusable callee summary.
-fn walk(fir.func*@ bodies, u64 entry) model.result {
+fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
     if (bodies[entry]->ty->params.len != 0 || !scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -470,6 +472,7 @@ fn walk(fir.func*@ bodies, u64 entry) model.result {
     defer del(checked);
     flow->visiting = visiting[..];
     flow->checked = checked[..];
+    flow->overwrites = facts;
     access.fact[1] arguments = {};
     access.fact mut returned = {};
     if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
