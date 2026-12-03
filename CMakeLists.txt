@@ -776,6 +776,14 @@ set_tests_properties(typed_pins_selftest PROPERTIES
     LABELS "fort;unit"
     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
+# Check concrete span windows and saved header lengths.
+add_test(NAME ownership_model_spans
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_span_test.py"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(ownership_model_spans PROPERTIES
+    LABELS "fort;unit"
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
 # Run the independent concrete ownership model without compiler state.
 add_test(NAME ownership_model
     COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_test.py"
