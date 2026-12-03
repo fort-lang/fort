@@ -25,7 +25,6 @@ struct state {
     storage[model.MAX_LOCALS + 1] storage;
     u32 issued;
     u32 writes;
-    u64 depth;
     u32 steps;
     u32 statement;
 }
@@ -45,7 +44,7 @@ fn charge(state mut* flow, diag.loc at) bool {
         return refuse(flow, model.reason.limit, at);
     }
     flow->steps += 1;
-    return true;
+    return replay.charge(&flow->scalar, at);
 }
 
 fn check_container(state mut* flow, u32 object, types.node* ty, diag.loc at) bool {
@@ -144,11 +143,7 @@ fn borrow(fir.func* body, fir.operand item, state mut* flow, diag.loc at,
     return *identity == 0 || replay.live(&flow->scalar, *identity, at);
 }
 
-fn read_scalar(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
-    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
-        return refuse(flow, model.reason.unsupported, at);
-    }
-    fir.operand item = fir.rvalue_operand(body, value, 0);
+fn scalar_operand(fir.func* body, fir.operand item, state mut* flow, diag.loc at) bool {
     if (item.kind == fir.operand_kind.ok_copy && !model.direct(body, item.place) &&
         (field_summary.is_structure(fir.base_type(body, item.place)) ||
          field_summary.is_reference(fir.base_type(body, item.place)))) {
@@ -163,10 +158,22 @@ fn read_scalar(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) b
         if (!replay.live(&flow->scalar, identity, at)) {
             return false;
         }
+        if (identity > model.MAX_ALLOCATIONS ||
+            !types.type_equal(flow->scalar.allocations[identity].ty,
+                fir.operand_type(body, item))) {
+            return refuse(flow, model.reason.unsupported, at);
+        }
         flow->scalar.result.source = flow->scalar.allocations[identity].created;
         return true;
     }
-    return replay.scalar_value(body, value, &flow->scalar, at);
+    return replay.scalar_operand(body, item, &flow->scalar, at);
+}
+
+fn read_scalar(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    return scalar_operand(body, fir.rvalue_operand(body, value, 0), flow, at);
 }
 
 fn write_aggregate(fir.func* body, fir.statement* stmt, state mut* flow) bool {
@@ -232,7 +239,7 @@ fn check_retained(state mut* flow, u32 before, diag.loc at) bool {
 
 fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relation@ known,
     summary.relation@ scalar, diag.loc at, u32 mut* returned) bool {
-    if (value.callee != fir.callee_kind.cl_fn || flow->depth >= model.MAX_FUNCTIONS) {
+    if (value.callee != fir.callee_kind.cl_fn) {
         return refuse(flow, model.reason.unsupported, at);
     }
     fir.func* field_body = field_summary.find(known, value.callee_sym);
@@ -242,6 +249,7 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
         called->ty != value.callee_sym->ty) {
         return refuse(flow, model.reason.missing_summary, at);
     }
+    bool scalar_call = field_body == null && model.call_result(called->ty->elem);
     replay.cell[model.MAX_LOCALS] mut arguments = {};
     u32[model.MAX_LOCALS] mut objects = {};
     u32 mut i = 0;
@@ -252,11 +260,15 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
             return refuse(flow, model.reason.unsupported, at);
         }
         u32 mut identity = 0;
-        if (model.borrowed(target)) {
+        if (scalar_call && model.scalar(target)) {
+            if (!scalar_operand(body, item, flow, at)) {
+                return false;
+            }
+        } else if (model.borrowed(target)) {
             if (!borrow(body, item, flow, at, &identity)) {
                 return false;
             }
-            if (identity == 0) {
+            if (!scalar_call && identity == 0) {
                 return refuse(flow, model.reason.empty_source, at);
             }
         } else if (field_summary.is_reference(target) && item.kind == fir.operand_kind.ok_copy &&
@@ -277,6 +289,9 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
         arguments[i + 1] = replay.cell{true, true, identity};
         i += 1;
     }
+    if (scalar_call) {
+        return replay.run_call(called, scalar, &flow->scalar, &arguments, at);
+    }
     if (field_body == null) {
         if (checked.origin == 0 || checked.origin > value.ops_len) {
             return refuse(flow, model.reason.invalid_candidate, at);
@@ -284,15 +299,17 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
         *returned = arguments[checked.origin].identity;
         return true;
     }
+    if (!replay.enter(field_body, &flow->scalar, at)) {
+        return false;
+    }
     replay.cell[model.MAX_LOCALS] saved = flow->scalar.slots;
     u32[model.MAX_LOCALS] saved_objects = flow->objects;
     u32 saved_statement = flow->statement;
     flow->scalar.slots = arguments;
     flow->objects = objects;
     u32 before = flow->writes;
-    flow->depth += 1;
     bool complete = walk_body(field_body, flow, known, scalar, false);
-    flow->depth -= 1;
+    replay.leave(&flow->scalar);
     flow->scalar.slots = saved;
     flow->objects = saved_objects;
     flow->statement = saved_statement;
@@ -499,6 +516,8 @@ fn walk(fir.func* body, field_summary.relation@ known, summary.relation@ scalar)
         return model.missing(model.reason.unsupported, model.location(body));
     }
     state mut flow = {};
+    flow.scalar.active[0] = body;
+    flow.scalar.depth = 1;
     if (!walk_body(body, &flow, known, scalar, true)) {
         return flow.scalar.result;
     }

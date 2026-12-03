@@ -1770,6 +1770,17 @@ came here.
   An indirect call binds the selected target's checked result origin to the actual arguments.
   Missing target bodies give incomplete proof at the indirect call.
 
+- **Scalar call replay keeps caller allocation identities and separate callee cells**
+  (`src/fort/proof/replay.ft`, `test/fort/proof_calls_test.ft`). An origin-zero body relation
+  supplies no borrowed result fact. Replay checks that body with actual arguments before return.
+  Each frame checks its new allocation obligations. The caller keeps its earlier obligations.
+  Scalar and field replay count frames in the same stack.
+  The callee cannot change the caller's local Boolean or null-test facts.
+  An unresolved foreign null branch in a scalar callee gives incomplete proof at the branch.
+  The frame limit and total replay work limit give incomplete proof when reached.
+  Scalar and void bodies wait for available callee bodies. Borrowed-origin inference cannot
+  establish their replay readiness.
+
 ## 7. The runtime and the standard library
 
 - **Normal process exit releases the argument header after flushing output** (`std.rt.shutdown`).
