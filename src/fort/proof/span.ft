@@ -1,4 +1,4 @@
-/// Replays checked span header effects in FIR order through acyclic direct calls.
+/// Replays checked span effects in FIR order through direct calls and counted loops.
 import fort.ast;
 import fort.check;
 import fort.consts;
@@ -11,6 +11,7 @@ import fort.proof.data;
 import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.span.certificate;
+import fort.proof.span.induction;
 import fort.proof.span.window;
 import fort.types;
 
@@ -22,6 +23,7 @@ struct datum {
     window.header header;
     bool known;
     u64 integer;
+    induction.interval range;
 }
 
 struct cell {
@@ -172,6 +174,27 @@ fn live(state mut* flow, access.fact value, diag.loc at) bool {
     return true;
 }
 
+fn scalar_range(datum input) induction.interval {
+    return input.known ? induction.exact(input.integer) : input.range;
+}
+
+fn numeric(induction.interval input) datum {
+    if (induction.is_exact(input)) {
+        return datum{.known = true, .integer = input.first};
+    }
+    return datum{.range = input};
+}
+
+fn addition_fits(prim.prim_kind kind, induction.interval left, induction.interval right) bool {
+    if (!prim.prim_is_integer(kind) || !left.valid || !right.valid) {
+        return false;
+    }
+    u64 bits = cast(prim.prim_size(kind), u64) * prim.PRIM_BITS_PER_BYTE;
+    u64 value_bits = bits - (prim.prim_is_signed(kind) ? 1 : 0);
+    u64 limit = consts.U64_MAX >> (64 - value_bits);
+    return left.last <= limit && right.last <= limit - left.last;
+}
+
 fn use_value(state mut* flow, datum value, diag.loc at) bool {
     return value.header.reference.source == 0 || live(flow, value.header.reference, at);
 }
@@ -239,9 +262,9 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
         !available(current, flow, part.index)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    datum index = read_slot(current, flow, part.index);
+    induction.interval index = scalar_range(read_slot(current, flow, part.index));
     window.header span_value = read_slot(current, flow, selected_place.local).header;
-    if (!index.known || index.integer >= span_value.length) {
+    if (!index.valid || index.last >= span_value.length) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     types.node* ty = fir.place_type(body, selected_place);
@@ -251,8 +274,24 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
         return fail(flow, model.reason.invalid_candidate, at, false);
     }
     *selected = span_value.reference;
-    selected->offset += index.integer * stride;
-    return checked_access(flow, *selected, ty, at, write);
+    selected->offset += index.first * stride;
+    if (!checked_access(flow, *selected, ty, at, write)) {
+        return false;
+    }
+    if (!induction.is_exact(index)) {
+        // These checks cover the intervening elements of the same scalar array.
+        types.node* layout = flow->sources[selected->source].storage.layout;
+        if (layout->kind != types.type_kind.k_array || !types.type_equal(layout->elem, ty) ||
+            stride % types.type_alignof(ty) != 0) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        access.fact mut last = span_value.reference;
+        last.offset += index.last * stride;
+        if (!checked_access(flow, last, ty, at, write)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
@@ -271,8 +310,7 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
         }
         if (item.value.kind == fir.const_kind.ck_int && is_scalar(ty)) {
             result->known = consts.cv_to_u64(item.value.value, &result->integer);
-            return result->known || flow->globals != null ||
-                fail(flow, model.reason.unsupported, at, false);
+            return true;
         }
         return fail(flow, model.reason.unsupported, at, false);
     }
@@ -417,11 +455,14 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     u32 mut i = 0;
     while (i < value.ops_len) {
         types.node* target = bodies[index]->ty->params[i];
-        if (target->is_own || !is_supported(target)) {
+        fir.operand actual = fir.rvalue_operand(body, value, i);
+        types.node* supplied = fir.operand_type(body, actual);
+        if (!is_supported(target) ||
+            (target->is_own && (!is_span(target) || !supplied->is_own ||
+                               actual.kind != fir.operand_kind.ok_move))) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        if (!operand(body, fir.rvalue_operand(body, value, i), current, flow, at, true,
-            &arguments[i])) {
+        if (!operand(body, actual, current, flow, at, true, &arguments[i])) {
             return false;
         }
         i += 1;
@@ -433,20 +474,7 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         }
         i += 1;
     }
-    if (!execute(bodies, index, arguments[0..value.ops_len], flow, returned)) {
-        return false;
-    }
-    if (flow->result.termination != model.termination.none) {
-        return true;
-    }
-    i = 0;
-    while (i < value.ops_len) {
-        if (!use_value(flow, arguments[i], at)) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
+    return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
 }
 
 fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
@@ -551,52 +579,70 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         if (!operand(body, item, current, flow, at, false, result)) {
             return false;
         }
-        if (expression.kind == fir.rvalue_kind.rv_cast && result->known) {
-            consts.cval mut converted = {};
-            if (!model.scalar(target) ||
-                !consts.cv_cast(consts.cv_from_u64(result->integer), target->prim, &converted) ||
-                !consts.cv_to_u64(converted, &result->integer)) {
+        if (expression.kind == fir.rvalue_kind.rv_cast) {
+            if (!model.scalar(target)) {
                 return fail(flow, model.reason.unsupported, at, false);
+            }
+            if (result->known) {
+                consts.cval mut converted = {};
+                if (!consts.cv_cast(consts.cv_from_u64(result->integer), target->prim,
+                    &converted) || !consts.cv_to_u64(converted, &result->integer)) {
+                    return fail(flow, model.reason.unsupported, at, false);
+                }
+            } else if (result->range.valid) {
+                consts.cval mut converted = {};
+                u64 mut last = 0;
+                if (!consts.cv_cast(consts.cv_from_u64(result->range.last), target->prim,
+                    &converted) || !consts.cv_to_u64(converted, &last) ||
+                    last != result->range.last) {
+                    return fail(flow, model.reason.unsupported, at, false);
+                }
             }
         }
         return true;
     }
     if (expression.ops_len == 2 && is_scalar(target)) {
+        fir.operand first = fir.rvalue_operand(body, expression, 0);
         datum mut left = {};
         datum mut right = {};
-        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
-            &left) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
-            at, false, &right)) {
+        if (!operand(body, first, current, flow, at, false, &left) ||
+            !operand(body, fir.rvalue_operand(body, expression, 1), current, flow, at, false,
+                &right)) {
             return false;
         }
-        if (flow->globals != null && expression.kind == fir.rvalue_kind.rv_and &&
-            model.scalar(target)) {
-            result->known = left.known && right.known;
-            result->integer = left.integer & right.integer;
-            return true;
-        }
-        if (!left.known || !right.known) {
-            return fail(flow, model.reason.unsupported, at, false);
-        }
-        bool mut answer = false;
         switch (expression.kind) {
-        case fir.rvalue_kind.rv_eq: answer = left.integer == right.integer; break;
-        case fir.rvalue_kind.rv_ne: answer = left.integer != right.integer; break;
-        case fir.rvalue_kind.rv_lt: answer = left.integer < right.integer; break;
-        case fir.rvalue_kind.rv_le: answer = left.integer <= right.integer; break;
-        case fir.rvalue_kind.rv_gt: answer = left.integer > right.integer; break;
-        case fir.rvalue_kind.rv_ge: answer = left.integer >= right.integer; break;
+        case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne, fir.rvalue_kind.rv_lt,
+            fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt, fir.rvalue_kind.rv_ge:
+            *result = numeric(induction.compare(expression.kind, scalar_range(left),
+                scalar_range(right)));
+            return true;
         case fir.rvalue_kind.rv_or:
-            if (!types.is_prim(target, prim.prim_kind.prim_bool)) {
-                return fail(flow, model.reason.unsupported, at, false);
+            if (types.is_prim(target, prim.prim_kind.prim_bool) && left.known && right.known) {
+                *result = numeric(induction.exact(left.integer != 0 || right.integer != 0 ? 1 : 0));
+                return true;
             }
-            answer = left.integer != 0 || right.integer != 0;
             break;
-        default: return fail(flow, model.reason.unsupported, at, false);
+        case fir.rvalue_kind.rv_and:
+            if (flow->globals != null && model.scalar(target)) {
+                result->known = left.known && right.known;
+                result->integer = left.integer & right.integer;
+                return true;
+            }
+            break;
+        case fir.rvalue_kind.rv_add:
+            if (types.is_prim(target, prim.prim_kind.prim_u64)) {
+                *result = numeric(induction.add(scalar_range(left), scalar_range(right)));
+            }
+            return true;
+        case fir.rvalue_kind.rv_add_overflows:
+            types.node* addend = fir.operand_type(body, first);
+            if (addition_fits(addend->prim, scalar_range(left), scalar_range(right))) {
+                *result = numeric(induction.exact(0));
+            }
+            return true;
+        default:
+            break;
         }
-        result->known = true;
-        result->integer = answer ? 1 : 0;
-        return true;
     }
     return fail(flow, model.reason.unsupported, at, false);
 }
@@ -709,6 +755,112 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     return checked_access(flow, selected, target, stmt->loc, true);
 }
 
+fn failed_check(state mut* flow, diag.loc at) bool {
+    if (flow->globals != null) {
+        return fail(flow, model.reason.missing_summary, at, false);
+    }
+    flow->result.termination = model.termination.abort;
+    flow->result.at = at;
+    return true;
+}
+
+fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* current,
+    state mut* flow, bool concrete) bool {
+    u32 mut block = enters;
+    bool mut reached = concrete;
+    while (block != head) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (flow->steps == MAX_STEPS) {
+                return fail(flow, model.reason.limit, stmt->loc, false);
+            }
+            flow->steps += 1;
+            if (!apply(bodies, body, stmt, current, flow)) {
+                if (!reached && flow->result.outcome == model.outcome.violation) {
+                    return fail(flow, model.reason.unsupported, flow->result.at, false);
+                }
+                return false;
+            }
+        }
+        fir.terminator* term = &fir.block_at(body, block)->term;
+        if (induction.check_edge(term)) {
+            datum mut condition = {};
+            if (!operand(body, term->cond, current, flow, term->loc, false, &condition)) {
+                return false;
+            }
+            if (term->check == fir.check_kind.chk_overflow) {
+                if (flow->globals != null && (!condition.known || condition.integer != 0)) {
+                    return fail(flow, model.reason.unsupported, term->loc, false);
+                }
+                // Release removes this guard. Its continuation needs proof in either mode.
+                reached = reached && condition.known && condition.integer == 0;
+            } else {
+                if (!condition.known || (!concrete && condition.integer != 0)) {
+                    return fail(flow, model.reason.unsupported, term->loc, false);
+                }
+                if (condition.integer != 0) {
+                    return failed_check(flow, term->loc);
+                }
+            }
+        }
+        block = term->target;
+    }
+    return true;
+}
+
+fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
+    induction.checked_path* path, frame mut* current, state mut* flow) bool {
+    diag.loc at = fir.block_at(body, head)->term.loc;
+    u32 storage = current->slots[plan.index].storage;
+    datum start = read_slot(current, flow, plan.index);
+    datum count = read_slot(current, flow, plan.bound);
+    if (!start.known || !count.known || start.integer >= count.integer) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
+        return false;
+    }
+    if (flow->result.termination != model.termination.none) {
+        return true;
+    }
+    u64 next = start.integer + 1;
+    datum first_step = read_slot(current, flow, plan.index);
+    if (!first_step.known || first_step.integer != next) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (next == count.integer) {
+        return true;
+    }
+    // Only the index and stable inputs keep numeric facts at the inductive head.
+    for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
+        if (path->assigned[local]) {
+            flow->sources[current->slots[local].storage].value = datum{};
+        }
+    }
+    flow->sources[storage].value = numeric(induction.interval{true, next, count.integer - 1});
+    if (!loop_lap(bodies, body, head, plan.enters, current, flow, false)) {
+        return false;
+    }
+    induction.interval step = scalar_range(read_slot(current, flow, plan.index));
+    if (!step.valid || step.first != next + 1 || step.last != count.integer) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    // The back edge stays in range. The normal exit needs the index to reach the bound.
+    flow->sources[storage].value = count;
+    return true;
+}
+
+fn boolean_target(fir.func* body, fir.terminator* term, bool yes) u32 {
+    consts.cval selected = consts.cv_from_bool(yes);
+    for (u32 mut i = 0; i < term->arms_len; i += 1) {
+        fir.arm arm_at = fir.term_arm(body, term, i);
+        if (consts.cv_eq(arm_at.value, selected)) {
+            return arm_at.target;
+        }
+    }
+    return term->otherwise;
+}
+
 fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     datum mut* returned) bool {
     fir.func* body = bodies[index];
@@ -799,6 +951,33 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             flow->visiting[index] = false;
             return true;
         }
+        if (term.kind == fir.term_kind.tk_switch) {
+            datum mut condition = {};
+            if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool) ||
+                !operand(body, term.cond, current, flow, term.loc, false, &condition) ||
+                !condition.known) {
+                return fail(flow, model.reason.unsupported, term.loc, false);
+            }
+            u32 next = boolean_target(body, &term, condition.integer != 0);
+            induction.candidate plan = induction.suggest(body, block);
+            if (plan.valid && next == plan.enters) {
+                induction.checked_path path = induction.validate(body, block, plan);
+                if (path.valid) {
+                    if (!repeat_loop(bodies, body, block, plan, &path, current, flow)) {
+                        return false;
+                    }
+                    if (flow->result.termination != model.termination.none) {
+                        flow->visiting[index] = false;
+                        return true;
+                    }
+                    // Replay the comparison with the exit index.
+                    visited[block] = false;
+                    continue;
+                }
+            }
+            block = next;
+            continue;
+        }
         if (term.kind == fir.term_kind.tk_check_overwrite) {
             u32 mut identity = 0;
             if (term.place.base == fir.base_kind.bk_global) {
@@ -825,13 +1004,8 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             bool failed = term.check == fir.check_kind.chk_user ? condition.integer == 0 :
                 condition.integer != 0;
             if (failed) {
-                if (flow->globals != null) {
-                    return fail(flow, model.reason.missing_summary, term.loc, false);
-                }
-                flow->result.termination = model.termination.abort;
-                flow->result.at = term.loc;
                 flow->visiting[index] = false;
-                return true;
+                return failed_check(flow, term.loc);
             }
         } else if (term.kind != fir.term_kind.tk_goto) {
             return fail(flow, model.reason.unsupported, term.loc, false);

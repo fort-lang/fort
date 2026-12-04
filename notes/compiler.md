@@ -811,6 +811,8 @@ came here.
   Borrowed parameters copy references and keep those header identities.
   An indirect typed header store replaces its contents without reading the former borrow.
   The call boundary checks borrowed arguments before the callee starts, including an aborting callee.
+  Normal return checks the result and the outward slots the call wrote.
+  An unchanged slot can keep a dead borrow. Each later use checks the borrow at its own location.
   A void call keeps its effects and requires no result storage.
   `proof.span.certificate` checks each proposed statement and terminator position against verified FIR.
   Replay derives transfer facts at those positions. A candidate supplies no source liveness.
@@ -818,7 +820,14 @@ came here.
   A header length stays available after its designated allocation retires.
   A bounds failure ends the body-only path with abort. A passed check gives no liveness fact.
   This path supports integer spans, exact nonnegative bounds, and acyclic direct calls.
-  Unknown bounds, unsupported effects, and recursive calls give incomplete proof.
+  An owning span argument moves into a distinct parameter slot. Normal return requires an empty slot.
+  `proof.span.induction` checks the FIR path from the true edge of `i < count` to its back edge.
+  The path preserves the count, span headers, and identities. Its last write to the index adds one.
+  Replay checks the first iteration with its actual index. It checks the remaining accesses over the index interval.
+  Each symbolic access needs a live source and a byte window that covers all its elements.
+  Executable replay continues past an overflow guard only when it proves the condition false.
+  An unknown or true overflow condition requires a separate proof of the failure path.
+  The exit test runs again with an index equal to the count. Unknown bounds and unsupported effects give incomplete proof.
   Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replayed statements.
   Each body certificate permits 1,024 statements and terminators together.
 - **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).

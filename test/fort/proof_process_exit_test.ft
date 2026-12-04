@@ -42,7 +42,10 @@ fn prepare_sources(check_env.env mut* context, string@ helpers, string entry,
     strbuf.str_buf mut text = strbuf.create();
     append_lines(&text, RUNTIME[..]);
     strbuf.append(&text, shutdown);
-    append_lines(&text, lower_env.RUNTIME[..]);
+    // Give the overflow failure edge a normal exit.
+    strbuf.append(&text,
+        "fn fail_overflow(char* file, u32 line, u32 col) noreturn { libc.exit(13); }\n");
+    append_lines(&text, lower_env.RUNTIME[4..]);
     check_env.add(context, "std/rt.ft", strbuf.view(&text));
     modules_env.std_dir_without_runtime(&context->m, "std");
     strbuf.clear(&text);
@@ -155,12 +158,58 @@ fn identifies_only_bound_terminal_calls() void {
         SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
 }
 
+fn checks_counted_span_before_exit() void {
+    string[15] helpers = {
+        "fn copy(u8@ source, u8 mut@ destination, u64 start, u64 count) void {",
+        "    u64 mut i = start;",
+        "    while (i < count) {",
+        "        destination[i] = source[i];",
+        "        i += 1;",
+        "    }",
+        "}",
+        "fn run(u64 start, u64 count) noreturn {",
+        "    rt.init_args();",
+        "    u8 mut@ own source = new(u8, 3);",
+        "    u8 mut@ own destination = new(u8, 3);",
+        "    copy(source, destination, start, count);",
+        "    del(source); del(destination);",
+        "    rt.exit(21);",
+        "}",
+    };
+    expect(helpers[..], "fn main() i32 { run(0, 3); }",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+    expect(helpers[..], "fn main() i32 { run(3, 4); }",
+        SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+}
+
+fn checks_counted_overflow_before_exit() void {
+    string[8] mut helpers = {
+        "fn count(u64 limit) void {",
+        "    u64 mut i = 0;",
+        "    u8 mut value = 255;",
+        "    while (i < limit) {",
+        "        value += 1;",
+        "        i += 1;",
+        "    }",
+        "}",
+    };
+    string entry = "fn main() i32 { u8 mut@ own a = new(u8, 1); count(1); del(a); rt.exit(21); }";
+    expect(helpers[..], entry, SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+    helpers[2] = "    u8 mut value = 254;";
+    expect(helpers[..], entry, SHUTDOWN, model.outcome.proved,
+        model.termination.process_exit, 0, "");
+    string twice = "fn main() i32 { u8 mut@ own a = new(u8, 1); count(2); del(a); rt.exit(21); }";
+    expect(helpers[..], twice, SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
+}
+
 fn main() i32 {
     checks_active_owners_at_exit();
     applies_only_completed_defers();
     stops_before_a_pending_result();
     checks_runtime_cleanup();
     identifies_only_bound_terminal_calls();
+    checks_counted_span_before_exit();
+    checks_counted_overflow_before_exit();
     println("process exit proof ok");
     return 0;
 }
