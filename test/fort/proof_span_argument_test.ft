@@ -1,8 +1,8 @@
 //! run
 //! flags: -I ../../src -I support
 //! stdout:
-//| span call arguments precede abort
-/// Checks borrowed arguments before an aborting direct callee starts.
+//| span call argument checks ok
+/// Checks borrowed arguments at the call boundary and at later uses.
 import fort.proof.model;
 import proof_env;
 
@@ -49,6 +49,37 @@ fn aborting_call(bool pointer, bool returns_void, bool stale) void {
     }
 }
 
+fn consuming_call(bool use_after_call) void {
+    string[11] mut lines = {
+        "fn consume(i32 mut@ own mut owner, i32@ alias) i32 {",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    i32@ view = owner;",
+        "    i32 result = consume(move(owner), view);",
+        "    return result;",
+        "}",
+        "",
+    };
+    if (use_after_call) {
+        lines[8] = "    return view[0];";
+    }
+    string[2] names = {"main", "consume"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (use_after_call) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 9 && verdict.related.line == 2);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.reason == model.reason.none);
+    }
+}
+
 fn main() i32 {
     aborting_call(false, false, true);
     aborting_call(false, true, true);
@@ -58,6 +89,8 @@ fn main() i32 {
     aborting_call(false, true, false);
     aborting_call(true, false, false);
     aborting_call(true, true, false);
-    println("span call arguments precede abort");
+    consuming_call(false);
+    consuming_call(true);
+    println("span call argument checks ok");
     return 0;
 }

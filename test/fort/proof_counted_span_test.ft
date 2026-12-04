@@ -1,0 +1,199 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| counted span proof ok
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.proof.span.induction;
+import proof_env;
+
+fn find_head(fir.func* body) u32 {
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        induction.candidate plan = induction.suggest(body, block);
+        if (plan.valid && induction.validate(body, block, plan).valid) {
+            return block;
+        }
+    }
+    panic("expected a counted span loop");
+}
+
+fn check_candidate(fir.func* body) void {
+    u32 head = find_head(body);
+    induction.candidate plan = induction.suggest(body, head);
+    induction.candidate mut wrong = plan;
+    wrong.bound = plan.index;
+    assert(!induction.validate(body, head, wrong).valid);
+    wrong = plan;
+    wrong.enters = plan.exits;
+    assert(!induction.validate(body, head, wrong).valid);
+    wrong = plan;
+    wrong.index = plan.bound;
+    assert(!induction.validate(body, head, wrong).valid);
+    wrong = plan;
+    wrong.exits = head;
+    assert(!induction.validate(body, head, wrong).valid);
+    assert(!induction.validate(body, fir.block_count(body), plan).valid);
+}
+
+fn copy_prefix(string invocation, bool check_plan) void {
+    string[24] mut lines = {
+        "fn copy_prefix(i32@ source, i32 mut@ destination, u64 count) i32 {",
+        "    if (count > source.len || count > destination.len) {",
+        "        return -1;",
+        "    }",
+        "    u64 mut i = 0;",
+        "    i32 mut sum = 0;",
+        "    while (i < count) {",
+        "        destination[i] = source[i];",
+        "        sum += destination[i];",
+        "        i += 1;",
+        "    }",
+        "    return sum;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own source = new(i32, 4);",
+        "    i32 mut@ own destination = new(i32, 6);",
+        "    source[0] = 11;",
+        "    source[1] = 22;",
+        "",
+        "    del(source);",
+        "    del(destination);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    lines[18] = invocation;
+    string[2] names = {"main", "copy_prefix"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.reason == model.reason.none);
+    if (check_plan) {
+        assert(verdict.source.line == 16);
+        check_candidate(context->closure[1]);
+    }
+}
+
+fn read_prefix(string invocation, bool stale) void {
+    string[22] mut lines = {
+        "fn read_prefix(i32 mut@ own mut source, u64 count) i32 {",
+        "    i32@ view = source;",
+        "    if (count > view.len) {",
+        "        del(source);",
+        "        return -1;",
+        "    }",
+        "    del(source);",
+        "    u64 mut i = 0;",
+        "    i32 mut sum = 0;",
+        "    while (i < count) {",
+        "        sum += 1;",
+        "        sum += view[i];",
+        "        i += 1;",
+        "    }",
+        "    return sum;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own source = new(i32, 4);",
+        "    source[0] = 11;",
+        "",
+        "}",
+        "",
+    };
+    lines[19] = invocation;
+    string[2] names = {"main", "read_prefix"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (stale) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 12 && verdict.related.line == 7);
+        diag.sink mut* own messages = diag.make();
+        defer diag.drop_made(move(messages));
+        model.report(verdict, messages);
+        assert(diag.record_count(messages) == 2);
+        assert(diag.record_at(messages, 0).loc.line == 12);
+        assert(diag.record_at(messages, 1).loc.line == 7);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+    }
+}
+
+fn rejects_changed_header() void {
+    string[18] lines = {
+        "fn copy_prefix(i32@ mut source, i32 mut@ destination, u64 count) i32 {",
+        "    if (count > source.len || count > destination.len) { return -1; }",
+        "    u64 mut i = 0;",
+        "    while (i < count) {",
+        "        destination[i] = source[i];",
+        "        source = source[..1];",
+        "        i += 1;",
+        "    }",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own source = new(i32, 4);",
+        "    i32 mut@ own destination = new(i32, 6);",
+        "    i32 value = copy_prefix(source, destination, 3);",
+        "    del(source);",
+        "    del(destination);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "copy_prefix"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+}
+
+fn checked_bounds(string call_line, model.outcome expected) void {
+    string[21] mut lines = {
+        "fn copy(u8@ source, u8 mut@ destination, u64 start, u64 count) u64 {",
+        "    u64 mut i = start;",
+        "    while (i < count) {",
+        "        destination[i] = source[i];",
+        "        i += 1;",
+        "    }",
+        "    return i;",
+        "}",
+        "fn main() i32 {",
+        "    u8 mut@ own source = new(u8, 4096);",
+        "    u8 mut@ own destination = new(u8, 4096);",
+        "    source[4095] = 17;",
+        "",
+        "    assert(i == 4096);",
+        "    u8 value = destination[4095];",
+        "    del(source);",
+        "    del(destination);",
+        "    return cast(value, i32);",
+        "}",
+        "",
+        "",
+    };
+    lines[12] = call_line;
+    string[2] names = {"main", "copy"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == expected);
+}
+
+fn main() i32 {
+    copy_prefix("    i32 answer = copy_prefix(source, destination, 0);", false);
+    copy_prefix("    i32 answer = copy_prefix(source, destination, 1);", true);
+    copy_prefix("    i32 answer = copy_prefix(source, destination, 2);", true);
+    copy_prefix("    i32 answer = copy_prefix(source, destination, 4);", true);
+    copy_prefix("    i32 answer = copy_prefix(source, destination, 5);", false);
+    read_prefix("    return read_prefix(move(source), 0);", false);
+    read_prefix("    return read_prefix(move(source), 1);", true);
+    read_prefix("    return read_prefix(move(source), 3);", true);
+    read_prefix("    return read_prefix(move(source), 5);", false);
+    rejects_changed_header();
+    checked_bounds("    u64 i = copy(source, destination, 0, 4096);", model.outcome.proved);
+    checked_bounds("    u64 i = copy(source, destination, 7, 4096);", model.outcome.proved);
+    checked_bounds("    u64 i = copy(source, destination, 4096, 4097);", model.outcome.proved);
+    checked_bounds("    u64 i = copy(source, destination, 4095, 4097);", model.outcome.incomplete);
+    println("counted span proof ok");
+    return 0;
+}

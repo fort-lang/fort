@@ -1,0 +1,206 @@
+/// Checks the shape of a counted span loop before replay uses an index interval.
+import fort.consts;
+import fort.fir;
+import fort.prim;
+import fort.proof.model;
+import fort.types;
+
+struct interval {
+    bool valid;
+    u64 first;
+    u64 last;
+}
+
+fn exact(u64 value) interval {
+    return interval{true, value, value};
+}
+
+fn add(interval left, interval right) interval {
+    if (!left.valid || !right.valid || right.last > consts.U64_MAX - left.last) {
+        return interval{};
+    }
+    return interval{true, left.first + right.first, left.last + right.last};
+}
+
+fn is_exact(interval input) bool {
+    return input.valid && input.first == input.last;
+}
+
+fn less(interval left, interval right) interval {
+    if (left.last < right.first) {
+        return exact(1);
+    }
+    return left.first >= right.last ? exact(0) : interval{};
+}
+
+fn compare(fir.rvalue_kind op, interval left, interval right) interval {
+    if (!left.valid || !right.valid) {
+        return interval{};
+    }
+    switch (op) {
+    case fir.rvalue_kind.rv_lt:
+        return less(left, right);
+    case fir.rvalue_kind.rv_gt:
+        return less(right, left);
+    case fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_ge:
+        interval reverse = op == fir.rvalue_kind.rv_le ? less(right, left) : less(left, right);
+        return reverse.valid ? exact(1 - reverse.first) : interval{};
+    case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
+        if (left.last < right.first || right.last < left.first) {
+            return exact(op == fir.rvalue_kind.rv_eq ? 0 : 1);
+        }
+        if (is_exact(left) && is_exact(right)) {
+            return exact(op == fir.rvalue_kind.rv_eq ? 1 : 0);
+        }
+        return interval{};
+    default:
+        return interval{};
+    }
+}
+
+struct candidate {
+    bool valid;
+    u32 index;
+    u32 bound;
+    u32 enters;
+    u32 exits;
+}
+
+struct checked_path {
+    bool valid;
+    bool[model.MAX_LOCALS] assigned;
+}
+
+fn direct_copy(fir.func* body, fir.operand input) bool {
+    return input.kind == fir.operand_kind.ok_copy && model.direct(body, input.place);
+}
+
+// The caller has verified the body. This proposal supplies no storage or range facts.
+fn suggest(fir.func* body, u32 head) candidate {
+    if (head >= fir.block_count(body)) {
+        return candidate{};
+    }
+    fir.terminator* term = &fir.block_at(body, head)->term;
+    if (term->kind != fir.term_kind.tk_switch || term->arms_len != 1 ||
+        fir.block_statement_count(body, head) != 1 ||
+        !direct_copy(body, term->cond)) {
+        return candidate{};
+    }
+    fir.statement* test = fir.block_statement(body, head, 0);
+    if (test->kind != fir.stmt_kind.st_assign || !model.direct(body, test->place) ||
+        test->place.local != term->cond.place.local || test->value.ops_len != 2 ||
+        test->value.kind != fir.rvalue_kind.rv_lt) {
+        return candidate{};
+    }
+    fir.operand index = fir.rvalue_operand(body, test->value, 0);
+    fir.operand bound = fir.rvalue_operand(body, test->value, 1);
+    if (!direct_copy(body, index) || !direct_copy(body, bound) ||
+        index.place.local == bound.place.local ||
+        !types.is_prim(fir.operand_type(body, index), prim.prim_kind.prim_u64) ||
+        !types.is_prim(fir.operand_type(body, bound), prim.prim_kind.prim_u64)) {
+        return candidate{};
+    }
+    fir.arm arm_at = fir.term_arm(body, term, 0);
+    bool on_true = consts.cv_eq(arm_at.value, consts.cv_from_bool(true));
+    if (!on_true && !consts.cv_eq(arm_at.value, consts.cv_from_bool(false))) {
+        return candidate{};
+    }
+    return candidate{true, index.place.local, bound.place.local,
+        on_true ? arm_at.target : term->otherwise, on_true ? term->otherwise : arm_at.target};
+}
+
+fn check_edge(fir.terminator* term) bool {
+    return term->kind == fir.term_kind.tk_check &&
+        (term->check == fir.check_kind.chk_overflow || term->check == fir.check_kind.chk_bounds);
+}
+
+fn scalar_store(fir.func* body, fir.place destination, bool direct) bool {
+    types.node* ty = fir.place_type(body, destination);
+    if (direct) {
+        return model.scalar(ty) || types.is_prim(ty, prim.prim_kind.prim_bool);
+    }
+    if (destination.base != fir.base_kind.bk_local || destination.proj_len != 1 ||
+        fir.place_projection(body, destination, 0).kind != fir.proj_kind.pj_index) {
+        return false;
+    }
+    types.node* base = fir.local_at(body, destination.local)->ty;
+    return base->kind == types.type_kind.k_span && base->is_mut &&
+        model.scalar(ty) && types.type_equal(base->elem, ty);
+}
+
+fn pure_value(fir.func* body, fir.rvalue value) bool {
+    switch (value.kind) {
+    case fir.rvalue_kind.rv_use, fir.rvalue_kind.rv_cast, fir.rvalue_kind.rv_add,
+        fir.rvalue_kind.rv_add_overflows, fir.rvalue_kind.rv_or, fir.rvalue_kind.rv_eq,
+        fir.rvalue_kind.rv_ne, fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_le,
+        fir.rvalue_kind.rv_gt, fir.rvalue_kind.rv_ge:
+        for (u32 mut i = 0; i < value.ops_len; i += 1) {
+            fir.operand input = fir.rvalue_operand(body, value, i);
+            if (input.kind != fir.operand_kind.ok_const && input.kind != fir.operand_kind.ok_copy) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+fn successor(fir.func* body, fir.rvalue value) bool {
+    if (value.kind != fir.rvalue_kind.rv_add || value.ops_len != 2) {
+        return false;
+    }
+    fir.operand one = fir.rvalue_operand(body, value, 1);
+    u64 mut literal = 0;
+    return one.kind == fir.operand_kind.ok_const && one.value.kind == fir.const_kind.ck_int &&
+        consts.cv_to_u64(one.value.value, &literal) && literal == 1;
+}
+
+/// Check the full path before replay widens the index or forgets any scalar value.
+fn validate(fir.func* body, u32 head, candidate plan) checked_path {
+    if (fir.block_count(body) > model.MAX_BLOCKS || fir.local_count(body) > model.MAX_LOCALS) {
+        return checked_path{};
+    }
+    candidate actual = suggest(body, head);
+    if (!plan.valid || !actual.valid || plan.index != actual.index || plan.bound != actual.bound ||
+        plan.enters != actual.enters || plan.exits != actual.exits ||
+        plan.enters == head || plan.exits == head || plan.enters == plan.exits) {
+        return checked_path{};
+    }
+    checked_path mut path = {};
+    bool[model.MAX_BLOCKS] mut visited = {};
+    u32 mut block = plan.enters;
+    while (block != head) {
+        if (visited[block] || block == plan.exits) {
+            return checked_path{};
+        }
+        visited[block] = true;
+        fir.terminator* term = &fir.block_at(body, block)->term;
+        if (term->kind != fir.term_kind.tk_goto && !check_edge(term)) {
+            return checked_path{};
+        }
+        u32 count = fir.block_statement_count(body, block);
+        for (u32 mut i = 0; i < count; i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind != fir.stmt_kind.st_assign) {
+                return checked_path{};
+            }
+            bool direct = model.direct(body, stmt->place);
+            if (!scalar_store(body, stmt->place, direct) || !pure_value(body, stmt->value)) {
+                return checked_path{};
+            }
+            if (direct) {
+                u32 slot = stmt->place.local;
+                if (slot == plan.bound || (slot == plan.index &&
+                    (term->kind != fir.term_kind.tk_goto || term->target != head ||
+                     i != count - 1 || !successor(body, stmt->value)))) {
+                    return checked_path{};
+                }
+                path.assigned[slot] = true;
+            }
+        }
+        block = term->target;
+    }
+    path.valid = path.assigned[plan.index];
+    return path;
+}
