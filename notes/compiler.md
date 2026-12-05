@@ -1769,6 +1769,13 @@ came here.
   A function value keeps its code symbol apart from allocation identities.
   An indirect call binds the selected target's checked result origin to the actual arguments.
   Missing target bodies give incomplete proof at the indirect call.
+- **The call graph uses the final FIR body order** (D17.22). Graph nodes and summary slots
+  follow that order. The graph keeps each call position. Missing bodies, foreign declarations,
+  and indirect calls have separate boundary kinds.
+  The graph records each direct call site and groups cycles among those sites.
+  Proof tables use the exact size of the verified closure.
+  The replay frame limit includes the entry frame. Report the limit at the next call.
+  Raw replay limits the closure to 64 bodies.
 
 ## 7. The runtime and the standard library
 

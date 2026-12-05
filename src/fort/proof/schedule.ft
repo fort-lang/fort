@@ -1,0 +1,295 @@
+/// Records call sites and components from a verified FIR closure.
+import fort.ast;
+import fort.fir;
+import fort.types;
+
+enum boundary { invalid, fort_body, foreign, missing, indirect }
+
+struct site {
+    boundary kind;
+    u64 caller;
+    u64 target;
+    u32 block;
+    u32 position;
+    u64 next_out;
+    u64 next_in;
+}
+
+struct body {
+    u64 outgoing;
+    u64 incoming;
+    u64 component;
+}
+
+struct graph {
+    site mut@ own sites;
+    body mut@ own nodes;
+    u64 mut@ own sizes;
+    u64 components;
+    u64 direct;
+    u64 edges;
+    u64 foreign;
+    u64 missing;
+    u64 indirect;
+}
+
+fn make() graph mut* own {
+    return new(graph);
+}
+
+fn drop(graph mut edges) void {
+    del(edges.sites);
+    del(edges.nodes);
+    del(edges.sizes);
+}
+
+fn drop_made(graph mut* own edges) void {
+    graph kept = move(*edges);
+    del(edges);
+    drop(move(kept));
+}
+
+// Hashing selects a table slot only. Symbol pointer equality establishes body membership.
+fn bucket(ast.sym* symbol, u64 capacity) u64 {
+    return (cast(symbol, u64) >> 4) % capacity;
+}
+
+fn find(fir.func*@ refs, u64@ table, ast.sym* symbol) u64 {
+    if (symbol == null || table.len == 0) {
+        return refs.len;
+    }
+    u64 mut slot = bucket(symbol, table.len);
+    u64 mut probes = 0;
+    while (probes < table.len && table[slot] != 0) {
+        u64 id = table[slot] - 1;
+        if (refs[id]->sym == symbol) {
+            return id;
+        }
+        slot = (slot + 1) % table.len;
+        probes += 1;
+    }
+    return refs.len;
+}
+
+fn index(fir.func*@ refs, u64 mut@ table) bool {
+    u64 mut i = 0;
+    while (i < refs.len) {
+        if (refs[i] == null || refs[i]->sym == null) {
+            return false;
+        }
+        u64 mut slot = bucket(refs[i]->sym, table.len);
+        while (table[slot] != 0) {
+            if (refs[table[slot] - 1]->sym == refs[i]->sym) {
+                return false;
+            }
+            slot = (slot + 1) % table.len;
+        }
+        table[slot] = i + 1;
+        i += 1;
+    }
+    return true;
+}
+
+fn resolve(fir.func*@ refs, u64@ table, u64 caller, u32 block, u32 position) site {
+    site mut selected = site{.kind = boundary.invalid, .caller = caller,
+        .target = refs.len, .block = block, .position = position};
+    if (caller >= refs.len || refs[caller] == null ||
+        block >= fir.block_count(refs[caller]) ||
+        position >= fir.block_statement_count(refs[caller], block)) {
+        return selected;
+    }
+    fir.statement* stmt = fir.block_statement(refs[caller], block, position);
+    if (!call(stmt)) {
+        return selected;
+    }
+    fir.rvalue value = stmt->value;
+    if (value.callee == fir.callee_kind.cl_value) {
+        selected.kind = boundary.indirect;
+        return selected;
+    }
+    ast.sym* symbol = value.callee_sym;
+    ast.sym_kind expected = value.callee == fir.callee_kind.cl_extern
+        ? ast.sym_kind.s_extern_fn : ast.sym_kind.s_fn;
+    if (symbol == null || symbol->error || symbol->kind != expected) {
+        return selected;
+    }
+    if (value.callee == fir.callee_kind.cl_extern) {
+        selected.kind = boundary.foreign;
+        return selected;
+    }
+    selected.target = find(refs, table, symbol);
+    selected.kind = selected.target == refs.len ? boundary.missing : boundary.fort_body;
+    return selected;
+}
+
+fn call(fir.statement* stmt) bool {
+    return stmt->kind == fir.stmt_kind.st_assign &&
+        stmt->value.kind == fir.rvalue_kind.rv_call;
+}
+
+// This traversal uses explicit stacks. Its depth cannot exhaust the process call stack.
+fn finish(graph* edges, u64 mut@ order) void {
+    bool mut@ own seen = new(bool, edges->nodes.len);
+    defer del(seen);
+    u64 mut@ own stack = new(u64, edges->nodes.len);
+    defer del(stack);
+    u64 mut@ own cursor = new(u64, edges->nodes.len);
+    defer del(cursor);
+    u64 mut used = 0;
+    u64 mut root = 0;
+    while (root < edges->nodes.len) {
+        if (!seen[root]) {
+            u64 mut depth = 1;
+            stack[0] = root;
+            cursor[0] = edges->nodes[root].outgoing;
+            seen[root] = true;
+            while (depth != 0) {
+                u64 top = depth - 1;
+                u64 next = cursor[top];
+                if (next == edges->sites.len) {
+                    order[used] = stack[top];
+                    used += 1;
+                    depth -= 1;
+                } else {
+                    site selected = edges->sites[next];
+                    cursor[top] = selected.next_out;
+                    if (!seen[selected.target]) {
+                        seen[selected.target] = true;
+                        stack[depth] = selected.target;
+                        cursor[depth] = edges->nodes[selected.target].outgoing;
+                        depth += 1;
+                    }
+                }
+            }
+        }
+        root += 1;
+    }
+    assert(used == edges->nodes.len);
+}
+
+/// Groups cycles in the call graph. A component supplies no proof fact.
+fn group(graph mut* edges) void {
+    u64 mut@ own order = new(u64, edges->nodes.len);
+    defer del(order);
+    finish(edges, order[..]);
+    u64 mut@ own stack = new(u64, edges->nodes.len);
+    defer del(stack);
+    u64 mut left = order.len;
+    while (left != 0) {
+        left -= 1;
+        u64 root = order[left];
+        if (edges->nodes[root].component == edges->nodes.len) {
+            u64 component = edges->components;
+            edges->components += 1;
+            u64 mut depth = 1;
+            stack[0] = root;
+            edges->nodes[root].component = component;
+            while (depth != 0) {
+                depth -= 1;
+                u64 id = stack[depth];
+                edges->sizes[component] += 1;
+                u64 mut next = edges->nodes[id].incoming;
+                while (next != edges->sites.len) {
+                    site selected = edges->sites[next];
+                    u64 caller = selected.caller;
+                    if (edges->nodes[caller].component == edges->nodes.len) {
+                        edges->nodes[caller].component = component;
+                        stack[depth] = caller;
+                        depth += 1;
+                    }
+                    next = selected.next_in;
+                }
+            }
+        }
+    }
+}
+
+/// Builds exact call-site storage from unchanged, verified bodies with distinct symbols.
+/// Missing bodies and foreign declarations never become direct dependencies.
+fn build(fir.func*@ refs, graph mut* out) bool {
+    drop(move(*out));
+    if (refs.len > (types.U64_MAX - 1) / 2) {
+        return false;
+    }
+    u64 mut@ own table = new(u64, refs.len * 2 + 1);
+    defer del(table);
+    if (!index(refs, table[..])) {
+        return false;
+    }
+    u64 mut count = 0;
+    u64 mut scanned = 0;
+    while (scanned < refs.len) {
+        fir.func* item = refs[scanned];
+        u32 blocks = fir.block_count(item);
+        u32 mut b = 0;
+        while (b < blocks) {
+            u32 mut p = 0;
+            while (p < fir.block_statement_count(item, b)) {
+                if (call(fir.block_statement(item, b, p))) {
+                    if (count == types.U64_MAX) {
+                        return false;
+                    }
+                    count += 1;
+                }
+                p += 1;
+            }
+            b += 1;
+        }
+        scanned += 1;
+    }
+    del(out->sites);
+    out->sites = new(site, count);
+    del(out->nodes);
+    out->nodes = new(body, refs.len);
+    del(out->sizes);
+    out->sizes = new(u64, refs.len);
+    u64 mut id = 0;
+    while (id < refs.len) {
+        out->nodes[id] = body{.outgoing = count, .incoming = count, .component = refs.len};
+        id += 1;
+    }
+    u64 mut@ own marked = new(u64, refs.len);
+    defer del(marked);
+    id = 0;
+    u64 mut used = 0;
+    while (id < refs.len) {
+        fir.func* item = refs[id];
+        u32 mut b = 0;
+        while (b < fir.block_count(item)) {
+            u32 mut p = 0;
+            while (p < fir.block_statement_count(item, b)) {
+                fir.statement* stmt = fir.block_statement(item, b, p);
+                if (call(stmt)) {
+                    site mut selected = resolve(refs, table[..], id, b, p);
+                    selected.next_out = count;
+                    selected.next_in = count;
+                    if (selected.kind == boundary.fort_body) {
+                        selected.next_out = out->nodes[id].outgoing;
+                        selected.next_in = out->nodes[selected.target].incoming;
+                        out->nodes[id].outgoing = used;
+                        out->nodes[selected.target].incoming = used;
+                        out->direct += 1;
+                        if (marked[selected.target] != id + 1) {
+                            marked[selected.target] = id + 1;
+                            out->edges += 1;
+                        }
+                    } else if (selected.kind == boundary.foreign) {
+                        out->foreign += 1;
+                    } else if (selected.kind == boundary.indirect) {
+                        out->indirect += 1;
+                    } else {
+                        out->missing += 1;
+                    }
+                    out->sites[used] = selected;
+                    used += 1;
+                }
+                p += 1;
+            }
+            b += 1;
+        }
+        id += 1;
+    }
+    assert(used == count);
+    group(out);
+    return true;
+}

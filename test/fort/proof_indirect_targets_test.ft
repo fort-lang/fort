@@ -81,6 +81,36 @@ fn unresolved_target_reports_the_indirect_call() void {
     assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 15);
 }
 
+fn unreachable_calls_do_not_block_a_checked_target() void {
+    string[13] mut lines = {
+        "fn pick(i32* value) i32* { return value; }",
+        "fn choose() fn (i32*) i32* {",
+        "    if (false) { return choose(); }",
+        "    return pick;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    fn (i32*) i32* target = choose();",
+        "    i32* view = target(owner);",
+        "    i32 result = *view;",
+        "    del(owner);",
+        "    return result;",
+        "}",
+    };
+    string[3] names = {"main", "choose", "pick"};
+    proof_env.env mut* own live = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(live));
+    assert(proof_env.prove(live).outcome == model.outcome.proved);
+    lines[9] = "    del(owner);";
+    lines[10] = "    i32 result = *view;";
+    proof_env.env mut* own stale = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(stale));
+    model.result rejected = proof_env.prove(stale);
+    assert(rejected.outcome == model.outcome.violation &&
+        rejected.reason == model.reason.released_source);
+    assert(rejected.at.line == 11 && rejected.related.line == 10);
+}
+
 fn helper_effects_and_case_limits_need_proof() void {
     string[9] lines = {
         "fn pick(i32* first, i32* second) i32* { return first; }",
@@ -134,6 +164,7 @@ fn main() i32 {
     candidates_cover_both_return_edges();
     changed_return_edges_require_new_validation();
     unresolved_target_reports_the_indirect_call();
+    unreachable_calls_do_not_block_a_checked_target();
     helper_effects_and_case_limits_need_proof();
     unrelated_release_conditions_keep_all_choices();
     println("finite target validation and boundaries ok");
