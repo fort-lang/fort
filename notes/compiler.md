@@ -1551,8 +1551,13 @@ came here.
   no storage. A slot is memory, so it is correct where a register has no value yet. The
   translator reads every operand before it computes the address of the destination, so a place
   operand is loaded once for each rvalue that names it (spec/fir.md 12.5). A `move` or a `del`
-  of fixed storage of a temporary zeroes nothing, and an aggregate `move` of any other place
-  goes through a new `%tmp` intermediate. `fir_llvm.cast_value` and `fir_llvm.overflow_call`
+  of fixed storage of a temporary zeroes nothing. A whole argument temporary can hold an aggregate
+  move from disjoint storage. Each parameter's storage ends at the return of its call.
+  To fill that slot early, the translator proves source separation and checks the remaining
+  argument operations for reads through aliases. An indirect source needs a same-block chain
+  of copies from the address of a named local. Each scan examines at most 16 statements.
+  With no proof, the move keeps its value in a private slot. The translator fills the ABI slot
+  after all argument reads (spec/fir.md 12.1). `fir_llvm.cast_value` and `fir_llvm.overflow_call`
   write the cast and the overflow intrinsic; until T-255 they were `gen_expr.gen_cast_value` and
   `gen_overflow_call`, which both paths called. T-249 translated the 1822
   functions of `src/fort/main.ft` and 43793 functions of `test/lang/run` and

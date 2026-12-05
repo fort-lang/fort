@@ -1751,11 +1751,13 @@ emitter's text is a change here.
     an intermediate of the emitter's own -- the register a `load` names for a pointer or a `void*`,
     a `%tmpK` slot an `llvm.memmove` fills for a span, a `string` or an owning aggregate -- zeroes
     the operand (`store ptr null` or `llvm.memset`) and only then copies the value on to the
-    destination, in both build modes (D17.6). A whole temporary can serve as the intermediate for
-    an aggregate move from fixed storage of a distinct local. A fresh whole argument temporary
-    can also hold an indirect move when no operation can observe its address before its definition
-    (fir.md 12.1). A separate intermediate preserves
-    the value when the destination can overlap the source (`s = move(s)`, `*p = move(*q)` after
+    destination, in both build modes (D17.6). A whole argument temporary can hold a move from
+    disjoint storage. Before the translator reuses a call slot early,
+    it also proves that the remaining argument evaluation cannot observe its previous contents
+    (fir.md 12.1). Without these proofs, a held move uses a separate evaluation slot.
+    The translator fills the call slot after all actual arguments have a value.
+    A separate intermediate preserves the value when the destination can overlap the source
+    (`s = move(s)`, `*p = move(*q)` after
     `del(*p)`, `v[i] = move(v[j])` after `del(v[i])`, D17.11). No store emits an overwrite check.
     The emptiness pass proves each store into an `own` reference-typed place at compile time.
     The build-mode pass removes
