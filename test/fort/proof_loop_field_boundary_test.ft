@@ -8,6 +8,7 @@ import fort.proof;
 import fort.proof.field.inference;
 import fort.proof.field.summary as field_summary;
 import fort.proof.loops;
+import fort.proof.loops.field;
 import fort.proof.loops.infer;
 import fort.proof.loops.state;
 import fort.proof.loops.transfer;
@@ -318,6 +319,50 @@ fn nested_calls_keep_the_actual_field() void {
     assert(verdict.outcome == model.outcome.proved && verdict.source.line == 10);
 }
 
+fn a_retired_argument_reports_before_the_frame_limit() void {
+    string[9] lines = {
+        "struct box { i32* view; }",
+        "fn inspect(i32* view) void {}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box value = {owner};",
+        "    del(owner);",
+        "    inspect(value.view);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "inspect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    field_summary.relation[1] fields = {certify(context)};
+    fir.func* body = context->closure[0];
+    fir.statement* mut call = null;
+    state.frame mut flow = {};
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            if (stmt->kind == fir.stmt_kind.st_del) {
+                flow.field = state.cell{.active = true, .initialized = true,
+                    .source = state.source.retired, .released_block = b, .released_position = i};
+            }
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                call = stmt;
+            }
+        }
+    }
+    assert(call != null && flow.field.source == state.source.retired);
+    fir.operand argument = fir.rvalue_operand(body, call->value, 0);
+    flow.slots[argument.place.local] = state.cell{.active = true, .initialized = true};
+    u32 mut work = 0;
+    bool mut written = false;
+    model.result verdict = field.call(body, body, call->value, &flow, fields[..], &work,
+        model.MAX_FRAMES, call->loc, &written);
+    assert(verdict.outcome == model.outcome.violation &&
+        verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 7 && verdict.related.line == 6);
+}
+
 fn a_new_container_instance_needs_more_proof() void {
     string[16] lines = {
         "struct box { i32* view; }",
@@ -416,6 +461,7 @@ fn main() i32 {
     refreshing_the_field_does_not_revive_a_saved_borrow();
     a_callee_read_still_checks_the_retired_field();
     nested_calls_keep_the_actual_field();
+    a_retired_argument_reports_before_the_frame_limit();
     a_new_container_instance_needs_more_proof();
     two_fields_need_more_proof();
     a_trap_cannot_supply_a_loop_exit_fact();

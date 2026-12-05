@@ -14,6 +14,7 @@ import fort.modules;
 import modules_env;
 import fort.proof.data;
 import fort.proof.program;
+import fort.proof.schedule;
 import fort.session;
 import fort.types;
 
@@ -71,6 +72,53 @@ fn collect(check_env.env mut* context, bool counts) void {
         println("definitions=", definitions);
         println("prepared=", program.bodies(prepared).len);
         report_data(prepared);
+        schedule.graph mut* own edges = schedule.make();
+        defer schedule.drop_made(move(edges));
+        assert(schedule.build(program.bodies(prepared), edges));
+        println("direct=", edges->direct, " edges=", edges->edges);
+        println("foreign=", edges->foreign, " indirect=", edges->indirect,
+            " missing=", edges->missing);
+        println("components=", edges->components);
+        bool mut@ own recursive = new(bool, edges->components);
+        defer del(recursive);
+        u64 mut i = 0;
+        while (i < edges->sites.len) {
+            schedule.site selected = edges->sites[i];
+            if (selected.kind == schedule.boundary.fort_body &&
+                selected.caller == selected.target) {
+                recursive[edges->nodes[selected.caller].component] = true;
+            }
+            i += 1;
+        }
+        u64 mut cycles = 0;
+        u64 mut multi = 0;
+        i = 0;
+        while (i < edges->components) {
+            if (edges->sizes[i] > 1) {
+                multi += 1;
+                recursive[i] = true;
+            }
+            if (recursive[i]) {
+                cycles += 1;
+            }
+            i += 1;
+        }
+        println("recursive=", cycles, " multi=", multi);
+        u64 mut size = 1;
+        while (size <= edges->nodes.len) {
+            u64 mut count = 0;
+            i = 0;
+            while (i < edges->components) {
+                if (edges->sizes[i] == size) {
+                    count += 1;
+                }
+                i += 1;
+            }
+            if (count != 0) {
+                println("component_size=", size, " count=", count);
+            }
+            size += 1;
+        }
     }
 }
 

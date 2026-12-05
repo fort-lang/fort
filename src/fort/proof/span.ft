@@ -49,8 +49,9 @@ struct source {
 struct state {
     source[MAX_STORAGE + 1] sources;
     types.table mut* own layouts;
-    bool[model.MAX_FUNCTIONS] visiting;
-    bool[model.MAX_FUNCTIONS] checked;
+    bool mut@ visiting;
+    bool mut@ checked;
+    u64 depth;
     u32 issued;
     u32 steps;
     u32 writes;
@@ -474,6 +475,9 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         }
         i += 1;
     }
+    if (flow->depth >= model.MAX_FRAMES) {
+        return fail(flow, model.reason.limit, at, false);
+    }
     return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
 }
 
@@ -867,6 +871,8 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     if (flow->visiting[index] || body->ty->elem->is_own) {
         return fail(flow, model.reason.unsupported, model.location(body), false);
     }
+    flow->depth += 1;
+    defer { flow->depth -= 1; }
     flow->visiting[index] = true;
     flow->checked[index] = true;
     u32 boundary = flow->issued;
@@ -1047,6 +1053,12 @@ fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* cod
     }
     state mut* own flow = new(state);
     defer del(flow);
+    bool mut@ own visiting = new(bool, bodies.len);
+    defer del(visiting);
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
     flow->globals = globals;
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);

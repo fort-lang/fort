@@ -232,7 +232,7 @@ fn check_retained(state mut* flow, u32 before, diag.loc at) bool {
 
 fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relation@ known,
     summary.relation@ scalar, diag.loc at, u32 mut* returned) bool {
-    if (value.callee != fir.callee_kind.cl_fn || flow->depth >= model.MAX_FUNCTIONS) {
+    if (value.callee != fir.callee_kind.cl_fn) {
         return refuse(flow, model.reason.unsupported, at);
     }
     fir.func* field_body = field_summary.find(known, value.callee_sym);
@@ -283,6 +283,9 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
         }
         *returned = arguments[checked.origin].identity;
         return true;
+    }
+    if (flow->depth >= model.MAX_FRAMES) {
+        return refuse(flow, model.reason.limit, at);
     }
     replay.cell[model.MAX_LOCALS] saved = flow->scalar.slots;
     u32[model.MAX_LOCALS] saved_objects = flow->objects;
@@ -498,7 +501,7 @@ fn walk(fir.func* body, field_summary.relation@ known, summary.relation@ scalar)
     if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(body));
     }
-    state mut flow = {};
+    state mut flow = {.depth = 1};
     if (!walk_body(body, &flow, known, scalar, true)) {
         return flow.scalar.result;
     }

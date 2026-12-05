@@ -72,9 +72,6 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
     if (bodies.len == 0 || entry >= bodies.len) {
         return preflight{false, model.missing(model.reason.body_identity, diag.loc{})};
     }
-    if (bodies.len > model.MAX_FUNCTIONS) {
-        return preflight{false, model.missing(model.reason.limit, diag.loc{})};
-    }
     u64 mut i = 0;
     while (i < bodies.len) {
         fir.func* body = bodies[i];
@@ -139,8 +136,10 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     if (bodies.len == 1 && loops.selected(bodies[entry])) {
         return loops.prove(bodies[entry]);
     }
-    summary.relation[model.MAX_FUNCTIONS] mut known = {};
-    field_summary.relation[model.MAX_FUNCTIONS] mut fields = {};
+    summary.relation mut@ own known = new(summary.relation, bodies.len);
+    defer del(known);
+    field_summary.relation mut@ own fields = new(field_summary.relation, bodies.len);
+    defer del(fields);
     bool mut field_mode = false;
     u32 mut local = 0;
     while (local < fir.local_count(bodies[entry])) {
@@ -178,10 +177,10 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
                 }
                 if (field_mode && bodies[i]->ty->elem->kind == types.type_kind.k_void) {
                     field_summary.candidate proposed = inference.suggest(bodies[i],
-                        fields[0..bodies.len], known[0..bodies.len]);
+                        fields[..], known[..]);
                     if (proposed.complete) {
                         model.result checked = field_summary.validate(bodies[i], proposed,
-                            fields[0..bodies.len], known[0..bodies.len]);
+                            fields[..], known[..]);
                         if (checked.outcome != model.outcome.proved) {
                             return checked;
                         }
@@ -192,10 +191,10 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
                     i += 1;
                     continue;
                 }
-                summary.candidate proposed = infer.suggest(bodies[i], known[0..bodies.len]);
+                summary.candidate proposed = infer.suggest(bodies[i], known[..]);
                 if (proposed.origin != 0) {
                     model.result checked = summary.validate(bodies[i], proposed,
-                        known[0..bodies.len]);
+                        known[..]);
                     if (checked.outcome != model.outcome.proved) {
                         return checked;
                     }
@@ -207,8 +206,8 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
             i += 1;
         }
         if (!progress) {
-            if (recursion.has_cases(bodies, entry, known[0..bodies.len])) {
-                model.result checked = recursion.derive(bodies, entry, known[0..bodies.len]);
+            if (recursion.has_cases(bodies, entry, known[..])) {
+                model.result checked = recursion.derive(bodies, entry, known[..]);
                 if (checked.outcome != model.outcome.proved) {
                     return checked;
                 }
@@ -217,19 +216,19 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
             i = 0;
             while (i < bodies.len) {
                 if (i != entry && known[i].body == null && fields[i].body == null) {
-                    return first_missing(bodies[i], known[0..bodies.len]);
+                    return first_missing(bodies[i], known[..]);
                 }
                 i += 1;
             }
         }
     }
     if (loops.selected(bodies[entry])) {
-        return loops.prove_with_fields(bodies[entry], fields[0..bodies.len]);
+        return loops.prove_with_fields(bodies[entry], fields[..]);
     }
     if (field_mode) {
-        return field_replay.walk(bodies[entry], fields[0..bodies.len], known[0..bodies.len]);
+        return field_replay.walk(bodies[entry], fields[..], known[..]);
     }
-    return replay.walk(bodies[entry], known[0..bodies.len]);
+    return replay.walk(bodies[entry], known[..]);
 }
 
 /// Checks explicit process termination with the initial data from its checked module.

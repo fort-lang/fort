@@ -1,0 +1,238 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| closure scheduler ok
+/// Checks exact closure storage, call boundaries, and cycle grouping.
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.program;
+import fort.proof.schedule;
+import lower_env;
+import proof_env;
+import std.strbuf;
+
+struct work {
+    strbuf.str_buf source;
+    strbuf.str_buf name;
+}
+
+fn drop_work(work mut* own scratch) void {
+    strbuf.str_buf source = move(scratch->source);
+    strbuf.str_buf name = move(scratch->name);
+    del(scratch);
+    strbuf.drop(move(source));
+    strbuf.drop(move(name));
+}
+
+fn append_name(strbuf.str_buf mut* text, u64 number) void {
+    strbuf.append(text, "link");
+    strbuf.append_u64(text, number);
+}
+
+fn chain(u64 count, bool reverse, bool stale, bool boolean_input) void {
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    strbuf.append(&scratch->source, "fn main() i32 {\n");
+    strbuf.append(&scratch->source, "    i32 mut* own owner = new(i32);\n");
+    strbuf.append(&scratch->source, "    *owner = 23;\n");
+    strbuf.append(&scratch->source, boolean_input ?
+        "    i32* view = link0(true, owner);\n" : "    i32* view = link0(owner);\n");
+    if (stale) {
+        strbuf.append(&scratch->source, "    del(owner);\n");
+        strbuf.append(&scratch->source, "    return *view;\n}\n");
+    } else {
+        strbuf.append(&scratch->source, "    i32 answer = *view;\n");
+        strbuf.append(&scratch->source, "    del(owner);\n    return answer;\n}\n");
+    }
+    u64 mut id = 0;
+    while (id + 1 < count) {
+        strbuf.append(&scratch->source, "fn ");
+        append_name(&scratch->source, id);
+        strbuf.append(&scratch->source, boolean_input ?
+            "(bool side, i32* value) i32* { return " : "(i32* value) i32* { return ");
+        if (id + 2 < count) {
+            append_name(&scratch->source, id + 1);
+            strbuf.append(&scratch->source, boolean_input ? "(side, value); }\n" : "(value); }\n");
+        } else {
+            strbuf.append(&scratch->source, "value; }\n");
+        }
+        id += 1;
+    }
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] lines = {strbuf.view(&scratch->source)};
+    lower_env.check_lines(context, lines[..], true);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
+        &context->rt, code, &why));
+    id = 0;
+    while (id + 1 < count) {
+        strbuf.clear(&scratch->name);
+        append_name(&scratch->name, reverse ? count - id - 2 : id);
+        assert(program.append(&context->c.ck, lower_env.decl(context,
+            strbuf.view(&scratch->name)), &context->rt, code, &why));
+        id += 1;
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+    fir.func*@ refs = program.bodies(prepared);
+    assert(refs.len == count);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(refs, edges));
+    assert(edges->sites.len == count - 1 && edges->direct == count - 1);
+    assert(edges->edges == count - 1 && edges->components == count);
+    assert(edges->foreign == 0 && edges->indirect == 0 && edges->missing == 0);
+    u64 mut site_id = 0;
+    while (site_id < edges->sites.len) {
+        schedule.site selected = edges->sites[site_id];
+        assert(selected.kind == schedule.boundary.fort_body);
+        assert(selected.target < count && selected.caller < count);
+        fir.statement* stmt = fir.block_statement(refs[selected.caller],
+            selected.block, selected.position);
+        assert(stmt->value.callee_sym == refs[selected.target]->sym);
+        site_id += 1;
+    }
+    if (count > 65) {
+        return;
+    }
+    model.result verdict = proof.prove(refs, 0, &prepared->rt);
+    if (stale) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 6 && verdict.related.line == 5);
+        assert(verdict.at.file.len != 0 && verdict.at.col != 0 && verdict.related.col != 0);
+    } else {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 2);
+    }
+    if (count == 65 && !reverse && !stale) {
+        fir.func* mut@ own repeated = new(fir.func*, count + 1);
+        defer del(repeated);
+        id = 0;
+        while (id < count) {
+            repeated[id] = refs[id];
+            id += 1;
+        }
+        repeated[count] = refs[count - 1];
+        assert(proof.prove(repeated[..], 0, &prepared->rt).reason ==
+            model.reason.body_identity);
+        assert(!schedule.build(repeated[..], edges));
+        assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
+            &context->rt, &prepared->code, &why));
+        assert(prepared->code.funcs.len == count + 1);
+        assert(!program.prepare(move(prepared->code), context->rt, prepared, &why));
+        assert(why.kind == program.failure_kind.identity);
+        assert(program.bodies(prepared).len == 0);
+    }
+}
+
+fn cycles_supply_no_summary() void {
+    string[8] lines = {
+        "fn self(i32* value) i32* { return self(value); }",
+        "fn left(i32* value) i32* { return right(value); }",
+        "fn right(i32* value) i32* { return left(value); }",
+        "fn tail(i32* value) i32* { return left(value); }",
+        "fn leaf(i32* value) i32* { return value; }",
+        "fn twice(i32* value) i32* { leaf(value); return leaf(value); }",
+        "fn main() i32 { return 0; }",
+        "",
+    };
+    string[7] names = {"main", "self", "left", "right", "tail", "leaf", "twice"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    assert(edges->sites.len == 6 && edges->direct == 6 && edges->edges == 5);
+    assert(edges->components == 6);
+    u64 cycle = edges->nodes[2].component;
+    assert(edges->nodes[3].component == cycle && edges->sizes[cycle] == 2);
+    assert(edges->sizes[edges->nodes[1].component] == 1);
+    model.result verdict = proof.prove(context->closure[..], 0, &context->lower->rt);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 1);
+}
+
+fn unresolved_calls_supply_no_summary() void {
+    string[7] lines = {
+        "import extern;",
+        "extern fn foreign(i32* value) i32*;",
+        "fn missing(i32* value) i32* { return value; }",
+        "fn wrap(i32* value) i32* { return missing(value); }",
+        "fn host(i32* value) i32* { return foreign(value); }",
+        "fn indirect(fn (i32*) i32* cb, i32* value) i32* { return cb(value); }",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "wrap", "host", "indirect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    assert(edges->sites.len == 3 && edges->direct == 0 && edges->edges == 0);
+    assert(edges->missing == 1 && edges->foreign == 1 && edges->indirect == 1);
+    assert(edges->sites[0].kind == schedule.boundary.missing);
+    assert(edges->sites[1].kind == schedule.boundary.foreign);
+    assert(edges->sites[2].kind == schedule.boundary.indirect);
+    model.result missing = proof_env.prove(context);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.missing_summary && missing.at.line == 4);
+    fir.func mut* wrapper = &context->bodies[1];
+    fir.statement mut* stmt = &wrapper->blocks.items[0].statements.items[0];
+    assert(stmt->value.callee == fir.callee_kind.cl_fn);
+    stmt->value.callee = fir.callee_kind.cl_extern;
+    schedule.graph mut* own changed = schedule.make();
+    defer schedule.drop_made(move(changed));
+    assert(schedule.build(context->closure[..], changed));
+    assert(changed->sites[0].kind == schedule.boundary.invalid);
+    stmt->value.callee = fir.callee_kind.cl_fn;
+}
+
+fn a_dead_call_stays_in_the_structural_graph() void {
+    string[10] lines = {
+        "fn keep(i32* value) i32* { return value; return keep(value); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = keep(owner);",
+        "    i32 answer = *view;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+        "",
+    };
+    string[2] names = {"main", "keep"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    assert(edges->sites.len == 2 && edges->direct == 2);
+    assert(edges->sites[0].caller == 0 && edges->sites[0].target == 1);
+    assert(edges->sites[1].caller == 1 && edges->sites[1].target == 1);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+
+fn main() i32 {
+    u64[2] counts = {64, 65};
+    for (u64 count : counts) {
+        chain(count, false, false, false);
+        chain(count, true, false, false);
+        chain(count, false, true, false);
+        chain(count, true, true, false);
+    }
+    chain(2992, false, false, false);
+    chain(2992, true, false, false);
+    chain(2992, false, false, true);
+    chain(2992, true, true, true);
+    cycles_supply_no_summary();
+    unresolved_calls_supply_no_summary();
+    a_dead_call_stays_in_the_structural_graph();
+    println("closure scheduler ok");
+    return 0;
+}
