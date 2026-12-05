@@ -1,4 +1,4 @@
-/// Replays scalar cast access in verified FIR without changing the compiler CLI.
+/// Replays scalar storage accesses and direct owner transfers in verified FIR.
 import fort.consts;
 import fort.diag;
 import fort.fir;
@@ -50,7 +50,25 @@ fn slot_type(types.node* ty) bool {
     return scalar(ty) || reference(ty) || ty->kind == types.type_kind.k_void;
 }
 
-/// Select this transfer only when the closure requires a scalar address or pointer cast.
+fn owner_signature(types.node* signature) bool {
+    if (signature == null || signature->kind != types.type_kind.k_fn ||
+        !reference(signature->elem) || !signature->elem->is_own) {
+        return false;
+    }
+    types.node* mut owner = null;
+    for (u64 mut i = 0; i < signature->params.len; i += 1) {
+        types.node* formal = signature->params[i];
+        if (formal->is_own) {
+            if (owner != null || !reference(formal)) {
+                return false;
+            }
+            owner = formal;
+        }
+    }
+    return owner != null && types.type_assignable(signature->elem, owner);
+}
+
+/// Selects replay for scalar addresses, pointer casts, and direct scalar owner transfers.
 fn required(fir.func*@ bodies) bool {
     u64 mut index = 0;
     while (index < bodies.len) {
@@ -63,7 +81,10 @@ fn required(fir.func*@ bodies) bool {
                 if (stmt->kind == fir.stmt_kind.st_assign &&
                     ((stmt->value.kind == fir.rvalue_kind.rv_addr &&
                       scalar(fir.place_type(body, stmt->value.place))) ||
-                     (stmt->value.kind == fir.rvalue_kind.rv_cast && reference(stmt->value.ty)))) {
+                     (stmt->value.kind == fir.rvalue_kind.rv_cast && reference(stmt->value.ty)) ||
+                     (stmt->value.kind == fir.rvalue_kind.rv_call &&
+                      stmt->value.callee == fir.callee_kind.cl_fn &&
+                      owner_signature(fir.callee_type(body, stmt->value))))) {
                     return true;
                 }
                 i += 1;
@@ -114,6 +135,21 @@ fn live(state mut* flow, access.fact value, diag.loc at) bool {
     return true;
 }
 
+fn owner_source(state mut* flow, access.fact value, types.node* type_at, diag.loc at) bool {
+    if (value.source == 0) {
+        return true;
+    }
+    if (!live(flow, value, at)) {
+        return false;
+    }
+    source original = flow->sources[value.source];
+    if (!original.allocation || value.offset != 0 || value.begin != 0) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    return types.type_equal(type_at->elem, original.storage.layout) ||
+        fail(flow, model.reason.unsupported, at, false);
+}
+
 fn indirect(fir.func* body, fir.place selected_place, frame* current, state mut* flow,
     diag.loc at, bool write, access.fact mut* selected) bool {
     if (selected_place.base != fir.base_kind.bk_local ||
@@ -143,7 +179,7 @@ fn indirect(fir.func* body, fir.place selected_place, frame* current, state mut*
 }
 
 fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
-    diag.loc at, access.fact mut* result) bool {
+    diag.loc at, bool check_source, access.fact mut* result) bool {
     types.node* ty = fir.operand_type(body, item);
     if (item.kind == fir.operand_kind.ok_const) {
         return (scalar(ty) && (item.value.kind == fir.const_kind.ck_int ||
@@ -167,7 +203,7 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
     }
     if (reference(ty)) {
         *result = current->slots[item.place.local].value;
-        if (result->source != 0 && !live(flow, *result, at)) {
+        if (check_source && result->source != 0 && !live(flow, *result, at)) {
             return false;
         }
         if (item.kind == fir.operand_kind.ok_move) {
@@ -184,6 +220,10 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
 fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     state mut* flow, diag.loc at, access.fact mut* returned) bool {
     if (value.callee != fir.callee_kind.cl_fn) {
+        if (value.callee == fir.callee_kind.cl_extern &&
+            fir.callee_type(body, value)->elem->is_own) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
         return fail(flow, model.reason.missing_summary, at, false);
     }
     u64 mut index = 0;
@@ -193,20 +233,43 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (index == bodies.len || cast(value.ops_len, u64) != bodies[index]->ty->params.len) {
         return fail(flow, model.reason.missing_summary, at, false);
     }
+    types.node* signature = bodies[index]->ty;
+    bool transfers_owner = owner_signature(signature);
     access.fact[model.MAX_LOCALS] mut arguments = {};
     u32 mut i = 0;
     while (i < value.ops_len) {
-        types.node* target = bodies[index]->ty->params[i];
+        types.node* target = signature->params[i];
         fir.operand item = fir.rvalue_operand(body, value, i);
         diag.loc argument_at = fir.operand_location(item, at);
-        if (target->is_own || (!scalar(target) && !reference(target)) ||
-            !types.type_assignable(target, fir.operand_type(body, item))) {
+        types.node* supplied = fir.operand_type(body, item);
+        bool empty = item.kind == fir.operand_kind.ok_const &&
+            (item.value.kind == fir.const_kind.ck_null ||
+             item.value.kind == fir.const_kind.ck_zero);
+        if ((!scalar(target) && !reference(target)) || !types.type_assignable(target, supplied) ||
+            (target->is_own && (!transfers_owner ||
+                (!empty && (item.kind != fir.operand_kind.ok_move || !supplied->is_own)))) ||
+            (!target->is_own && item.kind == fir.operand_kind.ok_move)) {
             return fail(flow, model.reason.unsupported, argument_at, false);
         }
-        if (!operand(body, item, current, flow, argument_at, &arguments[i])) {
+        // A direct temporary already holds the evaluated argument.
+        bool held = item.kind != fir.operand_kind.ok_const && model.direct(body, item.place) &&
+            fir.local_at(body, item.place.local)->kind == fir.local_kind.lk_temp;
+        if (!operand(body, item, current, flow, argument_at, !held, &arguments[i])) {
             return false;
         }
         i += 1;
+    }
+    // Check each transfer after the explicit argument reads.
+    for (u32 mut j = 0; j < value.ops_len; j += 1) {
+        types.node* target = signature->params[j];
+        access.fact actual = arguments[j];
+        if (target->is_own) {
+            if (!owner_source(flow, actual, target, at)) {
+                return false;
+            }
+        } else if (actual.source != 0 && !live(flow, actual, at)) {
+            return false;
+        }
     }
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
@@ -262,7 +325,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         return fail(flow, model.reason.unsupported, at, false);
     }
     access.fact mut input = {};
-    if (!operand(body, item, current, flow, at, &input)) {
+    if (!operand(body, item, current, flow, at, true, &input)) {
         return false;
     }
     if (reference(target) && input.source != 0 &&
@@ -370,9 +433,11 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
 fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow,
     access.fact mut* returned) bool {
     fir.func* body = bodies[index];
-    if (flow->visiting[index] || body->ty->elem->is_own) {
+    bool returns_owner = body->ty->elem->is_own;
+    if (flow->visiting[index] || (returns_owner && !owner_signature(body->ty))) {
         return fail(flow, model.reason.unsupported, model.location(body), false);
     }
+    u32 boundary = flow->issued;
     flow->visiting[index] = true;
     flow->depth += 1;
     defer {
@@ -425,6 +490,12 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
                 return fail(flow, model.reason.unavailable, term.loc, false);
             }
             *returned = current->slots[0].value;
+            if (returns_owner) {
+                if (!owner_source(flow, *returned, body->ty->elem, term.loc)) {
+                    return false;
+                }
+                current->slots[0].value = access.fact{};
+            }
             i = 0;
             while (i < fir.local_count(body)) {
                 if (fir.local_at(body, i)->ty->is_own && current->slots[i].value.source != 0) {
@@ -439,6 +510,14 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             }
             if (returned->source != 0 && !live(flow, *returned, term.loc)) {
                 return false;
+            }
+            if (returns_owner) {
+                for (u32 mut id = boundary + 1; id <= flow->issued; id += 1) {
+                    if (flow->sources[id].allocation && flow->sources[id].storage.live &&
+                        id != returned->source) {
+                        return fail(flow, model.reason.owner_obligation, term.loc, true);
+                    }
+                }
             }
             flow->checked[index] = true;
             return true;
