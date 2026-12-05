@@ -1752,6 +1752,10 @@ came here.
   The binder checks each target's symbol, exact fort type, and prepared body position.
   Allocation, release, and retained overflow checks use the emitter's runtime names.
   The binding keeps the FIR operation position and source location. It supplies only a target.
+  `proof.program.reserved_mapping` binds the selected `std.heap.map_bytes` body and
+  `std.libc.mmap` declaration from the same checked program. It verifies the size guard,
+  the call operands, the failure test, and each return. A non-null result reserves at least
+  the checked extent. The relation supplies no page access or owner.
   The input also retains selected module data with checked symbols, types, folded values,
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row
