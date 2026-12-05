@@ -1,0 +1,169 @@
+/// Finds possible blocks for scheduling. A reached block supplies no proof of its operations.
+import fort.fir;
+import fort.fir_verify;
+import fort.proof.boolean;
+import fort.proof.model;
+
+u64 MAX_WORK = 65536;
+
+struct workspace {
+    bool mut@ own reached;
+    bool mut@ own queued;
+    u32 mut@ own queue;
+    u8 mut@ own inputs;
+    u64 left;
+}
+
+fn make(u64 blocks, u64 cells) workspace mut* own {
+    workspace mut* own scratch = new(workspace);
+    u64 count = blocks > MAX_WORK ? MAX_WORK : blocks;
+    scratch->reached = new(bool, count);
+    scratch->queued = new(bool, count);
+    scratch->queue = new(u32, count);
+    scratch->inputs = new(u8, cells > MAX_WORK ? MAX_WORK : cells);
+    scratch->left = MAX_WORK;
+    return move(scratch);
+}
+
+fn drop(workspace mut* own scratch) void {
+    del(scratch->reached);
+    del(scratch->queued);
+    del(scratch->queue);
+    del(scratch->inputs);
+    del(scratch);
+}
+
+fn charge(workspace mut* scratch, u64 count) bool {
+    if (count > scratch->left) {
+        scratch->left = 0;
+        return false;
+    }
+    scratch->left -= count;
+    return true;
+}
+
+// Remove a check continuation only when both modes retain the check.
+fn stops(fir.func* body, fir.terminator* term) bool {
+    if (term->kind != fir.term_kind.tk_check || term->cond.kind != fir.operand_kind.ok_const ||
+        fir.term_removable(term->check, true)) {
+        return false;
+    }
+    u8@ none = {};
+    u8 value = boolean.operand(body, term->cond, none);
+    return value == (term->check == fir.check_kind.chk_user ? boolean.FALSE : boolean.TRUE);
+}
+
+fn apply(fir.func* body, fir.statement* stmt, u8 mut@ values, workspace mut* scratch) bool {
+    if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
+        values[stmt->local] = 0;
+        return true;
+    }
+    // A call or an indirect store can change a local through an alias.
+    if (!model.direct(body, stmt->place) ||
+        (stmt->kind == fir.stmt_kind.st_assign && stmt->value.kind == fir.rvalue_kind.rv_call)) {
+        if (!charge(scratch, values.len)) {
+            return false;
+        }
+        for (u64 mut slot = 0; slot < values.len; slot += 1) {
+            values[slot] = 0;
+        }
+    } else if (stmt->kind == fir.stmt_kind.st_assign) {
+        u32 slot = stmt->place.local;
+        values[slot] = boolean.is_type(fir.local_at(body, slot)->ty) ?
+            boolean.value(body, stmt->value, values) : 0;
+    }
+    return true;
+}
+
+fn join(workspace mut* scratch, u32 target, u8@ values, u32 mut* used) bool {
+    if (!charge(scratch, values.len + 1)) {
+        return false;
+    }
+    bool fresh = !scratch->reached[target];
+    bool mut changed = fresh;
+    u64 first = cast(target, u64) * values.len;
+    for (u64 mut slot = 0; slot < values.len; slot += 1) {
+        u64 cell = first + slot;
+        if (fresh) {
+            scratch->inputs[cell] = values[slot];
+        } else if (scratch->inputs[cell] != 0 && scratch->inputs[cell] != values[slot]) {
+            scratch->inputs[cell] = 0;
+            changed = true;
+        }
+    }
+    scratch->reached[target] = true;
+    if (changed && !scratch->queued[target]) {
+        scratch->queued[target] = true;
+        scratch->queue[*used] = target;
+        *used += 1;
+    }
+    return true;
+}
+
+/// A false result leaves no usable reachability facts for this body.
+fn blocks(fir.func* body, workspace mut* scratch) bool {
+    u32 count = fir.block_count(body);
+    u64 size = cast(count, u64);
+    u64 slots = cast(fir.local_count(body), u64);
+    if (count == 0 || slots > cast(model.MAX_LOCALS, u64) || size > scratch->reached.len ||
+        size * slots > scratch->inputs.len || !charge(scratch, size * (slots + 2))) {
+        return false;
+    }
+    for (u32 mut i = 0; i < count; i += 1) {
+        scratch->reached[i] = false;
+        scratch->queued[i] = false;
+    }
+    for (u64 mut slot = 0; slot < slots; slot += 1) {
+        scratch->inputs[slot] = 0;
+    }
+    scratch->reached[0] = true;
+    scratch->queued[0] = true;
+    scratch->queue[0] = 0;
+    u32 mut used = 1;
+    u8[model.MAX_LOCALS] mut values = {};
+    while (used != 0) {
+        used -= 1;
+        u32 block = scratch->queue[used];
+        scratch->queued[block] = false;
+        if (!charge(scratch, slots + 1)) {
+            return false;
+        }
+        u64 first = cast(block, u64) * slots;
+        for (u64 mut slot = 0; slot < slots; slot += 1) {
+            values[slot] = scratch->inputs[first + slot];
+        }
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            if (!charge(scratch, 1) ||
+                !apply(body, fir.block_statement(body, block, i), values[..slots], scratch)) {
+                return false;
+            }
+        }
+        fir.terminator mut term = fir.block_at(body, block)->term;
+        if (stops(body, &term)) {
+            continue;
+        }
+        if (term.kind == fir.term_kind.tk_switch) {
+            u8 value = boolean.operand(body, term.cond, values[..slots]);
+            if (value != 0) {
+                term.cond = fir.operand_const(fir.const_bool(value == boolean.TRUE));
+            }
+            if (term.cond.kind == fir.operand_kind.ok_const) {
+                if (!charge(scratch, cast(term.arms_len, u64))) {
+                    return false;
+                }
+                u32 selected = fir_verify.selected_target(body, &term);
+                if (selected >= count || !join(scratch, selected, values[..slots], &used)) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        u32 mut target = 0;
+        for (u32 mut edge = 0; fir.term_targets(body, &term, edge, &target); edge += 1) {
+            if (target >= count || !join(scratch, target, values[..slots], &used)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}

@@ -2,7 +2,8 @@
 //! flags: -I ../../src -I support
 //! stdout:
 //| closure scheduler ok
-/// Checks exact closure storage, call boundaries, and cycle grouping.
+/// Checks the call graph and the order of callee validation.
+import fort.diag;
 import fort.fir;
 import fort.proof;
 import fort.proof.model;
@@ -97,10 +98,10 @@ fn chain(u64 count, bool reverse, bool stale, bool boolean_input) void {
         assert(stmt->value.callee_sym == refs[selected.target]->sym);
         site_id += 1;
     }
-    if (count > 65) {
-        return;
-    }
-    model.result verdict = proof.prove(refs, 0, &prepared->rt);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(refs, 0, &prepared->rt, &measured);
+    assert(measured.ready == count - 1);
+    assert(measured.validations == count - 1 && measured.recursive == 0);
     if (stale) {
         assert(verdict.outcome == model.outcome.violation);
         assert(verdict.reason == model.reason.released_source);
@@ -217,6 +218,953 @@ fn a_dead_call_stays_in_the_structural_graph() void {
     assert(proof_env.prove(context).outcome == model.outcome.proved);
 }
 
+fn boolean_wrapper(string guard, u64 ready, u64 recursive) void {
+    string[14] lines = {
+        "fn pick(bool first, i32* a, i32* b) i32* { if (first) { return a; } return b; }",
+        "fn wrap(i32* a, i32* b) i32* {",
+        guard,
+        "    return pick(true, a, b);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own a = new(i32);",
+        "    i32 mut* own b = new(i32);",
+        "    i32* view = wrap(a, b);",
+        "    del(b);",
+        "    i32 answer = *view;",
+        "    del(a);",
+        "    return answer;",
+        "}",
+    };
+    string[3] names = {"main", "wrap", "pick"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+    assert(measured.ready == ready && measured.validations == ready);
+    assert(measured.recursive == recursive);
+}
+
+fn check_recursive_leaf(bool reverse) void {
+    string[12] lines = {
+        "fn leaf(bool more, i32* value) i32* {",
+        "    if (!more) { return value; }",
+        "    return leaf(false, value);",
+        "}",
+        "fn middle(i32* value) i32* { return leaf(true, value); }",
+        "fn top(i32* value) i32* { middle(value); return middle(value); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 answer = *top(owner);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[4] names = {"main", reverse ? "leaf" : "top", "middle", reverse ? "top" : "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 8);
+    assert(measured.ready == 2 && measured.validations == 2 && measured.recursive == 1);
+}
+
+fn a_blocked_wrapper_checks_its_write_before_the_call() void {
+    string[6] lines = {
+        "fn declined(i32* a) i32* { return null; }",
+        "fn wrap(i32 mut* a) i32* {",
+        "    *a = 23;",
+        "    return declined(a);",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "wrap", "declined"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 3);
+    assert(measured.ready == 1 && measured.validations == 1);
+}
+
+fn only_retained_checks_can_remove_a_dependency() void {
+    string[8] lines = {
+        "fn stop(i32* value) i32* { assert(false); return stop(value); }",
+        "fn wrap(i32 number, i32* value) i32* {",
+        "    i32 result = number + 1;",
+        "    return identity(value);",
+        "}",
+        "fn identity(i32* value) i32* { return value; }",
+        "fn main() i32 { return 0; }",
+        "",
+    };
+    string[4] names = {"main", "stop", "wrap", "identity"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* wrapper = &context->bodies[2];
+    bool mut replaced = false;
+    for (u32 mut id = 0; id < fir.block_count(wrapper); id += 1) {
+        fir.terminator mut* term = &wrapper->blocks.items[id].term;
+        if (term->kind == fir.term_kind.tk_check &&
+            term->check == fir.check_kind.chk_overflow) {
+            term->cond = fir.operand_const(fir.const_bool(true));
+            replaced = true;
+        }
+    }
+    assert(replaced && proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 2 && edges->direct == 2 && edges->components == 4);
+    assert(edges->sites[0].caller == 1 && edges->sites[0].target == 1);
+    assert(!edges->sites[0].required && !edges->groups[edges->nodes[1].component].recursive);
+    assert(edges->sites[1].caller == 2 && edges->sites[1].target == 3);
+    assert(edges->sites[1].required && edges->groups[edges->nodes[2].component].pending == 1);
+}
+
+
+
+fn a_prior_boolean_call_needs_its_case() void {
+    string[12] lines = {
+        "fn pick(bool first, i32* a, i32* b) i32* { if (first) { return a; } return b; }",
+        "fn relay(i32* a, i32* b) i32* { return pick(true, a, b); }",
+        "fn top(i32* a, i32* b) i32* { pick(true, a, b); return relay(a, b); }",
+        "fn main() i32 {",
+        "    i32 mut* own a = new(i32);",
+        "    i32 mut* own b = new(i32);",
+        "    i32* view = top(a, b);",
+        "    del(b);",
+        "    i32 answer = *view;",
+        "    del(a);",
+        "    return answer;",
+        "}",
+    };
+    string[4] names = {"main", "top", "relay", "pick"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 5);
+}
+
+fn check_entry_guard(string guard, bool dead) void {
+    string[11] lines = {
+        "fn wrap(bool input, i32* value) i32* {",
+        guard,
+        "    if (again) { root(); }",
+        "    return value;",
+        "}",
+        "fn root() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 answer = *wrap(true, owner);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"root", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    assert(edges->components == 1 && edges->sites.len == 2);
+    bool@ none = {};
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->components == 2 && edges->sites.len == 2);
+    assert(!edges->sites[0].required && !edges->sites[1].required);
+    model.result verdict = proof_env.prove(context);
+    if (dead) {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+    } else {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 3);
+    }
+}
+
+fn check_missing_in_scalar_helper(string prefix, model.reason expected, u32 line) void {
+    string[7] lines = {
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(i32 mut* value) i32 {",
+        prefix,
+        "    omitted(value);",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn check_field_prefix(string declaration, string binding, bool recursive,
+    model.reason expected, u32 line) void {
+    string[10] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(i32* value, holder mut* mut box) void {",
+        declaration,
+        binding,
+        "    box->value = null;",
+        "    omitted(value);",
+        recursive ? "    wrap(value, box);" : "",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn an_unproved_prefix_has_no_release_note() void {
+    string[12] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(i32* value) void {",
+        "    holder mut* mut box = null;",
+        "    {",
+        "        holder mut item = {};",
+        "        box = &item;",
+        "    }",
+        "    box->value = null;",
+        "    omitted(value);",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.released_source && verdict.at.line == 9);
+    assert(verdict.related.file.len != 0);
+    diag.sink mut* own output = diag.make();
+    defer diag.drop_made(move(output));
+    model.report(verdict, output);
+    assert(diag.record_count(output) == 1 && output->errors == 1);
+    diag.record message = diag.record_at(output, 0);
+    assert(message.severity == diag.severity.error && message.loc.line == 9);
+    assert(message.msg == "ownership proof is incomplete for this operation");
+}
+
+fn a_recursive_scalar_helper_reports_its_first_call() void {
+    string[7] lines = {
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(i32* value) i32 {",
+        "    omitted(value);",
+        "    wrap(value);",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 3);
+}
+
+fn check_completed_prefix_preserves_the_callee_failure(bool field) void {
+    string[16] lines = {
+        "fn bad(bool choose, i32 mut* value) i32* {",
+        "    *value = 1;",
+        "    return value;",
+        "}",
+        "fn wrap(i32 mut* value) i32* {",
+        "    bool again = false;",
+        "    if (again) { return bad(true, value); }",
+        "    return value;",
+        "}",
+        "fn main() i32 {",
+        field ? "    holder item = {};" : "",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 result = *wrap(owner);",
+        "    del(owner); return result;",
+        "}",
+        "struct holder { i32* value; }",
+    };
+    string[3] names = {"main", "wrap", "bad"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+}
+
+fn check_local_guard_dependency(string setup, bool dead) void {
+    string[11] lines = {
+        "fn bad(bool choose, i32 mut* value) i32* {",
+        "    *value = 1;",
+        "    return value;",
+        "}",
+        "fn wrap(i32 mut* value) i32* {",
+        setup,
+        "    if (again) { return bad(true, value); }",
+        "    return value;",
+        "}",
+        "fn outer(i32 mut* value) i32* { return wrap(value); }",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "outer", "wrap", "bad"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 2);
+    assert(edges->sites[0].caller == 1 && edges->sites[0].required);
+    assert(edges->sites[1].caller == 2 && edges->sites[1].required == !dead);
+    if (dead) {
+        model.result verdict = proof_env.prove(context);
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+    }
+}
+
+fn a_ready_prefix_does_not_hide_the_blocked_write() void {
+    string[7] lines = {
+        "fn constant() i32 { return 0; }",
+        "fn wrap(i32 mut* value) i32* {",
+        "    *value = 23;",
+        "    constant();",
+        "    return value;",
+        "}",
+        "fn main() i32 { return constant(); }",
+    };
+    string[3] names = {"main", "constant", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 3);
+    model.result absent = proof.prove(context->closure[0 .. 2], 0, &context->lower->rt);
+    assert(absent.outcome == model.outcome.incomplete);
+    assert(absent.reason == model.reason.unsupported && absent.at.line == 1);
+}
+
+fn check_field_switch(string branch, model.reason expected, u32 line) void {
+    string[8] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(bool input, holder mut* box, i32* value) void {",
+        branch,
+        "    box->value = null;",
+        "    wrap(input, box, value);",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn check_mixed_component_order(bool writer_first) void {
+    string[10] lines = {
+        "fn writer(i32 mut* value) i32* {",
+        "    *value = 23;",
+        "    scalar(value);",
+        "    return value;",
+        "}",
+        "fn scalar(i32 mut* value) i32 {",
+        "    writer(value);",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", writer_first ? "writer" : "scalar",
+        writer_first ? "scalar" : "writer"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (writer_first) {
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+    } else {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 7);
+    }
+}
+
+fn check_field_boolean(string assignment, model.reason expected, u32 line) void {
+    string[8] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(bool input, i32* value) void {",
+        assignment,
+        "    if (again) { return; }",
+        "    omitted(value);",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn a_field_callee_preserves_caller_boolean_values() void {
+    string[10] lines = {
+        "struct holder { i32* value; }",
+        "fn callee() void { i32* value = null; }",
+        "fn omitted() void {}",
+        "fn wrap() void {",
+        "    bool again = false;",
+        "    callee();",
+        "    if (again) { return; }",
+        "    omitted();",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[3] names = {"main", "wrap", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 8);
+}
+
+fn check_readable_boolean_copy(string branch, model.reason expected, u32 line) void {
+    string[8] lines = {
+        "fn omitted(i32* value) i32* { return value; }",
+        "fn wrap(bool input, i32 number, i32* value) i32 {",
+        "    bool copy = input;",
+        branch,
+        "    omitted(value);",
+        "    return number;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn a_field_callee_preserves_caller_targets() void {
+    string[11] lines = {
+        "struct holder { i32* value; }",
+        "fn callee() void { i32* value = null; }",
+        "fn target(i32* value) i32* { return value; }",
+        "fn omitted() void {}",
+        "fn wrap() void {",
+        "    fn (i32*) i32* callback = target;",
+        "    callee();",
+        "    fn (i32*) i32* copy = callback;",
+        "    omitted();",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[3] names = {"main", "wrap", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 9);
+}
+
+fn check_prefix_function_result(bool field) void {
+    string[10] lines = {
+        "struct holder { i32* value; }",
+        "fn target(i32* value) i32* { return value; }",
+        "fn choose() fn (i32*) i32* { return target; }",
+        "fn omitted() void {}",
+        "fn wrap() void {",
+        "    fn (i32*) i32* callback = choose();",
+        "    fn (i32*) i32* copy = callback;",
+        "    omitted();",
+        "}",
+        field ? "fn main() i32 { holder box = {}; return 0; }" : "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "wrap", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 8);
+    model.result absent = proof.prove(context->closure[0 .. 2], 0, &context->lower->rt);
+    assert(absent.outcome == model.outcome.incomplete);
+    assert(absent.reason == model.reason.missing_summary && absent.at.line == 6);
+}
+
+fn check_field_call_case(bool exact) void {
+    string[10] lines = {
+        "struct holder { i32* value; }",
+        "fn pick(bool first, i32* a, i32* b) i32* { if (first) { return a; } return b; }",
+        "fn omitted() void {}",
+        "fn wrap(bool input) void {",
+        "    i32 mut* own owner = new(i32);",
+        exact ? "    i32* kept = pick(true, owner, owner);" :
+            "    i32* kept = pick(input, owner, owner);",
+        "    omitted();",
+        "    del(owner);",
+        "}",
+        "fn main() i32 { holder box = {}; return 0; }",
+    };
+    string[3] names = {"main", "wrap", "pick"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (exact) {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 7);
+    } else {
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 6);
+    }
+}
+
+fn a_scalar_result_helper_can_check_its_fields() void {
+    string[9] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted() void {}",
+        "fn wrap() i32 {",
+        "    holder mut item = {};",
+        "    item.value = null;",
+        "    omitted();",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 6);
+}
+
+fn check_recursive_writer_order(bool left_first) void {
+    string[11] lines = {
+        "fn left(bool more, i32 mut* value) i32 mut* {",
+        "    *value = 11;",
+        "    if (more) { return right(false, value); }",
+        "    return value;",
+        "}",
+        "fn right(bool more, i32 mut* value) i32 mut* {",
+        "    *value = 22;",
+        "    if (more) { return left(false, value); }",
+        "    return value;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", left_first ? "left" : "right", left_first ? "right" : "left"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == (left_first ? 2 : 7));
+}
+
+fn check_borrowed_field_prefix(bool recursive, bool live, bool complete) void {
+    string[9] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted() i32* { return null; }",
+        recursive ? "fn wrap(bool again) i32* {" : "fn wrap() i32* {",
+        live ? "    holder mut item = {};" : "    holder mut* item = null;",
+        live ? "    item.value = null;" : "    item->value = null;",
+        recursive ? "    if (again) { return wrap(false); }" : "",
+        complete ? "    return null;" : "    return omitted();",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(measured.recursive == (recursive ? 1 : 0));
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (!live) {
+        assert(verdict.reason == model.reason.empty_source && verdict.at.line == 5);
+    } else if (complete) {
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 4);
+    } else {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 7);
+    }
+}
+
+fn check_empty_borrow_prefix(string operation, model.reason expected, u32 line) void {
+    string[10] lines = {
+        "fn omitted() void {}",
+        "fn keep(i32* value) i32* { return value; }",
+        "fn wrap() i32 {",
+        "    i32* empty = null;",
+        "    i32* alias = empty;",
+        operation,
+        "    omitted();",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "wrap", "keep"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+}
+
+fn check_field_replay_case(bool fail_on_true, bool recursive, bool unbound) void {
+    string edge = fail_on_true ? "    if (!input) { return wrap(true, value); }"
+        : "    if (input) { return wrap(false, value); }";
+    string[11] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted() i32* { return null; }",
+        "fn wrap(bool input, i32* value) i32* {",
+        fail_on_true ? "    if (!input) { return value; }" : "    if (input) { return value; }",
+        unbound ? "    i32* copy = value;" : "",
+        "    holder mut item = {};",
+        "    item.value = null;",
+        recursive ? edge : "",
+        "    return omitted();",
+        "}",
+        "fn main() i32 { holder item = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (unbound) {
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 6);
+    } else {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 9);
+    }
+}
+
+fn check_scalar_allocation_prefix(string between, model.reason expected, u32 line) void {
+    string[10] lines = {
+        "fn omitted() i32 { return 0; }",
+        "fn main() i32 { return 0; }",
+        "fn wrap(i32* input) i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* alias = owner;",
+        "    del(owner);",
+        between,
+        "    i32* copy = input;",
+        "    return omitted();",
+        "}",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+    if (expected == model.reason.released_source) {
+        assert(verdict.related.line == 6);
+    }
+}
+
+fn check_code_copy_prefix(bool field, string initializer, bool call) void {
+    string[9] lines = {
+        "struct holder { i32* value; }",
+        "fn omitted() void {}",
+        "fn wrap(fn (i32*) i32* callback) void {",
+        initializer,
+        "    fn (i32*) i32* copy = code;",
+        call ? "    copy(null);" : "",
+        "    omitted();",
+        "}",
+        field ? "fn main() i32 { holder item = {}; return 0; }" : "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    model.reason expected = field && call ? model.reason.unsupported : model.reason.missing_summary;
+    assert(verdict.reason == expected && verdict.at.line == (call ? 6 : 7));
+}
+
+fn check_scalar_replay_case(bool fail_on_true, bool recursive, string access, string returned,
+    model.reason expected, u32 line) void {
+    string edge = fail_on_true ? "    if (!input) { return wrap(true, value); }"
+        : "    if (input) { return wrap(false, value); }";
+    string[11] lines = {
+        "fn omitted() i32* { return null; }",
+        "fn wrap(bool input, i32* value) i32* {",
+        fail_on_true ? "    if (!input) { return value; }" : "    if (input) { return value; }",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* alias = owner;",
+        "    del(owner);",
+        access,
+        recursive ? edge : "",
+        returned,
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+    assert(measured.recursive == (recursive ? 1 : 0));
+    if (expected == model.reason.released_source) {
+        assert(verdict.related.line == 6);
+    }
+}
+
+fn check_indirect_prefix(bool field, bool known, bool released) void {
+    string[14] lines = {
+        "struct holder { i32* value; }",
+        "fn target(i32* value) i32* { return value; }",
+        "fn choose() fn (i32*) i32* { return target; }",
+        "fn omitted() void {}",
+        "fn wrap(fn (i32*) i32* unknown) void {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* alias = owner;",
+        known ? "    fn (i32*) i32* callback = choose();" :
+            "    fn (i32*) i32* callback = unknown;",
+        released ? "    del(owner);" : "",
+        "    i32* output = callback(alias);",
+        "    del(owner);",
+        "    omitted();",
+        "}",
+        field ? "fn main() i32 { holder item = {}; return 0; }" : "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "wrap", "choose", "target"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (released) {
+        assert(verdict.reason == model.reason.released_source && verdict.at.line == 10);
+        assert(verdict.related.line == 9);
+    } else if (known) {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 12);
+        model.result absent = proof.prove(context->closure[0 .. 3], 0, &context->lower->rt);
+        assert(absent.outcome == model.outcome.incomplete);
+        assert(absent.reason == model.reason.missing_summary && absent.at.line == 10);
+    } else {
+        model.reason expected = field ? model.reason.unsupported : model.reason.missing_summary;
+        assert(verdict.reason == expected && verdict.at.line == 10);
+    }
+}
+
+fn check_ready_indirect_order(bool target_first, bool recursive, bool stale) void {
+    string[11] lines = {
+        "fn target(i32* value) i32* { return value; }",
+        "fn omitted() i32* { return null; }",
+        recursive ? "fn wrap(bool again) i32* {" : "fn wrap() i32* {",
+        "    i32 mut* own owner = new(i32);",
+        "    fn (i32*) i32* callback = target;",
+        "    i32* view = callback(owner);",
+        stale ? "    del(owner); i32 value = *view;" : "    del(owner);",
+        recursive ? "    if (again) { return wrap(false); }" : "",
+        "    return omitted();",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", target_first ? "target" : "wrap",
+        target_first ? "wrap" : "target"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(measured.recursive == (recursive ? 1 : 0));
+    assert(verdict.outcome == model.outcome.incomplete);
+    if (stale) {
+        assert(verdict.reason == model.reason.released_source && verdict.at.line == 7);
+        assert(verdict.related.line == 7 && verdict.related.col < verdict.at.col);
+    } else {
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 9);
+    }
+}
+
+fn check_diagnostic_call_argument(bool indirect, string declaration, model.reason expected,
+    u32 line) void {
+    string[11] lines = {
+        "fn target(i32* value) i32* { return value; }",
+        "fn omitted() void {}",
+        "fn wrap(i32* input) void {",
+        "    i32 mut* own owner = new(i32);",
+        "    fn (i32*) i32* callback = target;",
+        declaration,
+        indirect ? "    callback(alias);" : "    target(alias);",
+        "    del(owner);",
+        "    omitted();",
+        "}",
+        "fn main() i32 { wrap(null); return 0; }",
+    };
+    string[3] names = {"main", "wrap", "target"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == expected && verdict.at.line == line);
+    if (expected == model.reason.released_source) {
+        assert(verdict.related.line == 6);
+    }
+}
+
+
+fn check_cross_block_guard() void {
+    string[13] lines = {
+        "fn bad(i32 mut* value) i32* {",
+        "    *value = 49;",
+        "    return value;",
+        "}",
+        "fn wrap(i32 mut* value) i32* {",
+        "    bool mut flag = false;",
+        "    if (flag) { flag = true; }",
+        "    if (flag) { return bad(value); }",
+        "    return value;",
+        "}",
+        "fn outer(i32 mut* value) i32* { return wrap(value); }",
+        "fn main() i32 { return 0; }",
+        "",
+    };
+    string[4] names = {"main", "outer", "wrap", "bad"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 2 && edges->sites[0].required);
+    assert(edges->sites[1].caller == 2 && edges->sites[1].target == 3);
+    assert(!edges->sites[1].required);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+}
+
+fn check_weakened_guards() void {
+    string[24] lines = {
+        "fn leaf(i32* value) i32* { return value; }",
+        "fn change(bool mut* out) void { *out = true; }",
+        "fn join(bool side, i32* value) i32* {",
+        "    bool mut flag = false;",
+        "    if (side) { flag = true; }",
+        "    if (flag) { return leaf(value); }",
+        "    return value;",
+        "}",
+        "fn repeat(bool again, i32* value) i32* {",
+        "    bool mut flag = false;",
+        "    while (again) { if (flag) { return leaf(value); } flag = true; }",
+        "    return value;",
+        "}",
+        "fn by_call(i32* value) i32* {",
+        "    bool mut flag = false; change(&flag);",
+        "    if (flag) { return leaf(value); } return value;",
+        "}",
+        "fn by_store(i32* value) i32* {",
+        "    bool mut flag = false; bool mut* alias = &flag; *alias = true;",
+        "    if (flag) { return leaf(value); } return value;",
+        "}",
+        "fn main() i32 { return 0; }",
+        "",
+        "",
+    };
+    string[7] names = {"main", "join", "repeat", "by_call", "by_store", "leaf", "change"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 5 && edges->direct == 5);
+    for (schedule.site selected : edges->sites) {
+        assert(selected.required);
+    }
+}
+
+fn a_reachability_limit_keeps_calls() void {
+    string[8] lines = {
+        "fn leaf(i32* value) i32* { return value; }",
+        "fn wrap(i32* value) i32* {",
+        "    bool flag = false;",
+        "    if (flag) { return leaf(value); }",
+        "    return value;",
+        "}",
+        "fn main() i32 { return 0; }",
+        "",
+    };
+    string[3] names = {"main", "wrap", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 1 && !edges->sites[0].required);
+    u32 block = edges->sites[0].block;
+    u32 position = edges->sites[0].position;
+
+    fir.func mut* body = &context->bodies[1];
+    fir.block mut* first = fir.block_mut(body, 0);
+    u32 statements = fir.block_statement_count(body, 0);
+    assert(statements > 0 && block != 0);
+    fir.statement assignment = *fir.block_statement(body, 0, statements - 1);
+    assert(assignment.kind == fir.stmt_kind.st_assign);
+    fir.terminator term = first->term;
+    first->terminated = false;
+    for (u32 mut i = 0; i < 65536; i += 1) {
+        fir.block_append(body, 0, assignment);
+    }
+    fir.block_set_terminator(body, 0, term);
+
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 1 && edges->sites[0].required);
+    assert(edges->sites[0].block == block && edges->sites[0].position == position);
+}
+
+fn check_scalar_pointer_field_store(bool released) void {
+    string[14] lines = {
+        "struct holder { i32* data; }",
+        "fn omitted() i32 { return 0; }",
+        "fn wrap() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 mut* own source = new(i32);",
+        "    holder box = {.data = source};",
+        released ? "    del(source);" : "",
+        "    *owner += *box.data;",
+        "    i32 result = omitted();",
+        "    del(owner);",
+        released ? "" : "    del(source);",
+        "    return result;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (released) {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 8 && verdict.related.line == 7);
+    } else {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 9);
+    }
+}
+
 
 fn main() i32 {
     u64[2] counts = {64, 65};
@@ -233,6 +1181,110 @@ fn main() i32 {
     cycles_supply_no_summary();
     unresolved_calls_supply_no_summary();
     a_dead_call_stays_in_the_structural_graph();
+    boolean_wrapper("", 2, 0);
+    boolean_wrapper("    if (false) { return wrap(a, b); }", 2, 0);
+    boolean_wrapper("    bool again = false; if (again) { return wrap(a, b); }", 2, 0);
+    check_recursive_leaf(false);
+    check_recursive_leaf(true);
+    a_blocked_wrapper_checks_its_write_before_the_call();
+    only_retained_checks_can_remove_a_dependency();
+    a_prior_boolean_call_needs_its_case();
+    check_entry_guard("    bool again = false;", true);
+    check_entry_guard("    bool again = input;", false);
+    check_missing_in_scalar_helper("", model.reason.missing_summary, 4);
+    check_missing_in_scalar_helper("    *value = 23;", model.reason.unsupported, 3);
+    check_missing_in_scalar_helper("    i32 number = 7; i32 copy = number;",
+        model.reason.missing_summary, 4);
+    check_field_prefix("", "    box = null;", false, model.reason.empty_source, 6);
+    check_field_prefix("    holder mut item = {};", "    box = &item;", false,
+        model.reason.missing_summary, 7);
+    check_field_prefix("    holder mut item = {};", "    box = &item;", true,
+        model.reason.missing_summary, 7);
+    check_field_prefix("", "", true, model.reason.unavailable, 6);
+    an_unproved_prefix_has_no_release_note();
+    a_recursive_scalar_helper_reports_its_first_call();
+    check_completed_prefix_preserves_the_callee_failure(false);
+    check_completed_prefix_preserves_the_callee_failure(true);
+    check_local_guard_dependency("    bool again = false;", true);
+    check_local_guard_dependency("    bool first = true; bool again = !first;", true);
+    check_local_guard_dependency("    bool again = true;", false);
+    check_local_guard_dependency(
+        "    bool mut again = false; bool mut* alias = &again; *alias = true;", false);
+    a_ready_prefix_does_not_hide_the_blocked_write();
+    check_field_switch("    if (false) { omitted(value); }", model.reason.unavailable, 5);
+    check_field_switch("    if (true) { omitted(value); }", model.reason.missing_summary, 4);
+    check_field_switch("    if (input) { omitted(value); }", model.reason.unsupported, 4);
+    check_mixed_component_order(true);
+    check_mixed_component_order(false);
+    check_field_boolean("    bool again = false;", model.reason.missing_summary, 6);
+    check_field_boolean("    bool again = input;", model.reason.unsupported, 5);
+    a_field_callee_preserves_caller_boolean_values();
+    check_readable_boolean_copy("", model.reason.missing_summary, 5);
+    check_readable_boolean_copy("    if (copy) { return number; }", model.reason.unsupported, 4);
+    a_field_callee_preserves_caller_targets();
+    check_prefix_function_result(true);
+    check_prefix_function_result(false);
+    check_field_call_case(true);
+    check_field_call_case(false);
+    a_scalar_result_helper_can_check_its_fields();
+    check_recursive_writer_order(true);
+    check_recursive_writer_order(false);
+    check_borrowed_field_prefix(false, true, false);
+    check_borrowed_field_prefix(true, true, false);
+    check_borrowed_field_prefix(false, false, false);
+    check_borrowed_field_prefix(false, true, true);
+    check_empty_borrow_prefix("", model.reason.missing_summary, 7);
+    check_empty_borrow_prefix("    keep(alias);", model.reason.empty_source, 6);
+    check_empty_borrow_prefix("    i32 unused = *alias;", model.reason.unsupported, 6);
+    check_field_replay_case(false, false, false);
+    check_field_replay_case(true, false, false);
+    check_field_replay_case(false, true, false);
+    check_field_replay_case(true, true, false);
+    check_field_replay_case(false, false, true);
+    check_field_replay_case(true, true, true);
+    check_scalar_allocation_prefix("", model.reason.missing_summary, 9);
+    check_scalar_allocation_prefix("    i32* copied = alias;", model.reason.released_source, 7);
+    check_scalar_allocation_prefix("    i32 value = *alias;", model.reason.released_source, 7);
+    check_scalar_replay_case(false, false, "", "    return omitted();",
+        model.reason.missing_summary, 9);
+    check_scalar_replay_case(false, true, "", "    return omitted();",
+        model.reason.missing_summary, 9);
+    check_scalar_replay_case(true, true, "", "    return omitted();",
+        model.reason.unsupported, 4);
+    check_scalar_replay_case(false, false, "    i32 stale = *alias;", "    return omitted();",
+        model.reason.released_source, 7);
+    check_scalar_replay_case(false, false, "", "    return value;",
+        model.reason.unsupported, 4);
+    bool[2] modes = {false, true};
+    for (bool target_first : modes) {
+        check_ready_indirect_order(target_first, false, false);
+        check_ready_indirect_order(target_first, true, false);
+        check_ready_indirect_order(target_first, false, true);
+    }
+    for (bool indirect : modes) {
+        check_diagnostic_call_argument(indirect, "    i32* alias = input;",
+            model.reason.unsupported, 7);
+        check_diagnostic_call_argument(indirect, "    i32* alias = null;",
+            model.reason.empty_source, 7);
+        check_diagnostic_call_argument(indirect, "    i32* alias = owner;",
+            model.reason.missing_summary, 9);
+        check_diagnostic_call_argument(indirect, "    i32* alias = owner; del(owner);",
+            model.reason.released_source, 7);
+    }
+    for (bool field : modes) {
+        check_indirect_prefix(field, true, false);
+        check_indirect_prefix(field, true, true);
+        check_indirect_prefix(field, false, false);
+        check_code_copy_prefix(field, "    fn (i32*) i32* code = callback;", false);
+        check_code_copy_prefix(field, "    fn (i32*) i32* code = callback;", true);
+        check_code_copy_prefix(field, "    fn (i32*) i32* code = null;", false);
+        check_code_copy_prefix(field, "    fn (i32*) i32* code = null;", true);
+    }
+    check_cross_block_guard();
+    check_weakened_guards();
+    a_reachability_limit_keeps_calls();
+    check_scalar_pointer_field_store(false);
+    check_scalar_pointer_field_store(true);
     println("closure scheduler ok");
     return 0;
 }
