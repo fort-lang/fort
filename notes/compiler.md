@@ -1777,6 +1777,9 @@ came here.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
+- **Replay distinguishes local storage end from allocation release** (D17.22).
+  Raw replay keeps the source identity across a direct call and its return.
+  It reports how the original storage ended. A later use of the local slot creates a new source.
 
 ## 7. The runtime and the standard library
 
