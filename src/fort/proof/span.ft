@@ -82,6 +82,10 @@ fn is_supported(types.node* ty) bool {
         ty->kind == types.type_kind.k_void;
 }
 
+fn slot_type(state* flow, types.node* ty) bool {
+    return is_supported(ty) || (flow->globals != null && global_address_type(ty));
+}
+
 fn required(fir.func*@ bodies) bool {
     u64 mut index = 0;
     while (index < bodies.len) {
@@ -295,8 +299,8 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
     return true;
 }
 
-fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
-    diag.loc at, bool argument, datum mut* result) bool {
+fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
+    diag.loc at, bool check_source, datum mut* result) bool {
     types.node* ty = fir.operand_type(body, item);
     if (item.kind == fir.operand_kind.ok_const) {
         if (item.value.kind == fir.const_kind.ck_zero ||
@@ -330,7 +334,7 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
             return false;
         }
         *result = flow->sources[storage_id].value;
-        if (!argument && !use_value(flow, *result, at)) {
+        if (check_source && !use_value(flow, *result, at)) {
             return false;
         }
         if (item.kind == fir.operand_kind.ok_move) {
@@ -362,13 +366,18 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
             return false;
         }
         *result = flow->sources[identity].value;
-        return argument || use_value(flow, *result, at);
+        return use_value(flow, *result, at);
     }
     access.fact mut selected = {};
     if (!model.scalar(ty)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     return element(body, item.place, current, flow, at, false, &selected);
+}
+
+fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
+    diag.loc at, datum mut* result) bool {
+    return read_operand(body, item, current, flow, at, true, result);
 }
 
 /// Resolves terminal calls through the checked standard C declarations.
@@ -428,7 +437,7 @@ fn terminal_call(fir.func* body, fir.rvalue value, frame mut* current, state mut
             return fail(flow, model.reason.unsupported, at, false);
         }
         datum mut status = {};
-        if (!operand(body, item, current, flow, at, false, &status) || !exit_owners(flow, at)) {
+        if (!operand(body, item, current, flow, at, &status) || !exit_owners(flow, at)) {
             return false;
         }
     }
@@ -457,23 +466,26 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     while (i < value.ops_len) {
         types.node* target = bodies[index]->ty->params[i];
         fir.operand actual = fir.rvalue_operand(body, value, i);
+        diag.loc argument_at = fir.operand_location(actual, at);
         types.node* supplied = fir.operand_type(body, actual);
         if (!is_supported(target) ||
             (target->is_own && (!is_span(target) || !supplied->is_own ||
                                actual.kind != fir.operand_kind.ok_move))) {
-            return fail(flow, model.reason.unsupported, at, false);
+            return fail(flow, model.reason.unsupported, argument_at, false);
         }
-        if (!operand(body, actual, current, flow, at, true, &arguments[i])) {
+        // A direct temporary already holds the evaluated argument.
+        bool held = actual.kind != fir.operand_kind.ok_const && model.direct(body, actual.place) &&
+            fir.local_at(body, actual.place.local)->kind == fir.local_kind.lk_temp;
+        if (!read_operand(body, actual, current, flow, argument_at, !held, &arguments[i])) {
             return false;
         }
         i += 1;
     }
-    i = 0;
-    while (i < value.ops_len) {
-        if (!use_value(flow, arguments[i], at)) {
+    // The transfer needs live sources after the remaining argument reads.
+    for (u32 mut j = 0; j < value.ops_len; j += 1) {
+        if (!use_value(flow, arguments[j], at)) {
             return false;
         }
-        i += 1;
     }
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
@@ -510,7 +522,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     if (expression.kind == fir.rvalue_kind.rv_alloc && is_reference(target) && target->is_own &&
         model.scalar(expression.ty) && expression.ops_len == 1) {
         datum mut count = {};
-        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at,
             &count) || !count.known || count.integer > MAX_ELEMENTS) {
             return fail(flow, model.reason.unsupported, at, false);
         }
@@ -528,9 +540,9 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         expression.ops_len == 2) {
         datum mut pointer = {};
         datum mut length = {};
-        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at,
             &pointer) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
-            at, false, &length) || !length.known) {
+            at, &length) || !length.known) {
             return false;
         }
         result->header = window.header{pointer.header.reference, length.integer};
@@ -543,9 +555,9 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         available(current, flow, expression.place.local)) {
         datum mut lower = {};
         datum mut upper = {};
-        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at, false,
+        if (!operand(body, fir.rvalue_operand(body, expression, 0), current, flow, at,
             &lower) || !operand(body, fir.rvalue_operand(body, expression, 1), current, flow,
-            at, false, &upper) || !lower.known || !upper.known) {
+            at, &upper) || !lower.known || !upper.known) {
             return fail(flow, model.reason.unsupported, at, false);
         }
         window.header input = read_slot(current, flow, expression.place.local).header;
@@ -580,7 +592,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
             (expression.kind == fir.rvalue_kind.rv_cast && !is_scalar(target))) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        if (!operand(body, item, current, flow, at, false, result)) {
+        if (!operand(body, item, current, flow, at, result)) {
             return false;
         }
         if (expression.kind == fir.rvalue_kind.rv_cast) {
@@ -609,8 +621,8 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         fir.operand first = fir.rvalue_operand(body, expression, 0);
         datum mut left = {};
         datum mut right = {};
-        if (!operand(body, first, current, flow, at, false, &left) ||
-            !operand(body, fir.rvalue_operand(body, expression, 1), current, flow, at, false,
+        if (!operand(body, first, current, flow, at, &left) ||
+            !operand(body, fir.rvalue_operand(body, expression, 1), current, flow, at,
                 &right)) {
             return false;
         }
@@ -742,6 +754,9 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
          stmt->value.kind == fir.rvalue_kind.rv_call)) {
         return true;
     }
+    if (direct && !slot_type(flow, target)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
     if (direct || global || indirect_slot) {
         access.fact held = access.initial(flow->sources[slot].storage);
         if (!live(flow, held, stmt->loc)) {
@@ -789,7 +804,7 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
         fir.terminator* term = &fir.block_at(body, block)->term;
         if (induction.check_edge(term)) {
             datum mut condition = {};
-            if (!operand(body, term->cond, current, flow, term->loc, false, &condition)) {
+            if (!operand(body, term->cond, current, flow, term->loc, &condition)) {
                 return false;
             }
             if (term->check == fir.check_kind.chk_overflow) {
@@ -882,13 +897,14 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
-        if (!is_supported(local_at->ty) &&
-            (flow->globals == null || !global_address_type(local_at->ty))) {
+        bool supported = slot_type(flow, local_at->ty);
+        if (!supported && local_at->kind != fir.local_kind.lk_temp) {
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
         if (local_at->kind != fir.local_kind.lk_named) {
             current->slots[i].active = true;
-            if (local_at->ty->kind != types.type_kind.k_void &&
+            // A proved abort can leave a temporary's assignment unreachable.
+            if (supported && local_at->ty->kind != types.type_kind.k_void &&
                 !fresh(flow, local_at->ty, false, local_at->loc, &current->slots[i].storage)) {
                 return false;
             }
@@ -960,7 +976,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         if (term.kind == fir.term_kind.tk_switch) {
             datum mut condition = {};
             if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool) ||
-                !operand(body, term.cond, current, flow, term.loc, false, &condition) ||
+                !operand(body, term.cond, current, flow, term.loc, &condition) ||
                 !condition.known) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
@@ -1003,7 +1019,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             }
         } else if (term.kind == fir.term_kind.tk_check) {
             datum mut condition = {};
-            if (!operand(body, term.cond, current, flow, term.loc, false, &condition) ||
+            if (!operand(body, term.cond, current, flow, term.loc, &condition) ||
                 !condition.known) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }

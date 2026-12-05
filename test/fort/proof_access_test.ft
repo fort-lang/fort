@@ -53,12 +53,12 @@ fn released_allocation_read() void {
     model.result verdict = proof_env.prove(context);
     assert(verdict.outcome == model.outcome.violation);
     assert(verdict.reason == model.reason.released_source);
-    assert(verdict.at.line == 2 && verdict.related.line == 8);
+    assert(verdict.at.line == 9 && verdict.at.col == 27 && verdict.related.line == 8);
     diag.sink mut* own diagnostics = diag.make();
     defer diag.drop_made(move(diagnostics));
     model.report(verdict, diagnostics);
     assert(diag.record_count(diagnostics) == 2);
-    assert(diag.record_at(diagnostics, 0).loc.line == 2);
+    assert(diag.record_at(diagnostics, 0).loc.line == 9);
     assert(diag.record_at(diagnostics, 1).loc.line == 8);
 }
 
@@ -114,10 +114,10 @@ fn unsupported_effect_stops_before_a_later_violation() void {
         "fn main() i32 {",
         "    u32 mut* own word = new(u32);",
         "    u16* view = cast(word, u16*);",
+        "    u16 result = read_word(view);",
         "    del(word);",
-        "    return cast(read_word(view), i32);",
+        "    return cast(*view, i32);",
         "}",
-        "",
         "",
     };
     string[2] names = {"main", "read_word"};
@@ -297,6 +297,30 @@ fn drop_closure_text(closure_text mut* own scratch) void {
     strbuf.drop(move(name));
 }
 
+fn prepare_raw_closure(closure_text mut* scratch, lower_env.env mut* context, u64 links,
+    string extra) program.input mut* own {
+    string[1] lines = {strbuf.view(&scratch->source)};
+    lower_env.check_lines(context, lines[..], true);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
+        &context->rt, code, &why));
+    for (u64 mut i = 0; i < links; i += 1) {
+        strbuf.clear(&scratch->name);
+        append_link(&scratch->name, i);
+        assert(program.append(&context->c.ck, lower_env.decl(context,
+            strbuf.view(&scratch->name)), &context->rt, code, &why));
+    }
+    if (extra.len != 0) {
+        assert(program.append(&context->c.ck, lower_env.decl(context, extra),
+            &context->rt, code, &why));
+    }
+    program.input mut* own prepared = program.make();
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+    return prepared;
+}
+
 fn raw_closure(u64 count, bool shallow) void {
     closure_text mut* own scratch = new(closure_text);
     defer drop_closure_text(move(scratch));
@@ -327,26 +351,9 @@ fn raw_closure(u64 count, bool shallow) void {
     }
     lower_env.env mut* own context = lower_env.make();
     defer lower_env.drop_made(move(context));
-    string[1] lines = {strbuf.view(&scratch->source)};
-    lower_env.check_lines(context, lines[..], true);
-    fir.module mut* own code = fir.module_make();
-    defer fir.module_drop_made(move(code));
-    program.failure mut why = {};
-    assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
-        &context->rt, code, &why));
-    for (u64 mut i = 0; i + 1 < count; i += 1) {
-        strbuf.clear(&scratch->name);
-        append_link(&scratch->name, i);
-        assert(program.append(&context->c.ck, lower_env.decl(context,
-            strbuf.view(&scratch->name)), &context->rt, code, &why));
-    }
-    if (shallow) {
-        assert(program.append(&context->c.ck, lower_env.decl(context, "unused"),
-            &context->rt, code, &why));
-    }
-    program.input mut* own prepared = program.make();
+    program.input mut* own prepared = prepare_raw_closure(scratch, context, count - 1,
+        shallow ? "unused" : "");
     defer program.drop_made(move(prepared));
-    assert(program.prepare(move(*code), context->rt, prepared, &why));
     fir.func*@ bodies = program.bodies(prepared);
     model.result verdict = proof.prove(bodies[0..count], 0, &prepared->rt);
     if (!shallow && count > model.MAX_FRAMES) {
@@ -366,6 +373,130 @@ fn raw_closure(u64 count, bool shallow) void {
     }
 }
 
+struct argument_case {
+    u64 depth;
+    string scalar_argument;
+    bool stale_first;
+    bool stale_second;
+    bool callee_fault;
+    model.outcome outcome;
+    model.reason reason;
+    u32 line;
+    u32 column;
+    u32 release;
+}
+
+fn check_argument_order(argument_case expected) void {
+    closure_text mut* own scratch = new(closure_text);
+    defer drop_closure_text(move(scratch));
+    strbuf.str_buf mut* text = &scratch->source;
+    strbuf.append(text, "fn main() i32 { link0(); return 0; }\n");
+    for (u64 mut i = 0; i + 2 < expected.depth; i += 1) {
+        strbuf.append(text, "fn ");
+        append_link(text, i);
+        strbuf.append(text, "() void { ");
+        append_link(text, i + 1);
+        strbuf.append(text, "(); }\n");
+    }
+    strbuf.append(text, "fn ");
+    append_link(text, expected.depth - 2);
+    strbuf.append(text, "() void {\n    u32 mut* own first = new(u32);\n");
+    strbuf.append(text, "    u32 mut* own second = new(u32);\n");
+    strbuf.append(text, "    u16* a = cast(first, u16*);\n    u16* b = cast(second, u16*);\n");
+    strbuf.append(text, expected.scalar_argument == "n" ? "    u32 n = 7;\n" :
+        "    u16 n = 7;\n");
+    strbuf.append(text, expected.stale_first ? "    del(first);\n" : "\n");
+    strbuf.append(text, expected.stale_second ? "    del(second);\n" : "\n");
+    strbuf.append(text, "    inspect(a, ");
+    strbuf.append(text, expected.scalar_argument);
+    strbuf.append(text, ", b);\n");
+    strbuf.append(text, expected.stale_first ? "\n" : "    del(first);\n");
+    strbuf.append(text, expected.stale_second ? "\n" : "    del(second);\n");
+    strbuf.append(text, "}\nfn inspect(u16* a, u32 n, u16* b) void {\n");
+    strbuf.append(text, "    u16 second = *b;\n    u16 first = *a;\n");
+    if (expected.callee_fault) {
+        strbuf.append(text, "    u32 mut* own local = new(u32);\n");
+        strbuf.append(text, "    u16* dead = cast(local, u16*);\n");
+        strbuf.append(text, "    del(local);\n    u16 late = *dead;\n");
+    }
+    strbuf.append(text, "}\n");
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = prepare_raw_closure(scratch, context, expected.depth - 1,
+        "inspect");
+    defer program.drop_made(move(prepared));
+    model.result actual = proof.prove(program.bodies(prepared), 0, &prepared->rt);
+    assert(actual.outcome == expected.outcome && actual.reason == expected.reason);
+    assert(actual.at.line == expected.line && actual.at.col == expected.column);
+    assert(actual.related.line == expected.release);
+}
+
+fn arguments_check_the_first_release_at_each_depth() void {
+    string[2] choices = {"n", "cast(n, u32)"};
+    for (u32 mut depth = 63; depth <= 64; depth += 1) {
+        for (string choice : choices) {
+            check_argument_order(argument_case{cast(depth, u64), choice, true, true, false,
+                model.outcome.violation, model.reason.released_source, depth + 8, 13, depth + 6});
+        }
+    }
+    check_argument_order(argument_case{64, "cast(*b, u32)", true, true, false,
+        model.outcome.violation, model.reason.released_source, 72, 13, 70});
+    check_argument_order(argument_case{64, "cast(n, u32)", false, true, false,
+        model.outcome.violation, model.reason.released_source, 72, 30, 71});
+    check_argument_order(argument_case{64, "n", false, false, false,
+        model.outcome.incomplete, model.reason.limit, 72, 12, 0});
+    check_argument_order(argument_case{63, "cast(n, u32)", false, false, false,
+        model.outcome.proved, model.reason.none, 0, 0, 0});
+    check_argument_order(argument_case{63, "cast(n, u32)", false, false, true,
+        model.outcome.violation, model.reason.released_source, 81, 16, 80});
+}
+
+fn a_pending_global_read_precedes_a_stale_read(bool cast_reads) void {
+    string[10] lines = {
+        "u16* mut global_ptr = null;",
+        "fn inspect(u16 a, u16 b, u32 n) void {}",
+        "fn main() i32 {",
+        "    u32 mut* own slot = new(u32);",
+        "    u16* b = cast(slot, u16*);",
+        "    u16 n = 7;",
+        "    del(slot);",
+        cast_reads ? "    inspect(*global_ptr, n, cast(*b, u32));" :
+            "    inspect(*global_ptr, *b, cast(n, u32));",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "inspect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof.prove(context->closure[..], 0, &context->lower->rt);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.related.line == 0);
+    assert(verdict.at.line == 8 && verdict.at.col == 13);
+}
+
+fn an_unsupported_temporary_waits_for_the_first_argument(bool stale) void {
+    string[10] lines = {
+        "f64 mut g = 0.0;",
+        "fn sink(u16 n, f64 x, u32 i) void {}",
+        "fn main() i32 {",
+        "    u32 mut* own p = new(u32);",
+        "    u16* view = cast(p, u16*);",
+        stale ? "    del(p);" : "",
+        "    u16 n = 2;",
+        "    sink(*view, g, cast(n, u32));",
+        stale ? "    return 0;" : "    del(p); return 0;",
+        "}",
+    };
+    string[2] names = {"main", "sink"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == (stale ? model.outcome.violation : model.outcome.incomplete));
+    assert(verdict.reason == (stale ? model.reason.released_source : model.reason.unsupported));
+    assert(verdict.at.line == 8 && verdict.at.col == (stale ? 10 : 17));
+    assert(verdict.related.line == (stale ? 6 : 0));
+}
+
 fn main() i32 {
     source_diagnostics_keep_the_cast_position();
     callee_locals_end_before_the_result_escapes();
@@ -378,6 +509,11 @@ fn main() i32 {
     raw_closure(66, true);
     raw_closure(64, false);
     raw_closure(65, false);
+    arguments_check_the_first_release_at_each_depth();
+    a_pending_global_read_precedes_a_stale_read(false);
+    a_pending_global_read_precedes_a_stale_read(true);
+    an_unsupported_temporary_waits_for_the_first_argument(true);
+    an_unsupported_temporary_waits_for_the_first_argument(false);
     println("cast access and storage facts ok");
     return 0;
 }

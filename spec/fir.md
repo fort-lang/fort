@@ -683,7 +683,7 @@ assignment to a fixed temporary does not require an earlier operand to be held.
   an `own` parameter as `move _t`; an owning place enters a parameter that does not own as `copy
   p` (D17.4, D17.5). An argument of an aggregate type is always a place: a string constant or a
   literal goes into a temporary first (D19.3, rule V7). A `noreturn` callee ends the block with
-  `trap` after the call.
+  `trap` after the call. The lowerer records source argument locations for proof diagnostics.
 - **`move(lv)`**: the operand `move p`.
 - **`del(e)`**: `del(move p)` for a place (`ANN_LVALUE`); for an rvalue, `_t = e` then
   `del(move _t)`. When the lowering of `e` already put the owning value in a temporary, that
