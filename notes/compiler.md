@@ -1609,6 +1609,10 @@ came here.
   built by that one write one module for the compiler source. That module is not the direct
   path's: `diff` of the two gives 261291 lines on Linux. The probe passed the 702 language tests
   with `--verify-ir` and the 255 module tests of `test/fort`.
+  A held aggregate move from fixed storage of a distinct local uses its whole temporary as the
+  intermediate. The translator copies into that slot once and clears the source before later setup.
+  A held indirect move can use a fresh whole argument temporary. The scan verifies one whole
+  definition, one move into the call, no partial writes, and no address exposure.
 - **The compiler writes each function through FIR** (T-253, T-255, `spec/fir.md` 3, 9.8).
   `gen_fir.emit_function` counts the definition in `g->functions`, lowers the function, runs the
   verifier, the build-mode pass and the verifier again (`gen_fir.check_fir`), and translates a FIR
