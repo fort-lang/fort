@@ -1,0 +1,233 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| verified scalar owner call boundaries ok
+/// Checks the owner that enters, returns from, or remains in a checked callee.
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import proof_env;
+
+fn empty_owners_enter_and_return() void {
+    string[12] lines = {
+        "fn pass(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value); value = new(i32); return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut value = null;",
+        "    value = pass(move(value));",
+        "    value = replace(move(value));",
+        "    del(value);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[3] names = {"main", "pass", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn a_replacement_has_its_own_source() void {
+    string[13] lines = {
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value);",
+        "    value = new(i32);",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut value = new(i32);",
+        "    value = replace(move(value));",
+        "    i32* view = value;",
+        "    i32 answer = *view;",
+        "    del(value);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result found = proof_env.prove(context);
+    assert(found.outcome == model.outcome.proved && found.source.line == 3);
+}
+
+fn each_owning_call_needs_its_verified_body() void {
+    string[10] lines = {
+        "fn leaf(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn relay(i32 mut* own value, u32 count) i32 mut* own { return leaf(move(value)); }",
+        "fn main() i32 {",
+        "    i32 mut* own value = new(i32);",
+        "    u16 count = 2;",
+        "    i32 mut* own returned = relay(move(value), cast(count, u32));",
+        "    del(returned);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[3] names = {"main", "relay", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    model.result missing = proof.prove(context->closure[..2], 0, &context->lower->rt);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.missing_summary && missing.at.line == 2);
+}
+
+fn a_callee_access_uses_the_actual_owner(bool empty) void {
+    string[10] lines = {
+        "fn write(i32 mut* own value) i32 mut* own {",
+        "    *value = 13;",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        empty ? "    i32 mut* own value = null;" : "    i32 mut* own value = new(i32);",
+        "    i32 mut* own result = write(move(value));",
+        "    del(result); return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result found = proof_env.prove(context);
+    if (empty) {
+        assert(found.outcome == model.outcome.violation);
+        assert(found.reason == model.reason.empty_source && found.at.line == 2);
+    } else {
+        assert(found.outcome == model.outcome.proved);
+    }
+}
+
+fn frame_cleanup_uses_the_actual_owner(bool empty) void {
+    string[10] lines = {
+        "fn replace(i32 mut* own value) i32 mut* own {",
+        "    i32 mut* own saved = move(value);",
+        "    return new(i32);",
+        "}",
+        "fn main() i32 {",
+        empty ? "    i32 mut* own value = null;" : "    i32 mut* own value = new(i32);",
+        "    i32 mut* own returned = replace(move(value));",
+        "    del(returned); return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result found = proof_env.prove(context);
+    if (empty) {
+        assert(found.outcome == model.outcome.proved);
+    } else {
+        assert(found.outcome == model.outcome.violation);
+        assert(found.reason == model.reason.owner_obligation && found.at.line == 3);
+    }
+}
+
+fn a_changed_body_needs_new_validation() void {
+    string[12] lines = {
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value);",
+        "    value = new(i32);",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own value = new(i32);",
+        "    i32 mut* own returned = replace(move(value));",
+        "    del(returned);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+
+    fir.func mut* body = &context->bodies[1];
+    fir.statement mut* release = &body->blocks.items[0].statements.items[0];
+    fir.statement saved = *release;
+    assert(saved.kind == fir.stmt_kind.st_del);
+    fir.place argument = fir.place_local(1);
+    *release = fir.stmt_assign(argument, fir.rvalue_use(body, fir.operand_move(argument)),
+        saved.loc, saved.stmt);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result missing_release = proof_env.prove(context);
+    assert(missing_release.outcome == model.outcome.violation);
+    assert(missing_release.reason == model.reason.owner_obligation && missing_release.at.line == 3);
+
+    *release = fir.stmt_assign(argument, fir.rvalue_use(body, fir.operand_copy(argument)),
+        saved.loc, saved.stmt);
+    model.result duplicate = proof_env.prove(context);
+    assert(duplicate.outcome == model.outcome.incomplete);
+    assert(duplicate.reason == model.reason.invalid_fir && duplicate.at.line == 2);
+    *release = saved;
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn a_foreign_owner_result_requires_its_own_proof() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn acquire() i32 mut* own;",
+        "fn pass(i32 mut* own value) i32 mut* own { return move(value); }",
+        "fn main() i32 {",
+        "    i32 mut* own value = acquire();",
+        "    i32 mut* own returned = pass(move(value));",
+        "    del(returned);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "pass"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result found = proof_env.prove(context);
+    assert(found.outcome == model.outcome.incomplete);
+    assert(found.reason == model.reason.unsupported && found.at.line == 5);
+}
+
+fn check_explicit_actual_before_held_transfer(bool last_stale) void {
+    string[17] lines = {
+        "fn replace(i32 mut* own mut value) i32 mut* own {",
+        "    del(value); return new(i32);",
+        "}",
+        "fn take(i32* first, i32 mut* own second, i32* last) i32 mut* own {",
+        "    return move(second);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* first = owner;",
+        "    i32 mut* own late = new(i32);",
+        "    i32* last = late;",
+        last_stale ? "    del(late);" : "",
+        "    i32 mut* own result = take(first, replace(move(owner)), last);",
+        "    del(result);",
+        last_stale ? "" : "    del(late);",
+        "    return 0;",
+        "}",
+    };
+    string[3] names = {"main", "take", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.violation &&
+        checked.reason == model.reason.released_source && checked.at.line == 13);
+    assert(checked.related.line == (last_stale ? 12 : 2));
+}
+
+fn main() i32 {
+    empty_owners_enter_and_return();
+    a_replacement_has_its_own_source();
+    each_owning_call_needs_its_verified_body();
+    a_callee_access_uses_the_actual_owner(true);
+    a_callee_access_uses_the_actual_owner(false);
+    frame_cleanup_uses_the_actual_owner(true);
+    frame_cleanup_uses_the_actual_owner(false);
+    a_changed_body_needs_new_validation();
+    a_foreign_owner_result_requires_its_own_proof();
+    check_explicit_actual_before_held_transfer(true);
+    check_explicit_actual_before_held_transfer(false);
+    println("verified scalar owner call boundaries ok");
+    return 0;
+}
