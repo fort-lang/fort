@@ -1,0 +1,189 @@
+/// Checks the reserved mapping result of the standard library wrapper.
+import fort.ast;
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof.foreign;
+import fort.proof.model;
+import fort.types;
+
+u64 MAP_FAILED_BITS = 18446744073709551615;
+
+/// The extent applies only to a non-null result. It supplies no page access.
+struct relation {
+    model.result verdict;
+    fir.func* body;
+    ast.sym* mapper;
+    u64 minimum_bytes;
+    u32 length_local;
+    u32 protection_local;
+    diag.loc origin;
+}
+
+fn mutable_record_pointer(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own && ty->is_mut &&
+        ty->elem->kind == types.type_kind.k_struct;
+}
+
+fn missing(diag.loc at) relation {
+    return relation{.verdict = model.missing(model.reason.unsupported, at)};
+}
+
+fn copies(fir.func* body, fir.operand item, u32 local) bool {
+    return item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
+        item.place.local == local;
+}
+
+fn unsigned(fir.operand item, u64 mut* value) bool {
+    return item.kind == fir.operand_kind.ok_const && item.value.kind == fir.const_kind.ck_int &&
+        consts.cv_to_u64(item.value.value, value);
+}
+
+fn signed_is(fir.operand item, i64 expected) bool {
+    i64 mut value = 0;
+    return item.kind == fir.operand_kind.ok_const && item.value.kind == fir.const_kind.ck_int &&
+        consts.cv_to_i64(item.value.value, &value) && value == expected;
+}
+
+fn empty(fir.operand item) bool {
+    return item.kind == fir.operand_kind.ok_const &&
+        (item.value.kind == fir.const_kind.ck_null || item.value.kind == fir.const_kind.ck_zero);
+}
+
+fn assign(fir.func* body, fir.statement* stmt, fir.rvalue_kind kind, u32 count) bool {
+    return stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place) &&
+        stmt->value.kind == kind && stmt->value.ops_len == count;
+}
+
+fn copy_value(fir.func* body, fir.statement* stmt, u32 local) bool {
+    return assign(body, stmt, fir.rvalue_kind.rv_use, 1) &&
+        copies(body, fir.rvalue_operand(body, stmt->value, 0), local);
+}
+
+fn true_edge(fir.func* body, fir.terminator term, u32 condition, u32 mut* yes) bool {
+    if (term.kind != fir.term_kind.tk_switch || term.arms_len != 1 ||
+        !copies(body, term.cond, condition)) {
+        return false;
+    }
+    fir.arm arm_at = fir.term_arm(body, &term, 0);
+    if (!consts.cv_eq(arm_at.value, consts.cv_from_bool(true))) {
+        return false;
+    }
+    *yes = arm_at.target;
+    return true;
+}
+
+fn returns(fir.func* body, u32 block, bool has_local, u32 local, bool live_mapping) bool {
+    if (fir.block_at(body, block)->term.kind != fir.term_kind.tk_return ||
+        fir.block_statement_count(body, block) != (has_local ? 2 : 1)) {
+        return false;
+    }
+    fir.statement* result = fir.block_statement(body, block, 0);
+    if (!assign(body, result, fir.rvalue_kind.rv_use, 1) || result->place.local != 0) {
+        return false;
+    }
+    fir.operand value = fir.rvalue_operand(body, result->value, 0);
+    if (live_mapping ? !copies(body, value, local) : !empty(value)) {
+        return false;
+    }
+    if (!has_local) {
+        return true;
+    }
+    fir.statement* ending = fir.block_statement(body, block, 1);
+    return ending->kind == fir.stmt_kind.st_dead && ending->local == local;
+}
+
+fn valid_call(fir.func* body, fir.statement* stmt, ast.sym* mapper, u64 flags) bool {
+    if (!assign(body, stmt, fir.rvalue_kind.rv_call, 6) || stmt->value.callee_sym != mapper ||
+        !foreign.admitted(stmt->value) || !types.type_equal(mapper->ty->elem, body->ty->elem)) {
+        return false;
+    }
+    types.node* signature = mapper->ty;
+    if (signature->is_noreturn || (mapper->node->flags & ast.FLAG_VARIADIC) != 0 ||
+        signature->params.len != 6) {
+        return false;
+    }
+    types.node* address = signature->params[0];
+    if (address->kind != types.type_kind.k_voidptr || address->is_own || address->is_mut ||
+        !types.is_prim(signature->params[1], prim.prim_kind.prim_u64) ||
+        !types.is_prim(signature->params[2], prim.prim_kind.prim_i32) ||
+        !types.is_prim(signature->params[3], prim.prim_kind.prim_i32) ||
+        !types.is_prim(signature->params[4], prim.prim_kind.prim_i32) ||
+        !types.is_prim(signature->params[5], prim.prim_kind.prim_i64)) {
+        return false;
+    }
+    fir.rvalue value = stmt->value;
+    u64 mut actual_flags = 0;
+    return empty(fir.rvalue_operand(body, value, 0)) &&
+        copies(body, fir.rvalue_operand(body, value, 1), 1) &&
+        copies(body, fir.rvalue_operand(body, value, 2), 2) &&
+        unsigned(fir.rvalue_operand(body, value, 3), &actual_flags) && actual_flags == flags &&
+        signed_is(fir.rvalue_operand(body, value, 4), -1) &&
+        signed_is(fir.rvalue_operand(body, value, 5), 0);
+}
+
+/// The caller supplies verified FIR and the checked mapper for this target.
+fn validate(fir.func* body, ast.sym* mapper, u64 flags) relation {
+    diag.loc at = model.location(body);
+    types.node* result = body->ty->elem;
+    if (mapper == null || flags == 0 || body->ty->params.len != 2 ||
+        !types.is_prim(body->ty->params[0], prim.prim_kind.prim_u64) ||
+        !types.is_prim(body->ty->params[1], prim.prim_kind.prim_i32) ||
+        !mutable_record_pointer(result) ||
+        fir.block_count(body) != 5 || fir.block_statement_count(body, 0) != 1) {
+        return missing(at);
+    }
+
+    fir.statement* guard = fir.block_statement(body, 0, 0);
+    fir.terminator start = fir.block_at(body, 0)->term;
+    u64 mut minimum = 0;
+    u32 mut too_small = 0;
+    if (!assign(body, guard, fir.rvalue_kind.rv_lt, 2) ||
+        !copies(body, fir.rvalue_operand(body, guard->value, 0), 1) ||
+        !unsigned(fir.rvalue_operand(body, guard->value, 1), &minimum) ||
+        minimum == 0 || minimum < types.type_sizeof(result->elem) ||
+        !true_edge(body, start, guard->place.local, &too_small) ||
+        too_small == 0 || !returns(body, too_small, false, 0, false)) {
+        return missing(guard->loc);
+    }
+
+    u32 attempt = start.otherwise;
+    if (attempt == 0 || attempt == too_small || fir.block_statement_count(body, attempt) != 5) {
+        return missing(start.loc);
+    }
+    fir.statement* local = fir.block_statement(body, attempt, 0);
+    fir.statement* call = fir.block_statement(body, attempt, 1);
+    fir.statement* saved = fir.block_statement(body, attempt, 2);
+    fir.statement* bits = fir.block_statement(body, attempt, 3);
+    fir.statement* failure = fir.block_statement(body, attempt, 4);
+    if (local->kind != fir.stmt_kind.st_live || local->local < 3 ||
+        !valid_call(body, call, mapper, flags) || call->place.local == local->local ||
+        !copy_value(body, saved, call->place.local) || saved->place.local != local->local ||
+        !assign(body, bits, fir.rvalue_kind.rv_cast, 1) ||
+        !types.is_prim(fir.place_type(body, bits->place), prim.prim_kind.prim_u64) ||
+        !copies(body, fir.rvalue_operand(body, bits->value, 0), local->local)) {
+        return missing(call->loc);
+    }
+
+    u64 mut marker = 0;
+    u32 mut rejected = 0;
+    fir.terminator tested = fir.block_at(body, attempt)->term;
+    if (!assign(body, failure, fir.rvalue_kind.rv_eq, 2) ||
+        !copies(body, fir.rvalue_operand(body, failure->value, 0), bits->place.local) ||
+        !unsigned(fir.rvalue_operand(body, failure->value, 1), &marker) ||
+        marker != MAP_FAILED_BITS || !true_edge(body, tested, failure->place.local, &rejected)) {
+        return missing(failure->loc);
+    }
+
+    u32 accepted = tested.otherwise;
+    if (rejected == 0 || rejected == too_small || rejected == attempt ||
+        accepted == 0 || accepted == too_small || accepted == attempt || accepted == rejected ||
+        !returns(body, rejected, true, local->local, false) ||
+        !returns(body, accepted, true, local->local, true)) {
+        return missing(tested.loc);
+    }
+    return relation{.verdict = model.result{.outcome = model.outcome.proved},
+        .body = body, .mapper = mapper, .minimum_bytes = minimum, .length_local = 1,
+        .protection_local = 2, .origin = call->loc};
+}

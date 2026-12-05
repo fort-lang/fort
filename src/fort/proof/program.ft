@@ -12,7 +12,10 @@ import fort.modules;
 import fort.prim;
 import fort.proof;
 import fort.proof.data;
+import fort.proof.mapping;
 import fort.proof.model;
+import fort.scope;
+import fort.session;
 import fort.types;
 
 enum failure_kind {
@@ -317,6 +320,61 @@ fn checked_target(input* prepared, ast.sym* symbol, types.node* expected) u64 {
         }
     }
     return count;
+}
+
+fn mapping_symbol(modules.module* unit, string name, ast.sym_kind kind) ast.sym* {
+    if (unit == null || !unit->selected || unit->interface || unit->outside ||
+        !modules.trusted(unit)) {
+        return null;
+    }
+    scope.binding* selected = scope.find(&unit->names, name);
+    if (selected == null || selected->node == null) {
+        return null;
+    }
+    ast.sym* symbol = selected->node->sym;
+    if (symbol == null || symbol->error || symbol->owner != unit->ast->sym ||
+        symbol->kind != kind || symbol->node != selected->node || symbol->ty == null) {
+        return null;
+    }
+    return symbol;
+}
+
+fn mapping_flags(session.session* settings) u64 {
+    string mut os = "";
+    string mut arch = "";
+    string mut abi = "";
+    if (!session.config_get(settings, "target_os", &os) ||
+        !session.config_get(settings, "target_arch", &arch) ||
+        !session.config_get(settings, "target_abi", &abi) || abi != "") {
+        return 0;
+    }
+    if (os == "macos" && arch == "aarch64") {
+        return 4098;
+    }
+    if (os == "linux" && arch == "x86_64") {
+        return 34;
+    }
+    return 0;
+}
+
+/// Checks the reservation wrapper of this prepared program.
+fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
+    if (!prepared->ready || ck == null || ck != prepared->initial.checked || ck->set == null) {
+        return mapping.relation{.verdict = model.missing(model.reason.body_identity, diag.loc{})};
+    }
+    ast.sym* wrapper = mapping_symbol(modules.find(ck->set, "std.heap"), "map_bytes",
+        ast.sym_kind.s_fn);
+    if (wrapper == null) {
+        return mapping.relation{.verdict = model.missing(model.reason.missing_summary, diag.loc{})};
+    }
+    u64 id = checked_target(prepared, wrapper, wrapper->ty);
+    if (id == bodies(prepared).len) {
+        return mapping.relation{.verdict = model.missing(model.reason.body_identity,
+            wrapper->decl)};
+    }
+    ast.sym* mapper = mapping_symbol(modules.find(ck->set, "std.libc"), "mmap",
+        ast.sym_kind.s_extern_fn);
+    return mapping.validate(body_at(prepared, id), mapper, mapping_flags(ck->sess));
 }
 
 /// Resolves the emitted wrapper from a checked executable set. A library has no entry module.

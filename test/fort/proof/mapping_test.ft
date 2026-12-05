@@ -1,0 +1,167 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| reserved mapping relation ok
+import check_env;
+import fort.ast;
+import fort.consts;
+import fort.fir;
+import fort.fir_verify;
+import fort.modules;
+import fort.proof.mapping;
+import fort.proof.model;
+import fort.proof.program;
+import fort.scope;
+import fort.session;
+import modules_env;
+import std.strbuf;
+
+string DECL = "extern fn mmap(void* addr, u64 len, i32 prot, i32 flags, i32 fd, i64 off)";
+string WRAPPER = "fn map_bytes(u64 bytes, i32 prot) libc.map_range mut* {\n";
+string GUARD = "    if (bytes < 16) { return null; }\n";
+string CALL = "    libc.map_range mut* r = libc.mmap(null, bytes, prot, FLAGS, -1, 0);\n";
+string RESULT = "    if (cast(r, u64) == 18446744073709551615) { return null; }\n";
+
+fn fixture(check_env.env mut* context, string flags) void {
+    modules_env.std_dir(&context->m, "std");
+    modules_env.add3(&context->m, "std/libc.ft", "struct map_range { u64[2] words; }\n",
+        DECL, " map_range mut*;\n");
+    modules_env.add3(&context->m, "std/other.ft", "import std.libc;\n",
+        DECL, " libc.map_range mut*;\n");
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    strbuf.append(&source, "import std.libc;\ni32 FLAGS = ");
+    strbuf.append(&source, flags);
+    string[6] lines = {";\n", WRAPPER, GUARD, CALL, RESULT, "    return r;\n}\n"};
+    for (string line : lines) {
+        strbuf.append(&source, line);
+    }
+    modules_env.add(&context->m, "std/heap.ft", strbuf.view(&source));
+    check_env.add(context, "main.ft",
+        "import std.heap;\nimport std.other;\nfn main() i32 { return 0; }\n");
+}
+
+fn refused(program.input* prepared, check_env.env* context, fir.func* body) void {
+    fir_verify.violation mut issue = {};
+    assert(!fir_verify.find_violation(body, &prepared->rt, &issue));
+    mapping.relation result = program.reserved_mapping(prepared, &context->ck);
+    assert(result.verdict.outcome == model.outcome.incomplete);
+    assert(result.verdict.reason == model.reason.unsupported);
+    assert(result.body == null && result.mapper == null && result.minimum_bytes == 0);
+}
+
+fn replace_constant(fir.func mut* body, u32 index, consts.cval replacement,
+    program.input* prepared, check_env.env* context) void {
+    fir.operand mut* item = &body->ops.items[index];
+    assert(item->kind == fir.operand_kind.ok_const && item->value.kind == fir.const_kind.ck_int);
+    consts.cval original = item->value.value;
+    item->value.value = replacement;
+    refused(prepared, context, body);
+    item->value.value = original;
+}
+
+fn reject_changes(program.input mut* prepared, check_env.env* context,
+    mapping.relation checked, u64 other_flags) void {
+    u64 id = program.find(prepared, checked.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    fir.statement* guard = fir.block_statement(body, 0, 0);
+    replace_constant(body, guard->value.ops_first + 1, consts.cv_from_u64(15), prepared, context);
+    u32 attempt = fir.block_at(body, 0)->term.otherwise;
+    fir.statement mut* call = &fir.block_mut(body, attempt)->statements.items[1];
+    replace_constant(body, call->value.ops_first + 3, consts.cv_from_u64(other_flags),
+        prepared, context);
+    replace_constant(body, call->value.ops_first + 4, consts.cv_from_i64(0),
+        prepared, context);
+    u32 protection = call->value.ops_first + 2;
+    fir.operand original = body->ops.items[protection];
+    body->ops.items[protection] = fir.operand_const(
+        fir.const_int(body->ty->params[1], consts.cv_from_i64(0)));
+    refused(prepared, context, body);
+    body->ops.items[protection] = original;
+    fir.statement* failure = fir.block_statement(body, attempt, 4);
+    replace_constant(body, failure->value.ops_first + 1, consts.cv_from_u64(0), prepared, context);
+
+    modules.module* other = modules.find(&context->m.set, "std.other");
+    ast.sym* alternate = scope.find(&other->names, "mmap")->node->sym;
+    assert(alternate != checked.mapper && alternate->ty == checked.mapper->ty);
+    call->value.callee_sym = alternate;
+    refused(prepared, context, body);
+    call->value.callee_sym = checked.mapper;
+
+    u32 accept = fir.block_at(body, attempt)->term.otherwise;
+    fir.statement* ending = fir.block_statement(body, accept, 0);
+    u32 operand = ending->value.ops_first;
+    fir.operand returned = body->ops.items[operand];
+    body->ops.items[operand] = fir.operand_const(fir.const_null(body->ty->elem));
+    refused(prepared, context, body);
+    body->ops.items[operand] = returned;
+    assert(program.reserved_mapping(prepared, &context->ck).verdict.outcome ==
+        model.outcome.proved);
+}
+
+fn check_wrapper(string os, string arch, string flags, string std_root) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    session.config_set(&context->m.s, "target_os", os);
+    session.config_set(&context->m.s, "target_arch", arch);
+    session.config_set(&context->m.s, "target_abi", "");
+    bool real = std_root.len != 0;
+    if (real) {
+        modules.set_std_dir(&context->m.set, std_root);
+        check_env.add(context, "main.ft", "fn main() i32 { return 0; }\n");
+    } else {
+        fixture(context, flags);
+    }
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the mapping fixture does not check");
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    fir_verify.runtime premises = fir_verify.runtime_of(&context->ck);
+    assert(program.collect(&context->ck, &context->m.set, premises, prepared, &why));
+    assert(program.reserved_mapping(prepared, null).verdict.reason == model.reason.body_identity);
+    mapping.relation checked = program.reserved_mapping(prepared, &context->ck);
+    if (arch == "aarch64" && os == "linux") {
+        assert(checked.verdict.reason == model.reason.unsupported && checked.body == null);
+        return;
+    }
+    assert(checked.verdict.outcome == model.outcome.proved);
+    assert(checked.body->sym->name == "map_bytes");
+    assert(checked.mapper->owner->name == "std.libc" && checked.mapper->name == "mmap");
+    assert(checked.minimum_bytes == (real ? 4294967296 : 16));
+    assert(checked.length_local == 1 && checked.protection_local == 2);
+    assert(checked.origin.line != 0);
+    if (!real) {
+        reject_changes(prepared, context, checked, os == "linux" ? 4098 : 34);
+    }
+}
+
+fn reject_missing_and_unknown_abi() void {
+    string[2] systems = {"linux", "macos"};
+    for (string os : systems) {
+        session.session mut* own settings = session.make();
+        defer session.drop_made(move(settings));
+        session.config_set(settings, "target_os", os);
+        session.config_set(settings, "target_arch", os == "linux" ? "x86_64" : "aarch64");
+        assert(program.mapping_flags(settings) == 0);
+        session.config_set(settings, "target_abi", "x32");
+        assert(program.mapping_flags(settings) == 0);
+    }
+}
+
+fn main(string@ args) i32 {
+    reject_missing_and_unknown_abi();
+    if (args.len > 1) {
+        assert(args.len == 3);
+        check_wrapper("macos", "aarch64", "", args[1]);
+        check_wrapper("linux", "x86_64", "", args[2]);
+    } else {
+        check_wrapper("macos", "aarch64", "4098", "");
+        check_wrapper("linux", "x86_64", "34", "");
+        check_wrapper("linux", "aarch64", "34", "");
+    }
+    println("reserved mapping relation ok");
+    return 0;
+}
