@@ -817,6 +817,8 @@ came here.
   Borrowed parameters copy references and keep those header identities.
   An indirect typed header store replaces its contents without reading the former borrow.
   The call boundary checks borrowed arguments before the callee starts, including an aborting callee.
+  Replay checks source reads in order. It checks transfers after the remaining argument reads.
+  A direct temporary already holds an argument value. Its transfer still requires a live source.
   Normal return checks the result and the outward slots the call wrote.
   An unchanged slot can keep a dead borrow. Each later use checks the borrow at its own location.
   A void call keeps its effects and requires no result storage.
@@ -1785,6 +1787,11 @@ came here.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
+  Raw and span replay check each argument read before they advance to the next argument.
+  The frame limit applies after these checks. A diagnostic uses the actual's source location
+  when the lowerer records it.
+  Replay checks support for a temporary type when it reaches the operation that needs the type.
+  A temporary after a proved abort requires no model on that path.
 
 ## 7. The runtime and the standard library
 

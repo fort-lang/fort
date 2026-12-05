@@ -80,6 +80,79 @@ fn consuming_call(bool use_after_call) void {
     }
 }
 
+fn stale_span_precedes_a_later_unsupported_read() void {
+    string[11] lines = {
+        "fn consume(i32@ view, i32 value) void {}",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    i32@ view = owner;",
+        "    i32 mut* own second = new(i32);",
+        "    i32* pointer = second;",
+        "    del(owner);",
+        "    consume(view, *pointer);",
+        "    del(second);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "consume"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source && verdict.related.line == 7);
+    assert(verdict.at.line == 8 && verdict.at.col == 13);
+}
+
+fn remaining_arguments_precede_held_transfers(bool stale_second) void {
+    string[12] lines = {
+        "fn retire(i32 mut@ own p) i32 { del(p); return 0; }",
+        "fn sink(i32@ a, i32 unused, i32 third) void {}",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    i32@ a = owner;",
+        "    i32 mut@ own second = new(i32, 1);",
+        "    i32@ b = second;",
+        stale_second ? "    del(second);" : "",
+        "    sink(a, retire(move(owner)), b[0]);",
+        stale_second ? "" : "    del(second);",
+        "    return 0;",
+        "}",
+    };
+    string[3] names = {"main", "retire", "sink"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 9 && verdict.at.col == (stale_second ? 35 : 9));
+    assert(verdict.related.line == (stale_second ? 8 : 1));
+}
+
+fn an_unsupported_temporary_can_follow_a_proved_abort(bool aborts) void {
+    string[8] lines = {
+        "f64 mut g = 0.0;",
+        "fn sink(f64 x, i32 i) void {}",
+        "fn main() i32 {",
+        "    i32@ span = {};",
+        aborts ? "    if (span.len == 0) { assert(false); }" : "",
+        "    sink(g, span[0]);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "sink"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (aborts) {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.termination == model.termination.abort && verdict.at.line == 5);
+    } else {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.unsupported);
+        assert(verdict.at.line == 6 && verdict.at.col == 10);
+    }
+}
+
 fn main() i32 {
     aborting_call(false, false, true);
     aborting_call(false, true, true);
@@ -91,6 +164,11 @@ fn main() i32 {
     aborting_call(true, true, false);
     consuming_call(false);
     consuming_call(true);
+    stale_span_precedes_a_later_unsupported_read();
+    remaining_arguments_precede_held_transfers(true);
+    remaining_arguments_precede_held_transfers(false);
+    an_unsupported_temporary_can_follow_a_proved_abort(true);
+    an_unsupported_temporary_can_follow_a_proved_abort(false);
     println("span call argument checks ok");
     return 0;
 }
