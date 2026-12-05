@@ -289,11 +289,13 @@ fn a_moved_argument_is_copied_then_zeroed() void {
 fn a_held_owning_argument_uses_one_copy_slot(bool indirect) void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[4] lines = {
+    string[7] lines = {
         "fn eat(u8@ own s, u32 n) void { del(s); }",
-        indirect ? "fn feed(u8@ own mut* s, u16 n) void {" :
-            "fn feed(u8@ own s, u16 n) void {",
-        indirect ? "    eat(move(*s), cast(n, u32));" : "    eat(move(s), cast(n, u32));",
+        indirect ? "fn feed(u16 n) void {" : "fn feed(u8@ own s, u16 n) void {",
+        indirect ? "    u8@ own mut s = {};" : "",
+        indirect ? "    u8@ own mut* p = &s;" : "",
+        indirect ? "    eat(move(*p), cast(n, u32));" : "    eat(move(s), cast(n, u32));",
+        indirect ? "    del(s);" : "",
         "}",
     };
     pass_env.mode[2] modes = {pass_env.CHECKED, pass_env.RELEASE};
@@ -313,24 +315,54 @@ fn a_held_owning_argument_uses_one_copy_slot(bool indirect) void {
     }
 }
 
+fn an_unknown_argument_source_keeps_a_private_slot() void {
+    llvm_env.env mut* own e = llvm_env.make();
+    defer llvm_env.drop_made(move(e));
+    string[3] lines = {
+        "fn eat(u8@ own s, u32 n, u32 last) void { del(s); }",
+        "fn feed(u8@ own mut* p, u16 n, u32 last) void {",
+        "    eat(move(*p), cast(n, u32), last); }",
+    };
+    pass_env.mode[2] modes = {pass_env.CHECKED, pass_env.RELEASE};
+    for (pass_env.mode build : modes) {
+        string got = llvm_env.lowered_whole(e, lines[..], "feed", build);
+        llvm_env.verified(e, got);
+        assert(str.find(got, "%tmp0 = alloca %fort.span") >= 0);
+        assert(str.find(got, "%tmp1 = alloca %fort.span") >= 0);
+        assert(str.find(got, "%tmp2") < 0);
+        i64 hold_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %t0");
+        i64 clear_at = str.find(got, "@llvm.memset.p0.i64(ptr align 8 %t0");
+        i64 cast_at = str.find(got, "zext i16");
+        i64 last_at = str.find(got, "load i32, ptr %last.2");
+        i64 store_at = str.find(got,
+            "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %tmp1");
+        i64 call_at = str.find(got, "call void @\"main.eat\"(ptr %tmp0, i32 ");
+        assert(hold_at >= 0 && hold_at < clear_at && clear_at < cast_at &&
+            cast_at < last_at && last_at < store_at && store_at < call_at);
+    }
+}
+
 fn an_observable_argument_slot_keeps_the_intermediate(bool addressed) void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
     string[1] prelude = {"fn eat(u8@ own s, u32 n) void { del(s); }"};
-    string[12] lines = {
-        "fn main.feed(_1 (s): u8@ own mut*) -> void {",
+    string[15] lines = {
+        "fn main.feed() -> void {",
+        "    let _1 (s): u8@ own;",
         "    let _2: u8@ own;",
         "    let _3: u8@ own mut*;",
         "    let _4: void;",
+        "    let _5: u8@ own mut*;",
         "    bb0: {",
+        "        live(_1) #1:1 s1;",
         addressed ? "        _3 = addr mut(_2) #1:1 s1;" :
             "        _2.1 = const u64 0 #1:1 s1;",
-        "        _2 = move (*_1) #1:1 s1;",
+        "        _5 = addr mut(_1) #1:1 s1;",
+        "        _2 = move (*_5) #1:1 s1;",
         "        _4 = call fn main.eat(move _2, const u32 7) #1:1 s1;",
         "        return #1:1 s1;",
         "    }",
         "}",
-        "",
     };
     fir.module mut* own code = fir.module_make();
     *code = llvm_env.parse(e, prelude[..], lines[..]);
@@ -341,9 +373,10 @@ fn an_observable_argument_slot_keeps_the_intermediate(bool addressed) void {
     llvm_env.verified(e, got);
     assert(str.find(got, "%tmp1 = alloca %fort.span") >= 0);
     i64 hold_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1,");
-    i64 clear_at = str.find(got, "@llvm.memset.p0.i64");
+    assert(hold_at >= 0);
+    i64 clear_at = str.find(got[cast(hold_at, u64)..], "@llvm.memset.p0.i64(ptr align 8 %s.0");
     i64 store_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %tmp1");
-    assert(hold_at >= 0 && hold_at < clear_at && clear_at < store_at);
+    assert(clear_at > 0 && hold_at + clear_at < store_at);
 }
 
 // ---- externs ------------------------------------------------------------------------------------
@@ -776,6 +809,7 @@ fn main() i32 {
     a_moved_argument_is_copied_then_zeroed();
     a_held_owning_argument_uses_one_copy_slot(false);
     a_held_owning_argument_uses_one_copy_slot(true);
+    an_unknown_argument_source_keeps_a_private_slot();
     an_observable_argument_slot_keeps_the_intermediate(true);
     an_observable_argument_slot_keeps_the_intermediate(false);
     println("signatures ok");
