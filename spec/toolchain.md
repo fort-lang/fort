@@ -1751,11 +1751,14 @@ emitter's text is a change here.
     an intermediate of the emitter's own -- the register a `load` names for a pointer or a `void*`,
     a `%tmpK` slot an `llvm.memmove` fills for a span, a `string` or an owning aggregate -- zeroes
     the operand (`store ptr null` or `llvm.memset`) and only then copies the value on to the
-    destination, in both build modes (D17.6). The intermediate is not optional: the destination may
-    be the operand itself (`s = move(s)`, `*p = move(*q)` after `del(*p)`, `v[i] = move(v[j])` after
-    `del(v[i])`, D17.11), and copying to the destination first would let the zeroing destroy the
-    value the move is meant to yield. No store emits an overwrite check. The emptiness pass proves
-    each store into an `own` reference-typed place at compile time, and the build-mode pass removes
+    destination, in both build modes (D17.6). A whole temporary can serve as the intermediate for
+    an aggregate move from fixed storage of a distinct local. A fresh whole argument temporary
+    can also hold an indirect move when no operation can observe its address before its definition
+    (fir.md 12.1). A separate intermediate preserves
+    the value when the destination can overlap the source (`s = move(s)`, `*p = move(*q)` after
+    `del(*p)`, `v[i] = move(v[j])` after `del(v[i])`, D17.11). No store emits an overwrite check.
+    The emptiness pass proves each store into an `own` reference-typed place at compile time.
+    The build-mode pass removes
     its FIR check in every build mode (D17.11, `fir.md` 11). Every mode emits the plain store with
     no temporary. The entry block stores the zero value once into the slot of each local of `own`
     reference type (D19.4, `fir.md` 9.2), because the emptiness pass reads that store as the entry
