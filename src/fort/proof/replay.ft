@@ -201,8 +201,21 @@ fn integer32_pair(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at
     return true;
 }
 
+fn add_or_subtract(fir.rvalue_kind kind) bool {
+    return kind == fir.rvalue_kind.rv_add || kind == fir.rvalue_kind.rv_sub;
+}
+
+fn add_or_subtract_overflows(fir.rvalue_kind kind) bool {
+    return kind == fir.rvalue_kind.rv_add_overflows || kind == fir.rvalue_kind.rv_sub_overflows;
+}
+
+// Release mode removes this guard. Its continuation supplies no ownership fact.
+fn overflow_guard(fir.terminator term) bool {
+    return term.kind == fir.term_kind.tk_check && term.check == fir.check_kind.chk_overflow;
+}
+
 fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
-    if (value.kind == fir.rvalue_kind.rv_add || value.kind == fir.rvalue_kind.rv_sub) {
+    if (add_or_subtract(value.kind)) {
         return integer32_pair(body, value, flow, at);
     }
     if (value.kind == fir.rvalue_kind.rv_call) {
@@ -235,8 +248,7 @@ fn boolean_operand(fir.func* body, fir.operand item, state mut* flow, diag.loc a
 }
 
 fn boolean_value(fir.func* body, fir.rvalue value, state mut* flow, diag.loc at) bool {
-    if (value.kind == fir.rvalue_kind.rv_add_overflows ||
-        value.kind == fir.rvalue_kind.rv_sub_overflows) {
+    if (add_or_subtract_overflows(value.kind)) {
         return integer32_pair(body, value, flow, at);
     }
     if ((value.kind != fir.rvalue_kind.rv_use && value.kind != fir.rvalue_kind.rv_not) ||
@@ -318,7 +330,26 @@ fn assign_boolean(fir.func* body, fir.statement* stmt, state mut* flow) bool {
     return true;
 }
 
-fn code_operand(fir.func* body, fir.operand item, state* flow) ast.sym* {
+fn copy_available(fir.func* body, fir.operand item, cell@ slots) bool {
+    return item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
+        slots[item.place.local].active && slots[item.place.local].initialized;
+}
+
+fn boolean_case(fir.func* body, fir.rvalue call, cell@ slots, u8@ values) u32 {
+    for (u32 mut i = 0; i < call.ops_len; i += 1) {
+        types.node* target = call.callee_sym->ty->params[i];
+        if (boolean.is_type(target)) {
+            fir.operand item = fir.rvalue_operand(body, call, i);
+            if (!types.type_assignable(target, fir.operand_type(body, item)) ||
+                (item.kind != fir.operand_kind.ok_const && !copy_available(body, item, slots))) {
+                return 0;
+            }
+        }
+    }
+    return boolean.binding(body, call, values);
+}
+
+fn code_operand(fir.func* body, fir.operand item, cell@ slots, ast.sym*@ targets) ast.sym* {
     if (fir.operand_type(body, item)->kind != types.type_kind.k_fn) {
         return null;
     }
@@ -327,18 +358,25 @@ fn code_operand(fir.func* body, fir.operand item, state* flow) ast.sym* {
         if (symbol != null && !symbol->error && symbol->kind == ast.sym_kind.s_fn) {
             return symbol;
         }
-    } else if (item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
-        readable(flow, item.place.local)) {
-        return flow->targets[item.place.local];
+    } else if (copy_available(body, item, slots)) {
+        return targets[item.place.local];
     }
     return null;
 }
 
-fn code_value(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known) ast.sym* {
+fn code_value(fir.func* body, fir.rvalue mut value, state* flow, summary.relation@ known)
+    ast.sym* {
     if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
-        return code_operand(body, fir.rvalue_operand(body, value, 0), flow);
+        return code_operand(body, fir.rvalue_operand(body, value, 0),
+            flow->slots[..], flow->targets[..]);
     }
-    if (value.kind != fir.rvalue_kind.rv_call || value.callee != fir.callee_kind.cl_fn) {
+    if (value.kind != fir.rvalue_kind.rv_call) {
+        return null;
+    }
+    if (value.callee == fir.callee_kind.cl_value && !resolve_indirect(body, &value, flow)) {
+        return null;
+    }
+    if (value.callee != fir.callee_kind.cl_fn) {
         return null;
     }
     summary.relation checked = summary.find(known, value.callee_sym);
@@ -346,64 +384,89 @@ fn code_value(fir.func* body, fir.rvalue value, state mut* flow, summary.relatio
         cast(value.ops_len, u64) != checked.body->ty->params.len) {
         return null;
     }
-    u32 mut i = 0;
-    while (i < value.ops_len) {
-        fir.operand item = fir.rvalue_operand(body, value, i);
-        if (!boolean.is_type(checked.body->ty->params[i]) ||
-            (item.kind != fir.operand_kind.ok_const &&
-                (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
-                    !readable(flow, item.place.local)))) {
+    for (u32 mut i = 0; i < value.ops_len; i += 1) {
+        if (!boolean.is_type(checked.body->ty->params[i])) {
             return null;
         }
-        i += 1;
     }
-    u32 selected = boolean.binding(body, value, flow->booleans[..]);
+    u32 selected = boolean_case(body, value, flow->slots[..], flow->booleans[..]);
     if (selected == 0 || selected > checked.case_count) {
         return null;
     }
     return checked.targets[selected - 1];
 }
 
+fn code_assignment(fir.func* body, fir.statement* stmt, state mut* flow,
+    summary.relation@ known, bool diagnostic) bool {
+    fir.rvalue value = stmt->value;
+    types.node* target = fir.place_type(body, stmt->place);
+    ast.sym* symbol = code_value(body, value, flow, known);
+    if (symbol == null) {
+        if (!diagnostic || value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+            return refuse(flow, model.reason.missing_summary, stmt->loc);
+        }
+        fir.operand source = fir.rvalue_operand(body, value, 0);
+        if (!types.type_equal(target, fir.operand_type(body, source)) ||
+            (!null_literal(source) && !copy_available(body, source, flow->slots[..]))) {
+            return refuse(flow, model.reason.missing_summary, stmt->loc);
+        }
+    } else if (!types.type_equal(symbol->ty, target)) {
+        return refuse(flow, model.reason.missing_summary, stmt->loc);
+    }
+    flow->targets[stmt->place.local] = symbol;
+    return true;
+}
+
+// The caller resolves the direct symbol. Check the relation and its selected result parameter.
+fn borrowed_parameter(fir.func* body, fir.rvalue call, state mut* flow,
+    summary.relation checked, diag.loc at, u32 mut* selected_parameter) bool {
+    if (checked.body == null || checked.body->ty != call.callee_sym->ty ||
+        cast(call.ops_len, u64) != checked.body->ty->params.len) {
+        return refuse(flow, model.reason.missing_summary, at);
+    }
+    u32 selected = boolean_case(body, call, flow->slots[..], flow->booleans[..]);
+    if (selected == 0 || (checked.case_count != 0 && selected > checked.case_count)) {
+        return refuse(flow, model.reason.unsupported, at);
+    }
+    u32 origin = checked.case_count == 0 ? checked.origin : checked.cases[selected - 1];
+    if (origin == 0 || origin > call.ops_len ||
+        !model.borrowed(checked.body->ty->params[origin - 1])) {
+        return refuse(flow, model.reason.missing_summary, at);
+    }
+    *selected_parameter = origin;
+    return true;
+}
+
+// Resolve a verified indirect call from the readable code operand and its exact type.
+fn resolve_indirect(fir.func* body, fir.rvalue mut* call, state* flow) bool {
+    ast.sym* symbol = code_operand(body, call->callee_op, flow->slots[..], flow->targets[..]);
+    if (symbol == null || !types.type_equal(symbol->ty, fir.callee_type(body, *call))) {
+        return false;
+    }
+    call->callee = fir.callee_kind.cl_fn;
+    call->callee_sym = symbol;
+    return true;
+}
+
 fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
     diag.loc at, u32 mut* binding) bool {
     fir.rvalue mut call = value;
-    if (call.callee == fir.callee_kind.cl_value) {
-        ast.sym* symbol = code_operand(body, call.callee_op, flow);
-        if (symbol == null || !types.type_equal(symbol->ty, fir.callee_type(body, call))) {
-            return refuse(flow, model.reason.missing_summary, at);
-        }
-        call.callee = fir.callee_kind.cl_fn;
-        call.callee_sym = symbol;
+    if (call.callee == fir.callee_kind.cl_value && !resolve_indirect(body, &call, flow)) {
+        return refuse(flow, model.reason.missing_summary, at);
     }
     if (call.callee != fir.callee_kind.cl_fn) {
         return refuse(flow, model.reason.unsupported, at);
     }
     summary.relation checked = summary.find(known, call.callee_sym);
-    if (checked.body == null ||
-        checked.body->ty != call.callee_sym->ty ||
-        cast(value.ops_len, u64) != checked.body->ty->params.len) {
-        return refuse(flow, model.reason.missing_summary, at);
-    }
-    u32 mut origin = checked.origin;
-    if (checked.case_count != 0) {
-        u32 selected = boolean.binding(body, call, flow->booleans[..]);
-        if (selected == 0 || selected > checked.case_count) {
-            return refuse(flow, model.reason.unsupported, at);
-        }
-        origin = checked.cases[selected - 1];
-    }
-    if (origin == 0 || origin > value.ops_len) {
-        return refuse(flow, model.reason.missing_summary, at);
+    u32 mut origin = 0;
+    if (!borrowed_parameter(body, call, flow, checked, at, &origin)) {
+        return false;
     }
     u32 mut i = 0;
     while (i < value.ops_len) {
         fir.operand item = fir.rvalue_operand(body, value, i);
         types.node* target = checked.body->ty->params[i];
         if (boolean.is_type(target)) {
-            if (boolean.operand(body, item, flow->booleans[..]) == 0 ||
-                !types.type_assignable(target, fir.operand_type(body, item))) {
-                return refuse(flow, model.reason.unsupported, at);
-            }
             i += 1;
             continue;
         }
@@ -524,7 +587,8 @@ fn storage(fir.func* body, fir.statement* stmt, state mut* flow) bool {
     return true;
 }
 
-fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@ known) bool {
+fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@ known,
+    bool diagnostic) bool {
     diag.loc location = stmt->loc;
     switch (stmt->kind) {
     case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
@@ -580,11 +644,9 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, summary.relation@
         }
         u32 mut binding = 0;
         if (ty->kind == types.type_kind.k_fn) {
-            ast.sym* symbol = code_value(body, stmt->value, flow, known);
-            if (symbol == null || !types.type_equal(symbol->ty, ty)) {
-                return refuse(flow, model.reason.missing_summary, location);
+            if (!code_assignment(body, stmt, flow, known, diagnostic)) {
+                return false;
             }
-            flow->targets[at.local] = symbol;
         } else if (model.reference(ty)) {
             if (!reference_value(body, stmt->value, ty, flow, known, location, &binding)) {
                 return false;
@@ -654,13 +716,21 @@ fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
     return present;
 }
 
+fn check_overwrite(fir.func* body, fir.terminator term, state mut* flow) bool {
+    if (!model.direct(body, term.place) || !readable(flow, term.place.local)) {
+        return refuse(flow, model.reason.unsupported, term.loc);
+    }
+    return flow->slots[term.place.local].identity == 0 ||
+        violate(flow, model.reason.owner_obligation, term.loc);
+}
+
 fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut cursor,
     bool[model.MAX_BLOCKS] mut visited, u32 mut* splits) model.result {
     while (!visited[cursor]) {
         visited[cursor] = true;
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
-            if (!apply(body, fir.block_statement(body, cursor, i), flow, known)) {
+            if (!apply(body, fir.block_statement(body, cursor, i), flow, known, false)) {
                 return flow->result;
             }
             i += 1;
@@ -684,12 +754,7 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
             return flow->result;
         }
         if (term.kind == fir.term_kind.tk_check_overwrite) {
-            if (!model.direct(body, term.place) ||
-                !readable(flow, term.place.local)) {
-                return model.missing(model.reason.unsupported, term.loc);
-            }
-            if (flow->slots[term.place.local].identity != 0) {
-                violate(flow, model.reason.owner_obligation, term.loc);
+            if (!check_overwrite(body, term, flow)) {
                 return flow->result;
             }
         } else if (term.kind == fir.term_kind.tk_switch) {
@@ -703,12 +768,10 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
             }
             cursor = next - 1;
             continue;
-        } else if (term.kind == fir.term_kind.tk_check &&
-            term.check == fir.check_kind.chk_overflow) {
+        } else if (overflow_guard(term)) {
             if (!boolean_operand(body, term.cond, flow, term.loc)) {
                 return flow->result;
             }
-            // Release mode removes this guard. Its continuation supplies no ownership fact.
         } else if (term.kind != fir.term_kind.tk_goto) {
             return model.missing(model.reason.unsupported, term.loc);
         }

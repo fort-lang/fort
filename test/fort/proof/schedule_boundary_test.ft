@@ -1,0 +1,204 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| scalar return released_source 7 6
+//| field return released_source 7 6
+//| empty return unsupported 4 0
+//| direct result missing_summary 11 0
+//| indirect result missing_summary 11 0
+//| field result missing_summary 11 0
+//| unknown target missing_summary 8 0
+//| unknown case missing_summary 8 0
+//| alternate result missing_summary 9 0
+//| missing relation missing_summary 8 0
+//| independent first unsupported 11 0
+//| member first unsupported 7 0
+//| member alone unsupported 7 0
+//| record return released_source 4:5 4:5
+//| empty record return unsupported 4:5 0:0
+//| addition missing_summary 6 0
+//| subtraction missing_summary 6 0
+//| field addition missing_summary 6 0
+//| field source addition missing_summary 12 0
+//| field source subtraction missing_summary 12 0
+//| field source released released_source 10 9
+//| field compound addition missing_summary 12 0
+//| field compound subtraction missing_summary 12 0
+//| field compound released released_source 10 9
+//| possible overflow missing_summary 6 0
+//| multiplication unsupported 5 0
+/// Checks failure order and origins in the scheduler's diagnostic replay.
+import fort.proof;
+import fort.proof.model;
+import fort.proof.schedule;
+import proof_env;
+
+fn report(string label, model.result verdict) void {
+    assert(verdict.outcome == model.outcome.incomplete);
+    println(label, " ", verdict.reason, " ", verdict.at.line, " ", verdict.related.line);
+}
+
+fn check_deferred_return(string label, bool field, bool empty) void {
+    string[9] lines = {
+        "struct holder { i32* view; }",
+        "fn wrap() i32* {",
+        field ? "    holder box = {};" : "",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* alias = owner;",
+        "    defer del(owner);",
+        empty ? "    return null;" : "    return alias;",
+        "}",
+        field ? "fn main() i32 { holder box = {}; return 0; }" : "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context));
+}
+
+fn check_function_result(string label, bool field, string callback, string call,
+    bool supplied) void {
+    string[13] lines = {
+        "struct holder { i32* view; }",
+        "fn target(i32* value) i32* { return value; }",
+        "fn alternate(i32* value) i32* { return value; }",
+        "fn choose(bool first) fn (i32*) i32* { if (first) { return target; } return alternate; }",
+        "fn omitted() void {}",
+        "fn wrap(fn (bool) fn (i32*) i32* input, bool selector) void {",
+        callback,
+        call,
+        "    i32 mut* own owner = new(i32); i32* view = selected(owner);",
+        "    del(owner);",
+        "    omitted();",
+        "}",
+        field ? "fn main() i32 { holder box = {}; return 0; }" : "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "wrap", "target", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    u64 count = supplied ? 4 : 3;
+    report(label, proof.prove(context->closure[0 .. count], 0, &context->lower->rt));
+}
+
+fn check_member_order(string label, string@ names) void {
+    string[12] lines = {
+        "fn a(bool more, i32 mut* value) i32 mut* {",
+        "    if (more) { return c(false, value); }",
+        "    return value;",
+        "}",
+        "fn c(bool more, i32 mut* value) i32 mut* {",
+        "    if (more) { return a(false, value); }",
+        "    *value = 2;",
+        "    return value;",
+        "}",
+        "fn b(i32 mut* value) i32 mut* {",
+        "    *value = 1; return value; }",
+        "fn main() i32 { return 0; }",
+    };
+    proof_env.env mut* own context = proof_env.make(lines[..], names);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    assert(measured.recursive == 1);
+    report(label, verdict);
+}
+
+fn check_record_return(string label, bool empty) void {
+    string[6] lines = {
+        "struct holder { i32* view; }",
+        "fn wrap() holder* {",
+        "    holder item = {};",
+        empty ? "    return null;" : "    return &item;",
+        "}",
+        "fn main() i32 { holder item = {}; return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    println(label, " ", verdict.reason, " ", verdict.at.line, ":", verdict.at.col, " ",
+        verdict.related.line, ":", verdict.related.col);
+}
+
+fn check_arithmetic(string label, string operation, bool field) void {
+    string[8] lines = {
+        "struct holder { i32* view; }",
+        "fn omitted() i32 { return 0; }",
+        "fn wrap(i32 input) i32 {",
+        field ? "    holder item = {};" : "",
+        operation,
+        "    return omitted();",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context));
+}
+
+fn check_field_arithmetic(string label, string operation, bool released) void {
+    string[14] lines = {
+        "struct holder { i32 mut* data; }",
+        "fn omitted() void {}",
+        "fn main() i32 { return 0; }",
+        "fn wrap() i32 {",
+        "    holder mut box = {};",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 10;",
+        "    box.data = owner;",
+        released ? "    del(owner);" : "",
+        operation,
+        released ? "" : "    del(owner);",
+        "    omitted();",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context));
+}
+
+fn main() i32 {
+    check_deferred_return("scalar return", false, false);
+    check_deferred_return("field return", true, false);
+    check_deferred_return("empty return", false, true);
+    string known = "    fn (bool) fn (i32*) i32* callback = choose;";
+    string call = "    fn (i32*) i32* selected = callback(true);";
+    check_function_result("direct result", false, known,
+        "    fn (i32*) i32* selected = choose(true);", true);
+    check_function_result("indirect result", false, known, call, true);
+    check_function_result("field result", true, known, call, true);
+    check_function_result("unknown target", false,
+        "    fn (bool) fn (i32*) i32* callback = input;", call, true);
+    check_function_result("unknown case", false, known,
+        "    fn (i32*) i32* selected = callback(selector);", true);
+    check_function_result("alternate result", false, known,
+        "    fn (i32*) i32* selected = callback(false);", true);
+    check_function_result("missing relation", false, known, call, false);
+    string[4] independent_first = {"main", "a", "b", "c"};
+    string[4] member_first = {"main", "a", "c", "b"};
+    string[3] member_alone = {"main", "a", "c"};
+    check_member_order("independent first", independent_first[..]);
+    check_member_order("member first", member_first[..]);
+    check_member_order("member alone", member_alone[..]);
+    check_record_return("record return", false);
+    check_record_return("empty record return", true);
+    check_arithmetic("addition", "    i32 result = input + 1;", false);
+    check_arithmetic("subtraction", "    i32 result = input - 1;", false);
+    check_arithmetic("field addition", "    i32 result = input + 1;", true);
+    check_field_arithmetic("field source addition", "    i32 value = *box.data + 1;", false);
+    check_field_arithmetic("field source subtraction", "    i32 value = *box.data - 1;", false);
+    check_field_arithmetic("field source released", "    i32 value = *box.data + 1;", true);
+    check_field_arithmetic("field compound addition", "    *box.data += 1; i32 value = 0;", false);
+    check_field_arithmetic("field compound subtraction", "    *box.data -= 1; i32 value = 0;",
+        false);
+    check_field_arithmetic("field compound released", "    *box.data += 1; i32 value = 0;", true);
+    check_arithmetic("possible overflow", "    i32 high = 2147483647; i32 result = high + 1;",
+        false);
+    check_arithmetic("multiplication", "    i32 result = input * 2;", false);
+    return 0;
+}

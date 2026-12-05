@@ -1776,7 +1776,48 @@ came here.
 - **The call graph uses the final FIR body order** (D17.22). Graph nodes and summary slots
   follow that order. The graph keeps each call position. Missing bodies, foreign declarations,
   and indirect calls have separate boundary kinds.
-  The graph records each direct call site and groups cycles among those sites.
+  The scheduler groups reaching direct dependencies and retains the full list of call sites.
+  A literal switch uses its selected edge. An exact local Boolean can select an edge.
+  Reaching edges carry facts between blocks. A join keeps only values that agree.
+  Revisit a block when a reaching input first arrives or weakens a fact.
+  Calls and indirect stores clear the local Boolean facts. Storage markers clear one fact.
+  A body that exceeds the reachability budget keeps its structural dependencies.
+  An always-failing literal check stops traversal if both build modes keep the check.
+  A check that release mode removes keeps its continuation.
+  The entry has no relation. Its call sites stay in the graph without scheduling dependencies.
+  A helper that reaches a call of the entry still needs a relation for that call.
+  The scheduler checks a ready component when its other dependencies have checked relations.
+  The borrowed-result checker validates each reaching call under its bound input case.
+  A Boolean copy needs a readable source. A switch or call case needs an exact value.
+  A known empty borrow can be copied. A live argument needs a nonempty origin.
+  It checks the members in FIR body order. It publishes a recursive component only after
+  the checker accepts each member and input case.
+  An absent relation cannot change a caller's state. A blocked caller checks its reaching
+  operations in order. Scalar diagnostic replay keeps local allocation identities separate from
+  symbolic parameter origins. A readable code copy preserves its target fact. A copy supplies
+  no relation when the target is unknown. Field diagnostics use replay with no incoming
+  reference facts.
+  They follow literal switches and readable locals with exact Boolean facts.
+  A suspended field frame keeps its slot facts in a bounded heap table.
+  The call restores the caller's facts after replay and retains the checked storage effects.
+  Field and scalar diagnostics use the same checked target and Boolean case bindings.
+  In field mode, a helper with field storage uses field replay for its diagnostic prefix.
+  Diagnostics use the checked relations after the ready queue drains.
+  Scalar and field replay can refine a borrowed-result diagnostic under the failed Boolean case.
+  Replay must reach the failed operation or find a precise earlier violation.
+  Replay checks the returned borrow after the deferred operations and local storage ends.
+  Diagnostic replay uses the scalar checks for addition, subtraction, and overflow flags.
+  In a scalar pointer store, field diagnostics use field-aware source checks.
+  The scalar destination must pass its access check before and after the reads.
+  A guard that release mode removes supplies no ownership fact.
+  A call that returns a function value uses the same target resolution as a borrowed-result call.
+  Diagnostic calls use the checked code target and validate the bound arguments.
+  A symbolic borrow copy keeps its origin. The origin supplies no proof of a live argument.
+  Only validation publishes a relation.
+  The diagnostic scan reports a component validation failure at the member that produces it.
+  The other members of a failed component cannot replay calls to its unpublished relations.
+  A completed diagnostic path publishes no relation. The driver uses an absent relation as
+  a fallback after it checks the other diagnostics.
   Proof tables use the exact size of the verified closure.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
