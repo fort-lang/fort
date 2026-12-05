@@ -1788,11 +1788,19 @@ does not read the tree and it does not read the build mode.
   each aggregate operand into a `%tmp` slot (section 6).
 - `move p` reads the value into a register or a `%tmp` slot and zeroes `p` with `store ptr null`
   or `llvm.memset`. The translator writes a destination that can overlap `p` after the zeroing
-  (item 18, `notes/compiler.md` 6). A whole temporary can be the intermediate of an aggregate
-  move from fixed storage of a distinct local. A fresh whole argument temporary can also hold an
-  indirect move. The scan checks one whole definition and one read in the same statement. The
-  read moves the temporary into a call. No assignment writes a part of the temporary. No `addr`
-  or fixed-array slice exposes its storage (5.5, D10.9).
+  (item 18, `notes/compiler.md` 6). A whole argument temporary can hold a move from disjoint storage.
+  An argument slot can serve more than one call. Each parameter's storage ends at its return
+  (section 7).
+  The translator writes a reused slot early only when it proves both conditions.
+  The source cannot overlap the slot. The remaining argument evaluation cannot observe the slot.
+  A whole move from distinct fixed local storage gives the first proof.
+  An indirect move can also give that proof from a local address and copy chain in the same block.
+  The translator checks the rest of the block up to the call for direct setup and operands.
+  Without both proofs, the move keeps its value in a separate slot and clears its source.
+  The translator fills the ABI slot after the remaining argument reads and before the call.
+  This delay applies only to a whole argument temporary with one definition and one read in the
+  same statement. The read moves the temporary into a call. No assignment writes a part of the
+  temporary. No `addr` or fixed-array slice exposes its storage (5.5).
   A `move` or a `del` of a temporary prints no zeroing.
   Nothing reads a temporary after a `move` of it (rule V12).
 

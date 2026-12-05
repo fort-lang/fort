@@ -25,6 +25,9 @@ u32 BITS_16 = 16;
 u32 BITS_32 = 32;
 u32 BITS_64 = 64;
 
+// Maximum statements to examine on each side of a held move.
+u32 MOVE_SCAN_LIMIT = 16;
+
 /// How the translator stores a local (spec/fir.md 12.1).
 enum storage {
     sk_none, // no storage: a temporary that no item names, or `_0` of type `void`
@@ -58,6 +61,7 @@ struct local_state {
     gen.gen_val value;
     bool defined;
     bool fresh_argument;
+    string argument_value; // private evaluation slot of a move that can alias the call slot
 }
 
 // The overflow intrinsic that a block wrote last: its operation, its operands, the local that
@@ -83,6 +87,7 @@ struct translator {
     u32 mut@ own cont_of;
     u64 mut@ own fail_label;
     u32 block;
+    u32 statement;
     overflow_note pending;
 }
 
@@ -1052,9 +1057,10 @@ fn callee_value(translator mut* t, fir.rvalue r) gen.gen_val {
 /// pointer of an aggregate result, then the call. It gives the result, or a `void` value.
 // An aggregate argument passes the address of the caller-made copy of toolchain.md 6 item 7. The
 // storage of a temporary is that copy already, because nothing reads it after the call; any other
-// place is copied into a new `%tmp` slot, and a `move` then zeroes it (item 18). A fixed argument
-// carries the extension attribute of its parameter, and an argument of the variadic tail none. A
-// `noreturn` callee is followed by the `trap` that ends its block.
+// place is copied into a new `%tmp` slot, and a `move` then zeroes it (item 18). A held move
+// that can alias its call slot fills that slot after all actuals have a value. A fixed argument
+// carries the extension attribute of its parameter. A variadic argument has no attribute.
+// A `noreturn` callee is followed by the `trap` that ends its block.
 fn call_of(translator mut* t, fir.statement* s) gen.gen_val {
     fir.rvalue r = s->value;
     gen.emitter mut* g = t->g;
@@ -1083,18 +1089,26 @@ fn call_of(translator mut* t, fir.statement* s) gen.gen_val {
         gen.gen_val dst = place_addr(t, s->place);
         gen.gen_args_add_ext(text, dst, gen.sret_attr(g, &sig));
     }
-    add_arguments(text, args, &sig);
+    add_arguments(t, text, r, args, &sig);
     bool pointer = r.callee == fir.callee_kind.cl_value;
     return gen.gen_call_sig(g, &sig, callee, pointer, text);
 }
 
-// Adds the held arguments `args` of call_of to `text`, each fixed argument with the extension
-// attribute of its parameter in `sig`. The caller keeps `sig`, so it is no local owner here.
-fn add_arguments(gen.gen_args mut* text, held@ args, gen.signature* sig) void {
+// Adds the held arguments to the call. All argument reads precede writes to reused call slots.
+fn add_arguments(translator mut* t, gen.gen_args mut* text, fir.rvalue r, held@ args,
+                 gen.signature* sig) void {
     u64 mut k = 0;
     while (k < args.len) {
         held* h = &args[k];
         if (h->aggregate) {
+            fir.operand o = fir.rvalue_operand(t->f, r, cast(k, u32));
+            if (o.kind == fir.operand_kind.ok_move && o.place.base == fir.base_kind.bk_local &&
+                o.place.proj_len == 0) {
+                string value = t->locals[cast(o.place.local, u64)].argument_value;
+                if (value.len > 0) {
+                    copy_to(t, h->addr, gen.gen_val{"ptr", value}, h->ty);
+                }
+            }
             gen.gen_args_add(text, h->addr);
         } else if (k < sig->params.len) {
             gen.gen_args_add_ext(text, h->value, sig->params[k].attr);
@@ -1217,19 +1231,97 @@ fn slice_ptr_into(translator mut* t, fir.rvalue r, fir.place dst) void {
     gen.gen_span_init(t->g, place_addr(t, dst), base, len);
 }
 
-fn holds_move(translator* t, fir.place destination, fir.place source) bool {
-    if (destination.proj_len != 0 || !temporary_place(t, destination) ||
-        temporary_place(t, source) ||
-        (source.base == fir.base_kind.bk_local && source.local == destination.local)) {
+// Follow whole pointer copies to an address of a distinct local alloca. Other statements must
+// leave the pointer slot intact. Each step stays in this block and precedes the read it proves.
+fn distinct_indirect_source(translator* t, fir.place p) bool {
+    if (p.base != fir.base_kind.bk_local || p.proj_len != 1 ||
+        fir.place_projection(t->f, p, 0).kind != fir.proj_kind.pj_deref) {
         return false;
     }
-    // A fresh argument has no exposed address until the call. It cannot alias the source.
-    return fir.place_fixed(t->f, source) || t->locals[cast(destination.local, u64)].fresh_argument;
+    u32 mut n = p.local;
+    u32 mut i = t->statement;
+    u32 mut steps = 0;
+    while (i > 0 && steps < MOVE_SCAN_LIMIT) {
+        i -= 1;
+        steps += 1;
+        fir.statement* s = fir.block_statement(t->f, t->block, i);
+        if (s->kind == fir.stmt_kind.st_live || s->kind == fir.stmt_kind.st_dead) {
+            if (s->local == n) {
+                return false;
+            }
+            continue;
+        }
+        if (s->kind != fir.stmt_kind.st_assign || s->place.base != fir.base_kind.bk_local ||
+            s->place.proj_len != 0) {
+            return false;
+        }
+        fir.rvalue r = s->value;
+        if (s->place.local == n && r.kind == fir.rvalue_kind.rv_addr) {
+            return r.place.base == fir.base_kind.bk_local && r.place.proj_len == 0 &&
+                storage_at(t, r.place.local) == storage.sk_named;
+        }
+        if (r.kind != fir.rvalue_kind.rv_use) {
+            return false;
+        }
+        fir.operand o = fir.rvalue_operand(t->f, r, 0);
+        if (s->place.local != n) {
+            if (o.kind != fir.operand_kind.ok_const ||
+                fir.type_aggregate(fir.local_at(t->f, s->place.local)->ty)) {
+                return false;
+            }
+            continue;
+        }
+        if (o.kind != fir.operand_kind.ok_copy || o.place.base != fir.base_kind.bk_local ||
+            o.place.proj_len != 0) {
+            return false;
+        }
+        n = o.place.local;
+    }
+    return false;
+}
+
+// Prove that the rest of the actuals cannot read an old alias to this call slot.
+fn direct_call_setup(translator* t, u32 slot) bool {
+    u32 mut at = t->statement + 1;
+    u32 count = fir.block_statement_count(t->f, t->block);
+    while (at < count && at - t->statement <= MOVE_SCAN_LIMIT) {
+        fir.statement* s = fir.block_statement(t->f, t->block, at);
+        if (s->kind != fir.stmt_kind.st_assign || s->place.base != fir.base_kind.bk_local ||
+            s->place.proj_len != 0) {
+            return false;
+        }
+        fir.rvalue_kind k = s->value.kind;
+        if (k != fir.rvalue_kind.rv_use && k != fir.rvalue_kind.rv_cast &&
+            k != fir.rvalue_kind.rv_call) {
+            return false;
+        }
+        fir.operand mut o = fir.operand{};
+        u32 mut i = 0;
+        bool mut passes_slot = false;
+        while (fir.stmt_reads(t->f, s, i, &o)) {
+            if (o.kind != fir.operand_kind.ok_const) {
+                fir.place p = o.place;
+                if (p.base != fir.base_kind.bk_local || p.proj_len != 0) {
+                    return false;
+                }
+                if (p.local == slot) {
+                    passes_slot = k == fir.rvalue_kind.rv_call &&
+                        o.kind == fir.operand_kind.ok_move;
+                }
+            }
+            i += 1;
+        }
+        if (k == fir.rvalue_kind.rv_call) {
+            return passes_slot;
+        }
+        at += 1;
+    }
+    return false;
 }
 
 /// Writes the rvalue of aggregate type of the assignment `s` into its place (spec/fir.md 12.1,
 /// 12.2). The operands are read first, then the address of the place is computed, then the
-/// value is written. A whole temporary can hold the intermediate of a move from disjoint storage.
+/// value is written. A proved call slot can hold the intermediate of a move.
 /// Other moves use `hold`. `zero` is `llvm.memset`, a `string` constant writes the header,
 /// and `aggregate`, `slice` and `slice_ptr` write member by member.
 fn rvalue_into(translator mut* t, fir.statement* s) void {
@@ -1238,14 +1330,24 @@ fn rvalue_into(translator mut* t, fir.statement* s) void {
     switch (r.kind) {
     case fir.rvalue_kind.rv_use, fir.rvalue_kind.rv_cast:
         fir.operand source = fir.rvalue_operand(t->f, r, 0);
-        if (r.kind == fir.rvalue_kind.rv_use && source.kind == fir.operand_kind.ok_move &&
-            holds_move(t, s->place, source.place)) {
+        bool argument_move = r.kind == fir.rvalue_kind.rv_use &&
+            source.kind == fir.operand_kind.ok_move && !temporary_place(t, source.place) &&
+            s->place.proj_len == 0 && temporary_place(t, s->place) &&
+            t->locals[cast(s->place.local, u64)].fresh_argument;
+        if (argument_move &&
+            (fir.place_fixed(t->f, source.place) || distinct_indirect_source(t, source.place)) &&
+            direct_call_setup(t, s->place.local)) {
             gen.gen_val from = place_addr(t, source.place);
             copy_to(t, place_addr(t, s->place), from, ty);
             memset_at(t, from, ty);
             return;
         }
         held h = hold(t, source, ty, false);
+        if (argument_move) {
+            // A previous call can expose the call slot through its parameter.
+            t->locals[cast(s->place.local, u64)].argument_value = h.addr.val;
+            return;
+        }
         write_held(t, &h, place_addr(t, s->place));
     case fir.rvalue_kind.rv_aggregate:
         aggregate_into(t, r, s->place);
@@ -1345,6 +1447,7 @@ fn translate_block(translator mut* t, u32 b) void {
     begin_block(t, b);
     u32 mut i = 0;
     while (i < fir.block_statement_count(t->f, b)) {
+        t->statement = i;
         translate_statement(t, fir.block_statement(t->f, b, i));
         i += 1;
     }
