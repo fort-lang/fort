@@ -785,8 +785,14 @@ came here.
   It checks the continuation of an overflow guard because release mode removes that guard.
   The guard supplies no ownership fact. Other unsupported conditions and computations prevent proof.
   The foreign preservation premise keeps validated caller identities and release history.
-  The scalar body path leaves owner transfers, reference results, variable arguments, and
-  explicit process exit incomplete.
+  A borrowed foreign `i32*` result from a call without pointer parameters gets a foreign identity.
+  Each source record keeps its declared access type and mutability.
+  Copies preserve those identities.
+  A foreign identity creates no fort owner obligation and proves no non-null value.
+  A null test tracks the result identity through copies of the pointer or the test value.
+  Replay checks both reaching null alternatives. Access needs the non-null alternative.
+  This scalar call path leaves foreign owner transfers and variable arguments incomplete.
+  A foreign pointer result with a pointer parameter also leaves the proof incomplete.
   The caller keeps those bodies unchanged during the call. The function returns no reusable summary.
   Replay keeps the original integer element type beside each allocation identity.
   A direct typed access requires that exact element type for its width, alignment, and extent.

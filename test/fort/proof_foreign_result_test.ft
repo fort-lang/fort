@@ -1,0 +1,392 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| borrowed foreign results ok
+/// Checks borrowed foreign origins and access rights. Rejected bodies never execute.
+import fort.consts;
+import fort.fir;
+import fort.prim;
+import fort.proof.boolean;
+import fort.proof.foreign;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.types;
+import proof_env;
+
+fn expect(string@ lines, model.outcome expected, model.reason why, u32 line) model.result {
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines, names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result mut verdict = proof_env.prove(context);
+    assert(verdict.outcome == expected && verdict.reason == why);
+    if (line != 0) {
+        assert(verdict.at.line == line);
+    }
+    verdict.at.file = "";
+    verdict.related.file = "";
+    verdict.source.file = "";
+    return verdict;
+}
+
+fn a_mutable_result_keeps_its_source_through_a_copy() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn __error() i32 mut*;",
+        "fn main() i32 {",
+        "    i32 mut* borrowed = __error();",
+        "    if (borrowed == null) { return 0; }",
+        "    *borrowed = 19;",
+        "    i32 mut* copy = borrowed;",
+        "    return *copy;",
+        "}",
+        "",
+    };
+    model.result verdict = expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    assert(verdict.source.line == 4);
+}
+
+fn an_unrelated_release_keeps_the_foreign_source() void {
+    string[11] lines = {
+        "import extern;",
+        "extern fn ownership_probe_result() i32 mut*;",
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    i32 mut* borrowed = ownership_probe_result();",
+        "    i32 mut* copy = borrowed;",
+        "    del(local);",
+        "    if (borrowed == null) { return 0; }",
+        "    return *copy;",
+        "}",
+        "",
+    };
+    model.result verdict = expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    assert(verdict.source.line == 5);
+}
+
+fn an_immutable_result_needs_no_owner() void {
+    string[9] lines = {
+        "import extern;",
+        "extern fn read() i32*;",
+        "fn main() i32 {",
+        "    i32* first = read();",
+        "    i32* second = first;",
+        "    bool missing = second == null;",
+        "    if (!missing) { return *second; }",
+        "    return 0;",
+        "}",
+    };
+    model.result verdict = expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    assert(verdict.source.line == 4);
+}
+
+fn scalar_arguments_keep_their_checked_access() void {
+    string[11] lines = {
+        "import extern;",
+        "extern fn read(i32 number) i32*;",
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    *local = 7;",
+        "    i32* view = read(*local);",
+        "    del(local);",
+        "    if (view == null) { return 0; }",
+        "    i32 result = *view;",
+        "    return result;",
+        "}",
+    };
+    model.result mut verdict = expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    assert(verdict.source.line == 6);
+    string[9] stale = {
+        "import extern;",
+        "extern fn read(i32 number) i32*;",
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    i32* view = local;",
+        "    del(local);",
+        "    i32* result = read(*view);",
+        "    return 0;",
+        "}",
+    };
+    verdict = expect(stale[..], model.outcome.violation, model.reason.released_source, 7);
+    assert(verdict.related.line == 6);
+}
+
+fn foreign_arguments_accept_the_borrowed_result() void {
+    string[7] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "extern fn read(i32* value) i32;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    return read(view);",
+        "}",
+    };
+    expect(lines[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn a_checked_fort_summary_keeps_the_foreign_source() void {
+    string[9] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn relay(i32* value) i32* { return value; }",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    i32* copy = relay(view);",
+        "    if (null == view) { return 0; }",
+        "    return *copy;",
+        "}",
+    };
+    string[2] names = {"main", "relay"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 5);
+}
+
+fn pointer_arguments_cannot_supply_a_fresh_foreign_origin() void {
+    string[9] lines = {
+        "import extern;",
+        "extern fn source(i32* value) i32*;",
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    i32* view = local;",
+        "    del(local);",
+        "    i32* result = source(view);",
+        "    return *result;",
+        "}",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 7);
+    string[6] empty = {
+        "import extern;",
+        "extern fn source(i32* value) i32*;",
+        "fn main() i32 {",
+        "    i32* result = source(null);",
+        "    return *result;",
+        "}",
+    };
+    expect(empty[..], model.outcome.incomplete, model.reason.unsupported, 4);
+}
+
+fn a_new_foreign_result_cannot_revive_a_released_source() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    i32* view = local;",
+        "    del(local);",
+        "    i32* foreign = source();",
+        "    i32* copy = view;",
+        "    return 0;",
+        "}",
+    };
+    model.result verdict = expect(lines[..], model.outcome.violation,
+        model.reason.released_source, 8);
+    assert(verdict.related.line == 6);
+}
+
+fn nullable_results_and_empty_replacements_keep_their_rules() void {
+    string[7] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    i32* copy = view;",
+        "    return 0;",
+        "}",
+    };
+    expect(lines[..], model.outcome.proved, model.reason.none, 0);
+    string[7] empty = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* mut view = source();",
+        "    view = null;",
+        "    return *view;",
+        "}",
+    };
+    expect(empty[..], model.outcome.violation, model.reason.empty_source, 6);
+}
+
+fn unresolved_fort_results_supply_no_foreign_premise() void {
+    string[6] lines = {
+        "fn source() i32* { return null; }",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    return *view;",
+        "}",
+        "",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.missing_summary, 3);
+}
+
+fn casts_supply_no_foreign_premise() void {
+    string[8] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own local = new(i32);",
+        "    i32* view = local;",
+        "    del(local);",
+        "    i32* copy = cast(view, i32*);",
+        "    return *copy;",
+        "}",
+        "",
+    };
+    model.result verdict = expect(lines[..], model.outcome.violation,
+        model.reason.released_source, 5);
+    assert(verdict.related.line == 4);
+}
+
+fn call_assignment(fir.func mut* body) fir.statement mut* {
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, b)) {
+            fir.statement mut* stmt = &body->blocks.items[b].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                return stmt;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    panic("expected one call");
+}
+
+fn an_integer_conversion_cannot_replace_an_admitted_call() void {
+    string[7] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    if (view == null) { return 0; }",
+        "    return *view;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.statement mut* stmt = call_assignment(body);
+    fir.rvalue original = stmt->value;
+    assert(foreign.returning(original));
+    types.node* integer = types.type_prim(body->tt, prim.prim_kind.prim_u64);
+    fir.operand bits = fir.operand_const(fir.const_int(integer, consts.cv_from_u64(4096)));
+    stmt->value = fir.rvalue_cast(body, fir.place_type(body, stmt->place), bits);
+    assert(!foreign.admitted(stmt->value));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete &&
+        verdict.reason == model.reason.unsupported && verdict.at.line == 5);
+    stmt->value = original;
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn source_records_keep_the_admitted_access_rights() void {
+    string[6] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    return *view;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.statement* stmt = call_assignment(body);
+    types.node* original = stmt->value.callee_sym->ty->elem;
+    replay.state mut flow = {};
+    flow.foreign_issued = 1;
+    flow.foreign_sources[1] = replay.foreign_source{.ty = original, .created = stmt->loc};
+    u32 slot = stmt->place.local;
+    flow.slots[slot] = replay.cell{true, true, model.MAX_ALLOCATIONS + 1};
+    fir.place at = fir.place_deref(body, fir.place_local(slot));
+    assert(!replay.access(body, at, &flow, stmt->loc, true));
+    flow.foreign_sources[1].is_null = boolean.FALSE;
+    assert(replay.access(body, at, &flow, stmt->loc, true));
+    assert(!replay.access(body, at, &flow, stmt->loc, false));
+    types.node* mutable = types.type_ptr(body->tt, original->elem, false, true);
+    fir.local_mut(body, slot)->ty = mutable;
+    assert(!replay.access(body, at, &flow, stmt->loc, true));
+    fir.local_mut(body, slot)->ty = original;
+    flow.foreign_sources[1].ty = mutable;
+    assert(replay.access(body, at, &flow, stmt->loc, true));
+    assert(!replay.access(body, at, &flow, stmt->loc, false));
+    fir.local_mut(body, slot)->ty = mutable;
+    assert(replay.access(body, at, &flow, stmt->loc, false));
+    fir.local_mut(body, slot)->ty = original;
+}
+
+fn a_test_of_one_result_cannot_prove_another() void {
+    string[9] mut lines = {
+        "import extern;",
+        "extern fn source() i32 mut*;",
+        "fn main() i32 {",
+        "    i32 mut* mut view = source();",
+        "    bool present = view != null;",
+        "    view = source();",
+        "    if (present) { return *view; }",
+        "    return 0;",
+        "}",
+    };
+    expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 7);
+    lines[5] = "    if (view == null) { return *view; }";
+    lines[6] = "";
+    expect(lines[..], model.outcome.violation, model.reason.empty_source, 6);
+    lines[4] = "    *view = 1;";
+    lines[5] = "";
+    expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 5);
+}
+
+fn the_source_limit_cannot_produce_a_proof() void {
+    string[6] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    return 0;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.statement repeated = *call_assignment(body);
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    u32 next = fir.block_new(body);
+    fir.block_mut(body, 0)->term = fir.term_goto(next, returned.loc, returned.stmt);
+    // Reuse one temporary to measure the source limit independently of the local limit.
+    u32 mut i = 1;
+    while (i < model.MAX_FOREIGN_SOURCES) {
+        fir.block_append(body, next, repeated);
+        i += 1;
+    }
+    fir.block_set_terminator(body, next, returned);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.block_mut(body, next)->terminated = false;
+    fir.block_append(body, next, repeated);
+    fir.block_set_terminator(body, next, returned);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 4);
+}
+
+fn main() i32 {
+    a_mutable_result_keeps_its_source_through_a_copy();
+    an_unrelated_release_keeps_the_foreign_source();
+    an_immutable_result_needs_no_owner();
+    scalar_arguments_keep_their_checked_access();
+    foreign_arguments_accept_the_borrowed_result();
+    a_checked_fort_summary_keeps_the_foreign_source();
+    pointer_arguments_cannot_supply_a_fresh_foreign_origin();
+    a_new_foreign_result_cannot_revive_a_released_source();
+    nullable_results_and_empty_replacements_keep_their_rules();
+    unresolved_fort_results_supply_no_foreign_premise();
+    casts_supply_no_foreign_premise();
+    an_integer_conversion_cannot_replace_an_admitted_call();
+    source_records_keep_the_admitted_access_rights();
+    a_test_of_one_result_cannot_prove_another();
+    the_source_limit_cannot_produce_a_proof();
+    println("borrowed foreign results ok");
+    return 0;
+}
