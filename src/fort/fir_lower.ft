@@ -523,6 +523,16 @@ fn lent_type(lowerer mut* lw, types.node* t) types.node* {
     }
 }
 
+// Allocates the temporary that holds one evaluated operand.
+fn held_operand(lowerer mut* lw, fir.operand op, diag.loc at) fir.operand {
+    types.node* mut ty = fir.place_type(lw->f, op.place);
+    if (op.kind == fir.operand_kind.ok_copy) {
+        ty = lent_type(lw, ty);
+    }
+    fir.place held = fir.place_local(fir.local_add(lw->f, ty, fir.local_kind.lk_temp, null, at));
+    return op.kind == fir.operand_kind.ok_move ? fir.operand_move(held) : fir.operand_copy(held);
+}
+
 // The materialization rule (spec/fir.md 9.4, principle 4). When `later` says that a later operand
 // of the same rvalue or call contains a writer, and `op` reads a place that a writer can reach,
 // the place is read now: `_t = copy p` in a temporary of the lent type of `p`, or `_t = move p`,
@@ -531,16 +541,9 @@ fn materialize(lowerer mut* lw, fir.operand op, bool later, diag.loc at) fir.ope
     if (!later || op.kind == fir.operand_kind.ok_const || out_of_reach(lw, op.place)) {
         return op;
     }
-    types.node* mut t = fir.place_type(lw->f, op.place);
-    if (op.kind == fir.operand_kind.ok_copy) {
-        t = lent_type(lw, t);
-    }
-    u32 held = fir.local_add(lw->f, t, fir.local_kind.lk_temp, null, at);
-    assign(lw, fir.place_local(held), fir.rvalue_use(lw->f, op), at);
-    if (op.kind == fir.operand_kind.ok_move) {
-        return fir.operand_move(fir.place_local(held));
-    }
-    return fir.operand_copy(fir.place_local(held));
+    fir.operand held = held_operand(lw, op, at);
+    assign(lw, held.place, fir.rvalue_use(lw->f, op), at);
+    return held;
 }
 
 // ---- statements -------------------------------------------------------------------------------
@@ -2058,6 +2061,37 @@ fn builtin_call(ast.node* n) bool {
     return n->a != null && n->a->sym != null && n->a->sym->kind == ast.sym_kind.s_builtin;
 }
 
+// Constant assignments to fixed temporaries have no source access or check to order.
+fn has_argument_setup(lowerer* lw, u32 block, u32 first) bool {
+    if (lw->block != block) {
+        return true;
+    }
+    u32 count = fir.block_statement_count(lw->f, block);
+    for (u32 mut i = first; i < count; i += 1) {
+        fir.statement* s = fir.block_statement(lw->f, block, i);
+        if (s->kind != fir.stmt_kind.st_assign || s->value.kind != fir.rvalue_kind.rv_use ||
+            !out_of_reach(lw, s->place) ||
+            fir.rvalue_operand(lw->f, s->value, 0).kind != fir.operand_kind.ok_const) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Inserts a pending operand before the setup. `before` advances in source order.
+fn hold_before_setup(lowerer mut* lw, fir.operand mut* op, u32 block, u32 mut* before,
+    diag.loc at) void {
+    if (op->kind == fir.operand_kind.ok_const || out_of_reach(lw, op->place)) {
+        return;
+    }
+    fir.operand held = held_operand(lw, *op, at);
+    fir.statement mut read = fir.stmt_assign(held.place, fir.rvalue_use(lw->f, *op), at, lw->stmt);
+    read.exit_loc = lw->exit_at;
+    fir.block_insert(lw->f, block, *before, read);
+    *op = held;
+    *before += 1;
+}
+
 // The call `n` of a fort function, an `extern fn` or a function value, in *out (spec/fir.md 9.4):
 // the callee first when it is a value (D6.3), then each argument left to right, each under the
 // materialization rule. An argument of an aggregate type is a place, an owning rvalue enters as
@@ -2079,14 +2113,26 @@ fn call_rvalue(lowerer mut* lw, ast.node* n, fir.rvalue mut* out) bool {
     }
     fir.operand mut@ own args = new(fir.operand, count);
     defer del(args);
+    u64 mut first_pending = 0;
     u64 mut i = 0;
     while (i < count) {
         ast.node* a = ast.ast_child(n, i);
+        u32 block = lw->block;
+        u32 mut before = fir.block_statement_count(lw->f, block);
         fir.operand mut v = fir.operand{};
         if (!lower_operand(lw, a, &v)) {
             return false;
         }
         args[i] = materialize(lw, v, later[i], a->loc);
+        if (has_argument_setup(lw, block, before)) {
+            if (!direct) {
+                hold_before_setup(lw, &callee, block, &before, n->a->loc);
+            }
+            for (u64 mut j = first_pending; j < i; j += 1) {
+                hold_before_setup(lw, &args[j], block, &before, ast.ast_child(n, j)->loc);
+            }
+            first_pending = i;
+        }
         i += 1;
     }
     u32 first = cast(lw->f->ops.len, u32);
