@@ -1,0 +1,111 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| raw visit reuse ok
+//| field visit reuse ok
+//| loop field visit reuse ok
+import fort.fir;
+import fort.proof.model;
+import proof_env;
+import proof_loop_field_env;
+
+u32 LARGE_BODY_BLOCKS = 4097;
+u32 CALLS = 240;
+
+// Keep the first and last blocks reachable. The other blocks take no replay steps.
+fn extend_body(fir.func mut* body) void {
+    assert(fir.block_count(body) == 1);
+    fir.terminator saved = fir.block_at(body, 0)->term;
+    while (fir.block_count(body) < LARGE_BODY_BLOCKS) {
+        u32 block = fir.block_new(body);
+        fir.block_set_terminator(body, block,
+            block + 1 == LARGE_BODY_BLOCKS ? saved : fir.term_unreachable(saved.loc, saved.stmt));
+    }
+    fir.block_mut(body, 0)->term = fir.term_goto(LARGE_BODY_BLOCKS - 1, saved.loc, saved.stmt);
+}
+
+fn repeat_call(fir.func mut* body, fir.func* target) void {
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee == fir.callee_kind.cl_fn &&
+                stmt->value.callee_sym == target->sym) {
+                fir.block mut* current = fir.block_mut(body, block);
+                fir.terminator term = current->term;
+                fir.statement_vec mut prior = move(current->statements);
+                defer del(prior.items);
+                current->terminated = false;
+                for (u32 mut at = 0; cast(at, u64) < prior.len; at += 1) {
+                    fir.block_append(body, block, prior.items[at]);
+                    if (at == i) {
+                        for (u32 mut copy = 1; copy < CALLS; copy += 1) {
+                            fir.block_append(body, block, prior.items[at]);
+                        }
+                    }
+                }
+                fir.block_set_terminator(body, block, term);
+                return;
+            }
+        }
+    }
+    panic("The test body has no call to repeat");
+}
+
+fn raw_replay() void {
+    string[7] lines = {
+        "fn small(i32* input) i32 { return *input; }",
+        "fn load(i32* input) i32 { return *input; }",
+        "fn main() i32 {",
+        "    i32 value = 7;",
+        "    small(&value);",
+        "    return load(&value);",
+        "}",
+    };
+    string[3] names = {"main", "small", "load"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    extend_body(&context->bodies[2]);
+    repeat_call(&context->bodies[0], &context->bodies[2]);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    println("raw visit reuse ok");
+}
+
+fn field_replay() void {
+    string[10] lines = {
+        "struct box { i32* view; }",
+        "fn store(box mut* out, i32* value) void { out->view = value; }",
+        "fn main() i32 {",
+        "    box mut dest = {};",
+        "    i32 mut* own owner = new(i32);",
+        "    store(&dest, owner);",
+        "    i32 value = *dest.view;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "store"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    extend_body(&context->bodies[1]);
+    repeat_call(&context->bodies[0], &context->bodies[1]);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    println("field visit reuse ok");
+}
+
+fn loop_replay() void {
+    proof_env.env mut* own context = proof_loop_field_env.case_4();
+    defer proof_env.drop_made(move(context));
+    extend_body(&context->bodies[1]);
+    repeat_call(&context->bodies[0], &context->bodies[1]);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    println("loop field visit reuse ok");
+}
+
+fn main() i32 {
+    raw_replay();
+    field_replay();
+    loop_replay();
+    return 0;
+}

@@ -6,26 +6,43 @@ import fort.proof.summary;
 
 fn suggest(fir.func* body, field_summary.relation@ known,
     summary.relation@ scalar) field_summary.candidate {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return suggest_bounded(body, known, scalar, &work);
+}
+
+fn suggest_bounded(fir.func* body, field_summary.relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work) field_summary.candidate {
     field_summary.candidate mut proposed = {.body = body};
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (!model.charge_summary(work, 1) || fir.local_count(body) > model.MAX_LOCALS ||
+        !model.charge_summary(work, cast(fir.block_count(body), u64))) {
         return proposed;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
+        if (!model.charge_summary(work, 1)) {
+            return proposed;
+        }
         visited[cursor] = true;
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
+            if (!model.charge_summary(work, 1)) {
+                return proposed;
+            }
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (proposed.count == field_summary.MAX_OPERATIONS) {
                 return proposed;
             }
             if (stmt->kind == fir.stmt_kind.st_assign &&
-                stmt->value.kind == fir.rvalue_kind.rv_call &&
-                (stmt->value.callee != fir.callee_kind.cl_fn ||
-                 (field_summary.find(known, stmt->value.callee_sym) == null &&
-                  summary.find(scalar, stmt->value.callee_sym).body == null))) {
-                return proposed;
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                if (stmt->value.callee != fir.callee_kind.cl_fn ||
+                    !model.charge_summary(work, known.len) ||
+                    (field_summary.find(known, stmt->value.callee_sym) == null &&
+                     (!model.charge_summary(work, scalar.len) ||
+                      summary.find(scalar, stmt->value.callee_sym).body == null))) {
+                    return proposed;
+                }
             }
             proposed.operations[proposed.count] = stmt;
             proposed.count += 1;

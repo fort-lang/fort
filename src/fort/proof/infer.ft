@@ -1,21 +1,38 @@
 /// Proposes a result origin by tracing its last definitions backward.
 /// This pass does not validate the callee effects. The forward checker supplies that proof.
+import fort.ast;
 import fort.fir;
 import fort.proof.boolean;
 import fort.proof.model;
 import fort.proof.summary;
 
 fn suggest(fir.func* body, summary.relation@ known) summary.candidate {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    ast.sym* mut blocked = null;
+    return suggest_bounded(body, known, &work, &blocked);
+}
+
+fn suggest_bounded(fir.func* body, summary.relation@ known, model.summary_budget mut* work,
+    ast.sym* mut* blocked) summary.candidate {
     summary.candidate none = summary.candidate{.body = body};
-    if (fir.block_count(body) > model.MAX_BLOCKS || fir.local_count(body) > model.MAX_LOCALS ||
+    if (!model.charge_summary(work, 1) || fir.local_count(body) > model.MAX_LOCALS ||
+        !model.charge_summary(work, body->ty->params.len) ||
         boolean.count(body) > 1) {
         return none;
     }
-    u32[model.MAX_BLOCKS] mut path = {};
-    bool[model.MAX_BLOCKS] mut visited = {};
+    if (!model.charge_summary(work, 2 * cast(fir.block_count(body), u64))) {
+        return none;
+    }
+    u32 mut@ own path = new(u32, fir.block_count(body));
+    defer del(path);
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     u32 mut count = 0;
     while (!visited[cursor]) {
+        if (!model.charge_summary(work, 1)) {
+            return none;
+        }
         visited[cursor] = true;
         path[count] = cursor;
         count += 1;
@@ -37,6 +54,9 @@ fn suggest(fir.func* body, summary.relation@ known) summary.candidate {
         u32 block = path[count];
         u32 mut i = fir.block_statement_count(body, block);
         while (i > 0) {
+            if (!model.charge_summary(work, 1)) {
+                return none;
+            }
             i -= 1;
             fir.statement* stmt = fir.block_statement(body, block, i);
             if ((stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) &&
@@ -50,8 +70,15 @@ fn suggest(fir.func* body, summary.relation@ known) summary.candidate {
             fir.rvalue value = stmt->value;
             u32 mut input = 0;
             if (value.kind == fir.rvalue_kind.rv_call && value.callee == fir.callee_kind.cl_fn) {
+                if (!model.charge_summary(work, known.len)) {
+                    return none;
+                }
                 summary.relation called = summary.find(known, value.callee_sym);
-                if (called.body == null || called.origin == 0 || called.origin > value.ops_len) {
+                if (called.body == null) {
+                    *blocked = value.callee_sym;
+                    return none;
+                }
+                if (called.origin == 0 || called.origin > value.ops_len) {
                     return none;
                 }
                 input = called.origin - 1;

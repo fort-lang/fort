@@ -773,12 +773,21 @@ came here.
   It validates the direct callee certificates before loop inference and checking.
   Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
   The field loop path checks the same finite state after each checked void call and at each loop edge.
+  Field calls reuse visit tables by call depth within each loop traversal.
+  Each call clears the marks on its path before the next call uses the table.
   It supports one named container with one borrowed `i32*` field. Parameter cells remain separate.
   Release retires both field and local sources. A field replacement reads no prior borrow.
   Repeated container storage entry stays incomplete.
   This path has no fresh local storage identities.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
+  Summary inference and validation share 65,536 work units across retries.
+  The budget also covers recursive Boolean cases and discovery of finite function targets.
+  The search for the first missing relation uses the same budget.
+  Charge table entries, visited operations, and relation lookups before using them.
+  Budget exhaustion reports incomplete proof at the callee that needs another scan.
+  A scalar proposal with an absent direct-call relation waits for that relation.
+  The wait does not publish a relation or change the order of ready proposals.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
   The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
   Scalar replay validates i32 addition, subtraction, and their overflow flags in evaluation order.
@@ -812,6 +821,9 @@ came here.
   Flat borrowed `i32*` fields are supported. Other field layouts give incomplete proof.
   The field path permits 16 fields and 256 certificate operations per body.
   Replay stops with incomplete proof after 16,384 statements and terminators across calls.
+  Raw and field replay keep one visit table per active frame depth. Sequential calls reuse
+  its capacity. Each exit clears only the blocks on its verified path. The replay releases
+  all visit tables at the proof boundary.
 - **Span proof reads a stored header after its bound calls** (D6.3, D17.22).
   `proof.span` gives each local header separate storage from its designated allocation.
   Borrowed parameters copy references and keep those header identities.
@@ -1781,6 +1793,12 @@ came here.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
+  Each block table uses the block count of its verified FIR body. A nullness split keeps the
+  prefix marks and clears marks from the first alternative before it checks the second.
+  Loop selection uses an explicit stack. Scalar, raw, and span replay charge each statement and
+  terminator to a step budget. Scalar alternatives share the same budget. Raw and span calls
+  share the budget with their callers. Step, frame, state, and split limits apply independently
+  of block count.
 
 ## 7. The runtime and the standard library
 

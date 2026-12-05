@@ -50,17 +50,24 @@ fn copy_origin(fir.func* body, fir.operand value, slot@ slots) u32 {
     return item.origin;
 }
 
-fn result_origin(fir.func* body, fir.rvalue value, slot@ slots, relation@ known) u32 {
+fn result_origin(fir.func* body, fir.rvalue value, slot@ slots, relation@ known,
+    model.summary_budget mut* work) u32 {
     if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
         return copy_origin(body, fir.rvalue_operand(body, value, 0), slots);
     }
     if (value.kind != fir.rvalue_kind.rv_call || value.callee != fir.callee_kind.cl_fn) {
         return 0;
     }
+    if (!model.charge_summary(work, known.len)) {
+        return 0;
+    }
     relation called = find(known, value.callee_sym);
     if (called.body == null || called.origin == 0 || called.origin > value.ops_len ||
         called.body->ty != value.callee_sym->ty ||
         cast(value.ops_len, u64) != called.body->ty->params.len) {
+        return 0;
+    }
+    if (!model.charge_summary(work, cast(value.ops_len, u64))) {
         return 0;
     }
     u32 mut i = 0;
@@ -84,7 +91,8 @@ fn result_origin(fir.func* body, fir.rvalue value, slot@ slots, relation@ known)
     return returned;
 }
 
-fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ known) bool {
+fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ known,
+    model.summary_budget mut* work) bool {
     switch (stmt->kind) {
     case fir.stmt_kind.st_live:
         if (stmt->local == 0 || slots[stmt->local].active) {
@@ -108,7 +116,7 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ kno
             !slots[target].active) {
             return false;
         }
-        u32 origin = result_origin(body, stmt->value, slots[..], known);
+        u32 origin = result_origin(body, stmt->value, slots[..], known, work);
         if (origin == 0) {
             return false;
         }
@@ -122,6 +130,12 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ kno
 /// Checks all operations independently of the backward inference walk.
 /// The caller supplies verified FIR and relations validated within the same unchanged closure.
 fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return validate_bounded(body, proposed, known, &work);
+}
+
+fn validate_bounded(fir.func* body, candidate proposed, relation@ known,
+    model.summary_budget mut* work) model.result {
     diag.loc at = model.location(body);
     if (proposed.body != body) {
         return model.missing(model.reason.body_identity, at);
@@ -131,7 +145,10 @@ fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
         !types.type_assignable(body->ty->elem, body->ty->params[proposed.origin - 1])) {
         return model.missing(model.reason.invalid_candidate, at);
     }
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
+        return model.missing(model.reason.limit, at);
+    }
+    if (!model.charge_summary(work, cast(fir.local_count(body), u64) + body->ty->params.len)) {
         return model.missing(model.reason.limit, at);
     }
     slot[model.MAX_LOCALS] mut slots = {};
@@ -147,19 +164,31 @@ fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
         slots[i + 1] = slot{true, true, i + 1};
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64))) {
+        return model.missing(model.reason.limit, at);
+    }
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
-            if (!statement(body, stmt, slots[..], known)) {
-                return model.missing(model.reason.unsupported, stmt->loc);
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, stmt->loc);
+            }
+            if (!statement(body, stmt, slots[..], known, work)) {
+                model.reason why = work->exhausted ? model.reason.limit
+                    : model.reason.unsupported;
+                return model.missing(why, stmt->loc);
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return model.missing(model.reason.limit, term.loc);
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (!slots[0].initialized || slots[0].origin != proposed.origin) {
                 return model.missing(model.reason.invalid_candidate, term.loc);

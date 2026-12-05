@@ -1,5 +1,6 @@
 /// Proves one scalar entry with checked calls, finite boolean inputs, or a finite loop invariant.
 /// This package does not publish a whole-program proof or change the compiler CLI.
+import fort.ast;
 import fort.diag;
 import fort.fir;
 import fort.fir_verify;
@@ -81,8 +82,7 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
         if (!signature_holds(body) || fir.block_count(body) == 0) {
             return preflight{false, model.missing(model.reason.invalid_fir, diag.loc{})};
         }
-        if (fir.local_count(body) > model.MAX_LOCALS ||
-            fir.block_count(body) > model.MAX_BLOCKS) {
+        if (fir.local_count(body) > model.MAX_LOCALS) {
             return preflight{false, model.missing(model.reason.limit, diag.loc{})};
         }
         u64 mut j = 0;
@@ -102,16 +102,24 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
     return preflight{.valid = true};
 }
 
-fn first_missing(fir.func* body, summary.relation@ known) model.result {
+fn first_missing(fir.func* body, summary.relation@ known, model.summary_budget mut* work)
+    model.result {
     u32 mut block = 0;
     while (block < fir.block_count(body)) {
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, block)) {
             fir.statement* stmt = fir.block_statement(body, block, i);
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, stmt->loc);
+            }
             if (stmt->kind == fir.stmt_kind.st_assign &&
                 stmt->value.kind == fir.rvalue_kind.rv_call) {
                 if (foreign.admitted(stmt->value)) {
                     return model.missing(model.reason.unsupported, stmt->loc);
+                }
+                if (stmt->value.callee == fir.callee_kind.cl_fn &&
+                    !model.charge_summary(work, known.len)) {
+                    return model.missing(model.reason.limit, stmt->loc);
                 }
                 if (stmt->value.callee != fir.callee_kind.cl_fn ||
                     summary.find(known, stmt->value.callee_sym).body == null) {
@@ -119,6 +127,9 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
                 }
             }
             i += 1;
+        }
+        if (!model.charge_summary(work, 1)) {
+            return model.missing(model.reason.limit, fir.block_at(body, block)->term.loc);
         }
         block += 1;
     }
@@ -128,6 +139,22 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
 /// Each invocation verifies the bodies and derives new summaries. No summary survives the call.
 /// Recursive calls can use checked borrowed result cases with boolean inputs.
+/// A wait records only the missing scalar callee. A body outside the closure cannot publish.
+fn wait_on(fir.func*@ bodies, ast.sym* target, model.summary_budget mut* work) u64 {
+    if (target == null) {
+        return 0;
+    }
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
+        if (!model.charge_summary(work, 1)) {
+            return 0;
+        }
+        if (bodies[i]->sym == target) {
+            return i + 1;
+        }
+    }
+    return bodies.len + 1;
+}
+
 fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     preflight verified = verify(bodies, entry, rt);
     if (!verified.valid) {
@@ -157,14 +184,28 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     if (raw.required(bodies)) {
         return raw.walk(bodies, entry);
     }
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    if (!model.charge_summary(&work, bodies.len)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
+    u64 mut@ own waits = new(u64, bodies.len);
+    defer del(waits);
     while (remaining > 0) {
         bool mut progress = false;
         u64 mut i = 0;
         while (i < bodies.len) {
-            if (i != entry && known[i].body == null && fields[i].body == null) {
+            if (!model.charge_summary(&work, 1)) {
+                return model.missing(model.reason.limit, model.location(bodies[i]));
+            }
+            u64 wait = waits[i];
+            bool ready = wait == 0 || (wait <= bodies.len && known[wait - 1].body != null);
+            if (i != entry && known[i].body == null && fields[i].body == null && ready) {
                 if (bodies[i]->ty->elem->kind == types.type_kind.k_fn) {
-                    targets.candidate proposed = targets.suggest(bodies[i]);
-                    model.result checked = targets.validate(bodies[i], proposed);
+                    targets.candidate proposed = targets.suggest_bounded(bodies[i], &work);
+                    if (work.exhausted) {
+                        return model.missing(model.reason.limit, model.location(bodies[i]));
+                    }
+                    model.result checked = targets.validate_bounded(bodies[i], proposed, &work);
                     if (checked.outcome != model.outcome.proved) {
                         return checked;
                     }
@@ -176,11 +217,14 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
                     continue;
                 }
                 if (field_mode && bodies[i]->ty->elem->kind == types.type_kind.k_void) {
-                    field_summary.candidate proposed = inference.suggest(bodies[i],
-                        fields[..], known[..]);
+                    field_summary.candidate proposed = inference.suggest_bounded(bodies[i],
+                        fields[..], known[..], &work);
+                    if (work.exhausted) {
+                        return model.missing(model.reason.limit, model.location(bodies[i]));
+                    }
                     if (proposed.complete) {
-                        model.result checked = field_summary.validate(bodies[i], proposed,
-                            fields[..], known[..]);
+                        model.result checked = field_summary.validate_bounded(bodies[i], proposed,
+                            fields[..], known[..], &work);
                         if (checked.outcome != model.outcome.proved) {
                             return checked;
                         }
@@ -191,10 +235,16 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
                     i += 1;
                     continue;
                 }
-                summary.candidate proposed = infer.suggest(bodies[i], known[..]);
+                ast.sym* mut blocked = null;
+                summary.candidate proposed = infer.suggest_bounded(bodies[i], known[..],
+                    &work, &blocked);
+                waits[i] = wait_on(bodies, blocked, &work);
+                if (work.exhausted) {
+                    return model.missing(model.reason.limit, model.location(bodies[i]));
+                }
                 if (proposed.origin != 0) {
-                    model.result checked = summary.validate(bodies[i], proposed,
-                        known[..]);
+                    model.result checked = summary.validate_bounded(bodies[i], proposed,
+                        known[..], &work);
                     if (checked.outcome != model.outcome.proved) {
                         return checked;
                     }
@@ -206,8 +256,8 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
             i += 1;
         }
         if (!progress) {
-            if (recursion.has_cases(bodies, entry, known[..])) {
-                model.result checked = recursion.derive(bodies, entry, known[..]);
+            if (recursion.has_cases(bodies, entry, known[..], &work)) {
+                model.result checked = recursion.derive_bounded(bodies, entry, known[..], &work);
                 if (checked.outcome != model.outcome.proved) {
                     return checked;
                 }
@@ -216,7 +266,10 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
             i = 0;
             while (i < bodies.len) {
                 if (i != entry && known[i].body == null && fields[i].body == null) {
-                    return first_missing(bodies[i], known[..]);
+                    if (work.exhausted) {
+                        return model.missing(model.reason.limit, model.location(bodies[i]));
+                    }
+                    return first_missing(bodies[i], known[..], &work);
                 }
                 i += 1;
             }
