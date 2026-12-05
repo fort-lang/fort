@@ -1527,6 +1527,94 @@ fn an_owning_struct_moves_by_assignment_and_return() void {
     lower_env.expect(lower_env.lower(e, source[..], "g"), want[..]);
 }
 
+fn a_pointer_copy_precedes_a_later_bounds_check() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[4] source = {
+        "fn inspect(u16* p, u32 n) void {}",
+        "fn f(u16* p, u32[2] items, u8 i) void {",
+        "    inspect(p, items[i]);",
+        "}",
+    };
+    string[20] want = {
+        "fn main.f(_1 (p): u16*, _2 (items): u32[2], _3 (i): u8) -> void {",
+        "    let _0: void;",
+        "    let _4: u64 #3:21;",
+        "    let _5: bool #3:21;",
+        "    let _6: i64 #3:21;",
+        "    let _7: u16* #3:13;",
+        "    let _8: void #3:12;",
+        "",
+        "    bb0: {",
+        "        _7 = copy _1 #3:13 s1;",
+        "        _4 = cast<u64>(copy _3) #3:21 s1;",
+        "        _5 = ge(copy _4, const u64 2) #3:21 s1;",
+        "        _6 = cast<i64>(copy _4) #3:21 s1;",
+        "        check(copy _5, bounds, copy _6, const u64 2) -> bb1 #3:21 s1;",
+        "    }",
+        "    bb1: {",
+        "        _8 = call fn main.inspect(copy _7, copy _2[_4]) #3:12 s1;",
+        "        return #4:1 s0;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
+}
+
+fn an_owner_move_precedes_later_setup() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[4] source = {
+        "fn take(u8 mut* own p, u32 n) void { del(p); }",
+        "fn f(u8 mut* own p, u16 n) void {",
+        "    take(move(p), cast(n, u32));",
+        "}",
+    };
+    string[13] want = {
+        "fn main.f(_1 (p): u8 mut* own, _2 (n): u16) -> void {",
+        "    let _0: void;",
+        "    let _3: u32 #3:19;",
+        "    let _4: u8 mut* own #3:14;",
+        "    let _5: void #3:9;",
+        "",
+        "    bb0: {",
+        "        _4 = move _1 #3:14 s1;",
+        "        _3 = cast<u32>(copy _2) #3:19 s1;",
+        "        _5 = call fn main.take(move _4, copy _3) #3:9 s1;",
+        "        return #4:1 s0;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
+}
+
+fn an_indirect_callee_precedes_later_setup() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[3] source = {
+        "fn f(fn (u32) u32 target, u16 n) u32 {",
+        "    return target(cast(n, u32));",
+        "}",
+    };
+    string[14] want = {
+        "fn main.f(_1 (target): fn (u32) u32, _2 (n): u16) -> u32 {",
+        "    let _0: u32;",
+        "    let _3: u32 #2:19;",
+        "    let _4: fn (u32) u32 #2:12;",
+        "    let _5: u32 #2:18;",
+        "",
+        "    bb0: {",
+        "        _4 = copy _1 #2:12 s1;",
+        "        _3 = cast<u32>(copy _2) #2:19 s1;",
+        "        _5 = call copy _4(copy _3) #2:18 s1;",
+        "        _0 = copy _5 #2:18 s1;",
+        "        return #2:5 s1;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
+}
+
 fn main() i32 {
     a_place_is_read_before_a_later_writer();
     the_three_statements_of_the_criterion();
@@ -1538,6 +1626,9 @@ fn main() i32 {
     a_temporary_behind_a_pointer_before_a_writer();
     println("order ok");
     an_argument_moves_or_lends();
+    a_pointer_copy_precedes_a_later_bounds_check();
+    an_owner_move_precedes_later_setup();
+    an_indirect_callee_precedes_later_setup();
     an_extern_a_value_and_an_aggregate_argument();
     a_noreturn_call_ends_its_block();
     println("calls ok");

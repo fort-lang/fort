@@ -580,10 +580,17 @@ enum operand_kind {
 }
 
 /// An operand. `place` serves a copy and a move, `value` a constant.
+/// A source call argument can carry its diagnostic location.
 struct operand {
     operand_kind kind;
     place place;
     constant value;
+    diag.loc loc;
+}
+
+/// Returns the source location of an operand when it has one.
+fn operand_location(operand item, diag.loc fallback) diag.loc {
+    return item.loc.line == 0 ? fallback : item.loc;
 }
 
 /// An integer constant of the integer, `char` or enum type `ty`.
@@ -1916,6 +1923,23 @@ fn block_append(func mut* f, u32 b, statement s) void {
     }
     statements_reserve(&bl->statements);
     bl->statements.items[bl->statements.len] = s;
+    bl->statements.len += 1;
+}
+
+/// Inserts `s` before statement `at`, or before the terminator when `at` is the count.
+fn block_insert(func mut* f, u32 b, u32 at, statement s) void {
+    block mut* bl = block_mut(f, b);
+    u64 before = cast(at, u64);
+    if (before > bl->statements.len || bl->statements.len >= U32_LIMIT) {
+        panic("fir.block_insert: invalid statement position");
+    }
+    statements_reserve(&bl->statements);
+    u64 mut i = bl->statements.len;
+    while (i > before) {
+        bl->statements.items[i] = bl->statements.items[i - 1];
+        i -= 1;
+    }
+    bl->statements.items[before] = s;
     bl->statements.len += 1;
 }
 

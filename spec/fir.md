@@ -134,11 +134,9 @@ Each principle states a rule and its reason.
    the place (D17.6). `copy place` reads and leaves the place as it is. The reason: the ownership
    rules of D17 become rules about `move`, and an analysis follows them without a model of the
    source.
-4. **A place is read when D6.3 reads it.** A place operand is read when its statement runs. When
-   a writer stands between the point where D6.3 reads the place and that statement, the lowering
-   copies the place into a temporary at the point of the read (section 9.4). The reason: a place
-   is a name for storage, and storage can change; the order of D6.3 must not depend on what a
-   callee does.
+4. **A place is read when D6.3 reads it.** A place operand is read when its statement runs. The
+   lowering holds the value in a temporary when a writer or later argument setup would otherwise
+   precede that read (section 9.4). This preserves the order of reads, moves, and checks.
 5. **The core is small, and features lower into it.** FIR has the rvalues of section 6, the
    statements of section 7 and the terminators of section 8, and nothing else. A construct of the
    language that is not in the core lowers into it (section 9). The reason: the translator and
@@ -618,6 +616,10 @@ lowering takes the address of no temporary's own storage (5.5, D6.3). Example:
 `G + bump()` lowers to `_1 = copy global G`, `_2 = call fn m.bump()`, `_3 = add(copy _1, copy _2)`,
 so `G` is read before `bump` runs.
 
+If a later call argument emits setup before the call, hold the pending callee operand and
+earlier arguments before that setup. Hold copies and moves in source order. A constant
+assignment to a fixed temporary does not require an earlier operand to be held.
+
 - **A folded constant**: `const`.
 - **A name**: the place `_n` or `global m.NAME`; a function name is `const fn m.f`.
 - **`a.f`, `p->f`, `s.len`, `s.ptr`**: the projections `.k` and `(*p).k`. The checker folds
@@ -681,7 +683,7 @@ so `G` is read before `bump` runs.
   an `own` parameter as `move _t`; an owning place enters a parameter that does not own as `copy
   p` (D17.4, D17.5). An argument of an aggregate type is always a place: a string constant or a
   literal goes into a temporary first (D19.3, rule V7). A `noreturn` callee ends the block with
-  `trap` after the call.
+  `trap` after the call. The lowerer records source argument locations for proof diagnostics.
 - **`move(lv)`**: the operand `move p`.
 - **`del(e)`**: `del(move p)` for a place (`ANN_LVALUE`); for an rvalue, `_t = e` then
   `del(move _t)`. When the lowering of `e` already put the owning value in a temporary, that
@@ -1784,11 +1786,23 @@ does not read the tree and it does not read the build mode.
   slot and the copy out of it are `llvm.memmove` too. For an `aggregate`, the translator reads
   every operand before its first store: it loads each scalar operand into a register and copies
   each aggregate operand into a `%tmp` slot (section 6).
-- `move p` reads the value into a register or a `%tmp` slot, zeroes `p` with `store ptr null`
-  or `llvm.memset`, and only then writes the destination, in every case, because the destination
-  can be `p` itself (item 18, `notes/compiler.md` 6). A `move` or a `del` of a temporary prints
-  no zeroing, whether the temporary is a register or a `%tmp` slot: nothing reads a temporary
-  after a `move` of it (rule V12), and the direct path zeroed no intermediate.
+- `move p` reads the value into a register or a `%tmp` slot and zeroes `p` with `store ptr null`
+  or `llvm.memset`. The translator writes a destination that can overlap `p` after the zeroing
+  (item 18, `notes/compiler.md` 6). A whole argument temporary can hold a move from disjoint storage.
+  An argument slot can serve more than one call. Each parameter's storage ends at its return
+  (section 7).
+  The translator writes a reused slot early only when it proves both conditions.
+  The source cannot overlap the slot. The remaining argument evaluation cannot observe the slot.
+  A whole move from distinct fixed local storage gives the first proof.
+  An indirect move can also give that proof from a local address and copy chain in the same block.
+  The translator checks the rest of the block up to the call for direct setup and operands.
+  Without both proofs, the move keeps its value in a separate slot and clears its source.
+  The translator fills the ABI slot after the remaining argument reads and before the call.
+  This delay applies only to a whole argument temporary with one definition and one read in the
+  same statement. The read moves the temporary into a call. No assignment writes a part of the
+  temporary. No `addr` or fixed-array slice exposes its storage (5.5).
+  A `move` or a `del` of a temporary prints no zeroing.
+  Nothing reads a temporary after a `move` of it (rule V12).
 
 ### 12.2 Rvalues and statements
 

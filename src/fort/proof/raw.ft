@@ -46,6 +46,10 @@ fn reference(types.node* ty) bool {
     return ty != null && ty->kind == types.type_kind.k_ptr && scalar(ty->elem);
 }
 
+fn slot_type(types.node* ty) bool {
+    return scalar(ty) || reference(ty) || ty->kind == types.type_kind.k_void;
+}
+
 /// Select this transfer only when the closure requires a scalar address or pointer cast.
 fn required(fir.func*@ bodies) bool {
     u64 mut index = 0;
@@ -136,7 +140,7 @@ fn indirect(fir.func* body, fir.place selected_place, frame* current, state mut*
 }
 
 fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
-    diag.loc at, bool argument, access.fact mut* result) bool {
+    diag.loc at, access.fact mut* result) bool {
     types.node* ty = fir.operand_type(body, item);
     if (item.kind == fir.operand_kind.ok_const) {
         return (scalar(ty) && (item.value.kind == fir.const_kind.ck_int ||
@@ -160,8 +164,7 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
     }
     if (reference(ty)) {
         *result = current->slots[item.place.local].value;
-        // Binding keeps retirement facts. The callee checks its ordered access first.
-        if (!argument && result->source != 0 && !live(flow, *result, at)) {
+        if (result->source != 0 && !live(flow, *result, at)) {
             return false;
         }
         if (item.kind == fir.operand_kind.ok_move) {
@@ -192,11 +195,12 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     while (i < value.ops_len) {
         types.node* target = bodies[index]->ty->params[i];
         fir.operand item = fir.rvalue_operand(body, value, i);
+        diag.loc argument_at = fir.operand_location(item, at);
         if (target->is_own || (!scalar(target) && !reference(target)) ||
             !types.type_assignable(target, fir.operand_type(body, item))) {
-            return fail(flow, model.reason.unsupported, at, false);
+            return fail(flow, model.reason.unsupported, argument_at, false);
         }
-        if (!operand(body, item, current, flow, at, true, &arguments[i])) {
+        if (!operand(body, item, current, flow, argument_at, &arguments[i])) {
             return false;
         }
         i += 1;
@@ -204,18 +208,7 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
     }
-    if (!execute(bodies, index, arguments[0..value.ops_len], flow, returned)) {
-        return false;
-    }
-    // An unused or returned argument still needs a live source at this boundary.
-    i = 0;
-    while (i < value.ops_len) {
-        if (arguments[i].source != 0 && !live(flow, arguments[i], at)) {
-            return false;
-        }
-        i += 1;
-    }
-    return true;
+    return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
 }
 
 fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
@@ -266,7 +259,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         return fail(flow, model.reason.unsupported, at, false);
     }
     access.fact mut input = {};
-    if (!operand(body, item, current, flow, at, false, &input)) {
+    if (!operand(body, item, current, flow, at, &input)) {
         return false;
     }
     if (reference(target) && input.source != 0 &&
@@ -348,6 +341,9 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     if (!value(bodies, body, stmt->value, target, current, flow, stmt->loc, &result)) {
         return false;
     }
+    if (!slot_type(target)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
     if (!direct) {
         // The held selection keeps its identity across right-side calls.
         if (!live(flow, selected, stmt->loc)) {
@@ -386,12 +382,14 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
         types.node* ty = local_at->ty;
-        if (!scalar(ty) && !reference(ty) && ty->kind != types.type_kind.k_void) {
+        bool supported = slot_type(ty);
+        if (!supported && local_at->kind != fir.local_kind.lk_temp) {
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
         if (local_at->kind != fir.local_kind.lk_named) {
             current->slots[i].active = true;
-            if (ty->kind != types.type_kind.k_void &&
+            // An unsupported temporary needs a model only when replay reaches its assignment.
+            if (supported && ty->kind != types.type_kind.k_void &&
                 !fresh(flow, ty, false, local_at->loc, &current->slots[i].storage)) {
                 return false;
             }

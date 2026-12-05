@@ -817,6 +817,8 @@ came here.
   Borrowed parameters copy references and keep those header identities.
   An indirect typed header store replaces its contents without reading the former borrow.
   The call boundary checks borrowed arguments before the callee starts, including an aborting callee.
+  Replay checks source reads in order. It checks transfers after the remaining argument reads.
+  A direct temporary already holds an argument value. Its transfer still requires a live source.
   Normal return checks the result and the outward slots the call wrote.
   An unchanged slot can keep a dead borrow. Each later use checks the borrow at its own location.
   A void call keeps its effects and requires no result storage.
@@ -1549,8 +1551,13 @@ came here.
   no storage. A slot is memory, so it is correct where a register has no value yet. The
   translator reads every operand before it computes the address of the destination, so a place
   operand is loaded once for each rvalue that names it (spec/fir.md 12.5). A `move` or a `del`
-  of fixed storage of a temporary zeroes nothing, and an aggregate `move` of any other place
-  goes through a new `%tmp` intermediate. `fir_llvm.cast_value` and `fir_llvm.overflow_call`
+  of fixed storage of a temporary zeroes nothing. A whole argument temporary can hold an aggregate
+  move from disjoint storage. Each parameter's storage ends at the return of its call.
+  To fill that slot early, the translator proves source separation and checks the remaining
+  argument operations for reads through aliases. An indirect source needs a same-block chain
+  of copies from the address of a named local. Each scan examines at most 16 statements.
+  With no proof, the move keeps its value in a private slot. The translator fills the ABI slot
+  after all argument reads (spec/fir.md 12.1). `fir_llvm.cast_value` and `fir_llvm.overflow_call`
   write the cast and the overflow intrinsic; until T-255 they were `gen_expr.gen_cast_value` and
   `gen_overflow_call`, which both paths called. T-249 translated the 1822
   functions of `src/fort/main.ft` and 43793 functions of `test/lang/run` and
@@ -1609,6 +1616,10 @@ came here.
   built by that one write one module for the compiler source. That module is not the direct
   path's: `diff` of the two gives 261291 lines on Linux. The probe passed the 702 language tests
   with `--verify-ir` and the 255 module tests of `test/fort`.
+  A held aggregate move from fixed storage of a distinct local uses its whole temporary as the
+  intermediate. The translator copies into that slot once and clears the source before later setup.
+  A held indirect move can use a fresh whole argument temporary. The scan verifies one whole
+  definition, one move into the call, no partial writes, and no address exposure.
 - **The compiler writes each function through FIR** (T-253, T-255, `spec/fir.md` 3, 9.8).
   `gen_fir.emit_function` counts the definition in `g->functions`, lowers the function, runs the
   verifier, the build-mode pass and the verifier again (`gen_fir.check_fir`), and translates a FIR
@@ -1781,6 +1792,11 @@ came here.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
+  Raw and span replay check each argument read before they advance to the next argument.
+  The frame limit applies after these checks. A diagnostic uses the actual's source location
+  when the lowerer records it.
+  Replay checks support for a temporary type when it reaches the operation that needs the type.
+  A temporary after a proved abort requires no model on that path.
 
 ## 7. The runtime and the standard library
 
