@@ -6,9 +6,12 @@
 import check_env;
 import fort.diag;
 import fort.fir;
+import fort.proof;
 import fort.proof.access;
 import fort.proof.model;
+import fort.proof.program;
 import fort.types;
+import lower_env;
 import modules_env;
 import proof_env;
 import std.str;
@@ -276,6 +279,93 @@ fn callee_locals_end_before_the_result_escapes() void {
     assert(verdict.related.line == 3);
 }
 
+fn append_link(strbuf.str_buf mut* text, u64 index) void {
+    strbuf.append(text, "link");
+    strbuf.append_u64(text, index);
+}
+
+struct closure_text {
+    strbuf.str_buf source;
+    strbuf.str_buf name;
+}
+
+fn drop_closure_text(closure_text mut* own scratch) void {
+    strbuf.str_buf source = move(scratch->source);
+    strbuf.str_buf name = move(scratch->name);
+    del(scratch);
+    strbuf.drop(move(source));
+    strbuf.drop(move(name));
+}
+
+fn raw_closure(u64 count, bool shallow) void {
+    closure_text mut* own scratch = new(closure_text);
+    defer drop_closure_text(move(scratch));
+    strbuf.append(&scratch->source, "fn main() i32 {\n    u32 word = 31;\n");
+    strbuf.append(&scratch->source, "    u16* view = cast(&word, u16*);\n");
+    for (u64 mut i = 0; i + 1 < count; i += 1) {
+        strbuf.append(&scratch->source, "    ");
+        append_link(&scratch->source, i);
+        strbuf.append(&scratch->source, "(view);\n");
+        if (!shallow) {
+            break;
+        }
+    }
+    strbuf.append(&scratch->source, "    return 0;\n}\n");
+    for (u64 mut i = 0; i + 1 < count; i += 1) {
+        strbuf.append(&scratch->source, "fn ");
+        append_link(&scratch->source, i);
+        strbuf.append(&scratch->source, "(u16* view) void { ");
+        if (shallow || i + 2 == count) {
+            strbuf.append(&scratch->source, "u16 value = *view; }\n");
+        } else {
+            append_link(&scratch->source, i + 1);
+            strbuf.append(&scratch->source, "(view); }\n");
+        }
+    }
+    if (shallow) {
+        strbuf.append(&scratch->source, "fn unused() void {}\n");
+    }
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] lines = {strbuf.view(&scratch->source)};
+    lower_env.check_lines(context, lines[..], true);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.append(&context->c.ck, lower_env.decl(context, "main"),
+        &context->rt, code, &why));
+    for (u64 mut i = 0; i + 1 < count; i += 1) {
+        strbuf.clear(&scratch->name);
+        append_link(&scratch->name, i);
+        assert(program.append(&context->c.ck, lower_env.decl(context,
+            strbuf.view(&scratch->name)), &context->rt, code, &why));
+    }
+    if (shallow) {
+        assert(program.append(&context->c.ck, lower_env.decl(context, "unused"),
+            &context->rt, code, &why));
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+    fir.func*@ bodies = program.bodies(prepared);
+    model.result verdict = proof.prove(bodies[0..count], 0, &prepared->rt);
+    if (!shallow && count > model.MAX_FRAMES) {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.limit && verdict.at.line == 69);
+        return;
+    }
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 2);
+    if (shallow) {
+        model.result absent = proof.prove(bodies[0..count - 1], 0, &prepared->rt);
+        assert(absent.outcome == model.outcome.incomplete);
+        assert(absent.reason == model.reason.missing_summary && absent.at.line == 68);
+        model.result unused = proof.prove(bodies, 0, &prepared->rt);
+        assert(unused.outcome == model.outcome.incomplete);
+        assert(unused.reason == model.reason.unsupported);
+        assert(unused.at.line == model.location(bodies[count]).line);
+    }
+}
+
 fn main() i32 {
     source_diagnostics_keep_the_cast_position();
     callee_locals_end_before_the_result_escapes();
@@ -285,6 +375,9 @@ fn main() i32 {
     rebinding_a_parameter_keeps_the_callers_reference();
     unsupported_effect_stops_before_a_later_violation();
     source_facts_reject_corrupt_candidates();
+    raw_closure(66, true);
+    raw_closure(64, false);
+    raw_closure(65, false);
     println("cast access and storage facts ok");
     return 0;
 }

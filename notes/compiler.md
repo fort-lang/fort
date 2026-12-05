@@ -1775,7 +1775,8 @@ came here.
   The graph records each direct call site and groups cycles among those sites.
   Proof tables use the exact size of the verified closure.
   The replay frame limit includes the entry frame. Report the limit at the next call.
-  Raw replay limits the closure to 64 bodies.
+  Raw replay allocates one visiting flag and one checked flag per verified body.
+  The closure size and the limit of 64 live frames are independent.
 
 ## 7. The runtime and the standard library
 

@@ -30,8 +30,9 @@ struct source {
 
 struct state {
     source[MAX_STORAGE + 1] sources;
-    bool[model.MAX_FRAMES] visiting;
-    bool[model.MAX_FRAMES] checked;
+    bool mut@ visiting;
+    bool mut@ checked;
+    u64 depth;
     u32 issued;
     u32 steps;
     model.result result;
@@ -199,6 +200,9 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
             return false;
         }
         i += 1;
+    }
+    if (flow->depth >= model.MAX_FRAMES) {
+        return fail(flow, model.reason.limit, at, false);
     }
     if (!execute(bodies, index, arguments[0..value.ops_len], flow, returned)) {
         return false;
@@ -371,6 +375,11 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         return fail(flow, model.reason.unsupported, model.location(body), false);
     }
     flow->visiting[index] = true;
+    flow->depth += 1;
+    defer {
+        flow->depth -= 1;
+        flow->visiting[index] = false;
+    }
     frame mut* own current = new(frame);
     defer del(current);
     u32 mut i = 0;
@@ -430,7 +439,6 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             if (returned->source != 0 && !live(flow, *returned, term.loc)) {
                 return false;
             }
-            flow->visiting[index] = false;
             flow->checked[index] = true;
             return true;
         }
@@ -454,11 +462,14 @@ fn walk(fir.func*@ bodies, u64 entry) model.result {
     if (bodies[entry]->ty->params.len != 0 || !scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
-    if (bodies.len > model.MAX_FRAMES) {
-        return model.missing(model.reason.limit, model.location(bodies[entry]));
-    }
     state mut* own flow = new(state);
     defer del(flow);
+    bool mut@ own visiting = new(bool, bodies.len);
+    defer del(visiting);
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
     access.fact[1] arguments = {};
     access.fact mut returned = {};
     if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
