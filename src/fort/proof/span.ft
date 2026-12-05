@@ -51,6 +51,7 @@ struct state {
     types.table mut* own layouts;
     bool mut@ visiting;
     bool mut@ checked;
+    model.overwrite_facts overwrites;
     u64 depth;
     u32 issued;
     u32 steps;
@@ -1001,6 +1002,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             if (flow->sources[identity].value.header.reference.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
+            model.record_overwrite(flow->overwrites, body, block);
         } else if (term.kind == fir.term_kind.tk_check) {
             datum mut condition = {};
             if (!operand(body, term.cond, current, flow, term.loc, false, &condition) ||
@@ -1022,12 +1024,17 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
 }
 
 /// The caller verifies the closure and keeps it unchanged until replay returns.
-fn walk(fir.func*@ bodies, u64 entry) model.result {
-    return walk_entry(bodies, entry, null, null);
+fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
+    return walk_entry_checks(bodies, entry, null, null, facts);
 }
 
 /// The executable caller supplies the checked initial data and its unchanged module.
 fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code) model.result {
+    return walk_entry_checks(bodies, entry, globals, code, model.overwrite_facts{});
+}
+
+fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
+    model.overwrite_facts facts) model.result {
     if (bodies[entry]->ty->params.len != 0 || !model.scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -1059,6 +1066,7 @@ fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* cod
     defer del(checked);
     flow->visiting = visiting[..];
     flow->checked = checked[..];
+    flow->overwrites = facts;
     flow->globals = globals;
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);

@@ -132,8 +132,8 @@ fn valid_anchors(fir.func* body, state.frame* before) bool {
 }
 
 /// The caller supplies verified FIR. Candidate facts never supply verification evidence.
-fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits bounds,
-    field_summary.relation@ known) model.result {
+fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bounds,
+    field_summary.relation@ known, model.overwrite_facts facts) model.result {
     diag.loc at = model.location(body);
     if (proposed->body != body) {
         return model.missing(model.reason.body_identity, at);
@@ -177,6 +177,9 @@ fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits 
         if (checked.outcome != model.outcome.proved) {
             return checked;
         }
+        if (fir.block_at(body, cursor)->term.kind == fir.term_kind.tk_check_overwrite) {
+            model.record_overwrite(facts, body, cursor);
+        }
         if (target == model.MAX_BLOCKS) {
             break;
         }
@@ -209,7 +212,8 @@ fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits 
 }
 
 // The proof driver verifies the body and all closure summaries before this call.
-fn prove_with_fields(fir.func* body, field_summary.relation@ known) model.result {
+fn prove_checks(fir.func* body, field_summary.relation@ known, model.overwrite_facts facts)
+    model.result {
     state.limits bounds = state.default_limits();
     model.result shape = supported(body);
     if (shape.outcome != model.outcome.proved) {
@@ -221,7 +225,7 @@ fn prove_with_fields(fir.func* body, field_summary.relation@ known) model.result
         proposed->failure.reason != model.reason.none) {
         return proposed->failure;
     }
-    return validate_with_fields(body, proposed, bounds, known);
+    return validate_checks(body, proposed, bounds, known, facts);
 }
 
 fn drop_candidate(state.candidate mut* own proposed) void {
@@ -231,10 +235,10 @@ fn drop_candidate(state.candidate mut* own proposed) void {
 
 fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) model.result {
     field_summary.relation@ known = {};
-    return validate_with_fields(body, proposed, bounds, known[..]);
+    return validate_with_fields(body, proposed, bounds, known);
 }
 
-fn prove(fir.func* body) model.result {
-    field_summary.relation@ known = {};
-    return prove_with_fields(body, known[..]);
+fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits bounds,
+    field_summary.relation@ known) model.result {
+    return validate_checks(body, proposed, bounds, known, model.overwrite_facts{});
 }

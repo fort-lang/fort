@@ -28,6 +28,7 @@ struct state {
     u64 depth;
     u32 steps;
     u32 statement;
+    bool[model.MAX_BLOCKS] checks;
 }
 
 struct selected {
@@ -489,6 +490,9 @@ fn walk_body(fir.func* body, state mut* flow, field_summary.relation@ known,
             if (flow->scalar.slots[term.place.local].identity != 0) {
                 return replay.violate(&flow->scalar, model.reason.owner_obligation, term.loc);
             }
+            if (entry) {
+                flow->checks[cursor] = true;
+            }
         } else if (term.kind != fir.term_kind.tk_goto) {
             return refuse(flow, model.reason.unsupported, term.loc);
         }
@@ -497,7 +501,12 @@ fn walk_body(fir.func* body, state mut* flow, field_summary.relation@ known,
     return refuse(flow, model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
 }
 
-fn walk(fir.func* body, field_summary.relation@ known, summary.relation@ scalar) model.result {
+fn walk_checks(fir.func* body, field_summary.relation@ known, summary.relation@ scalar,
+    bool mut@ checks) model.result {
+    u32 blocks = fir.block_count(body);
+    if (checks.len < cast(blocks, u64)) {
+        return model.missing(model.reason.body_identity, model.location(body));
+    }
     if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(body));
     }
@@ -512,6 +521,11 @@ fn walk(fir.func* body, field_summary.relation@ known, summary.relation@ scalar)
             return flow.scalar.result;
         }
         identity += 1;
+    }
+    u32 mut b = 0;
+    while (b < blocks) {
+        checks[b] = flow.checks[b];
+        b += 1;
     }
     flow.scalar.result.outcome = model.outcome.proved;
     flow.scalar.result.reason = model.reason.none;
