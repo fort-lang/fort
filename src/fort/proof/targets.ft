@@ -51,16 +51,23 @@ fn code(fir.func* body, fir.operand item, slot@ slots) ast.sym* {
 }
 
 /// Inference follows definitions. It does not prove that the helper has no memory effects.
-fn guess(fir.func* body, u32 input) ast.sym* {
+fn guess(fir.func* body, u32 input, model.summary_budget mut* work) ast.sym* {
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64) + body->ty->params.len)) {
+        return null;
+    }
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
+            if (!model.charge_summary(work, 1)) {
+                return null;
+            }
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
                 u32 local = stmt->place.local;
@@ -78,6 +85,9 @@ fn guess(fir.func* body, u32 input) ast.sym* {
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return null;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             return slots[0].code;
         }
@@ -97,10 +107,21 @@ fn guess(fir.func* body, u32 input) ast.sym* {
 }
 
 fn suggest(fir.func* body) candidate {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return suggest_bounded(body, &work);
+}
+
+fn suggest_bounded(fir.func* body, model.summary_budget mut* work) candidate {
+    if (!model.charge_summary(work, 1 + body->ty->params.len)) {
+        return candidate{.body = body};
+    }
     candidate mut proposed = {.body = body, .case_count = count(body)};
     u32 mut input = 0;
     while (input < proposed.case_count) {
-        proposed.targets[input] = guess(body, input);
+        proposed.targets[input] = guess(body, input, work);
+        if (work->exhausted) {
+            return candidate{.body = body};
+        }
         input += 1;
     }
     return proposed;
@@ -157,7 +178,11 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
 }
 
 /// Each case must match its return edge. No candidate can omit a reaching boolean value.
-fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
+fn check_case(fir.func* body, u32 input, ast.sym* expected, model.summary_budget mut* work)
+    model.result {
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64) + 2 * body->ty->params.len)) {
+        return model.missing(model.reason.limit, model.location(body));
+    }
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
@@ -166,19 +191,26 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
         slots[i] = slot{true, true, null};
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, stmt->loc);
+            }
             if (!statement(body, stmt, slots[..], values[..])) {
                 return model.missing(model.reason.unsupported, stmt->loc);
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return model.missing(model.reason.limit, term.loc);
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (expected == null || !slots[0].initialized || slots[0].code != expected) {
                 return model.missing(model.reason.invalid_candidate, term.loc);
@@ -201,8 +233,17 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
 }
 
 fn validate(fir.func* body, candidate proposed) model.result {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return validate_bounded(body, proposed, &work);
+}
+
+fn validate_bounded(fir.func* body, candidate proposed, model.summary_budget mut* work)
+    model.result {
     if (proposed.body != body) {
         return model.missing(model.reason.body_identity, model.location(body));
+    }
+    if (!model.charge_summary(work, body->ty->params.len)) {
+        return model.missing(model.reason.limit, model.location(body));
     }
     u32 cases = count(body);
     if (cases == 0 || proposed.case_count != cases) {
@@ -210,7 +251,7 @@ fn validate(fir.func* body, candidate proposed) model.result {
     }
     u32 mut input = 0;
     while (input < cases) {
-        model.result checked = check_case(body, input, proposed.targets[input]);
+        model.result checked = check_case(body, input, proposed.targets[input], work);
         if (checked.outcome != model.outcome.proved) {
             return checked;
         }

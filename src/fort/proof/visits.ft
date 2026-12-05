@@ -1,0 +1,45 @@
+/// Reuses block marks for the single-path raw and field replay walks.
+import fort.fir;
+import fort.proof.model;
+
+struct table {
+    bool mut@ own marks;
+}
+
+struct cache {
+    table[model.MAX_FRAMES] frames;
+}
+
+/// A frame acquires its table before its first mark. Longer bodies can grow an empty table.
+fn acquire(cache mut* saved, u64 depth, fir.func* body) bool mut@ {
+    table mut* slot = &saved->frames[depth];
+    u64 count = cast(fir.block_count(body), u64);
+    if (slot->marks.len < count) {
+        u64 doubled = 2 * slot->marks.len;
+        del(slot->marks);
+        slot->marks = new(bool, doubled > count ? doubled : count);
+    }
+    return slot->marks[..count];
+}
+
+/// Clear the marked prefix. Each block before the last took its verified continuation.
+fn clear_path(fir.func* body, bool mut@ marks, u32 count) void {
+    u32 mut block = 0;
+    u32 mut i = 0;
+    while (i < count) {
+        marks[block] = false;
+        i += 1;
+        if (i < count) {
+            block = fir.block_at(body, block)->term.target;
+        }
+    }
+}
+
+fn drop(cache mut* own saved) void {
+    for (u64 mut i = 0; i < model.MAX_FRAMES; i += 1) {
+        if (saved->frames[i].marks.len != 0) {
+            del(saved->frames[i].marks);
+        }
+    }
+    del(saved);
+}

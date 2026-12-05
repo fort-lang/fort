@@ -19,8 +19,12 @@ fn copy_origin(fir.func* body, fir.operand item, u32@ origins) u32 {
     return origins[item.place.local];
 }
 
-fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed) u32 {
+fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed,
+    model.summary_budget mut* work) u32 {
     if (call.callee != fir.callee_kind.cl_fn || call.callee_sym == null) {
+        return 0;
+    }
+    if (!model.charge_summary(work, proposed.len)) {
         return 0;
     }
     summary.relation target = summary.find(proposed, call.callee_sym);
@@ -31,6 +35,9 @@ fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ 
     if (target.case_count == 0) {
         return target.origin;
     }
+    if (!model.charge_summary(work, cast(call.ops_len, u64))) {
+        return 0;
+    }
     u32 selected = boolean.binding(body, call, values);
     if (selected == 0 || selected > target.case_count) {
         return 0;
@@ -39,7 +46,11 @@ fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ 
 }
 
 /// Inference traces origins. It does not establish storage availability or an empty footprint.
-fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
+fn guess(fir.func* body, u32 input, summary.relation@ proposed,
+    model.summary_budget mut* work) u32 {
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64) + 2 * body->ty->params.len)) {
+        return 0;
+    }
     u32[model.MAX_LOCALS] mut origins = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
@@ -50,12 +61,16 @@ fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
+            if (!model.charge_summary(work, 1)) {
+                return 0;
+            }
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
                 u32 target = stmt->place.local;
@@ -64,7 +79,10 @@ fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
                 if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
                     origin = copy_origin(body, fir.rvalue_operand(body, item, 0), origins[..]);
                 } else if (item.kind == fir.rvalue_kind.rv_call) {
-                    u32 parameter = called_origin(body, item, values[..], proposed);
+                    u32 parameter = called_origin(body, item, values[..], proposed, work);
+                    if (work->exhausted) {
+                        return 0;
+                    }
                     if (parameter != 0 && parameter <= item.ops_len) {
                         origin = copy_origin(body, fir.rvalue_operand(body, item, parameter - 1),
                             origins[..]);
@@ -80,6 +98,9 @@ fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return 0;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             return origins[0];
         }
@@ -101,10 +122,22 @@ fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
 /// Candidate generation uses finite propagation. The checker does not trust this iteration.
 fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
     summary.relation mut@ proposed) void {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    suggest_bounded(bodies, entry, known, proposed, &work);
+}
+
+fn suggest_bounded(fir.func*@ bodies, u64 entry, summary.relation@ known,
+    summary.relation mut@ proposed, model.summary_budget mut* work) model.result {
+    if (!model.charge_summary(work, bodies.len)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
     u64 mut i = 0;
     while (i < bodies.len) {
         proposed[i] = known[i];
         if (i != entry && known[i].body == null) {
+            if (!model.charge_summary(work, bodies[i]->ty->params.len)) {
+                return model.missing(model.reason.limit, model.location(bodies[i]));
+            }
             proposed[i].body = bodies[i];
             proposed[i].case_count = boolean.count(bodies[i]);
         }
@@ -116,10 +149,16 @@ fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
         changed = false;
         i = 0;
         while (i < bodies.len) {
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, model.location(bodies[i]));
+            }
             if (i != entry && known[i].body == null) {
                 u32 mut input = 0;
                 while (input < proposed[i].case_count) {
-                    u32 origin = guess(bodies[i], input, proposed[..]);
+                    u32 origin = guess(bodies[i], input, proposed[..], work);
+                    if (work->exhausted) {
+                        return model.missing(model.reason.limit, model.location(bodies[i]));
+                    }
                     if (origin != proposed[i].cases[input]) {
                         proposed[i].cases[input] = origin;
                         changed = true;
@@ -131,6 +170,7 @@ fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
         }
         round += 1;
     }
+    return model.result{.outcome = model.outcome.proved};
 }
 
 fn available(fir.func* body, fir.operand item, slot@ slots) bool {
@@ -139,7 +179,7 @@ fn available(fir.func* body, fir.operand item, slot@ slots) bool {
 }
 
 fn result_origin(fir.func* body, fir.rvalue item, slot@ slots, u8@ values,
-    summary.relation@ proposed) u32 {
+    summary.relation@ proposed, model.summary_budget mut* work) u32 {
     if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
         fir.operand source = fir.rvalue_operand(body, item, 0);
         if (available(body, source, slots) && model.borrowed(fir.operand_type(body, source))) {
@@ -150,8 +190,11 @@ fn result_origin(fir.func* body, fir.rvalue item, slot@ slots, u8@ values,
     if (item.kind != fir.rvalue_kind.rv_call) {
         return 0;
     }
-    u32 parameter = called_origin(body, item, values, proposed);
+    u32 parameter = called_origin(body, item, values, proposed, work);
     if (parameter == 0 || parameter > item.ops_len) {
+        return 0;
+    }
+    if (!model.charge_summary(work, cast(item.ops_len, u64))) {
         return 0;
     }
     u32 mut i = 0;
@@ -180,7 +223,7 @@ fn result_origin(fir.func* body, fir.rvalue item, slot@ slots, u8@ values,
 }
 
 fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ values,
-    summary.relation@ proposed) bool {
+    summary.relation@ proposed, model.summary_budget mut* work) bool {
     switch (stmt->kind) {
     case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
         u32 local = stmt->local;
@@ -201,7 +244,7 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
         }
         types.node* ty = fir.place_type(body, stmt->place);
         if (model.borrowed(ty)) {
-            u32 origin = result_origin(body, stmt->value, slots[..], values[..], proposed);
+            u32 origin = result_origin(body, stmt->value, slots[..], values[..], proposed, work);
             if (origin == 0) {
                 return false;
             }
@@ -224,7 +267,11 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
 }
 
 /// Checks the complete reaching path under one exhaustive boolean input case.
-fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed) model.result {
+fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed,
+    model.summary_budget mut* work) model.result {
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64) + 2 * body->ty->params.len)) {
+        return model.missing(model.reason.limit, model.location(body));
+    }
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
@@ -233,19 +280,28 @@ fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ propose
         slots[i] = slot{true, true, model.borrowed(fir.local_at(body, i)->ty) ? i : 0};
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
-            if (!statement(body, stmt, slots[..], values[..], proposed)) {
-                return model.missing(model.reason.unsupported, stmt->loc);
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, stmt->loc);
+            }
+            if (!statement(body, stmt, slots[..], values[..], proposed, work)) {
+                model.reason why = work->exhausted ? model.reason.limit
+                    : model.reason.unsupported;
+                return model.missing(why, stmt->loc);
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return model.missing(model.reason.limit, term.loc);
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (expected == 0 || !slots[0].initialized || slots[0].origin != expected) {
                 return model.missing(model.reason.invalid_candidate, term.loc);
@@ -286,6 +342,15 @@ fn same_relation(summary.relation left, summary.relation right) bool {
 /// Recursive hypotheses describe normal returns. They supply no termination fact.
 fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
     summary.relation@ proposed) model.result {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return validate_bounded(bodies, entry, known, proposed, &work);
+}
+
+fn validate_bounded(fir.func*@ bodies, u64 entry, summary.relation@ known,
+    summary.relation@ proposed, model.summary_budget mut* work) model.result {
+    if (!model.charge_summary(work, 2 * bodies.len)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
     u64 mut i = 0;
     while (i < bodies.len) {
         fir.func* body = bodies[i];
@@ -296,6 +361,9 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
         } else {
             if (proposed[i].body != body) {
                 return model.missing(model.reason.body_identity, model.location(body));
+            }
+            if (!model.charge_summary(work, body->ty->params.len)) {
+                return model.missing(model.reason.limit, model.location(body));
             }
             u32 count = boolean.count(body);
             if (count == 0 || proposed[i].case_count != count || proposed[i].origin != 0 ||
@@ -320,7 +388,7 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
             u32 mut input = 0;
             while (input < proposed[i].case_count) {
                 model.result checked = check_case(bodies[i], input, proposed[i].cases[input],
-                    proposed);
+                    proposed, work);
                 if (checked.outcome != model.outcome.proved) {
                     return checked;
                 }
@@ -333,10 +401,22 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
 }
 
 fn derive(fir.func*@ bodies, u64 entry, summary.relation mut@ known) model.result {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return derive_bounded(bodies, entry, known, &work);
+}
+
+fn derive_bounded(fir.func*@ bodies, u64 entry, summary.relation mut@ known,
+    model.summary_budget mut* work) model.result {
+    if (!model.charge_summary(work, 2 * bodies.len)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
     summary.relation mut@ own proposed = new(summary.relation, bodies.len);
     defer del(proposed);
-    suggest(bodies, entry, known[..], proposed[..]);
-    model.result checked = validate(bodies, entry, known[..], proposed[..]);
+    model.result inferred = suggest_bounded(bodies, entry, known[..], proposed[..], work);
+    if (inferred.outcome != model.outcome.proved) {
+        return inferred;
+    }
+    model.result checked = validate_bounded(bodies, entry, known[..], proposed[..], work);
     if (checked.outcome == model.outcome.proved) {
         u64 mut i = 0;
         while (i < bodies.len) {
@@ -347,11 +427,20 @@ fn derive(fir.func*@ bodies, u64 entry, summary.relation mut@ known) model.resul
     return checked;
 }
 
-fn has_cases(fir.func*@ bodies, u64 entry, summary.relation@ known) bool {
+fn has_cases(fir.func*@ bodies, u64 entry, summary.relation@ known,
+    model.summary_budget mut* work) bool {
     u64 mut i = 0;
     while (i < bodies.len) {
-        if (i != entry && known[i].body == null && boolean.count(bodies[i]) > 1) {
-            return true;
+        if (!model.charge_summary(work, 1)) {
+            return false;
+        }
+        if (i != entry && known[i].body == null) {
+            if (!model.charge_summary(work, bodies[i]->ty->params.len)) {
+                return false;
+            }
+            if (boolean.count(bodies[i]) > 1) {
+                return true;
+            }
         }
         i += 1;
     }

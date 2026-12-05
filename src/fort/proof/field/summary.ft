@@ -110,11 +110,17 @@ fn is_supported(fir.func* body, fir.statement* stmt, relation@ known,
 /// Checks the complete footprint. An empty candidate cannot hide a body write.
 fn validate(fir.func* body, candidate proposed, relation@ known,
     summary.relation@ scalar) model.result {
+    model.summary_budget mut work = {model.MAX_SUMMARY_WORK, false};
+    return validate_bounded(body, proposed, known, scalar, &work);
+}
+
+fn validate_bounded(fir.func* body, candidate proposed, relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work) model.result {
     diag.loc at = model.location(body);
     if (proposed.body != body) {
         return model.missing(model.reason.body_identity, at);
     }
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return model.missing(model.reason.limit, at);
     }
     if (!proposed.complete || proposed.count > MAX_OPERATIONS) {
@@ -122,6 +128,9 @@ fn validate(fir.func* body, candidate proposed, relation@ known,
     }
     if (body->ty->elem->kind != types.type_kind.k_void) {
         return model.missing(model.reason.unsupported, at);
+    }
+    if (!model.charge_summary(work, cast(fir.local_count(body), u64))) {
+        return model.missing(model.reason.limit, at);
     }
     u32 mut i = 1;
     while (i < fir.local_count(body)) {
@@ -131,7 +140,11 @@ fn validate(fir.func* body, candidate proposed, relation@ known,
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    if (!model.charge_summary(work, cast(fir.block_count(body), u64))) {
+        return model.missing(model.reason.limit, at);
+    }
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
     u32 mut cursor = 0;
     u32 mut count = 0;
     while (!visited[cursor]) {
@@ -139,8 +152,18 @@ fn validate(fir.func* body, candidate proposed, relation@ known,
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_summary(work, 1)) {
+                return model.missing(model.reason.limit, stmt->loc);
+            }
             if (count >= proposed.count || proposed.operations[count] != stmt) {
                 return model.missing(model.reason.invalid_candidate, stmt->loc);
+            }
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee == fir.callee_kind.cl_fn &&
+                (!model.charge_summary(work, known.len + scalar.len) ||
+                 !model.charge_summary(work, cast(stmt->value.ops_len, u64)))) {
+                return model.missing(model.reason.limit, stmt->loc);
             }
             if (!is_supported(body, stmt, known, scalar)) {
                 return model.missing(model.reason.unsupported, stmt->loc);
@@ -149,6 +172,9 @@ fn validate(fir.func* body, candidate proposed, relation@ known,
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_summary(work, 1)) {
+            return model.missing(model.reason.limit, term.loc);
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (count != proposed.count) {
                 return model.missing(model.reason.invalid_candidate, term.loc);

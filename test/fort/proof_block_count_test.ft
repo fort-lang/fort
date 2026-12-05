@@ -1,0 +1,526 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| proof block tables ok
+import fort.fir;
+import fort.proof;
+import fort.proof.loops.infer;
+import fort.proof.loops;
+import fort.proof.loops.state;
+import fort.proof.model;
+import fort.proof.raw;
+import fort.proof.replay;
+import fort.proof.span;
+import fort.proof.span.induction;
+import proof_env;
+import proof_loop_env;
+import proof_loop_field_env;
+
+// Insert a chain before the statements. The last block keeps the original operations.
+fn delay(fir.func mut* body, u32 block, u32 count) u32 {
+    assert(fir.block_count(body) < count);
+    fir.terminator saved = fir.block_at(body, block)->term;
+    u32 mut previous = block;
+    while (fir.block_count(body) < count) {
+        u32 next = fir.block_new(body);
+        fir.block_mut(body, previous)->term = fir.term_goto(next, saved.loc, saved.stmt);
+        fir.block_mut(body, previous)->terminated = true;
+        previous = next;
+    }
+    fir.statement_vec mut statements = move(fir.block_mut(body, block)->statements);
+    fir.block_mut(body, previous)->statements = move(statements);
+    fir.block_set_terminator(body, previous, saved);
+    return previous;
+}
+
+fn scalar_boundary() void {
+    string[1] lines = {"fn main() i32 { return 7; }"};
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 block255 = delay(body, 0, 256);
+    assert(block255 == 255);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    u32 block256 = delay(body, block255, 257);
+    assert(block256 == 256);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.block_mut(body, 255)->term.target = fir.block_count(body);
+    model.result rejected = proof_env.prove(context);
+    assert(rejected.outcome == model.outcome.incomplete);
+    assert(rejected.reason == model.reason.invalid_fir && rejected.at.line == 1);
+}
+
+fn fault_in_last_block() void {
+    string[7] lines = {
+        "fn main() i32 {",
+        "    bool ready = true;",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return *view;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 last = delay(body, fir.block_count(body) - 1, 257);
+    bool mut read = false;
+    for (u32 mut i = 0; i < fir.block_statement_count(body, last); i += 1) {
+        fir.statement* stmt = fir.block_statement(body, last, i);
+        read = read || (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 6);
+    }
+    assert(last == 256 && read);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 6 && verdict.related.line == 5);
+}
+
+fn scalar_callees() void {
+    string[9] lines = {
+        "fn identity(i32* view) i32* { return view; }",
+        "fn select() fn (i32*) i32* { return identity; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    fn (i32*) i32* callback = select();",
+        "    i32 result = *callback(owner);",
+        "    del(owner);",
+        "    return result;",
+        "}",
+    };
+    string[3] names = {"main", "identity", "select"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[1], 0, 257);
+    u32 selector = delay(&context->bodies[2], 0, 259);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(&context->bodies[2], selector, 20000);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 2);
+}
+
+fn summary_attempts_share_the_scan_budget() void {
+    string[12] lines = {
+        "fn leaf(i32* view) i32* { return view; }",
+        "fn middle(i32* view) i32* { return leaf(view); }",
+        "fn outer(i32* view) i32* { return middle(view); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = outer(owner);",
+        "    i32 value = *view;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+        "",
+        "",
+    };
+    string[4] names = {"main", "outer", "middle", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    u32 last = delay(&context->bodies[1], 0, 257);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    u32 waiting = delay(&context->bodies[1], last, 8000);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(&context->bodies[1], waiting, 9000);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 3);
+}
+
+fn forward_validation_counts_discarded_calls() void {
+    string[11] lines = {
+        "fn leaf(i32* view) i32* { return view; }",
+        "fn forward(i32* view) i32* {",
+        "    leaf(view);",
+        "    return view;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 value = *forward(owner);",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[3] names = {"main", "leaf", "forward"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[2];
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    assert(fir.block_statement_count(body, 0) == 2);
+    fir.statement discarded = *fir.block_statement(body, 0, 0);
+    assert(discarded.value.kind == fir.rvalue_kind.rv_call && discarded.place.local != 0);
+    fir.terminator term = fir.block_at(body, 0)->term;
+    fir.block_mut(body, 0)->terminated = false;
+    for (u32 mut i = 1; i < 12000; i += 1) {
+        fir.block_append(body, 0, discarded);
+    }
+    fir.block_set_terminator(body, 0, term);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 3);
+}
+
+fn field_callee() void {
+    string[10] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* out, i32* value) void { out->view = value; }",
+        "fn main() i32 {",
+        "    box mut dest = {};",
+        "    i32 mut* own owner = new(i32);",
+        "    publish(&dest, owner);",
+        "    i32 value = *dest.view;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "publish"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[0], 0, 257);
+    delay(&context->bodies[1], 0, 259);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn raw_callee() void {
+    string[5] lines = {
+        "fn load(i32* input) i32 { return *input; }",
+        "fn main() i32 {",
+        "    i32 value = 7;",
+        "    return load(&value);",
+        "}",
+    };
+    string[2] names = {"main", "load"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[0], 0, 257);
+    delay(&context->bodies[1], 0, 259);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn path_steps(fir.func* body) u32 {
+    u32 mut steps = fir.block_count(body);
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        steps += fir.block_statement_count(body, block);
+    }
+    return steps;
+}
+
+fn scalar_budget(bool boolean_cases) void {
+    string[1] lines = {boolean_cases ? "fn entry(bool input) i32 { return 7; }" :
+        "fn entry() i32 { return 7; }"};
+    string[1] names = {"entry"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    u32 cases = boolean_cases ? 2 : 1;
+    u32 added = replay.MAX_STEPS / cases - path_steps(body);
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    u32 last = delay(body, 0, fir.block_count(body) + added);
+    assert(cases * path_steps(body) == replay.MAX_STEPS);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(body, last, fir.block_count(body) + 1);
+    assert(cases * path_steps(body) == replay.MAX_STEPS + cases);
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.at.line == returned.loc.line);
+    if (!boolean_cases) {
+        assert(limited.at.col == returned.loc.col);
+    }
+}
+
+fn nullness_alternatives_share_the_budget() void {
+    string[8] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    i32 mut result = 0;",
+        "    if (view == null) { result = 1; }",
+        "    return result;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    assert(fir.block_count(body) == 3);
+    fir.terminator split = fir.block_at(body, 0)->term;
+    assert(split.kind == fir.term_kind.tk_switch && split.arms_len == 1);
+    u32 empty = fir.term_arm(body, &split, 0).target;
+    u32 join = split.otherwise;
+    assert(empty != join && fir.block_at(body, empty)->term.target == join);
+    assert(fir.block_at(body, join)->term.kind == fir.term_kind.tk_return);
+    u32 mut tail = fir.block_statement_count(body, join) + 1;
+    u32 spare = replay.MAX_STEPS - path_steps(body) - tail;
+    delay(body, join, fir.block_count(body) + spare / 2);
+    tail += spare / 2;
+    if (spare % 2 != 0) {
+        delay(body, empty, fir.block_count(body) + 1);
+    }
+    assert(path_steps(body) + tail == replay.MAX_STEPS);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(body, empty, fir.block_count(body) + 1);
+    assert(path_steps(body) + tail == replay.MAX_STEPS + 1);
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.at.line == 7 && limited.at.col == 5);
+}
+
+fn a_violation_takes_priority_over_an_unproved_alternative() void {
+    string[9] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* tested = source();",
+        "    if (tested == null) { return *tested; }",
+        "    i32* other = source();",
+        "    return *other;",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 5);
+}
+
+fn check_call_budget(proof_env.env mut* context, u32 calls, u32 limit, u32 line) void {
+    fir.func mut* entry = &context->bodies[0];
+    fir.func mut* callee = &context->bodies[1];
+    u32 available = limit - path_steps(entry);
+    u32 added = available / calls - path_steps(callee);
+    delay(callee, 0, fir.block_count(callee) + added);
+    u32 mut last = fir.block_count(entry) - 1;
+    u32 remaining = available % calls;
+    if (remaining != 0) {
+        last = delay(entry, last, fir.block_count(entry) + remaining);
+    }
+    assert(path_steps(entry) + calls * path_steps(callee) == limit);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(entry, last, fir.block_count(entry) + 1);
+    assert(path_steps(entry) + calls * path_steps(callee) == limit + 1);
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.at.line == line && limited.at.col == 5);
+}
+
+fn raw_budget() void {
+    string[6] lines = {
+        "fn load(i32* input) i32 { return *input; }",
+        "fn main() i32 {",
+        "    i32 input = 7;",
+        "    i32 value = load(&input);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "load"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    check_call_budget(context, 1, raw.MAX_STEPS, 5);
+}
+
+fn span_budget() void {
+    string[27] mut lines = {};
+    lines[0] = "fn load(i32@ input) i32 { return cast(input.len, i32); }";
+    lines[1] = "fn main() i32 {";
+    lines[2] = "    i32 mut@ own input = new(i32, 2);";
+    lines[3] = "    i32 mut value = 0;";
+    u32 calls = 20;
+    for (u32 mut i = 0; i < calls; i += 1) {
+        lines[4 + i] = "    value = load(input);";
+    }
+    lines[24] = "    del(input);";
+    lines[25] = "    return value;";
+    lines[26] = "}";
+    string[2] names = {"main", "load"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    check_call_budget(context, calls, span.MAX_STEPS, 26);
+}
+
+fn counted_span_callee(bool exhaust) void {
+    string[15] prefix = {
+        "fn sum(i32@ items, u64 count) i32 {",
+        "    if (count > items.len) { return 0; }",
+        "    u64 mut index = 0;",
+        "    i32 mut total = 0;",
+        "    while (index < count) {",
+        "        total += items[index];",
+        "        index += 1;",
+        "    }",
+        "    return total;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own items = new(i32, 2);",
+        "    items[0] = 1;",
+        "    items[1] = 2;",
+        "    i32 mut value = 0;",
+    };
+    string[37] mut lines = {};
+    for (u32 mut i = 0; i < 15; i += 1) {
+        lines[i] = prefix[i];
+    }
+    u32 calls = exhaust ? 19 : 1;
+    for (u32 mut i = 0; i < calls; i += 1) {
+        lines[15 + i] = "    value = sum(items, 2);";
+    }
+    lines[34] = "    del(items);";
+    lines[35] = "    return value;";
+    lines[36] = "}";
+    string[2] names = {"main", "sum"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[0], 0, 257);
+    fir.func mut* body = &context->bodies[1];
+    u32 mut head = 0;
+    induction.candidate mut plan = induction.suggest(body, head);
+    while (!plan.valid && head < fir.block_count(body)) {
+        head += 1;
+        plan = induction.suggest(body, head);
+    }
+    assert(plan.valid && induction.validate(body, head, plan).valid);
+    delay(body, plan.enters, exhaust ? 480 : 259);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(induction.validate(body, head, plan).valid);
+    model.result verdict = proof_env.prove(context);
+    if (exhaust) {
+        assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+    }
+}
+
+fn nullness_alternatives_share_a_join() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* first = source();",
+        "    i32* second = source();",
+        "    i32 mut result = 0;",
+        "    if (first == null) { result = 1; }",
+        "    if (second == null) { result = 2; }",
+        "    return result;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    delay(body, fir.block_count(body) - 1, 257);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn a_split_keeps_its_prefix_marks() void {
+    string[11] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    bool mut again = true;",
+        "    while (again) {",
+        "        if (view != null) { return 0; }",
+        "        again = false;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[0], 0, 257);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 6);
+}
+
+fn loop_limits_stay_in_force() void {
+    proof_env.env mut* own context = proof_loop_env.make(1, false, false);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    delay(body, 0, 257);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    state.limits mut bounds = state.default_limits();
+    bounds.work = 16;
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(proposed->failure.outcome == model.outcome.incomplete);
+    assert(proposed->failure.reason == model.reason.limit);
+    delay(body, 0, fir.block_count(body) + state.MAX_STATES);
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+}
+
+fn loop_reaches_its_fault() void {
+    proof_env.env mut* own context = proof_loop_env.make(2, false, false);
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[0], 0, 257);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 11 && verdict.related.line == 13);
+}
+
+fn loop_calls_a_large_field_helper() void {
+    proof_env.env mut* own context = proof_loop_field_env.case_4();
+    defer proof_env.drop_made(move(context));
+    delay(&context->bodies[1], 0, 259);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn recursive_callee(u32 blocks) void {
+    string[10] lines = {
+        "fn choose(bool again, i32* view) i32* {",
+        "    if (again) { return choose(false, view); }",
+        "    return view;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 value = *choose(true, owner);",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    u32 decision = delay(&context->bodies[1], 0, 259);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    delay(&context->bodies[1], decision, blocks);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 2);
+}
+
+fn main() i32 {
+    scalar_boundary();
+    summary_attempts_share_the_scan_budget();
+    forward_validation_counts_discarded_calls();
+    fault_in_last_block();
+    scalar_callees();
+    field_callee();
+    raw_callee();
+    scalar_budget(false);
+    scalar_budget(true);
+    nullness_alternatives_share_the_budget();
+    a_violation_takes_priority_over_an_unproved_alternative();
+    raw_budget();
+    span_budget();
+    counted_span_callee(false);
+    counted_span_callee(true);
+    nullness_alternatives_share_a_join();
+    a_split_keeps_its_prefix_marks();
+    loop_reaches_its_fault();
+    loop_limits_stay_in_force();
+    loop_calls_a_large_field_helper();
+    // The shorter prefix exhausts validation. The longer one exhausts the proposal.
+    recursive_callee(7000);
+    recursive_callee(20000);
+    println("proof block tables ok");
+    return 0;
+}
