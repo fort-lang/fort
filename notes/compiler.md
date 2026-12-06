@@ -1555,7 +1555,10 @@ came here.
   move from disjoint storage. Each parameter's storage ends at the return of its call.
   To fill that slot early, the translator proves source separation and checks the remaining
   argument operations for reads through aliases. An indirect source needs a same-block chain
-  of copies from the address of a named local. Each scan examines at most 16 statements.
+  of copies from the address of a named local. The forward scan checks reads by scalar operations.
+  It can follow a check to its unique continuation if the report uses scalar values or immutable
+  bytes. It checks the guard's condition and report operands too.
+  Each scan examines at most 16 statements or terminators.
   With no proof, the move keeps its value in a private slot. The translator fills the ABI slot
   after all argument reads (spec/fir.md 12.1). `fir_llvm.cast_value` and `fir_llvm.overflow_call`
   write the cast and the overflow intrinsic; until T-255 they were `gen_expr.gen_cast_value` and

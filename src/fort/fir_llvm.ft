@@ -25,7 +25,7 @@ u32 BITS_16 = 16;
 u32 BITS_32 = 32;
 u32 BITS_64 = 64;
 
-// Maximum statements to examine on each side of a held move.
+// Maximum statements and terminators to examine on each side of a held move.
 u32 MOVE_SCAN_LIMIT = 16;
 
 /// How the translator stores a local (spec/fir.md 12.1).
@@ -1282,17 +1282,44 @@ fn distinct_indirect_source(translator* t, fir.place p) bool {
 
 // Prove that the rest of the actuals cannot read an old alias to this call slot.
 fn direct_call_setup(translator* t, u32 slot) bool {
+    u32 mut block = t->block;
     u32 mut at = t->statement + 1;
-    u32 count = fir.block_statement_count(t->f, t->block);
-    while (at < count && at - t->statement <= MOVE_SCAN_LIMIT) {
-        fir.statement* s = fir.block_statement(t->f, t->block, at);
+    for (u32 mut step = 0; step < MOVE_SCAN_LIMIT; step += 1) {
+        if (at == fir.block_statement_count(t->f, block)) {
+            fir.terminator* term = &fir.block_at(t->f, block)->term;
+            // V11 gives the success block one predecessor. The failure block ends the path.
+            if (term->kind != fir.term_kind.tk_check || term->target <= block) {
+                return false;
+            }
+            // Failure can read scalar values and immutable text. A reference can name the slot.
+            for (u32 mut i = 0; i < term->args_len; i += 1) {
+                fir.operand reported = fir.operand_at(t->f, term->args_first + i);
+                types.type_kind kind = fir.operand_type(t->f, reported)->kind;
+                if (kind != types.type_kind.k_prim && kind != types.type_kind.k_enum &&
+                    (reported.kind != fir.operand_kind.ok_const ||
+                     reported.value.kind != fir.const_kind.ck_bytes)) {
+                    return false;
+                }
+            }
+            fir.place mut read = {};
+            for (u32 mut i = 0; fir.term_reads_place(t->f, term, i, &read); i += 1) {
+                if (!fir.place_fixed(t->f, read) || read.local == slot) {
+                    return false;
+                }
+            }
+            block = term->target;
+            at = 0;
+            continue;
+        }
+        fir.statement* s = fir.block_statement(t->f, block, at);
         if (s->kind != fir.stmt_kind.st_assign || s->place.base != fir.base_kind.bk_local ||
             s->place.proj_len != 0) {
             return false;
         }
         fir.rvalue_kind k = s->value.kind;
         if (k != fir.rvalue_kind.rv_use && k != fir.rvalue_kind.rv_cast &&
-            k != fir.rvalue_kind.rv_call) {
+            k != fir.rvalue_kind.rv_call && k != fir.rvalue_kind.rv_not &&
+            k != fir.rvalue_kind.rv_fneg && !fir.rvalue_is_binary(k)) {
             return false;
         }
         fir.operand mut o = fir.operand{};
@@ -1301,12 +1328,15 @@ fn direct_call_setup(translator* t, u32 slot) bool {
         while (fir.stmt_reads(t->f, s, i, &o)) {
             if (o.kind != fir.operand_kind.ok_const) {
                 fir.place p = o.place;
-                if (p.base != fir.base_kind.bk_local || p.proj_len != 0) {
+                if (!fir.place_fixed(t->f, p)) {
                     return false;
                 }
                 if (p.local == slot) {
-                    passes_slot = k == fir.rvalue_kind.rv_call &&
-                        o.kind == fir.operand_kind.ok_move;
+                    if (k != fir.rvalue_kind.rv_call || o.kind != fir.operand_kind.ok_move ||
+                        p.proj_len != 0) {
+                        return false;
+                    }
+                    passes_slot = true;
                 }
             }
             i += 1;
