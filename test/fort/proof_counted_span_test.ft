@@ -6,6 +6,7 @@ import fort.diag;
 import fort.fir;
 import fort.proof.model;
 import fort.proof.span.induction;
+import fort.proof.visits;
 import proof_env;
 
 fn find_head(fir.func* body) u32 {
@@ -18,7 +19,7 @@ fn find_head(fir.func* body) u32 {
     panic("expected a counted span loop");
 }
 
-fn check_candidate(fir.func* body) void {
+fn check_candidate(fir.func mut* body) void {
     u32 head = find_head(body);
     induction.candidate plan = induction.suggest(body, head);
     induction.candidate mut wrong = plan;
@@ -34,6 +35,18 @@ fn check_candidate(fir.func* body) void {
     wrong.exits = head;
     assert(!induction.validate(body, head, wrong).valid);
     assert(!induction.validate(body, fir.block_count(body), plan).valid);
+
+    visits.table mut scratch = {};
+    defer del(scratch.marks);
+    defer del(scratch.blocks);
+    fir.block mut* first = fir.block_mut(body, plan.enters);
+    fir.terminator saved = first->term;
+    assert(plan.enters != 0 && saved.kind == fir.term_kind.tk_check);
+    first->term = fir.term_goto(plan.enters, saved.loc, saved.stmt);
+    assert(!induction.validate_with_marks(body, head, plan, &scratch).valid);
+    first->term = saved;
+    assert(induction.validate_with_marks(body, head, plan, &scratch).valid);
+    assert(induction.validate_with_marks(body, head, plan, &scratch).valid);
 }
 
 fn copy_prefix(string invocation, bool check_plan) void {
@@ -71,7 +84,7 @@ fn copy_prefix(string invocation, bool check_plan) void {
     assert(verdict.outcome == model.outcome.proved && verdict.reason == model.reason.none);
     if (check_plan) {
         assert(verdict.source.line == 16);
-        check_candidate(context->closure[1]);
+        check_candidate(&context->bodies[1]);
     }
 }
 

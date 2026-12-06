@@ -13,6 +13,7 @@ import fort.proof.model;
 import fort.proof.span.certificate;
 import fort.proof.span.induction;
 import fort.proof.span.window;
+import fort.proof.visits;
 import fort.types;
 
 u32 MAX_STORAGE = 1024;
@@ -51,6 +52,7 @@ struct state {
     types.table mut* own layouts;
     bool mut@ visiting;
     bool mut@ checked;
+    visits.cache mut* visits;
     u64 depth;
     u32 issued;
     u32 steps;
@@ -108,6 +110,14 @@ fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
     flow->result.reason = why;
     flow->result.at = at;
     return false;
+}
+
+fn charge(state mut* flow, diag.loc at) bool {
+    if (flow->steps == MAX_STEPS) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += 1;
+    return true;
 }
 
 fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut* identity) bool {
@@ -790,10 +800,9 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
     while (block != head) {
         for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            if (flow->steps == MAX_STEPS) {
-                return fail(flow, model.reason.limit, stmt->loc, false);
+            if (!charge(flow, stmt->loc)) {
+                return false;
             }
-            flow->steps += 1;
             if (!apply(bodies, body, stmt, current, flow)) {
                 if (!reached && flow->result.outcome == model.outcome.violation) {
                     return fail(flow, model.reason.unsupported, flow->result.at, false);
@@ -802,6 +811,9 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
             }
         }
         fir.terminator* term = &fir.block_at(body, block)->term;
+        if (!charge(flow, term->loc)) {
+            return false;
+        }
         if (induction.check_edge(term)) {
             datum mut condition = {};
             if (!operand(body, term->cond, current, flow, term->loc, &condition)) {
@@ -916,18 +928,15 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut visited = visits.acquire_trace(flow->visits, flow->depth - 1, body);
+    defer visits.clear_trace(&visited);
     u32 mut block = 0;
-    while (!visited[block]) {
-        visited[block] = true;
+    while (!visited.marks[block]) {
+        visits.mark(&visited, block);
         i = 0;
         while (i < fir.block_statement_count(body, block)) {
-            if (flow->steps == MAX_STEPS) {
-                return fail(flow, model.reason.limit,
-                    fir.block_statement(body, block, i)->loc, false);
-            }
-            flow->steps += 1;
-            if (!apply(bodies, body, fir.block_statement(body, block, i), current, flow)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, current, flow)) {
                 return false;
             }
             if (flow->result.termination != model.termination.none) {
@@ -937,6 +946,9 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             i += 1;
         }
         fir.terminator term = fir.block_at(body, block)->term;
+        if (!charge(flow, term.loc)) {
+            return false;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (body->ty->elem->kind != types.type_kind.k_void) {
                 if (!available(current, flow, 0)) {
@@ -983,7 +995,8 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             u32 next = boolean_target(body, &term, condition.integer != 0);
             induction.candidate plan = induction.suggest(body, block);
             if (plan.valid && next == plan.enters) {
-                induction.checked_path path = induction.validate(body, block, plan);
+                induction.checked_path path = induction.validate_with_marks(body, block,
+                    plan, &flow->visits->induction);
                 if (path.valid) {
                     if (!repeat_loop(bodies, body, block, plan, &path, current, flow)) {
                         return false;
@@ -993,7 +1006,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
                         return true;
                     }
                     // Replay the comparison with the exit index.
-                    visited[block] = false;
+                    visits.clear_last(&visited);
                     continue;
                 }
             }
@@ -1075,6 +1088,9 @@ fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* cod
     defer del(checked);
     flow->visiting = visiting[..];
     flow->checked = checked[..];
+    visits.cache mut* own saved_visits = new(visits.cache);
+    defer visits.drop(move(saved_visits));
+    flow->visits = saved_visits;
     flow->globals = globals;
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);

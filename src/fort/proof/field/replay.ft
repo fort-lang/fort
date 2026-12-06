@@ -5,6 +5,7 @@ import fort.proof.field.summary as field_summary;
 import fort.proof.model;
 import fort.proof.replay;
 import fort.proof.summary;
+import fort.proof.visits;
 import fort.types;
 
 u32 MAX_STEPS = 16384;
@@ -20,6 +21,7 @@ struct storage {
 }
 
 struct state {
+    visits.cache mut* visits;
     replay.state scalar;
     u32[model.MAX_LOCALS] objects;
     storage[model.MAX_LOCALS + 1] storage;
@@ -457,10 +459,13 @@ fn walk_body(fir.func* body, state mut* flow, field_summary.relation@ known,
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ visited = visits.acquire(flow->visits, flow->depth - 1, body);
+    u32 mut marked = 0;
+    defer visits.clear_path(body, visited, marked);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
+        marked += 1;
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
@@ -502,6 +507,9 @@ fn walk(fir.func* body, field_summary.relation@ known, summary.relation@ scalar)
         return model.missing(model.reason.unsupported, model.location(body));
     }
     state mut flow = {.depth = 1};
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    flow.visits = saved;
     if (!walk_body(body, &flow, known, scalar, true)) {
         return flow.scalar.result;
     }

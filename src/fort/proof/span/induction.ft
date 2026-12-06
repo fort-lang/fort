@@ -3,6 +3,7 @@ import fort.consts;
 import fort.fir;
 import fort.prim;
 import fort.proof.model;
+import fort.proof.visits;
 import fort.types;
 
 struct interval {
@@ -156,9 +157,17 @@ fn successor(fir.func* body, fir.rvalue value) bool {
         consts.cv_to_u64(one.value.value, &literal) && literal == 1;
 }
 
-/// Check the full path before replay widens the index or forgets any scalar value.
 fn validate(fir.func* body, u32 head, candidate plan) checked_path {
-    if (fir.block_count(body) > model.MAX_BLOCKS || fir.local_count(body) > model.MAX_LOCALS) {
+    visits.table mut scratch = {};
+    defer del(scratch.marks);
+    defer del(scratch.blocks);
+    return validate_with_marks(body, head, plan, &scratch);
+}
+
+/// Check the full path before replay widens the index or forgets any scalar value.
+fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mut* scratch)
+    checked_path {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return checked_path{};
     }
     candidate actual = suggest(body, head);
@@ -168,13 +177,16 @@ fn validate(fir.func* body, u32 head, candidate plan) checked_path {
         return checked_path{};
     }
     checked_path mut path = {};
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ visited = visits.acquire_marks(scratch, body);
+    u32 mut marked = 0;
+    defer visits.clear_from(body, visited, plan.enters, marked);
     u32 mut block = plan.enters;
     while (block != head) {
         if (visited[block] || block == plan.exits) {
             return checked_path{};
         }
         visited[block] = true;
+        marked += 1;
         fir.terminator* term = &fir.block_at(body, block)->term;
         if (term->kind != fir.term_kind.tk_goto && !check_edge(term)) {
             return checked_path{};
