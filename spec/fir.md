@@ -1795,7 +1795,11 @@ does not read the tree and it does not read the build mode.
   The source cannot overlap the slot. The remaining argument evaluation cannot observe the slot.
   A whole move from distinct fixed local storage gives the first proof.
   An indirect move can also give that proof from a local address and copy chain in the same block.
-  The translator checks the rest of the block up to the call for direct setup and operands.
+  The translator checks the setup and call operands for reads through aliases.
+  Pure scalar operations use the same check on their operands.
+  It can follow a forward check when V11 gives its continuation one predecessor.
+  The failure report can use scalar values or immutable bytes.
+  Each place read by the setup belongs to fixed local storage distinct from the argument slot.
   Without both proofs, the move keeps its value in a separate slot and clears its source.
   The translator fills the ABI slot after the remaining argument reads and before the call.
   This delay applies only to a whole argument temporary with one definition and one read in the

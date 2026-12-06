@@ -315,6 +315,113 @@ fn a_held_owning_argument_uses_one_copy_slot(bool indirect) void {
     }
 }
 
+fn pure_setup_after_a_bounds_check_keeps_one_call_slot() void {
+    llvm_env.env mut* own e = llvm_env.make();
+    defer llvm_env.drop_made(move(e));
+    string[7] mut lines = {
+        "struct record { u8[3145728] data; i32 mut* own value; }",
+        "fn take(record argument, i32 count) i32 { del(argument.value); return count; }",
+        "fn feed(u64 index) i32 {",
+        "    record argument = {};",
+        "    i32[1] values = {7};",
+        "",
+        "}",
+    };
+    string[4] tails = {
+        "    return take(move(argument), values[index]);",
+        "    return take(move(argument), values[index] | 1);",
+        "    return take(move(argument), values[index] + 1);",
+        "    return take(move(argument), ~values[index]);",
+    };
+    pass_env.mode[2] modes = {pass_env.CHECKED, pass_env.RELEASE};
+    for (pass_env.mode build : modes) {
+        for (string tail : tails) {
+            lines[5] = tail;
+            string got = llvm_env.lowered_whole(e, lines[..], "feed", build);
+            llvm_env.verified(e, got);
+            assert(str.find(got, "%argument.1 = alloca %struct.main.record") >= 0);
+            assert(str.find(got, "%tmp0 = alloca %struct.main.record") >= 0);
+            assert(str.find(got, "%tmp1") < 0);
+            i64 copy_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0,");
+            i64 guard_at = str.find(got, "icmp uge i64");
+            i64 load_at = str.find(got,
+                "getelementptr inbounds [1 x i32], ptr %values.2, i64 0, i64 %");
+            i64 call_at = str.find(got, "call i32 @\"main.take\"(ptr %tmp0, i32 ");
+            assert(copy_at >= 0 && copy_at < guard_at && guard_at < load_at && load_at < call_at);
+        }
+    }
+}
+
+fn uncertain_argument_setup_keeps_a_private_slot() void {
+    llvm_env.env mut* own e = llvm_env.make();
+    defer llvm_env.drop_made(move(e));
+    string[12] lines = {
+        "fn eat(u8@ own s, u32 n) void { del(s); }",
+        "fn indirect(u8@ own s, u32@ values, u64 index) void {",
+        "    eat(move(s), values[index] | 1);",
+        "}",
+        "fn unknown(u8@ own mut* s, u64 index) void {",
+        "    u32[1] values = {7};",
+        "    eat(move(*s), values[index]);",
+        "}",
+        "fn join(u8@ own s, u64 index, bool select) void {",
+        "    u32[1] values = {7};",
+        "    eat(move(s), select ? values[index] : 0);",
+        "}",
+    };
+    string[3] names = {"indirect", "unknown", "join"};
+    pass_env.mode[2] modes = {pass_env.CHECKED, pass_env.RELEASE};
+    for (pass_env.mode build : modes) {
+        for (string name : names) {
+            string got = llvm_env.lowered_whole(e, lines[..], name, build);
+            llvm_env.verified(e, got);
+            bool join = name == "join";
+            assert(str.find(got, join ? "%tmp2 = alloca %fort.span" :
+                "%tmp0 = alloca %fort.span") >= 0);
+            assert(str.find(got, "%tmp1 = alloca %fort.span") >= 0);
+            i64 held = str.find(got, join ?
+                "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp2, ptr align 8 %s.in" :
+                "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1,");
+            i64 guard = str.find(got, "icmp uge i64");
+            i64 copy_at = str.find(got, join ?
+                "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %tmp2" :
+                "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %tmp1");
+            i64 call_at = str.find(got, join ?
+                "call void @\"main.eat\"(ptr %tmp1, i32 " :
+                "call void @\"main.eat\"(ptr %tmp0, i32 ");
+            assert(held >= 0 && held < guard && guard < copy_at && copy_at < call_at);
+        }
+    }
+}
+
+fn a_reference_in_a_failure_report_needs_a_private_slot() void {
+    llvm_env.env mut* own e = llvm_env.make();
+    defer llvm_env.drop_made(move(e));
+    string[5] lines = {
+        "fn eat(u8@ own source, u32 value) void { del(source); }",
+        "fn feed(u8@ own source, u32 count, char* label) void {",
+        "    u32 value = 7;",
+        "    eat(move(source), value << count);",
+        "}",
+    };
+    fir.func mut* own body = llvm_env.lower_made(e, lines[..], "feed", pass_env.CHECKED);
+    defer fir.func_drop_made(move(body));
+    fir.terminator check = fir.block_at(body, 0)->term;
+    assert(check.kind == fir.term_kind.tk_check && check.check == fir.check_kind.chk_shift);
+    string plain = llvm_env.whole(e, body);
+    llvm_env.verified(e, plain);
+    assert(str.find(plain, "%tmp0 = alloca %fort.span") >= 0);
+    assert(str.find(plain, "%tmp1 = alloca %fort.span") < 0);
+
+    u32 report = check.args_first + 1;
+    body->ops.items[report] = fir.operand_copy(fir.place_local(3));
+    pass_env.verified(&e->low, body, "shift report with a reference argument");
+    string deferred = llvm_env.whole(e, body);
+    llvm_env.verified(e, deferred);
+    assert(str.find(deferred, "%tmp1 = alloca %fort.span") >= 0);
+    assert(str.find(deferred, "call void @\"main.eat\"(ptr %tmp0, i32 ") >= 0);
+}
+
 fn an_unknown_argument_source_keeps_a_private_slot() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
@@ -809,6 +916,9 @@ fn main() i32 {
     a_moved_argument_is_copied_then_zeroed();
     a_held_owning_argument_uses_one_copy_slot(false);
     a_held_owning_argument_uses_one_copy_slot(true);
+    pure_setup_after_a_bounds_check_keeps_one_call_slot();
+    uncertain_argument_setup_keeps_a_private_slot();
+    a_reference_in_a_failure_report_needs_a_private_slot();
     an_unknown_argument_source_keeps_a_private_slot();
     an_observable_argument_slot_keeps_the_intermediate(true);
     an_observable_argument_slot_keeps_the_intermediate(false);
