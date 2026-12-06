@@ -9,6 +9,8 @@ import fort.proof.summary;
 import fort.proof.foreign;
 import fort.types;
 
+u32 MAX_STEPS = 16384;
+
 struct cell {
     bool active;
     bool initialized;
@@ -59,6 +61,14 @@ fn violate(state mut* flow, model.reason why, diag.loc at) bool {
     flow->result.reason = why;
     flow->result.at = at;
     return false;
+}
+
+fn charge(state mut* flow, u32 mut* steps, diag.loc at) bool {
+    if (*steps == MAX_STEPS) {
+        return refuse(flow, model.reason.limit, at);
+    }
+    *steps += 1;
+    return true;
 }
 
 fn live(state mut* flow, u32 identity, diag.loc at) bool {
@@ -616,9 +626,15 @@ fn record_nullness(state mut* flow, u32 source, u8 is_null, u32 locals) void {
     }
 }
 
+struct path_marks {
+    bool mut@ visited;
+    u32 mut@ order;
+    u32 used;
+}
+
 // Check both alternatives under the fact from this exact comparison.
 fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
-    fir.terminator term, bool[model.MAX_BLOCKS] visited, u32 mut* splits) model.result {
+    fir.terminator term, path_marks mut* marks, u32 mut* splits, u32 mut* steps) model.result {
     if (term.cond.kind != fir.operand_kind.ok_copy || !model.direct(body, term.cond.place)) {
         return model.missing(model.reason.unsupported, term.loc);
     }
@@ -641,11 +657,18 @@ fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
     if (present_next == 0 || empty_next == 0) {
         return model.missing(model.reason.unsupported, term.loc);
     }
-    model.result present = walk_path(body, known, flow, present_next - 1, visited, splits);
+    u32 prefix = marks->used;
+    model.result present = walk_path(body, known, flow, present_next - 1, marks, splits, steps);
     if (present.outcome == model.outcome.violation) {
         return present;
     }
-    model.result absent = walk_path(body, known, empty, empty_next - 1, visited, splits);
+    // Keep the marks that both alternatives inherit from the parent path.
+    while (marks->used > prefix) {
+        marks->used -= 1;
+        u32 block = marks->order[marks->used];
+        marks->visited[block] = false;
+    }
+    model.result absent = walk_path(body, known, empty, empty_next - 1, marks, splits, steps);
     if (absent.outcome == model.outcome.violation ||
         (present.outcome == model.outcome.proved &&
          (absent.outcome != model.outcome.proved || present.source.file.len == 0))) {
@@ -655,17 +678,23 @@ fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
 }
 
 fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut cursor,
-    bool[model.MAX_BLOCKS] mut visited, u32 mut* splits) model.result {
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    path_marks mut* marks, u32 mut* splits, u32 mut* steps) model.result {
+    while (!marks->visited[cursor]) {
+        marks->visited[cursor] = true;
+        marks->order[marks->used] = cursor;
+        marks->used += 1;
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
-            if (!apply(body, fir.block_statement(body, cursor, i), flow, known)) {
+            fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!charge(flow, steps, stmt->loc) || !apply(body, stmt, flow, known)) {
                 return flow->result;
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!charge(flow, steps, term.loc)) {
+            return flow->result;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (!readable(flow, 0)) {
                 return model.missing(model.reason.unavailable, term.loc);
@@ -699,7 +728,7 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
             }
             u32 next = boolean.target(body, term, flow->booleans[..]);
             if (next == 0) {
-                return walk_null_paths(body, known, flow, term, visited, splits);
+                return walk_null_paths(body, known, flow, term, marks, splits, steps);
             }
             cursor = next - 1;
             continue;
@@ -718,12 +747,13 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
 }
 
 /// The proof driver verifies FIR and validates `known` before this walk.
-fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
+fn walk_case_with_steps(fir.func* body, summary.relation@ known, u32 input, u32 mut* steps)
+    model.result {
     diag.loc at = model.location(body);
     if (!model.scalar(body->ty->elem) || input >= boolean.count(body)) {
         return model.missing(model.reason.unsupported, at);
     }
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return model.missing(model.reason.limit, at);
     }
     state mut flow = {};
@@ -746,21 +776,31 @@ fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] visited = {};
+    bool mut@ own visited = new(bool, fir.block_count(body));
+    defer del(visited);
+    u32 mut@ own order = new(u32, fir.block_count(body));
+    defer del(order);
+    path_marks mut marks = {.visited = visited[..], .order = order[..]};
     u32 mut splits = 0;
-    return walk_path(body, known, &flow, 0, visited, &splits);
+    return walk_path(body, known, &flow, 0, &marks, &splits, steps);
 }
 
-/// An unconditioned entry checks the complete boolean input product with fresh states.
+fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
+    u32 mut steps = 0;
+    return walk_case_with_steps(body, known, input, &steps);
+}
+
+/// Each Boolean case has fresh storage facts. All cases use the same step budget.
 fn walk(fir.func* body, summary.relation@ known) model.result {
     u32 cases = boolean.count(body);
     if (cases == 0) {
         return model.missing(model.reason.unsupported, model.location(body));
     }
     model.result mut verdict = {};
+    u32 mut steps = 0;
     u32 mut input = 0;
     while (input < cases) {
-        model.result checked = walk_case(body, known, input);
+        model.result checked = walk_case_with_steps(body, known, input, &steps);
         if (checked.outcome == model.outcome.violation) {
             return checked;
         }

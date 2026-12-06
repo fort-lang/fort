@@ -5,6 +5,7 @@ import fort.fir;
 import fort.prim;
 import fort.proof.access;
 import fort.proof.model;
+import fort.proof.visits;
 import fort.types;
 
 u32 MAX_STORAGE = 1024;
@@ -29,6 +30,7 @@ struct source {
 }
 
 struct state {
+    visits.cache mut* visits;
     source[MAX_STORAGE + 1] sources;
     bool mut@ visiting;
     bool mut@ checked;
@@ -80,6 +82,14 @@ fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
     flow->result.reason = why;
     flow->result.at = at;
     return false;
+}
+
+fn charge(state mut* flow, diag.loc at) bool {
+    if (flow->steps == MAX_STEPS) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += 1;
+    return true;
 }
 
 fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut* identity) bool {
@@ -403,23 +413,25 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    bool mut@ visited = visits.acquire(flow->visits, flow->depth - 1, body);
+    u32 mut marked = 0;
+    defer visits.clear_path(body, visited, marked);
     u32 mut block = 0;
     while (!visited[block]) {
         visited[block] = true;
+        marked += 1;
         i = 0;
         while (i < fir.block_statement_count(body, block)) {
-            if (flow->steps == MAX_STEPS) {
-                return fail(flow, model.reason.limit,
-                    fir.block_statement(body, block, i)->loc, false);
-            }
-            flow->steps += 1;
-            if (!apply(bodies, body, fir.block_statement(body, block, i), current, flow)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, current, flow)) {
                 return false;
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, block)->term;
+        if (!charge(flow, term.loc)) {
+            return false;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (body->ty->elem->kind != types.type_kind.k_void && !available(current, 0)) {
                 return fail(flow, model.reason.unavailable, term.loc, false);
@@ -465,6 +477,9 @@ fn walk(fir.func*@ bodies, u64 entry) model.result {
     }
     state mut* own flow = new(state);
     defer del(flow);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    flow->visits = saved;
     bool mut@ own visiting = new(bool, bodies.len);
     defer del(visiting);
     bool mut@ own checked = new(bool, bodies.len);
