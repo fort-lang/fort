@@ -4,28 +4,40 @@ import fort.diag;
 import fort.fir;
 import fort.prim;
 import fort.proof.access;
+import fort.proof.field.summary as fields;
 import fort.proof.model;
 import fort.types;
 
 u32 MAX_STORAGE = 1024;
+u32 MAX_VALUE_SLOTS = 2 * MAX_STORAGE;
 u32 MAX_STEPS = 16384;
 
 struct cell {
     bool active;
-    bool initialized;
+    bool preinitialized;
     u32 storage;
-    access.fact value;
 }
 
 struct frame {
     cell[model.MAX_LOCALS] slots;
+    u32 statement;
+    u32 first_temporary;
+}
+
+struct stored {
+    bool initialized;
+    access.fact value;
+    u32 written;
 }
 
 struct source {
     access.object storage;
     bool allocation;
+    bool uncertain_end;
     diag.loc created;
     diag.loc retired;
+    u32 first;
+    u32 next_temporary;
 }
 
 struct retry {
@@ -35,14 +47,28 @@ struct retry {
 
 struct state {
     source[MAX_STORAGE + 1] sources;
+    stored[MAX_VALUE_SLOTS + 1] values;
     bool mut@ visiting;
     bool mut@ checked;
     model.overwrite_facts overwrites;
     u64 depth;
     u32 issued;
+    u32 slots_used;
     u32 steps;
     retry mut* progress;
     model.result result;
+}
+
+struct selection {
+    access.fact address;
+    u32 slot;
+}
+
+struct result_link {
+    u32 block;
+    u32 first;
+    u32 last;
+    bool unsupported;
 }
 
 fn scalar(types.node* ty) bool {
@@ -50,16 +76,18 @@ fn scalar(types.node* ty) bool {
 }
 
 fn reference(types.node* ty) bool {
-    return ty != null && ty->kind == types.type_kind.k_ptr && scalar(ty->elem);
+    return ty != null && ty->kind == types.type_kind.k_ptr &&
+        (scalar(ty->elem) || (!ty->is_own &&
+         (model.borrowed(ty->elem) || fields.is_structure(ty->elem))));
 }
 
 fn slot_type(types.node* ty) bool {
-    return scalar(ty) || reference(ty) || ty->kind == types.type_kind.k_void;
+    return scalar(ty) || reference(ty) || fields.is_structure(ty) ||
+        ty->kind == types.type_kind.k_void;
 }
 
 fn owner_signature(types.node* signature) bool {
-    if (signature == null || signature->kind != types.type_kind.k_fn ||
-        !reference(signature->elem) || !signature->elem->is_own) {
+    if (signature == null || signature->kind != types.type_kind.k_fn) {
         return false;
     }
     types.node* mut owner = null;
@@ -72,7 +100,94 @@ fn owner_signature(types.node* signature) bool {
             owner = formal;
         }
     }
-    return owner != null && types.type_assignable(signature->elem, owner);
+    return owner != null && ((reference(signature->elem) && signature->elem->is_own &&
+        types.type_assignable(signature->elem, owner)) || scalar(signature->elem) ||
+        signature->elem->kind == types.type_kind.k_void);
+}
+
+fn address_slot(types.node* ty) bool {
+    return scalar(ty) || model.borrowed(ty);
+}
+
+fn result_temporary(fir.func* body, fir.place at) bool {
+    if (!model.direct(body, at) || fir.local_at(body, at.local)->kind != fir.local_kind.lk_temp) {
+        return false;
+    }
+    types.node* ty = fir.place_type(body, at);
+    return scalar(ty) || model.borrowed(ty);
+}
+
+fn reads_result(fir.func* body, fir.statement* from, fir.statement* next) bool {
+    if (next->stmt != from->stmt || next->kind != fir.stmt_kind.st_assign ||
+        (next->value.kind != fir.rvalue_kind.rv_use &&
+         next->value.kind != fir.rvalue_kind.rv_cast) || next->value.ops_len != 1) {
+        return false;
+    }
+    fir.operand result = fir.rvalue_operand(body, next->value, 0);
+    return result.kind == fir.operand_kind.ok_copy && model.direct(body, result.place) &&
+        result.place.local == from->place.local;
+}
+
+// Only pure transfers of the result can precede the outward check.
+fn link_result(fir.func* body, u32 block, u32 call_position) result_link {
+    fir.statement* mut from = fir.block_statement(body, block, call_position);
+    if (from->stmt == 0 || !result_temporary(body, from->place)) {
+        return result_link{};
+    }
+    u32 first = call_position + 1;
+    u32 count = fir.block_statement_count(body, block);
+    for (u32 mut i = first; i < count; i += 1) {
+        fir.statement* next = fir.block_statement(body, block, i);
+        if (!reads_result(body, from, next)) {
+            break;
+        }
+        types.node* source = fir.place_type(body, from->place);
+        types.node* target = fir.place_type(body, next->place);
+        if (scalar(source) ? !scalar(target) : !model.borrowed(target)) {
+            return result_link{block, first, i, true};
+        }
+        if (!scalar(source) && next->value.kind == fir.rvalue_kind.rv_cast &&
+            !types.type_equal(next->value.ty, source)) {
+            return result_link{block, first, i, true};
+        }
+        if (!result_temporary(body, next->place)) {
+            return result_link{block, first, i, false};
+        }
+        from = next;
+    }
+    return result_link{};
+}
+
+fn borrowed_field(fir.func* body, fir.place destination) bool {
+    if (fields.is_projected(body, destination)) {
+        return fir.local_at(body, destination.local)->ty->is_mut;
+    }
+    return destination.base == fir.base_kind.bk_local && destination.proj_len == 1 &&
+        fields.is_structure(fir.base_type(body, destination)) &&
+        fir.place_projection(body, destination, 0).kind == fir.proj_kind.pj_field;
+}
+
+fn field_call_result(fir.func* body, u32 block, u32 call_position,
+    types.node* signature) bool {
+    if (!model.borrowed(signature->elem)) {
+        return false;
+    }
+    fir.statement* call_at = fir.block_statement(body, block, call_position);
+    if (call_at->place.proj_len == 1 && borrowed_field(body, call_at->place)) {
+        return true;
+    }
+    result_link link = link_result(body, block, call_position);
+    if (link.first == 0 || link.unsupported ||
+        !borrowed_field(body, fir.block_statement(body, block, link.last)->place)) {
+        return false;
+    }
+    // Keep scalar summaries for calls whose arguments need no record state.
+    for (u64 mut i = 0; i < signature->params.len; i += 1) {
+        if (fields.is_reference(signature->params[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 enum strategy { summaries, borrowed_result, required }
@@ -86,19 +201,21 @@ fn select(fir.func*@ bodies) strategy {
         u32 mut block = 0;
         while (block < fir.block_count(body)) {
             u32 mut i = 0;
-            while (i < fir.block_statement_count(body, block)) {
+            u32 count = fir.block_statement_count(body, block);
+            while (i < count) {
                 fir.statement* stmt = fir.block_statement(body, block, i);
                 if (stmt->kind == fir.stmt_kind.st_assign) {
                     fir.rvalue value = stmt->value;
                     if ((value.kind == fir.rvalue_kind.rv_addr &&
-                         scalar(fir.place_type(body, value.place))) ||
+                         address_slot(fir.place_type(body, value.place))) ||
                         (value.kind == fir.rvalue_kind.rv_cast && reference(value.ty))) {
                         return strategy.required;
                     }
                     if (value.kind == fir.rvalue_kind.rv_call &&
                         value.callee == fir.callee_kind.cl_fn) {
                         types.node* signature = fir.callee_type(body, value);
-                        if (owner_signature(signature)) {
+                        if (owner_signature(signature) ||
+                            field_call_result(body, block, i, signature)) {
                             return strategy.required;
                         }
                         if (model.borrowed(signature->elem)) {
@@ -123,17 +240,27 @@ fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
 }
 
 fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut* identity) bool {
-    if (flow->issued == MAX_STORAGE) {
+    u32 count = 1 + (fields.is_structure(ty) ? fir.struct_field_count(ty) : 0);
+    if (flow->issued == MAX_STORAGE || count > MAX_VALUE_SLOTS - flow->slots_used) {
         return fail(flow, model.reason.limit, at, false);
     }
     flow->issued += 1;
     *identity = flow->issued;
-    flow->sources[*identity] = source{access.object{*identity, ty, true}, allocation, at, {}};
+    u32 first = flow->slots_used + 1;
+    flow->slots_used += count;
+    flow->sources[*identity] = source{.storage = access.object{*identity, ty, true},
+        .allocation = allocation, .created = at, .first = first};
+    flow->values[first].initialized = allocation;
     return true;
 }
 
-fn available(frame* current, u32 slot) bool {
-    return current->slots[slot].active && current->slots[slot].initialized;
+fn local_slot(frame* current, state* flow, u32 local) u32 {
+    return flow->sources[current->slots[local].storage].first;
+}
+
+fn available(frame* current, state* flow, u32 local) bool {
+    return current->slots[local].active &&
+        flow->values[local_slot(current, flow, local)].initialized;
 }
 
 fn live(state mut* flow, access.fact value, diag.loc at) bool {
@@ -146,6 +273,9 @@ fn live(state mut* flow, access.fact value, diag.loc at) bool {
     }
     source origin = flow->sources[value.source];
     if (!origin.storage.live) {
+        if (origin.uncertain_end) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
         flow->result.related = origin.retired;
         model.reason why = origin.allocation ? model.reason.released_source :
             model.reason.ended_source;
@@ -169,30 +299,91 @@ fn owner_source(state mut* flow, access.fact value, types.node* type_at, diag.lo
         fail(flow, model.reason.unsupported, at, false);
 }
 
-fn indirect(fir.func* body, fir.place selected_place, frame* current, state mut* flow,
-    diag.loc at, bool write, access.fact mut* selected) bool {
-    if (selected_place.base != fir.base_kind.bk_local ||
-        selected_place.local >= fir.local_count(body) || selected_place.proj_len != 1 ||
-        fir.place_projection(body, selected_place, 0).kind != fir.proj_kind.pj_deref ||
-        !reference(fir.local_at(body, selected_place.local)->ty) ||
-        !scalar(fir.place_type(body, selected_place))) {
-        return fail(flow, model.reason.unsupported, at, false);
-    }
-    if (!available(current, selected_place.local)) {
-        return fail(flow, model.reason.unavailable, at, false);
-    }
-    *selected = current->slots[selected_place.local].value;
-    if (!live(flow, *selected, at)) {
+fn check_place(state mut* flow, selection selected, types.node* ty, diag.loc at,
+    bool write) bool {
+    if (!live(flow, selected.address, at)) {
         return false;
     }
-    types.node* ty = fir.place_type(body, selected_place);
-    access.status checked = access.check(flow->sources[selected->source].storage, *selected,
-        types.type_sizeof(ty), types.type_alignof(ty), write);
-    if (checked != access.status.accepted) {
+    // Reference writes require an exact typed slot. Scalar writes check the original layout.
+    source origin = flow->sources[selected.address.source];
+    return ((scalar(ty) || selected.slot != 0) &&
+        access.check(origin.storage, selected.address, types.type_sizeof(ty),
+            types.type_alignof(ty), write && scalar(ty)) == access.status.accepted) ||
+        fail(flow, model.reason.unsupported, at, false);
+}
+
+fn matches_slot(types.node* stored_type, types.node* view, bool read_only) bool {
+    return types.type_equal(stored_type, view) ||
+        (read_only && model.borrowed(stored_type) && model.borrowed(view) &&
+         types.type_assignable(view, stored_type));
+}
+
+fn addressed_slot(state* flow, access.fact address, types.node* ty, bool read_only) u32 {
+    source origin = flow->sources[address.source];
+    types.node* layout = origin.storage.layout;
+    if (address.offset == 0 && matches_slot(layout, ty, read_only)) {
+        return origin.first;
+    }
+    if (fields.is_structure(layout)) {
+        for (u32 mut i = 0; i < fir.struct_field_count(layout); i += 1) {
+            types.field leaf = layout->layout->fields[i];
+            if (address.offset == leaf.at && matches_slot(leaf.ty, ty, read_only)) {
+                return origin.first + i + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn select_place(fir.func* body, fir.place place_at, frame* current, state mut* flow,
+    diag.loc at, bool write, selection mut* selected) bool {
+    if (place_at.base != fir.base_kind.bk_local || place_at.local >= fir.local_count(body)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    if (!write) {
-        flow->result.source = flow->sources[selected->source].created;
+    cell local_at = current->slots[place_at.local];
+    if (!local_at.active || local_at.storage == 0) {
+        return fail(flow, model.reason.unavailable, at, false);
+    }
+    types.node* mut ty = fir.local_at(body, place_at.local)->ty;
+    source root = flow->sources[local_at.storage];
+    *selected = selection{access.initial(root.storage), root.first};
+    if (!root.storage.live) {
+        return live(flow, selected->address, at);
+    }
+    bool mut writable = true;
+    for (u32 mut i = 0; i < place_at.proj_len; i += 1) {
+        fir.projection part = fir.place_projection(body, place_at, i);
+        bool writes_here = write && i + 1 == place_at.proj_len;
+        if (part.kind == fir.proj_kind.pj_deref && reference(ty)) {
+            if (selected->slot == 0 || !flow->values[selected->slot].initialized) {
+                return fail(flow, model.reason.unavailable, at, false);
+            }
+            access.fact address = flow->values[selected->slot].value;
+            if (!live(flow, address, at)) {
+                return false;
+            }
+            writable = ty->is_mut;
+            ty = ty->elem;
+            *selected = selection{address, addressed_slot(flow, address, ty,
+                !writable && !writes_here)};
+        } else if (part.kind == fir.proj_kind.pj_field && fields.is_structure(ty) &&
+            part.field < fir.struct_field_count(ty) && selected->slot != 0) {
+            types.field leaf = ty->layout->fields[part.field];
+            ty = leaf.ty;
+            selected->slot += part.field + 1;
+            selected->address.offset += leaf.at;
+            selected->address.begin = selected->address.offset;
+            selected->address.end = selected->address.offset + types.type_sizeof(ty);
+            selected->address.alignment = types.type_alignof(ty);
+        } else {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (writes_here && !writable) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (!check_place(flow, *selected, ty, at, writes_here)) {
+            return false;
+        }
     }
     return true;
 }
@@ -211,17 +402,29 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
         return fail(flow, model.reason.unsupported, at, false);
     }
     if (!model.direct(body, item.place)) {
-        if (item.kind != fir.operand_kind.ok_copy || !scalar(ty)) {
+        if (item.kind != fir.operand_kind.ok_copy || (!scalar(ty) && !model.borrowed(ty))) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        access.fact mut selected = {};
-        return indirect(body, item.place, current, flow, at, false, &selected);
+        selection mut selected = {};
+        if (!select_place(body, item.place, current, flow, at, false, &selected)) {
+            return false;
+        }
+        if (scalar(ty)) {
+            flow->result.source = flow->sources[selected.address.source].created;
+            return true;
+        }
+        if (!flow->values[selected.slot].initialized) {
+            return fail(flow, model.reason.unavailable, at, false);
+        }
+        *result = flow->values[selected.slot].value;
+        return !check_source || result->source == 0 || live(flow, *result, at);
     }
-    if (!available(current, item.place.local)) {
+    if (!available(current, flow, item.place.local)) {
         return fail(flow, model.reason.unavailable, at, false);
     }
     if (reference(ty)) {
-        *result = current->slots[item.place.local].value;
+        u32 slot = local_slot(current, flow, item.place.local);
+        *result = flow->values[slot].value;
         if (check_source && result->source != 0 && !live(flow, *result, at)) {
             return false;
         }
@@ -229,7 +432,7 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
             if (!ty->is_own) {
                 return fail(flow, model.reason.unsupported, at, false);
             }
-            current->slots[item.place.local].value = access.fact{};
+            flow->values[slot].value = access.fact{};
         }
         return true;
     }
@@ -301,13 +504,24 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     if (expression.kind == fir.rvalue_kind.rv_call) {
         return call(bodies, body, expression, current, flow, at, result);
     }
-    if (expression.kind == fir.rvalue_kind.rv_addr && reference(target) && !target->is_own &&
-        model.direct(body, expression.place) && scalar(fir.place_type(body, expression.place))) {
-        cell selected = current->slots[expression.place.local];
-        if (!selected.active || selected.storage == 0) {
-            return fail(flow, model.reason.unavailable, at, false);
+    if (expression.kind == fir.rvalue_kind.rv_addr && reference(target) && !target->is_own) {
+        selection mut selected = {};
+        bool writable = expression.is_mut || target->is_mut;
+        if (!select_place(body, expression.place, current, flow, at, writable, &selected)) {
+            return false;
         }
-        *result = access.initial(flow->sources[selected.storage].storage);
+        u32 base = expression.place.local;
+        fir.local* local_at = fir.local_at(body, base);
+        if (writable && !fir.place_indirect(body, expression.place) &&
+            local_at->sym != null && !local_at->sym->mut0) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        // Replay tracks source statement lifetimes for record temporaries.
+        if (local_at->kind == fir.local_kind.lk_temp && !fields.is_structure(local_at->ty) &&
+            selected.address.source == current->slots[base].storage) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        *result = selected.address;
         return true;
     }
     if (expression.kind == fir.rvalue_kind.rv_alloc && reference(target) && target->is_own &&
@@ -337,6 +551,8 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     }
     if ((scalar(target) && !scalar(original)) || (reference(target) && !reference(original)) ||
         (!scalar(target) && !reference(target)) ||
+        (expression.kind == fir.rvalue_kind.rv_cast && reference(target) &&
+         (!scalar(target->elem) || !scalar(original->elem))) ||
         (reference(target) && target->is_own &&
          (item.kind != fir.operand_kind.ok_move || !original->is_own)) ||
         (reference(original) && original->is_own && item.kind == fir.operand_kind.ok_move &&
@@ -361,7 +577,8 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
     if (stmt->local == 0 || starts == old.active) {
         return fail(flow, model.reason.unavailable, stmt->loc, false);
     }
-    if (fir.local_at(body, stmt->local)->ty->is_own && old.value.source != 0) {
+    u32 previous = local_slot(current, flow, stmt->local);
+    if (fir.local_at(body, stmt->local)->ty->is_own && flow->values[previous].value.source != 0) {
         return fail(flow, model.reason.owner_obligation, stmt->loc, true);
     }
     if (!starts) {
@@ -374,22 +591,164 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
     if (!fresh(flow, fir.local_at(body, stmt->local)->ty, false, stmt->loc, &identity)) {
         return false;
     }
-    current->slots[stmt->local] = cell{true, old.initialized, identity, {}};
+    current->slots[stmt->local] = cell{true, false, identity};
+    flow->values[flow->sources[identity].first].initialized = old.preinitialized;
     return true;
 }
 
+fn write_record(fir.func* body, fir.statement* stmt, frame mut* current, state mut* flow,
+    u32 slot, types.node* ty) bool {
+    fir.rvalue expression = stmt->value;
+    u32 count = fir.struct_field_count(ty);
+    bool zero = expression.kind == fir.rvalue_kind.rv_use && expression.ops_len == 1 &&
+        fir.rvalue_operand(body, expression, 0).kind == fir.operand_kind.ok_const &&
+        fir.rvalue_operand(body, expression, 0).value.kind == fir.const_kind.ck_zero;
+    if (!zero && (expression.kind != fir.rvalue_kind.rv_aggregate || expression.ops_len != count)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
+    access.fact[fields.MAX_FIELDS] mut values = {};
+    if (!zero) {
+        for (u32 mut i = 0; i < count; i += 1) {
+            if (!operand(body, fir.rvalue_operand(body, expression, i), current, flow,
+                stmt->loc, true, &values[i])) {
+                return false;
+            }
+        }
+    }
+    flow->values[slot].initialized = true;
+    for (u32 mut i = 0; i < count; i += 1) {
+        flow->values[slot + i + 1] = stored{true, values[i], flow->steps};
+    }
+    return true;
+}
+
+fn materialize_record(fir.func* body, fir.statement* stmt, frame mut* current, state mut* flow,
+    types.node* ty) bool {
+    if (stmt->stmt == 0) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
+    u32 mut id = 0;
+    if (!fresh(flow, ty, false, stmt->loc, &id) ||
+        !write_record(body, stmt, current, flow, flow->sources[id].first, ty)) {
+        return false;
+    }
+    current->slots[stmt->place.local] = cell{true, false, id};
+    flow->sources[id].next_temporary = current->first_temporary;
+    current->first_temporary = id;
+    return true;
+}
+
+// Only the frame that materializes these temporaries can advance their source statement.
+fn enter_statement(frame mut* current, state mut* flow, u32 statement, diag.loc at) void {
+    if (statement == current->statement) {
+        return;
+    }
+    u32 mut id = current->first_temporary;
+    while (id != 0) {
+        flow->sources[id].storage.live = false;
+        flow->sources[id].uncertain_end = statement == 0;
+        flow->sources[id].retired = at;
+        id = flow->sources[id].next_temporary;
+    }
+    current->first_temporary = 0;
+    current->statement = statement;
+}
+
+fn check_retained(state mut* flow, u32 boundary, u32 before, diag.loc at) bool {
+    for (u32 mut id = 1; id <= boundary; id += 1) {
+        source owner = flow->sources[id];
+        if (!owner.storage.live) {
+            continue;
+        }
+        u32 count = fields.is_structure(owner.storage.layout)
+            ? fir.struct_field_count(owner.storage.layout) : 0;
+        for (u32 mut i = 0; i <= count; i += 1) {
+            stored held = flow->values[owner.first + i];
+            if (held.written > before && held.value.source != 0 && !live(flow, held.value, at)) {
+                if (flow->result.outcome == model.outcome.violation) {
+                    flow->result.source = flow->sources[held.value.source].created;
+                    flow->result.retained_borrow = true;
+                }
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn save_result_slot(fir.func* body, fir.statement* store, frame* current, state mut* flow,
+    selection mut* selected) bool {
+    model.result saved = flow->result;
+    bool valid = select_place(body, store->place, current, flow, store->loc, true, selected);
+    flow->result = saved;
+    return valid;
+}
+
+fn charge(state mut* flow, diag.loc at) bool {
+    if (flow->steps == MAX_STEPS) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += 1;
+    return true;
+}
+
+fn finish_store(state mut* flow, selection selected, types.node* ty, bool indirect,
+    access.fact value, diag.loc at) bool {
+    if (indirect && !check_place(flow, selected, ty, at, true)) {
+        return false;
+    }
+    if (ty->is_own && flow->values[selected.slot].value.source != 0) {
+        return fail(flow, model.reason.owner_obligation, at, true);
+    }
+    if (selected.slot != 0) {
+        flow->values[selected.slot] = stored{true, value, flow->steps};
+    }
+    return true;
+}
+
+// A fused scalar call store loads the selector after the call.
+fn keeps_selector(frame* current, state* flow, u32 local, access.fact saved) bool {
+    if (!available(current, flow, local)) {
+        return false;
+    }
+    access.fact after = flow->values[local_slot(current, flow, local)].value;
+    return saved.source == after.source && saved.layout == after.layout &&
+        saved.offset == after.offset && saved.begin == after.begin && saved.end == after.end &&
+        saved.alignment == after.alignment;
+}
+
+fn store_linked_result(fir.func*@ bodies, fir.func* body, fir.statement* stmt, selection* saved,
+    frame mut* current, state mut* flow) bool {
+    selection mut destination = {};
+    if (!charge(flow, stmt->loc) ||
+        !select_place(body, stmt->place, current, flow, stmt->loc, true, &destination)) {
+        return false;
+    }
+    if (saved != null && (destination.slot != saved->slot ||
+        destination.address.source != saved->address.source ||
+        destination.address.offset != saved->address.offset)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
+    access.fact mut result = {};
+    types.node* target = fir.place_type(body, stmt->place);
+    return value(bodies, body, stmt->value, target, current, flow, stmt->loc, &result) &&
+        finish_store(flow, destination, target, !model.direct(body, stmt->place),
+            result, stmt->loc);
+}
+
 fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* current,
-    state mut* flow) bool {
+    state mut* flow, result_link link, u32 mut* copied) bool {
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
         return storage(body, stmt, current, flow);
     }
     types.node* target = fir.place_type(body, stmt->place);
     if (stmt->kind == fir.stmt_kind.st_del) {
         if (!model.direct(body, stmt->place) || !reference(target) || !target->is_own ||
-            !available(current, stmt->place.local)) {
+            !available(current, flow, stmt->place.local)) {
             return fail(flow, model.reason.unsupported, stmt->loc, false);
         }
-        access.fact old = current->slots[stmt->place.local].value;
+        u32 slot = local_slot(current, flow, stmt->place.local);
+        access.fact old = flow->values[slot].value;
         if (old.source != 0) {
             if (!live(flow, old, stmt->loc)) {
                 return false;
@@ -399,19 +758,27 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
             }
             flow->sources[old.source].storage.live = false;
             flow->sources[old.source].retired = stmt->loc;
-            current->slots[stmt->place.local].value = access.fact{};
+            flow->values[slot].value = access.fact{};
         }
         return true;
     }
     if (stmt->kind != fir.stmt_kind.st_assign) {
         return fail(flow, model.reason.unsupported, stmt->loc, false);
     }
-    access.fact mut selected = {};
+    selection mut selected = {};
     bool direct = model.direct(body, stmt->place);
-    if (!direct && !indirect(body, stmt->place, current, flow, stmt->loc, true, &selected)) {
-        return false;
+    bool calls = stmt->value.kind == fir.rvalue_kind.rv_call;
+    bool loads_selector = calls && fir.place_indirect(body, stmt->place);
+    if (loads_selector && (stmt->place.base != fir.base_kind.bk_local ||
+        stmt->place.proj_len != 1 ||
+        fir.place_projection(body, stmt->place, 0).kind != fir.proj_kind.pj_deref)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
     }
     if (direct && !current->slots[stmt->place.local].active) {
+        if (fields.is_structure(target) &&
+            fir.local_at(body, stmt->place.local)->kind == fir.local_kind.lk_temp) {
+            return materialize_record(body, stmt, current, flow, target);
+        }
         // Lowering initializes named owner slots before their first live marker.
         if (stmt->stmt != 0 || !reference(target) || !target->is_own ||
             stmt->value.kind != fir.rvalue_kind.rv_use || stmt->value.ops_len != 1 ||
@@ -419,9 +786,30 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
             fir.rvalue_operand(body, stmt->value, 0).value.kind != fir.const_kind.ck_zero) {
             return fail(flow, model.reason.unavailable, stmt->loc, false);
         }
-        current->slots[stmt->place.local].initialized = true;
+        current->slots[stmt->place.local].preinitialized = true;
         return true;
     }
+    if (target->kind != types.type_kind.k_void && slot_type(target) &&
+        !select_place(body, stmt->place, current, flow, stmt->loc, true, &selected)) {
+        if (loads_selector) {
+            flow->result = model.missing(model.reason.unsupported, stmt->loc);
+        }
+        return false;
+    }
+    if (fields.is_structure(target)) {
+        return (direct || fail(flow, model.reason.unsupported, stmt->loc, false)) &&
+            write_record(body, stmt, current, flow, selected.slot, target);
+    }
+    fir.statement* store = link.first == 0 ? null :
+        fir.block_statement(body, link.block, link.last);
+    selection mut saved = {};
+    bool held_copy = store != null && !link.unsupported &&
+        save_result_slot(body, store, current, flow, &saved);
+    if (scalar(target) && store != null && fir.place_indirect(body, store->place) && !held_copy) {
+        return fail(flow, model.reason.unsupported, store->loc, false);
+    }
+    u32 before = flow->steps;
+    u32 boundary = flow->issued;
     access.fact mut result = {};
     if (!value(bodies, body, stmt->value, target, current, flow, stmt->loc, &result)) {
         return false;
@@ -429,24 +817,29 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     if (!slot_type(target)) {
         return fail(flow, model.reason.unsupported, stmt->loc, false);
     }
-    if (!direct) {
-        // The held selection keeps its identity across right-side calls.
-        if (!live(flow, selected, stmt->loc)) {
-            return false;
+    if (loads_selector && !keeps_selector(current, flow, stmt->place.local, selected.address)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
+    if (!finish_store(flow, selected, target, !direct, result, stmt->loc)) {
+        return false;
+    }
+    if (held_copy) {
+        for (u32 mut i = link.first; i <= link.last; i += 1) {
+            fir.statement* step = fir.block_statement(body, link.block, i);
+            selection* destination = i == link.last ? &saved : null;
+            if (!store_linked_result(bodies, body, step, destination, current, flow)) {
+                return false;
+            }
         }
-        access.status checked = access.check(flow->sources[selected.source].storage, selected,
-            types.type_sizeof(target), types.type_alignof(target), true);
-        return checked == access.status.accepted ||
-            fail(flow, model.reason.unsupported, stmt->loc, false);
+        *copied = link.last - link.first + 1;
     }
-    cell mut old = current->slots[stmt->place.local];
-    if (target->is_own && old.value.source != 0) {
-        return fail(flow, model.reason.owner_obligation, stmt->loc, true);
+    if (!calls || check_retained(flow, boundary, before, stmt->loc)) {
+        return true;
     }
-    old.initialized = true;
-    old.value = result;
-    current->slots[stmt->place.local] = old;
-    return true;
+    if (store != null && !held_copy && flow->result.retained_borrow) {
+        flow->result = model.missing(model.reason.unsupported, store->loc);
+    }
+    return false;
 }
 
 fn record_checked(state mut* flow, fir.func* body, u32 block, u32 position) void {
@@ -481,7 +874,8 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         if (!supported && local_at->kind != fir.local_kind.lk_temp) {
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
-        if (local_at->kind != fir.local_kind.lk_named) {
+        if (local_at->kind != fir.local_kind.lk_named &&
+            !(local_at->kind == fir.local_kind.lk_temp && fields.is_structure(ty))) {
             current->slots[i].active = true;
             diag.loc created = local_at->kind == fir.local_kind.lk_param && local_at->sym != null
                 ? local_at->sym->decl : local_at->loc;
@@ -492,8 +886,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             }
         }
         if (cast(i, u64) > 0 && cast(i, u64) <= arguments.len) {
-            current->slots[i].initialized = true;
-            current->slots[i].value = arguments[i - 1];
+            flow->values[local_slot(current, flow, i)] = stored{true, arguments[i - 1], 0};
         }
         i += 1;
     }
@@ -504,37 +897,46 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         i = 0;
         u32 statements = fir.block_statement_count(body, block);
         while (i < statements) {
-            if (flow->steps == MAX_STEPS) {
-                return fail(flow, model.reason.limit,
-                    fir.block_statement(body, block, i)->loc, false);
-            }
-            flow->steps += 1;
-            if (!apply(bodies, body, fir.block_statement(body, block, i), current, flow)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            result_link link = stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call ? link_result(body, block, i) :
+                result_link{};
+            u32 mut copied = 0;
+            enter_statement(current, flow, stmt->stmt, stmt->loc);
+            if (!charge(flow, stmt->loc) ||
+                !apply(bodies, body, stmt, current, flow, link, &copied)) {
                 return false;
             }
-            record_checked(flow, body, block, i);
-            i += 1;
+            for (u32 mut offset = 0; offset <= copied; offset += 1) {
+                record_checked(flow, body, block, i + offset);
+            }
+            i += 1 + copied;
         }
         fir.terminator term = fir.block_at(body, block)->term;
+        enter_statement(current, flow, term.stmt, term.loc);
         if (term.kind == fir.term_kind.tk_return) {
-            if (body->ty->elem->kind != types.type_kind.k_void && !available(current, 0)) {
+            if (body->ty->elem->kind != types.type_kind.k_void && !available(current, flow, 0)) {
                 return fail(flow, model.reason.unavailable, term.loc, false);
             }
-            access.fact result = current->slots[0].value;
+            u32 result_slot = local_slot(current, flow, 0);
+            access.fact result = flow->values[result_slot].value;
             if (returns_owner) {
                 if (!owner_source(flow, result, body->ty->elem, term.loc)) {
                     return false;
                 }
-                current->slots[0].value = access.fact{};
+                flow->values[result_slot].value = access.fact{};
             }
             i = 0;
             while (i < fir.local_count(body)) {
-                if (fir.local_at(body, i)->ty->is_own && current->slots[i].value.source != 0) {
+                if (fir.local_at(body, i)->ty->is_own &&
+                    flow->values[local_slot(current, flow, i)].value.source != 0) {
                     return fail(flow, model.reason.owner_obligation, term.loc, true);
                 }
                 u32 identity = current->slots[i].storage;
-                if (identity != 0) {
+                if (identity != 0 && (flow->sources[identity].storage.live ||
+                    flow->sources[identity].uncertain_end)) {
                     flow->sources[identity].storage.live = false;
+                    flow->sources[identity].uncertain_end = false;
                     flow->sources[identity].retired = term.loc;
                 }
                 i += 1;
@@ -561,10 +963,10 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             return true;
         }
         if (term.kind == fir.term_kind.tk_check_overwrite) {
-            if (!model.direct(body, term.place) || !available(current, term.place.local)) {
+            if (!model.direct(body, term.place) || !available(current, flow, term.place.local)) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
-            if (current->slots[term.place.local].value.source != 0) {
+            if (flow->values[local_slot(current, flow, term.place.local)].value.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
             model.record_overwrite(flow->overwrites, body, block);

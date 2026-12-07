@@ -1,0 +1,676 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| verified held call destinations ok
+//! stderr: held.ft:10:28: error: ownership proof found an ended source
+//! stderr: held.ft:4:5: note: the source storage ended here
+//! stderr: held.ft:2:9: note: the source was declared here
+//! stderr: expired-slot.ft:10:19: error: ownership proof is incomplete for this operation
+//! stderr: expired-slot.ft:10:18: error: ownership proof is incomplete for this operation
+/// Checks saved result destinations against the callee's actual effects.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.raw;
+import fort.types;
+import proof_env;
+
+fn redirected_selector(bool empty) void {
+    string[12] lines = {
+        "fn redirect(i32 mut* mut* out, i32 mut* replacement) i32 {",
+        "    *out = replacement;",
+        "    return 23;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    i32 mut x = 0;",
+        "    i32 mut y = 0;",
+        "    i32 mut* mut selected = &x;",
+        empty ? "    *selected = redirect(&selected, null);" :
+            "    *selected = redirect(&selected, &y);",
+        "    return x;",
+        "}",
+    };
+    string[2] names = {"main", "redirect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    call_site call = result_site(body);
+    raw.result_link link = raw.link_result(body, call.block, call.position);
+    assert(!link.unsupported && link.first == call.position + 1 && link.last == link.first);
+    assert(fir.place_indirect(body, fir.block_statement(body, link.block, link.last)->place));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+
+    // Use the reassignable selector as the combined call's destination.
+    combine_call_and_store(&context->bodies[0], 3);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result fused = proof_env.prove(context);
+    assert(fused.outcome == model.outcome.incomplete && fused.reason == model.reason.unsupported);
+    assert(fused.at.line == 10 && fused.at.col == 15);
+}
+
+fn owner_release(bool target) void {
+    string[13] lines = {
+        "fn dispose(i32 mut* own item) i32 {",
+        "    del(item);",
+        "    return 23;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    i32 mut* own target = new(i32);",
+        target ? "    *target = dispose(move(target));" : "    i32 mut* own other = new(i32);",
+        target ? "    return 0;" : "    *target = dispose(move(other));",
+        target ? "}" : "    i32 value = *target;",
+        target ? "" : "    del(target);",
+        target ? "" : "    return value;",
+        target ? "" : "}",
+    };
+    string[2] names = {"main", "dispose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result mut checked = proof_env.prove(context);
+    if (!target) {
+        assert(checked.outcome == model.outcome.proved && checked.source.line == 7);
+    } else {
+        assert_selected_release(checked);
+    }
+    combine_call_and_store(&context->bodies[0], 0);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    checked = proof_env.prove(context);
+    if (target) {
+        assert_selected_release(checked);
+    } else {
+        assert(checked.outcome == model.outcome.proved && checked.source.line == 7);
+    }
+}
+
+fn assert_selected_release(model.result checked) void {
+    assert(checked.outcome == model.outcome.violation);
+    assert(checked.reason == model.reason.released_source);
+    assert(checked.at.line == 8 && checked.at.col == 13);
+    assert(checked.related.line == 2 && checked.related.col == 5);
+}
+
+struct call_site {
+    u32 block;
+    u32 position;
+}
+
+fn result_site(fir.func* body) call_site {
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            if (fir.block_statement(body, b, i)->value.kind == fir.rvalue_kind.rv_call) {
+                assert(i + 1 < fir.block_statement_count(body, b));
+                return call_site{b, i};
+            }
+        }
+    }
+    assert(false);
+    return call_site{};
+}
+
+fn combine_call_and_store(fir.func mut* body, u32 selector) void {
+    call_site found = result_site(body);
+    fir.block mut* current = fir.block_mut(body, found.block);
+    fir.statement mut* call_at = &current->statements.items[found.position];
+    fir.statement mut* store = &current->statements.items[found.position + 1];
+    fir.place result_slot = call_at->place;
+    // FIR can select and write an indirect call destination in one instruction.
+    call_at->place = store->place;
+    if (selector != 0) {
+        call_at->place.local = selector;
+    }
+    call_at->loc = store->loc;
+    fir.operand zero = fir.operand_const(fir.const_zero(fir.place_type(body, result_slot)));
+    *store = fir.stmt_assign(result_slot, fir.rvalue_use(body, zero), store->loc, store->stmt);
+}
+
+fn replacement(bool same) void {
+    string[13] lines = {
+        "fn replace(i32* mut* out, i32* keep) i32* {",
+        "    i32 local = 23;",
+        "    *out = &local;",
+        "    return keep;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        same ? "    i32* mut selected = null;" : "    i32* mut retained = null;",
+        same ? "    selected = replace(&selected, &value);" :
+            "    i32* selected = replace(&retained, &value);",
+        "    return *selected;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    if (same) {
+        assert(checked.outcome == model.outcome.proved && checked.source.line == 8);
+    } else {
+        assert_escaped_source(checked, 10);
+        reports_outward_declaration(checked);
+    }
+}
+
+fn assert_escaped_source(model.result checked, u32 call_line) void {
+    assert(checked.outcome == model.outcome.violation);
+    assert(checked.reason == model.reason.ended_source && checked.at.line == call_line);
+    assert(checked.related.line == 4 && checked.source.line == 2);
+}
+
+fn reports_outward_declaration(model.result mut checked) void {
+    assert(checked.at.file.len != 0 && checked.at.file == checked.source.file &&
+        checked.at.file == checked.related.file);
+    checked.at.file = "held.ft";
+    checked.related.file = "held.ft";
+    checked.source.file = "held.ft";
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    diag.set_text(diagnostics, true);
+    model.report(checked, diagnostics);
+    assert(diag.record_count(diagnostics) == 3 && diagnostics->errors == 1);
+    diag.record origin = diag.record_at(diagnostics, 2);
+    assert(origin.severity == diag.severity.note && origin.loc.line == 2 && origin.loc.col == 9);
+    assert(origin.msg == "the source was declared here");
+}
+
+fn changed_result_link(u32 change) void {
+    string[13] lines = {
+        "fn replace(i32* mut* out, i32* keep) i32* {",
+        "    i32 local = 23;",
+        "    *out = &local;",
+        "    return keep;",
+        "}",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        "    i32* mut selected = null;",
+        "    i32* mut other = &value;",
+        "    selected = replace(&selected, &value);",
+        "    return *selected;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+
+    fir.func mut* body = &context->bodies[0];
+    call_site found = result_site(body);
+    fir.block mut* current = fir.block_mut(body, found.block);
+    fir.statement mut* store = &current->statements.items[found.position + 1];
+    if (change == 0) {
+        store->place = fir.place_local(3);
+    } else if (change == 1) {
+        fir.statement mut* read = &current->statements.items[found.position + 2];
+        fir.statement saved = *store;
+        *store = *read;
+        store->stmt = saved.stmt;
+        *read = saved;
+    } else if (change == 2) {
+        store->stmt += 1;
+    } else {
+        current->statements.items[found.position].stmt = 0;
+        store->stmt = 0;
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert_escaped_source(proof_env.prove(context), 10);
+}
+
+fn cast_result_link(bool same, bool changes_type) void {
+    string[13] lines = {
+        changes_type ? "fn replace(i32* mut* out, i32 mut* keep) i32 mut* {" :
+            "fn replace(i32* mut* out, i32* keep) i32* {",
+        "    i32 local = 23;",
+        "    *out = &local;",
+        "    return keep;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    i32 mut value = 37;",
+        same ? "    i32* mut selected = null;" : "    i32* mut retained = null;",
+        same ? "    selected = cast(replace(&selected, &value), i32*);" :
+            "    i32* selected = cast(replace(&retained, &value), i32*);",
+        "    return *selected;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    if (changes_type) {
+        assert(checked.outcome == model.outcome.incomplete &&
+            checked.reason == model.reason.unsupported);
+        assert(checked.at.line == 10 && checked.at.col == 16);
+        return;
+    }
+    if (!same) {
+        assert_escaped_source(checked, 10);
+        return;
+    }
+    assert(checked.outcome == model.outcome.proved && checked.source.line == 8);
+
+    fir.func mut* body = &context->bodies[0];
+    call_site found = result_site(body);
+    fir.block mut* current = fir.block_mut(body, found.block);
+    fir.statement mut* cast_at = &current->statements.items[found.position + 1];
+    fir.statement mut* store = &current->statements.items[found.position + 2];
+    assert(cast_at->value.kind == fir.rvalue_kind.rv_cast &&
+        store->value.kind == fir.rvalue_kind.rv_use);
+    fir.place intermediate = cast_at->place;
+    // The cast can write directly to the selected slot.
+    cast_at->place = store->place;
+    fir.operand zero = fir.operand_const(fir.const_zero(fir.place_type(body, intermediate)));
+    *store = fir.stmt_assign(intermediate, fir.rvalue_use(body, zero), store->loc, store->stmt);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn replacement_field(bool same) void {
+    string[13] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn replace(i32* mut* out, i32* keep) i32* {",
+        "    i32 local = 23;",
+        "    *out = &local;",
+        "    return keep;",
+        "}",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        "    pair mut selected = {};",
+        same ? "    selected.first = replace(&selected.first, &value);" :
+            "    selected.second = replace(&selected.first, &value);",
+        same ? "    return *selected.first;" : "    return *selected.second;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    if (same) {
+        assert(checked.outcome == model.outcome.proved && checked.source.line == 8);
+    } else {
+        assert(checked.outcome == model.outcome.violation);
+        assert(checked.reason == model.reason.ended_source && checked.at.line == 10);
+        assert(checked.related.line == 5 && checked.source.line == 3);
+    }
+}
+
+fn field_result_without_scalar_address(bool record_parameter) void {
+    string[14] lines = {
+        "struct box { i32* view; }",
+        record_parameter ? "fn update(box mut* slot, i32* keep) i32* {" :
+            "fn update(i32* keep) i32* {",
+        record_parameter ? "    slot->view = keep;" : "",
+        "    return keep;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* other = owner;",
+        "    box mut slot = {};",
+        record_parameter ? "    slot.view = update(&slot, owner);" :
+            "    slot.view = update(owner);",
+        "    i32 value = *slot.view;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    for (u64 mut m = 0; m < context->closure.len; m += 1) {
+        fir.func* member = context->closure[m];
+        for (u32 mut b = 0; b < fir.block_count(member); b += 1) {
+            for (u32 mut i = 0; i < fir.block_statement_count(member, b); i += 1) {
+                fir.statement* stmt = fir.block_statement(member, b, i);
+                if (stmt->kind == fir.stmt_kind.st_assign &&
+                    stmt->value.kind == fir.rvalue_kind.rv_addr) {
+                    assert(fir.place_type(member, stmt->value.place)->kind ==
+                        types.type_kind.k_struct);
+                }
+            }
+        }
+    }
+    fir.func mut* body = &context->bodies[0];
+    call_site found = result_site(body);
+    fir.block mut* current = fir.block_mut(body, found.block);
+    fir.statement mut* call_at = &current->statements.items[found.position];
+    fir.statement mut* store = &current->statements.items[found.position + 1];
+    types.node* signature = fir.callee_type(body, call_at->value);
+    assert(raw.field_call_result(body, found.block, found.position, signature) == record_parameter);
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.proved && checked.source.line == 7);
+    if (record_parameter) {
+        fir.statement saved = *store;
+        u32 mut other = 1;
+        while (other < fir.local_count(body) &&
+            fir.local_name(fir.local_at(body, other)) != "other") {
+            other += 1;
+        }
+        assert(other < fir.local_count(body));
+        store->value = fir.rvalue_use(body, fir.operand_copy(fir.place_local(other)));
+        assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        assert(!raw.field_call_result(body, found.block, found.position, signature));
+        *store = saved;
+        store->stmt += 1;
+        assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        assert(!raw.field_call_result(body, found.block, found.position, signature));
+        *store = saved;
+        combine_call_and_store(body, 0);
+        assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        assert(raw.field_call_result(body, found.block, found.position, signature));
+        assert(proof_env.prove(context).outcome == model.outcome.proved);
+    }
+}
+
+fn address_of_temporary_slot(bool borrowed) void {
+    string[12] lines = {
+        borrowed ? "fn keep(i32* source) i32* { return source; }" :
+            "fn keep(i32 value) i32 { return value; }",
+        borrowed ? "fn read(i32** source) i32 {" : "fn read(i32* source) i32 {",
+        borrowed ? "    return **source;" : "    return *source;",
+        "}",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        "    i32* held = &value;",
+        borrowed ? "    i32* mut copied = held;" : "    i32 mut copied = value;",
+        borrowed ? "    copied = keep(held);" : "    copied = keep(value);",
+        borrowed ? "    i32** alias = &copied;" : "    i32* alias = &copied;",
+        "    return read(alias);",
+        "}",
+    };
+    string[3] names = {"main", "keep", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.func mut* body = &context->bodies[0];
+    call_site found = result_site(body);
+    fir.statement* materialize = fir.block_statement(body, found.block, found.position);
+    assert(materialize->loc.line == 9 && materialize->stmt != 0 &&
+        fir.local_at(body, materialize->place.local)->kind == fir.local_kind.lk_temp);
+    u32 mut changed = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        fir.block mut* current = fir.block_mut(body, b);
+        for (u64 mut i = 0; i < current->statements.len; i += 1) {
+            fir.statement mut* stmt = &current->statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 10 &&
+                stmt->value.kind == fir.rvalue_kind.rv_addr) {
+                assert(stmt->stmt != materialize->stmt);
+                stmt->value.place.local = materialize->place.local;
+                changed += 1;
+            }
+        }
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result mut checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete &&
+        checked.reason == model.reason.unsupported);
+    assert(checked.at.line == 10 && checked.at.col == (borrowed ? 19 : 18));
+    checked.at.file = "expired-slot.ft";
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    diag.set_text(diagnostics, true);
+    model.report(checked, diagnostics);
+    assert(diag.record_count(diagnostics) == 1 && diagnostics->errors == 1);
+}
+
+fn address_of_borrow_slot() void {
+    string[12] lines = {
+        "fn replace(i32* mut* out, i32* keep) i32* {",
+        "    *out = null;",
+        "    return keep;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* mut selected = owner;",
+        "    selected = replace(&selected, selected);",
+        "    i32 value = *selected;",
+        "    del(owner);",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.proved && checked.source.line == 6);
+}
+
+fn read_only_slot(bool field) void {
+    string[12] lines = {
+        "struct box { i32 mut* view; }",
+        "fn inspect(i32** input) i32* {",
+        "    i32* read = *input;",
+        "    i32* spare = read;",
+        "    return read;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut value = 23;",
+        field ? "    box mut selected = {&value};" : "    i32 mut* mut selected = &value;",
+        field ? "    i32* kept = inspect(&selected.view);" :
+            "    i32* kept = inspect(&selected);",
+        "    return *kept;",
+        "}",
+    };
+    string[2] names = {"main", "inspect"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.proved && checked.source.line == 8);
+
+    fir.func mut* body = &context->bodies[1];
+    fir.block mut* current = fir.block_mut(body, 0);
+    fir.place mut input = {};
+    for (u64 mut i = 0; i < current->statements.len; i += 1) {
+        fir.statement mut* stmt = &current->statements.items[i];
+        if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 3) {
+            input = fir.rvalue_operand(body, stmt->value, 0).place;
+        } else if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 4) {
+            assert(input.proj_len == 1 && input.local == 1);
+            stmt->place = input;
+        }
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result write = proof_env.prove(context);
+    assert(write.outcome == model.outcome.incomplete && write.reason == model.reason.unsupported);
+    assert(write.at.line == 4);
+}
+
+fn field_owner(u32 action) void {
+    string[19] lines = {
+        "struct box { i32* view; }",
+        "fn publish(box mut* target, i32* source) void { target->view = source; }",
+        "fn handoff(i32 mut* own mut value) i32 mut* own {",
+        action == 0 ? "    // Keep the source." : "    del(value);",
+        action == 0 ? "    // Keep the owner." : "    value = new(i32);",
+        "    return move(value);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut owner = new(i32);",
+        "    *owner = 23;",
+        "    box mut slot = {};",
+        "    publish(&slot, owner);",
+        "    owner = handoff(move(owner));",
+        action == 1 ? "    *owner = 31;" : "    // Keep the value.",
+        action == 1 ? "    publish(&slot, owner);" : "    // Keep the field.",
+        "    i32 answer = *slot.view;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[3] names = {"main", "publish", "handoff"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    if (action == 2) {
+        assert(checked.outcome == model.outcome.violation);
+        assert(checked.reason == model.reason.released_source);
+        assert(checked.at.line == 16 && checked.related.line == 4);
+    } else {
+        assert(checked.outcome == model.outcome.proved);
+        assert(checked.source.line == (action == 0 ? 9 : 5));
+    }
+}
+
+fn unsupported_record() void {
+    string[10] lines = {
+        "struct box { i32* view; i32 count; }",
+        "fn main() i32 {",
+        "    i32 value = 23;",
+        "    box slot = {&value, 1};",
+        "    return *slot.view;",
+        "}",
+        "",
+        "",
+        "",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete &&
+        checked.reason == model.reason.unsupported);
+}
+
+fn temporary_field_read(u32 change) void {
+    string[7] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        "    i32* held = &value;",
+        "    i32 answer = *box{held}.view;",
+        "    return answer;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+
+    fir.func mut* body = &context->bodies[0];
+    u32 mut changed = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        fir.block mut* current = fir.block_mut(body, b);
+        for (u64 mut i = 0; i < current->statements.len; i += 1) {
+            fir.statement mut* stmt = &current->statements.items[i];
+            fir.rvalue_kind kind = change == 2 ? fir.rvalue_kind.rv_aggregate :
+                fir.rvalue_kind.rv_use;
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 5 &&
+                stmt->value.kind == kind) {
+                stmt->stmt = change == 0 ? stmt->stmt + 1 : 0;
+                changed += 1;
+            }
+        }
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result checked = proof_env.prove(context);
+    if (change == 0) {
+        assert(checked.outcome == model.outcome.violation);
+        assert(checked.reason == model.reason.ended_source && checked.related.line == 5);
+    } else {
+        assert(checked.outcome == model.outcome.incomplete &&
+            checked.reason == model.reason.unsupported);
+    }
+    assert(checked.at.line == 5);
+}
+
+fn temporary_passed_to_call(bool same_statement) void {
+    string[12] lines = {
+        "struct box { i32* view; }",
+        "fn read(box* input) i32 {",
+        "    return *input->view;",
+        "}",
+        "fn main() i32 {",
+        "    i32 value = 37;",
+        "    i32* held = &value;",
+        "    box named = {held};",
+        "    i32 spare = *box{held}.view;",
+        "    return read(&named);",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+
+    fir.func mut* body = &context->bodies[0];
+    call_site found = result_site(body);
+    fir.block mut* current = fir.block_mut(body, found.block);
+    u32 mut temporary = 0;
+    u32 mut statement = 0;
+    u32 mut addresses = 0;
+    for (u32 mut i = 0; i < found.position; i += 1) {
+        fir.statement mut* stmt = &current->statements.items[i];
+        if (stmt->kind == fir.stmt_kind.st_assign &&
+            stmt->loc.line == 9 && stmt->value.kind == fir.rvalue_kind.rv_aggregate) {
+            temporary = stmt->place.local;
+            statement = stmt->stmt;
+        } else if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 10) {
+            assert(temporary != 0 && statement != 0);
+            stmt->stmt = statement;
+            if (stmt->value.kind == fir.rvalue_kind.rv_addr) {
+                stmt->value.place.local = temporary;
+                addresses += 1;
+            }
+        }
+    }
+    assert(addresses == 1);
+    fir.statement mut* call_at = &current->statements.items[found.position];
+    assert(call_at->stmt != statement);
+    if (same_statement) {
+        call_at->stmt = statement;
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result checked = proof_env.prove(context);
+    if (same_statement) {
+        assert(checked.outcome == model.outcome.proved && checked.source.line == 6);
+    } else {
+        assert(checked.outcome == model.outcome.violation);
+        assert(checked.reason == model.reason.ended_source && checked.related.line == 10 &&
+            checked.at.line == 10 && checked.at.col == call_at->loc.col);
+    }
+}
+
+fn main() i32 {
+    redirected_selector(false);
+    redirected_selector(true);
+    owner_release(false);
+    owner_release(true);
+    replacement(true);
+    replacement(false);
+    changed_result_link(0);
+    changed_result_link(1);
+    changed_result_link(2);
+    changed_result_link(3);
+    cast_result_link(true, false);
+    cast_result_link(false, false);
+    cast_result_link(true, true);
+    replacement_field(true);
+    replacement_field(false);
+    field_result_without_scalar_address(true);
+    field_result_without_scalar_address(false);
+    address_of_temporary_slot(true);
+    address_of_temporary_slot(false);
+    address_of_borrow_slot();
+    read_only_slot(false);
+    read_only_slot(true);
+    field_owner(0);
+    field_owner(1);
+    field_owner(2);
+    unsupported_record();
+    temporary_field_read(0);
+    temporary_field_read(1);
+    temporary_field_read(2);
+    temporary_passed_to_call(true);
+    temporary_passed_to_call(false);
+    println("verified held call destinations ok");
+    return 0;
+}

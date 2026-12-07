@@ -781,9 +781,18 @@ came here.
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
   The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
-  Raw replay binds one scalar owner to a direct call that returns a scalar owner.
+  Raw replay binds one scalar owner to a direct call. The call can consume it or return an owner.
   It runs the callee with the actual allocation identity. A move keeps the identity.
-  A replacement retires the old identity. The final caller store checks its local slot.
+  A replacement retires the old identity.
+  Raw replay keeps one value for each typed caller slot, including a record's borrowed fields.
+  A saved destination keeps its address through the call. The final store checks its liveness.
+  The emitter loads the destination selector of a combined scalar call store after the call.
+  Raw replay must prove that this load gives the saved address.
+  An immutable view can read a compatible borrowed slot. A write requires the slot's exact type.
+  Forming a mutable address also requires a writable place.
+  A call result can reach that store through an immediate, checked copy from its result temporary.
+  Keep the saved address for scalar copies and compare it with the address at the store.
+  Replay checks outward borrows after this store. A different slot keeps its own outward obligation.
   Scalar replay validates i32 addition, subtraction, and their overflow flags in evaluation order.
   It checks the continuation of an overflow guard because release mode removes that guard.
   The guard supplies no ownership fact. Other unsupported conditions and computations prevent proof.
