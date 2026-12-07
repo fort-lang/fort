@@ -107,6 +107,16 @@ fn is_supported(fir.func* body, fir.statement* stmt, relation@ known,
     return true;
 }
 
+fn unsupported_local(fir.func* body) fir.local* {
+    for (u32 mut i = 1; i < fir.local_count(body); i += 1) {
+        fir.local* slot = fir.local_at(body, i);
+        if (!is_borrowed(slot->ty) && slot->ty->kind != types.type_kind.k_void) {
+            return slot;
+        }
+    }
+    return null;
+}
+
 /// Checks the complete footprint. An empty candidate cannot hide a body write.
 fn validate(fir.func* body, candidate proposed, relation@ known,
     summary.relation@ scalar) model.result {
@@ -123,20 +133,16 @@ fn validate(fir.func* body, candidate proposed, relation@ known,
     if (body->ty->elem->kind != types.type_kind.k_void) {
         return model.missing(model.reason.unsupported, at);
     }
-    u32 mut i = 1;
-    while (i < fir.local_count(body)) {
-        types.node* ty = fir.local_at(body, i)->ty;
-        if (!is_borrowed(ty) && ty->kind != types.type_kind.k_void) {
-            return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
-        }
-        i += 1;
+    fir.local* unsupported = unsupported_local(body);
+    if (unsupported != null) {
+        return model.missing(model.reason.unsupported, unsupported->loc);
     }
     bool[model.MAX_BLOCKS] mut visited = {};
     u32 mut cursor = 0;
     u32 mut count = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
-        i = 0;
+        u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (count >= proposed.count || proposed.operations[count] != stmt) {

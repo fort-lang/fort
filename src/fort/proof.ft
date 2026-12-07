@@ -102,7 +102,8 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
     return preflight{.valid = true};
 }
 
-fn first_missing(fir.func* body, summary.relation@ known) model.result {
+fn first_missing(fir.func* body, summary.relation@ known, field_summary.relation@ fields,
+    bool field_path) model.result {
     u32 mut block = 0;
     while (block < fir.block_count(body)) {
         u32 mut i = 0;
@@ -111,10 +112,13 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
             if (stmt->kind == fir.stmt_kind.st_assign &&
                 stmt->value.kind == fir.rvalue_kind.rv_call) {
                 if (foreign.admitted(stmt->value)) {
-                    return model.missing(model.reason.unsupported, stmt->loc);
-                }
-                if (stmt->value.callee != fir.callee_kind.cl_fn ||
-                    summary.find(known, stmt->value.callee_sym).body == null) {
+                    if (field_path || !model.call_result(body->ty->elem) ||
+                        !foreign.returning(stmt->value)) {
+                        return model.missing(model.reason.unsupported, stmt->loc);
+                    }
+                } else if (stmt->value.callee != fir.callee_kind.cl_fn ||
+                    (summary.find(known, stmt->value.callee_sym).body == null &&
+                     (!field_path || field_summary.find(fields, stmt->value.callee_sym) == null))) {
                     return model.missing(model.reason.missing_summary, stmt->loc);
                 }
             }
@@ -123,6 +127,146 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
         block += 1;
     }
     return model.missing(model.reason.unsupported, model.location(body));
+}
+
+fn ready_for_replay(fir.func* body, summary.relation@ known) bool {
+    if (!model.call_result(body->ty->elem) || body->ty->is_noreturn) {
+        return false;
+    }
+    u32 mut block = 0;
+    while (block < fir.block_count(body)) {
+        u32 mut i = 0;
+        while (i < fir.block_statement_count(body, block)) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee == fir.callee_kind.cl_fn &&
+                summary.find(known, stmt->value.callee_sym).body == null) {
+                return false;
+            }
+            i += 1;
+        }
+        block += 1;
+    }
+    return true;
+}
+
+fn has_fields(fir.func* body) bool {
+    for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
+        types.node* ty = fir.local_at(body, local)->ty;
+        if (ty->kind == types.type_kind.k_struct ||
+            (ty->kind == types.type_kind.k_ptr && ty->elem->kind == types.type_kind.k_struct)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+enum field_use { disabled, optional, required }
+
+fn select_field_use(fir.func* body, bool field_mode, bool loop_mode) field_use {
+    if (!field_mode || body->ty->elem->kind != types.type_kind.k_void) {
+        return field_use.disabled;
+    }
+    if (loop_mode || has_fields(body)) {
+        return field_use.required;
+    }
+    return field_summary.unsupported_local(body) == null
+        ? field_use.optional : field_use.disabled;
+}
+
+fn needs_field_callee(fir.func* body, summary.relation@ known,
+    field_summary.relation@ fields) bool {
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee == fir.callee_kind.cl_fn &&
+                field_summary.find(fields, stmt->value.callee_sym) != null &&
+                summary.find(known, stmt->value.callee_sym).body == null) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn discover(fir.func* body, field_use use_fields, u64 id, summary.relation mut@ known,
+    field_summary.relation mut@ fields) model.result {
+    if (use_fields != field_use.disabled && fields[id].body == null) {
+        field_summary.candidate proposed = inference.suggest(body, fields[..], known[..]);
+        if (proposed.complete) {
+            model.result checked = field_summary.validate(body, proposed, fields[..], known[..]);
+            if (checked.outcome == model.outcome.proved) {
+                fields[id] = field_summary.relation{body};
+            } else if (use_fields == field_use.required) {
+                return checked;
+            }
+        }
+    }
+    if (use_fields == field_use.required) {
+        return model.result{.outcome = model.outcome.proved};
+    }
+    if (body->ty->elem->kind == types.type_kind.k_fn) {
+        targets.candidate proposed = targets.suggest(body);
+        model.result checked = targets.validate(body, proposed);
+        if (checked.outcome != model.outcome.proved) {
+            return checked;
+        }
+        known[id] = summary.relation{.body = body,
+            .case_count = proposed.case_count, .targets = proposed.targets};
+    } else if (model.call_result(body->ty->elem)) {
+        // Scalar replay checks the actual effects at each call.
+        if (ready_for_replay(body, known[..])) {
+            known[id] = summary.relation{.body = body};
+        }
+    } else {
+        summary.candidate proposed = infer.suggest(body, known[..]);
+        if (proposed.origin != 0) {
+            model.result checked = summary.validate(body, proposed, known[..]);
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
+            }
+            known[id] = summary.relation{.body = body, .origin = proposed.origin};
+        }
+    }
+    return model.result{.outcome = model.outcome.proved};
+}
+
+// Validate borrowed-result cases without pending scalar and field bodies.
+fn derive_borrowed_cases(fir.func*@ bodies, u64 entry, summary.relation mut@ known,
+    u64 mut* remaining) model.result {
+    fir.func* mut@ own selected = new(fir.func*, bodies.len);
+    defer del(selected);
+    summary.relation mut@ own cases = new(summary.relation, bodies.len);
+    defer del(cases);
+    u64 mut@ own indices = new(u64, bodies.len);
+    defer del(indices);
+    selected[0] = bodies[entry];
+    u64 mut used = 1;
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
+        if (i != entry && (known[i].body != null || model.borrowed(bodies[i]->ty->elem))) {
+            selected[used] = bodies[i];
+            cases[used] = known[i];
+            indices[used] = i;
+            used += 1;
+        }
+    }
+    if (!recursion.has_cases(selected[0 .. used], 0, cases[0 .. used])) {
+        return model.result{};
+    }
+    model.result checked = recursion.derive(selected[0 .. used], 0, cases[0 .. used]);
+    if (checked.outcome == model.outcome.proved) {
+        for (u64 mut i = 1; i < used; i += 1) {
+            u64 member = indices[i];
+            if (known[member].body == null) {
+                known[member] = cases[i];
+                *remaining -= 1;
+            }
+        }
+    }
+    return checked;
 }
 
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
@@ -158,7 +302,8 @@ fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
 // The caller verifies the closure. Reaching facts remain private until the proof succeeds.
 fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result {
     model.overwrite_facts facts = {bodies[entry], reached};
-    if (bodies.len == 1 && loops.selected(bodies[entry])) {
+    bool loop_mode = loops.selected(bodies[entry]);
+    if (bodies.len == 1 && loop_mode) {
         field_summary.relation@ none = {};
         return loops.prove_checks(bodies[entry], none, facts);
     }
@@ -166,16 +311,7 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
     defer del(known);
     field_summary.relation mut@ own fields = new(field_summary.relation, bodies.len);
     defer del(fields);
-    bool mut field_mode = false;
-    u32 mut local = 0;
-    while (local < fir.local_count(bodies[entry])) {
-        types.node* ty = fir.local_at(bodies[entry], local)->ty;
-        if (ty->kind == types.type_kind.k_struct ||
-            (ty->kind == types.type_kind.k_ptr && ty->elem->kind == types.type_kind.k_struct)) {
-            field_mode = true;
-        }
-        local += 1;
-    }
+    bool field_mode = has_fields(bodies[entry]);
     u64 mut remaining = bodies.len - 1;
     if (span.required(bodies)) {
         return span.walk_checks(bodies, entry, facts);
@@ -183,72 +319,54 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
     if (raw.required(bodies)) {
         return raw.walk_checks(bodies, entry, facts);
     }
-    while (remaining > 0) {
+    while (true) {
         bool mut progress = false;
-        u64 mut i = 0;
-        while (i < bodies.len) {
-            if (i != entry && known[i].body == null && fields[i].body == null) {
-                if (bodies[i]->ty->elem->kind == types.type_kind.k_fn) {
-                    targets.candidate proposed = targets.suggest(bodies[i]);
-                    model.result checked = targets.validate(bodies[i], proposed);
-                    if (checked.outcome != model.outcome.proved) {
-                        return checked;
-                    }
-                    known[i] = summary.relation{.body = bodies[i],
-                        .case_count = proposed.case_count, .targets = proposed.targets};
-                    remaining -= 1;
-                    progress = true;
-                    i += 1;
-                    continue;
-                }
-                if (field_mode && bodies[i]->ty->elem->kind == types.type_kind.k_void) {
-                    field_summary.candidate proposed = inference.suggest(bodies[i],
-                        fields[..], known[..]);
-                    if (proposed.complete) {
-                        model.result checked = field_summary.validate(bodies[i], proposed,
-                            fields[..], known[..]);
-                        if (checked.outcome != model.outcome.proved) {
-                            return checked;
-                        }
-                        fields[i] = field_summary.relation{bodies[i]};
-                        remaining -= 1;
-                        progress = true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                summary.candidate proposed = infer.suggest(bodies[i], known[..]);
-                if (proposed.origin != 0) {
-                    model.result checked = summary.validate(bodies[i], proposed,
-                        known[..]);
-                    if (checked.outcome != model.outcome.proved) {
-                        return checked;
-                    }
-                    known[i] = summary.relation{.body = bodies[i], .origin = proposed.origin};
-                    remaining -= 1;
-                    progress = true;
-                }
+        for (u64 mut i = 0; i < bodies.len; i += 1) {
+            if (i == entry || known[i].body != null) {
+                continue;
             }
-            i += 1;
+            fir.func* body = bodies[i];
+            field_use use_fields = select_field_use(body, field_mode, loop_mode);
+            bool pending = fields[i].body == null;
+            if (!pending && use_fields == field_use.required) {
+                continue;
+            }
+            model.result checked = discover(body, use_fields, i, known[..], fields[..]);
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
+            }
+            if (pending && (fields[i].body != null || known[i].body != null)) {
+                remaining -= 1;
+                progress = true;
+            } else if (known[i].body != null) {
+                progress = true;
+            }
         }
-        if (!progress) {
-            if (recursion.has_cases(bodies, entry, known[..])) {
-                model.result checked = recursion.derive(bodies, entry, known[..]);
-                if (checked.outcome != model.outcome.proved) {
-                    return checked;
-                }
-                break;
-            }
-            i = 0;
-            while (i < bodies.len) {
-                if (i != entry && known[i].body == null && fields[i].body == null) {
-                    return first_missing(bodies[i], known[..]);
-                }
-                i += 1;
+        if (progress) {
+            continue;
+        }
+        if (remaining == 0) {
+            break;
+        }
+        model.result checked = derive_borrowed_cases(bodies, entry, known[..], &remaining);
+        if (checked.outcome == model.outcome.proved) {
+            continue;
+        }
+        if (checked.reason != model.reason.none) {
+            return checked;
+        }
+        for (u64 mut i = 0; i < bodies.len; i += 1) {
+            if (i != entry && known[i].body == null && fields[i].body == null) {
+                fir.func* body = bodies[i];
+                field_use use_fields = select_field_use(body, field_mode, loop_mode);
+                bool field_path = use_fields == field_use.required ||
+                    (use_fields == field_use.optional &&
+                     needs_field_callee(body, known[..], fields[..]));
+                return first_missing(body, known[..], fields[..], field_path);
             }
         }
     }
-    if (loops.selected(bodies[entry])) {
+    if (loop_mode) {
         return loops.prove_checks(bodies[entry], fields[..], facts);
     }
     return field_mode
