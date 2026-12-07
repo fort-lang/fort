@@ -1823,6 +1823,23 @@ came here.
   Raw replay keeps the source identity across a direct call and its return.
   It reports how the original storage ended. A later use of the local slot creates a new source.
 
+- **Scalar call replay keeps caller allocation identities and separate callee cells**
+  (`src/fort/proof/replay.ft`, `test/fort/proof_calls_test.ft`). An origin-zero body relation
+  supplies no borrowed result fact. Replay checks that body with actual arguments before return.
+  Each frame checks its new allocation obligations. The caller keeps its earlier obligations.
+  Scalar and field replay count frames in the same stack.
+  The callee cannot change the caller's local Boolean or null-test facts.
+  An unresolved foreign null branch in a scalar callee gives incomplete proof at the branch.
+  The frame limit and total replay work limit give incomplete proof when reached.
+  Boolean entry cases use fresh storage facts and share the work count.
+  Field-compatible wrappers can use field certificates without field locals.
+  A field certificate can coexist with a scalar body relation.
+  If an optional field certificate fails, the driver can still make a scalar body relation.
+  The driver uses the same field eligibility rule for discovery and diagnostics.
+  Scalar and void bodies wait for available callee bodies. Borrowed-origin inference cannot
+  establish their replay readiness. Validate pending borrowed-result cases before the next pass
+  can use them for scalar replay.
+
 ## 7. The runtime and the standard library
 
 - **Normal process exit releases the argument header after flushing output** (`std.rt.shutdown`).

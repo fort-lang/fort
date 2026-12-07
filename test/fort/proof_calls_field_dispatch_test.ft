@@ -1,0 +1,120 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| scalar entry proved none 0
+//| scalar wrapper first proved none 0
+//| scalar leaf first proved none 0
+//| void wrapper first proved none 0
+//| void leaf first proved none 0
+//| scalar chain before field helper proved none 0
+//| field helper before scalar chain proved none 0
+//| scalar store proved none 0
+//| field entry store proved none 0
+//| empty store violation empty_source 2
+//| missing body wrapper first incomplete missing_summary 8
+//| missing body field helper first incomplete missing_summary 8
+//| scalar wrapper field call incomplete missing_summary 8
+//| field wrapper foreign call incomplete unsupported 7
+/// Checks dispatch between field certificates and scalar body replay.
+import fort.proof.model;
+import proof_env;
+
+fn report(string label, string@ lines, string@ names) void {
+    proof_env.env mut* own context = proof_env.make(lines, names);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    println(label, " ", verdict.outcome, " ", verdict.reason, " ",
+        verdict.outcome == model.outcome.proved ? 0 : verdict.at.line);
+}
+
+fn wrap_scalar_leaf() void {
+    string[4] mut lines = {
+        "fn leaf() void {}",
+        "fn wrap(i32 n) i32 { leaf(); return n; }",
+        "struct box { i32* view; }",
+        "fn main() i32 { return wrap(23); }",
+    };
+    string[3] wrapper = {"main", "wrap", "leaf"};
+    string[3] leaf = {"main", "leaf", "wrap"};
+    report("scalar entry", lines[..], wrapper[..]);
+    lines[3] = "fn main() i32 { box item = {}; return wrap(23); }";
+    report("scalar wrapper first", lines[..], wrapper[..]);
+    report("scalar leaf first", lines[..], leaf[..]);
+
+    lines[0] = "fn leaf(i32 n) void {}";
+    lines[1] = "fn wrap() void { leaf(29); }";
+    lines[3] = "fn main() i32 { box item = {}; wrap(); return 0; }";
+    report("void wrapper first", lines[..], wrapper[..]);
+    report("void leaf first", lines[..], leaf[..]);
+}
+
+fn field_and_scalar_calls() void {
+    string[11] lines = {
+        "struct box { i32* view; }",
+        "fn stamp(box mut* p, i32* value) void { p->view = value; }",
+        "fn leaf() void {}",
+        "fn wrap(i32 n) i32 { leaf(); return n; }",
+        "fn main() i32 {",
+        "    box mut item = {};",
+        "    i32 mut* own owner = new(i32);",
+        "    stamp(&item, owner);",
+        "    i32 result = wrap(*item.view);",
+        "    del(owner); return result;",
+        "}",
+    };
+    string[4] scalar = {"main", "wrap", "leaf", "stamp"};
+    string[4] field = {"main", "stamp", "leaf", "wrap"};
+    report("scalar chain before field helper", lines[..], scalar[..]);
+    report("field helper before scalar chain", lines[..], field[..]);
+}
+
+fn store_through_borrow() void {
+    string[4] mut lines = {
+        "struct box { i32* view; }",
+        "fn write(i32 mut* value) void { *value = 29; }",
+        "fn main() i32 { i32 mut* own p = new(i32); write(p); del(p); return 0; }",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    report("scalar store", lines[..], names[..]);
+    lines[2] = "fn main() i32 { box item = {}; i32 mut* own p = new(i32);";
+    lines[3] = "    write(p); i32 result = *p; del(p); return result; }";
+    report("field entry store", lines[..], names[..]);
+    lines[2] = "fn main() i32 { box item = {}; write(null); return 0; }";
+    lines[3] = "";
+    report("empty store", lines[..], names[..]);
+}
+
+fn first_missing_operation() void {
+    string[11] mut lines = {
+        "import extern;",
+        "extern fn lookup() i32;",
+        "struct box { i32* view; }",
+        "fn omitted() void {}",
+        "fn ignore(box* p) void {}",
+        "fn wrap(i32 n) void {",
+        "    lookup();",
+        "    omitted();",
+        "    ignore(null);",
+        "}",
+        "fn main() i32 { box item = {}; wrap(1); return 0; }",
+    };
+    string[3] wrapper = {"main", "wrap", "ignore"};
+    string[3] helper = {"main", "ignore", "wrap"};
+    report("missing body wrapper first", lines[..], wrapper[..]);
+    report("missing body field helper first", lines[..], helper[..]);
+    lines[7] = "    ignore(null);";
+    lines[8] = "";
+    report("scalar wrapper field call", lines[..], wrapper[..]);
+    lines[5] = "fn wrap(box* p) void {";
+    lines[10] = "fn main() i32 { box item = {}; wrap(&item); return 0; }";
+    report("field wrapper foreign call", lines[..], wrapper[..]);
+}
+
+fn main() i32 {
+    wrap_scalar_leaf();
+    field_and_scalar_calls();
+    store_through_borrow();
+    first_missing_operation();
+    return 0;
+}

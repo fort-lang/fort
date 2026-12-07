@@ -1,0 +1,114 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| field wrapper first proved none
+//| field callee first proved none
+//| scalar wrapper first proved none
+//| borrowed callee first proved none
+//| foreign call stops field replay incomplete unsupported 5
+//| scalar replay reaches absent body incomplete missing_summary 6
+//| cases fit shared work limit proved none
+//| cases exceed shared work limit incomplete limit 1
+/// Checks field certificates, borrowed results, and the scalar work limit.
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import proof_env;
+
+fn report(string label, model.result verdict, bool location) void {
+    if (location) {
+        println(label, " ", verdict.outcome, " ", verdict.reason, " ", verdict.at.line);
+    } else {
+        println(label, " ", verdict.outcome, " ", verdict.reason);
+    }
+}
+
+fn field_wrapper(string label, bool callee_first) void {
+    string[4] lines = {
+        "struct box { i32* view; }",
+        "fn ignore(box* input) void {}",
+        "fn wrap() void { ignore(null); }",
+        "fn main() i32 { box item = {}; wrap(); return 0; }",
+    };
+    string[3] caller = {"main", "wrap", "ignore"};
+    string[3] callee = {"main", "ignore", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..],
+        callee_first ? callee[..] : caller[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context), false);
+}
+
+fn borrowed_case(string label, bool callee_first) void {
+    string[13] lines = {
+        "fn choose(bool left, i32* a, i32* b) i32* {",
+        "    if (left) { return a; }",
+        "    return b;",
+        "}",
+        "fn read(i32* a, i32* b) i32 {",
+        "    i32* selected = choose(true, a, b);",
+        "    return *selected;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own first = new(i32); defer del(first);",
+        "    i32 mut* own second = new(i32); defer del(second);",
+        "    return read(first, second);",
+        "}",
+    };
+    string[3] caller = {"main", "read", "choose"};
+    string[3] callee = {"main", "choose", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..],
+        callee_first ? callee[..] : caller[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context), false);
+}
+
+fn foreign_prefix(string label, bool field) void {
+    string[9] lines = {
+        "import extern;",
+        "struct box { i32* view; }",
+        "extern fn lookup() i32;",
+        field ? "fn wrap(box* input) void {" : "fn wrap() void {",
+        "    lookup();",
+        "    omitted();",
+        "}",
+        "fn omitted() void {}",
+        field ? "fn main() i32 { box item = {}; wrap(&item); return 0; }" :
+            "fn main() i32 { wrap(); return 0; }",
+    };
+    string[2] names = {"main", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    report(label, proof_env.prove(context), true);
+}
+
+fn work_in_each_case(string label, u32 copies, bool location) void {
+    string[2] lines = {
+        "fn helper() i32 { return 23; }",
+        "fn entry(bool choice) i32 { return helper(); }",
+    };
+    string[2] names = {"entry", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* helper = &context->bodies[1];
+    fir.statement kept = *fir.block_statement(helper, 0, 0);
+    fir.terminator returned = fir.block_at(helper, 0)->term;
+    fir.block_mut(helper, 0)->terminated = false;
+    for (u32 mut i = 0; i < copies; i += 1) {
+        fir.block_append(helper, 0, kept);
+    }
+    fir.block_set_terminator(helper, 0, returned);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    report(label, proof_env.prove(context), location);
+}
+
+fn main() i32 {
+    field_wrapper("field wrapper first", false);
+    field_wrapper("field callee first", true);
+    borrowed_case("scalar wrapper first", false);
+    borrowed_case("borrowed callee first", true);
+    foreign_prefix("foreign call stops field replay", true);
+    foreign_prefix("scalar replay reaches absent body", false);
+    work_in_each_case("cases fit shared work limit", 30000, false);
+    work_in_each_case("cases exceed shared work limit", 40000, true);
+    return 0;
+}

@@ -1,0 +1,168 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| scalar call limits and return obligations ok
+/// Checks bounded replay and owner checks after altered verified FIR operations.
+import std.strbuf;
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import proof_env;
+
+fn return_checks_the_callee_allocation_registry() void {
+    string[6] lines = {
+        "fn leak() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return 23;",
+        "}",
+        "fn main() i32 { return leak(); }",
+        "",
+    };
+    string[2] names = {"main", "leak"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    u32 mut changed = 0;
+    u32 mut b = 0;
+    while (b < fir.block_count(body)) {
+        u64 mut i = 0;
+        while (i < body->blocks.items[b].statements.len) {
+            fir.statement mut* stmt = &body->blocks.items[b].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_dead) {
+                fir.rvalue replacement = fir.rvalue_use(body,
+                    fir.operand_const(fir.const_zero(body->ty->elem)));
+                *stmt = fir.stmt_assign(fir.place_local(0), replacement, stmt->loc, stmt->stmt);
+                changed += 1;
+            }
+            i += 1;
+        }
+        b += 1;
+    }
+    assert(changed == 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.owner_obligation && verdict.at.line == 3);
+}
+
+fn available_bodies_do_not_validate_a_call_cycle() void {
+    string[4] lines = {
+        "fn first() void { second(); }",
+        "fn second() void { first(); }",
+        "fn main() i32 { first(); return 0; }",
+        "",
+    };
+    string[3] names = {"main", "first", "second"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[2] bodies = {
+        summary.relation{.body = context->closure[1]},
+        summary.relation{.body = context->closure[2]},
+    };
+    model.result verdict = replay.walk(context->closure[0], bodies[..]);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 2);
+}
+
+fn replay_work_stops_at_its_limit(bool fields) void {
+    string[3] mut lines = {
+        "fn helper() i32 { return 23; }",
+        "fn main() i32 { return helper(); }",
+        "struct box { i32* view; }",
+    };
+    if (fields) {
+        lines[1] = "fn main() i32 { box item = {}; return helper(); }";
+    }
+    string[2] names = {"main", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    assert(fir.block_count(body) == 1 && fir.block_count(context->closure[0]) == 1);
+    fir.statement operation = *fir.block_statement(body, 0, 0);
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    u32 original_work = fir.block_statement_count(body, 0) +
+        fir.block_statement_count(context->closure[0], 0) + 2;
+    assert(original_work < replay.WORK_LIMIT);
+    fir.block_mut(body, 0)->terminated = false;
+    u32 mut i = 0;
+    while (i < replay.WORK_LIMIT - original_work) {
+        fir.block_append(body, 0, operation);
+        i += 1;
+    }
+    fir.block_set_terminator(body, 0, returned);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.block_mut(body, 0)->terminated = false;
+    fir.block_append(body, 0, operation);
+    fir.block_set_terminator(body, 0, returned);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.limit && verdict.at.line == 2);
+}
+
+fn check_frame_count(u64 count, model.outcome expected) void {
+    strbuf.str_buf mut source = {};
+    defer del(source.data);
+    strbuf.str_buf mut name_buffer = {};
+    defer del(name_buffer.data);
+    u64[replay.FRAME_LIMIT + 1] mut starts = {};
+    u64[replay.FRAME_LIMIT + 1] mut ends = {};
+    string[replay.FRAME_LIMIT + 1] mut names = {};
+    u64 mut i = 0;
+    while (i < count) {
+        starts[i] = name_buffer.len;
+        strbuf.append(&name_buffer, "step");
+        strbuf.append_u64(&name_buffer, i);
+        ends[i] = name_buffer.len;
+        strbuf.append(&source, "fn step");
+        strbuf.append_u64(&source, i);
+        strbuf.append(&source, "() void {");
+        if (i + 1 < count) {
+            strbuf.append(&source, " step");
+            strbuf.append_u64(&source, i + 1);
+            strbuf.append(&source, "();");
+        }
+        strbuf.append(&source, " }\n");
+        i += 1;
+    }
+    i = 0;
+    while (i < count) {
+        names[i] = strbuf.view(&name_buffer)[starts[i]..ends[i]];
+        i += 1;
+    }
+    string[1] lines = {strbuf.view(&source)};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[0..count]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[replay.FRAME_LIMIT] mut bodies = {};
+    i = 0;
+    while (i < count) {
+        assert(proof.verify(context->closure[i..i + 1], 0, &context->lower->rt).valid);
+        if (i > 0) {
+            bodies[i - 1] = summary.relation{.body = context->closure[i]};
+        }
+        i += 1;
+    }
+    model.result verdict = replay.walk(context->closure[0], bodies[0..count - 1]);
+    assert(verdict.outcome == expected);
+    if (expected == model.outcome.incomplete) {
+        assert(verdict.reason == model.reason.limit);
+    }
+}
+
+fn the_frame_limit_remains_separate_from_closure_size() void {
+    check_frame_count(replay.FRAME_LIMIT, model.outcome.proved);
+    check_frame_count(replay.FRAME_LIMIT + 1, model.outcome.incomplete);
+}
+
+fn main() i32 {
+    return_checks_the_callee_allocation_registry();
+    available_bodies_do_not_validate_a_call_cycle();
+    replay_work_stops_at_its_limit(false);
+    replay_work_stops_at_its_limit(true);
+    the_frame_limit_remains_separate_from_closure_size();
+    println("scalar call limits and return obligations ok");
+    return 0;
+}

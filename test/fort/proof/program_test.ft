@@ -210,8 +210,7 @@ fn growth_keeps_final_body_ids() void {
     assert(program.bodies(prepared)[0]->sym == early);
     assert(program.bodies(prepared)[64]->sym->name == "main");
     model.result verdict = program.prove(prepared, 64);
-    assert(verdict.outcome == model.outcome.incomplete);
-    assert(verdict.reason == model.reason.unsupported);
+    assert(verdict.outcome == model.outcome.proved && verdict.reason == model.reason.none);
 }
 
 fn rejected_inputs_publish_no_bodies() void {
@@ -994,6 +993,36 @@ fn release_checks_an_unused_borrow_read(bool expired) void {
     }
 }
 
+fn scalar_calls_keep_overwrite_facts_for_the_selected_entry() void {
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    string[6] source = {
+        "fn clean() void {",
+        "    i32 mut* own p = new(i32);",
+        "    del(p);",
+        "}",
+        "fn main() i32 { clean(); return 0; }",
+        "",
+    };
+    string[2] names = {"main", "clean"};
+    lower_env.check_lines(context, source[..], true);
+    fir.module mut* own code = lower(context, names[..]);
+    defer fir.module_drop_made(move(code));
+    program.failure mut why = {};
+    assert(program.prepare(move(*code), context->rt, prepared, &why));
+    fir.func*@ refs = program.bodies(prepared);
+    assert(fir.block_at(refs[1], 0)->term.kind == fir.term_kind.tk_check_overwrite);
+    assert(check_count(refs[0], fir.term_kind.tk_check_overwrite) == 0);
+    bool[model.MAX_BLOCKS] mut facts = {};
+    model.result verdict = proof.prove_checks(refs, 0, &prepared->rt, facts[..]);
+    assert(verdict.outcome == model.outcome.proved);
+    for (bool fact : facts[..]) {
+        assert(!fact);
+    }
+}
+
 fn field_calls_keep_overwrite_facts_for_the_selected_entry() void {
     bool[2] modes = {false, true};
     for (bool release : modes) {
@@ -1363,6 +1392,7 @@ fn main() i32 {
         release_proves_the_guard_continuation(in_callee, false);
         release_proves_the_guard_continuation(in_callee, true);
     }
+    scalar_calls_keep_overwrite_facts_for_the_selected_entry();
     field_calls_keep_overwrite_facts_for_the_selected_entry();
     overwrite_facts_cover_both_paths(false);
     overwrite_facts_cover_both_paths(true);
