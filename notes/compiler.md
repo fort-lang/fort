@@ -1822,6 +1822,13 @@ came here.
 - **Replay distinguishes local storage end from allocation release** (D17.22).
   Raw replay keeps the source identity across a direct call and its return.
   It reports how the original storage ended. A later use of the local slot creates a new source.
+  When summaries give incomplete proof for a direct scalar borrow result, raw replay can check the
+  same verified closure. Replay starts with a fresh overwrite table.
+  If both attempts give incomplete proof, replay uses its diagnostic after it checks the
+  FIR operation that the summary reports.
+  Scalar entry replay keeps the verdict and failed operation of the selected path together.
+  Replay applies deferred operations and ends the callee's cells before it checks the held
+  result. A successful transfer preserves an empty result or the original live source.
 
 ## 7. The runtime and the standard library
 

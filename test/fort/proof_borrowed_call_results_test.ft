@@ -1,0 +1,212 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| verified borrowed call results ok
+//! stderr: return.ft:5:5: error: ownership proof found a released source
+//! stderr: return.ft:4:11: note: the source was released here
+//! stderr: return.ft:2:26: note: the source was allocated here
+/// Checks the result borrow after the callee's deferred operations and storage ends.
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import proof_env;
+
+fn returns_a_live_caller_borrow() void {
+    string[9] lines = {
+        "fn expose(i32* input) i32* {",
+        "    i32 mut* own other = new(i32);",
+        "    defer del(other);",
+        "    return input;",
+        "}",
+        "fn main() i32 {",
+        "    i32 local = 19;",
+        "    return *expose(&local);",
+        "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.proved && checked.source.line == 7);
+}
+
+fn returns_an_empty_borrow(bool read) void {
+    string[7] lines = {
+        "fn expose() i32* {",
+        "    return null;",
+        "}",
+        "fn main() i32 {",
+        read ? "    return *expose();" : "    i32* ignored = expose();",
+        read ? "" : "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    if (read) {
+        assert(checked.outcome == model.outcome.violation);
+        assert(checked.reason == model.reason.empty_source && checked.at.line == 5);
+    } else {
+        assert(checked.outcome == model.outcome.proved);
+    }
+}
+
+fn ends_the_result_storage(bool parameter) void {
+    string[8] lines = {
+        parameter ? "fn expose(i32 value) i32* {" : "fn expose() i32* {",
+        parameter ? "    return &value;" : "    i32 local = 19;",
+        parameter ? "}" : "    return &local;",
+        parameter ? "fn main() i32 {" : "}",
+        parameter ? "    i32* ignored = expose(19);" : "fn main() i32 {",
+        parameter ? "    return 0;" : "    i32* ignored = expose();",
+        parameter ? "}" : "    return 0;",
+        parameter ? "" : "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    u32 return_line = parameter ? 2 : 3;
+    assert(checked.outcome == model.outcome.violation);
+    assert(checked.reason == model.reason.ended_source);
+    assert(checked.at.line == return_line && checked.at.col == 5);
+    assert(checked.related.line == return_line && checked.source.line == return_line - 1);
+}
+
+fn keeps_the_first_unchecked_operation(bool earlier) void {
+    string[14] lines = {
+        "fn expose() i32* {",
+        "    return null;",
+        "}",
+        "fn other() i32* {",
+        "    return null;",
+        "}",
+        "fn main() i32 {",
+        "    i32* unused = other();",
+        "    i32 factor = 2;",
+        earlier ? "    i32 product = factor * factor;" : "",
+        "    i32* view = expose();",
+        "    if (view == null) { return 0; }",
+        "    return 1;",
+        "}",
+    };
+    string[3] names = {"main", "expose", "other"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    // The other callee has the same source location and a different FIR position.
+    fir.block_mut(&context->bodies[2], 0)->term.loc =
+        fir.block_at(&context->bodies[1], 0)->term.loc;
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete);
+    assert(checked.reason == model.reason.unsupported);
+    assert(checked.at.line == (earlier ? 2 : 12));
+    assert(checked.at.col == (earlier ? 5 : 14));
+}
+
+fn checks_the_statement_that_a_summary_refuses() void {
+    string[11] lines = {
+        "fn expose(i32 mut* target, i32* input) i32* {",
+        "    *target = 19;",
+        "    return input;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    defer del(owner);",
+        "    i32* view = expose(owner, owner);",
+        "    if (view == null) { return 0; }",
+        "    return 1;",
+        "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete);
+    assert(checked.reason == model.reason.unsupported);
+    assert(checked.at.line == 9 && checked.at.col == 14);
+}
+
+fn checks_the_call_that_entry_replay_refuses(bool earlier) void {
+    string[9] lines = {
+        "fn expose(i32* input) i32* { return input; }",
+        "fn main() i32 {",
+        "    i32 number = 2;",
+        earlier ? "    i32 sum = number + 1;" : "",
+        "    i32* empty = null;",
+        "    i32* view = expose(empty);",
+        "    if (view == null) { return 0; }",
+        "    return 1;",
+        "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete);
+    if (earlier) {
+        assert(checked.reason == model.reason.empty_source && checked.at.line == 6);
+    } else {
+        assert(checked.reason == model.reason.unsupported);
+        assert(checked.at.line == 7 && checked.at.col == 14);
+    }
+}
+
+fn releases_the_result_before_return(bool discard) void {
+    string[10] lines = {
+        "fn expose() i32* {",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 19;",
+        "    defer del(owner);",
+        "    return owner;",
+        "}",
+        "fn main() i32 {",
+        discard ? "    expose();" : "    i32* ignored = expose();",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "expose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result mut checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.violation);
+    assert(checked.reason == model.reason.released_source);
+    assert(checked.at.line == 5 && checked.at.col == 5);
+    assert(checked.related.line == 4 && checked.related.col == 11);
+    assert(checked.source.line == 2 && checked.source.col == 26);
+    assert(checked.at.file.len != 0 && checked.at.file == checked.related.file &&
+        checked.at.file == checked.source.file);
+    checked.at.file = "return.ft";
+    checked.related.file = "return.ft";
+    checked.source.file = "return.ft";
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    diag.set_text(diagnostics, !discard);
+    model.report(checked, diagnostics);
+    assert(diag.record_count(diagnostics) == 3 && diagnostics->errors == 1);
+    diag.record error = diag.record_at(diagnostics, 0);
+    diag.record note = diag.record_at(diagnostics, 1);
+    diag.record allocation = diag.record_at(diagnostics, 2);
+    assert(error.severity == diag.severity.error && error.loc.line == 5 && error.loc.col == 5);
+    assert(note.severity == diag.severity.note && note.loc.line == 4 && note.loc.col == 11);
+    assert(note.msg == "the source was released here");
+    assert(allocation.severity == diag.severity.note && allocation.loc.line == 2 &&
+        allocation.loc.col == 26 && allocation.msg == "the source was allocated here");
+}
+
+fn main() i32 {
+    returns_a_live_caller_borrow();
+    returns_an_empty_borrow(false);
+    returns_an_empty_borrow(true);
+    ends_the_result_storage(false);
+    ends_the_result_storage(true);
+    keeps_the_first_unchecked_operation(false);
+    keeps_the_first_unchecked_operation(true);
+    checks_the_statement_that_a_summary_refuses();
+    checks_the_call_that_entry_replay_refuses(false);
+    checks_the_call_that_entry_replay_refuses(true);
+    releases_the_result_before_return(true);
+    releases_the_result_before_return(false);
+    println("verified borrowed call results ok");
+    return 0;
+}

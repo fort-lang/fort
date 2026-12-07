@@ -102,7 +102,8 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
     return preflight{.valid = true};
 }
 
-fn first_missing(fir.func* body, summary.relation@ known) model.result {
+fn first_missing(fir.func* body, summary.relation@ known,
+    model.operation_site mut* operation) model.result {
     u32 mut block = 0;
     while (block < fir.block_count(body)) {
         u32 mut i = 0;
@@ -111,18 +112,21 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
             if (stmt->kind == fir.stmt_kind.st_assign &&
                 stmt->value.kind == fir.rvalue_kind.rv_call) {
                 if (foreign.admitted(stmt->value)) {
-                    return model.missing(model.reason.unsupported, stmt->loc);
+                    return model.missing_operation(model.reason.unsupported,
+                        model.operation_site{body, block, i}, operation);
                 }
                 if (stmt->value.callee != fir.callee_kind.cl_fn ||
                     summary.find(known, stmt->value.callee_sym).body == null) {
-                    return model.missing(model.reason.missing_summary, stmt->loc);
+                    return model.missing_operation(model.reason.missing_summary,
+                        model.operation_site{body, block, i}, operation);
                 }
             }
             i += 1;
         }
         block += 1;
     }
-    return model.missing(model.reason.unsupported, model.location(body));
+    return model.missing_operation(model.reason.unsupported,
+        model.operation_site{body, 0, fir.block_statement_count(body, 0)}, operation);
 }
 
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
@@ -162,6 +166,27 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
         field_summary.relation@ none = {};
         return loops.prove_checks(bodies[entry], none, facts);
     }
+    if (span.required(bodies)) {
+        return span.walk_checks(bodies, entry, facts);
+    }
+    raw.strategy choice = raw.select(bodies);
+    if (choice == raw.strategy.required) {
+        return raw.walk_checks(bodies, entry, facts);
+    }
+    raw.retry mut progress = {};
+    model.result checked = prove_summaries(bodies, entry, facts, &progress.operation);
+    if (checked.outcome != model.outcome.incomplete || choice != raw.strategy.borrowed_result) {
+        return checked;
+    }
+    for (u64 mut b = 0; b < reached.len; b += 1) {
+        reached[b] = false;
+    }
+    model.result replayed = raw.walk_with_retry(bodies, entry, facts, &progress);
+    return replayed.outcome == model.outcome.incomplete && !progress.checked ? checked : replayed;
+}
+
+fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
+    model.operation_site mut* operation) model.result {
     summary.relation mut@ own known = new(summary.relation, bodies.len);
     defer del(known);
     field_summary.relation mut@ own fields = new(field_summary.relation, bodies.len);
@@ -177,12 +202,6 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
         local += 1;
     }
     u64 mut remaining = bodies.len - 1;
-    if (span.required(bodies)) {
-        return span.walk_checks(bodies, entry, facts);
-    }
-    if (raw.required(bodies)) {
-        return raw.walk_checks(bodies, entry, facts);
-    }
     while (remaining > 0) {
         bool mut progress = false;
         u64 mut i = 0;
@@ -219,8 +238,8 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
                 }
                 summary.candidate proposed = infer.suggest(bodies[i], known[..]);
                 if (proposed.origin != 0) {
-                    model.result checked = summary.validate(bodies[i], proposed,
-                        known[..]);
+                    model.result checked = summary.validate_with_operation(bodies[i], proposed,
+                        known[..], operation);
                     if (checked.outcome != model.outcome.proved) {
                         return checked;
                     }
@@ -242,7 +261,7 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
             i = 0;
             while (i < bodies.len) {
                 if (i != entry && known[i].body == null && fields[i].body == null) {
-                    return first_missing(bodies[i], known[..]);
+                    return first_missing(bodies[i], known[..], operation);
                 }
                 i += 1;
             }
@@ -252,8 +271,8 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
         return loops.prove_checks(bodies[entry], fields[..], facts);
     }
     return field_mode
-        ? field_replay.walk_checks(bodies[entry], fields[..], known[..], reached)
-        : replay.walk_checks(bodies[entry], known[..], reached);
+        ? field_replay.walk_checks(bodies[entry], fields[..], known[..], facts.reached)
+        : replay.walk_with_operation(bodies[entry], known[..], facts.reached, operation);
 }
 
 fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
