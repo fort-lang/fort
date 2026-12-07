@@ -149,25 +149,31 @@ fn an_unchecked_wrapper_prevents_closure_success() void {
     assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 2);
 }
 
-fn a_concealed_callee_write_prevents_proof() void {
-    string[10] lines = {
+fn a_callee_write_checks_its_actual_source(bool empty) void {
+    string[12] lines = {
         "fn write(i32 mut* first, i32* second) i32* {",
         "    *first = 99;",
         "    return second;",
         "}",
         "fn main() i32 {",
         "    i32 mut* own owner = new(i32);",
-        "    i32* view = write(owner, owner);",
+        empty ? "    i32 mut* target = null;" : "    i32 mut* target = owner;",
+        "    i32* view = write(target, owner);",
+        "    i32 answer = *view;",
         "    del(owner);",
-        "    return 0;",
+        "    return answer;",
         "}",
     };
     string[2] names = {"main", "write"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
     model.result verdict = proof_env.prove(context);
-    assert(verdict.outcome == model.outcome.incomplete);
-    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+    if (empty) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.empty_source && verdict.at.line == 2);
+    } else {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 6);
+    }
 }
 
 fn recursion_has_no_checked_summary() void {
@@ -310,28 +316,29 @@ fn default_results_and_violation_text_stay_distinct() void {
     assert(diag.record_at(diagnostics, 2).msg ==
         "ownership proof is incomplete for this operation");
     model.report(model.result{.outcome = model.outcome.violation,
-        .reason = model.reason.released_source}, diagnostics);
+        .reason = model.reason.released_source,
+        .source = diag.loc_make("ordinary-read.ft", 1, 1)}, diagnostics);
     assert(diag.record_count(diagnostics) == 5 &&
         diag.record_at(diagnostics, 4).severity == diag.severity.note);
 }
 
-fn empty_call_arguments_need_a_different_summary() void {
-    string[8] lines = {
+fn unused_empty_call_argument_keeps_the_other_source() void {
+    string[9] lines = {
         "fn choose(i32* first, i32* second) i32* { return second; }",
         "fn main() i32 {",
         "    i32 mut* own owner = new(i32);",
         "    i32* empty = null;",
         "    i32* view = choose(empty, owner);",
+        "    i32 answer = *view;",
         "    del(owner);",
-        "    return 0;",
+        "    return answer;",
         "}",
     };
     string[2] names = {"main", "choose"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
     model.result verdict = proof_env.prove(context);
-    assert(verdict.outcome == model.outcome.incomplete);
-    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 5);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 3);
 }
 
 fn liveness_does_not_depend_on_release_positions() void {
@@ -392,14 +399,15 @@ fn main() i32 {
     a_replacement_does_not_read_the_old_borrow();
     an_unknown_call_has_no_summary();
     an_unchecked_wrapper_prevents_closure_success();
-    a_concealed_callee_write_prevents_proof();
+    a_callee_write_checks_its_actual_source(false);
+    a_callee_write_checks_its_actual_source(true);
     recursion_has_no_checked_summary();
     a_known_boolean_branch_has_proof();
     unsupported_operations_stay_incomplete();
     invalid_fir_cannot_supply_evidence();
     duplicate_bodies_and_local_limits_cannot_supply_success();
     default_results_and_violation_text_stay_distinct();
-    empty_call_arguments_need_a_different_summary();
+    unused_empty_call_argument_keeps_the_other_source();
     liveness_does_not_depend_on_release_positions();
     every_supplied_body_needs_a_summary();
     println("proof boundaries and diagnostics ok");

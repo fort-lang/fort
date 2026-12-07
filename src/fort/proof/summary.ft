@@ -122,6 +122,11 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, relation@ kno
 /// Checks all operations independently of the backward inference walk.
 /// The caller supplies verified FIR and relations validated within the same unchanged closure.
 fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
+    return validate_with_operation(body, proposed, known, null);
+}
+
+fn validate_with_operation(fir.func* body, candidate proposed, relation@ known,
+    model.operation_site mut* operation) model.result {
     diag.loc at = model.location(body);
     if (proposed.body != body) {
         return model.missing(model.reason.body_identity, at);
@@ -152,22 +157,26 @@ fn validate(fir.func* body, candidate proposed, relation@ known) model.result {
     while (!visited[cursor]) {
         visited[cursor] = true;
         i = 0;
-        while (i < fir.block_statement_count(body, cursor)) {
+        u32 statements = fir.block_statement_count(body, cursor);
+        while (i < statements) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (!statement(body, stmt, slots[..], known)) {
-                return model.missing(model.reason.unsupported, stmt->loc);
+                return model.missing_operation(model.reason.unsupported,
+                    model.operation_site{body, cursor, i}, operation);
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
         if (term.kind == fir.term_kind.tk_return) {
             if (!slots[0].initialized || slots[0].origin != proposed.origin) {
-                return model.missing(model.reason.invalid_candidate, term.loc);
+                return model.missing_operation(model.reason.invalid_candidate,
+                    model.operation_site{body, cursor, statements}, operation);
             }
             return model.result{.outcome = model.outcome.proved};
         }
         if (term.kind != fir.term_kind.tk_goto) {
-            return model.missing(model.reason.unsupported, term.loc);
+            return model.missing_operation(model.reason.unsupported,
+                model.operation_site{body, cursor, statements}, operation);
         }
         cursor = term.target;
     }

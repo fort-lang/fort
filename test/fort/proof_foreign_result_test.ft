@@ -10,6 +10,7 @@ import fort.proof.boolean;
 import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.replay;
+import fort.proof.summary;
 import fort.types;
 import proof_env;
 
@@ -340,6 +341,35 @@ fn a_test_of_one_result_cannot_prove_another() void {
     expect(lines[..], model.outcome.incomplete, model.reason.unsupported, 5);
 }
 
+fn the_failed_null_case_keeps_its_operation(bool empty) void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn source() i32*;",
+        "fn main() i32 {",
+        "    i32* view = source();",
+        "    i32 number = 2;",
+        "    if (view == null) {",
+        empty ? "        return number * number;" : "        return 0;",
+        "    }",
+        empty ? "    return 0;" : "    return number * number;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    summary.relation@ known = {};
+    bool[model.MAX_BLOCKS] mut checks = {};
+    model.operation_site mut operation = {};
+    model.result checked = replay.walk_with_operation(body, known, checks[..], &operation);
+    assert(checked.outcome == model.outcome.incomplete);
+    assert(checked.reason == model.reason.unsupported && checked.at.line == (empty ? 7 : 9));
+    assert(operation.body == body && operation.block < fir.block_count(body));
+    assert(operation.position < fir.block_statement_count(body, operation.block));
+    fir.statement* site = fir.block_statement(body, operation.block, operation.position);
+    assert(site->loc.line == checked.at.line && site->loc.col == checked.at.col);
+}
+
 fn the_source_limit_cannot_produce_a_proof() void {
     string[6] lines = {
         "import extern;",
@@ -388,6 +418,8 @@ fn main() i32 {
     an_integer_conversion_cannot_replace_an_admitted_call();
     source_records_keep_the_admitted_access_rights();
     a_test_of_one_result_cannot_prove_another();
+    the_failed_null_case_keeps_its_operation(false);
+    the_failed_null_case_keeps_its_operation(true);
     the_source_limit_cannot_produce_a_proof();
     println("borrowed foreign results ok");
     return 0;

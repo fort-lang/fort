@@ -28,7 +28,8 @@ enum reason {
 }
 
 /// A proved result applies only to the selected entry and supplied closure.
-/// `source` locates the origin of the last indirect read.
+/// `source` locates the origin of the last indirect read or a rejected result.
+/// `returned_borrow` identifies a source error at a borrowed return.
 struct result {
     outcome outcome;
     reason reason;
@@ -36,6 +37,13 @@ struct result {
     diag.loc related;
     diag.loc source;
     termination termination;
+    bool returned_borrow;
+}
+
+struct operation_site {
+    fir.func* body;
+    u32 block;
+    u32 position;
 }
 
 struct overwrite_facts {
@@ -52,6 +60,17 @@ fn record_overwrite(overwrite_facts facts, fir.func* body, u32 block) void {
 
 fn missing(reason why, diag.loc at) result {
     return result{.outcome = outcome.incomplete, .reason = why, .at = at};
+}
+
+// The statement count selects the block terminator.
+fn missing_operation(reason why, operation_site site, operation_site mut* operation) result {
+    if (operation != null) {
+        *operation = site;
+    }
+    diag.loc at = site.position == fir.block_statement_count(site.body, site.block)
+        ? fir.block_at(site.body, site.block)->term.loc
+        : fir.block_statement(site.body, site.block, site.position)->loc;
+    return missing(why, at);
 }
 
 fn scalar(types.node* ty) bool {
@@ -89,6 +108,9 @@ fn report(result verdict, diag.sink mut* output) void {
     if (verdict.reason == reason.released_source) {
         diag.error(output, verdict.at, "ownership proof found a released source");
         diag.note(output, verdict.related, "the source was released here");
+        if (verdict.returned_borrow && verdict.source.file.len != 0) {
+            diag.note(output, verdict.source, "the source was allocated here");
+        }
     } else if (verdict.reason == reason.ended_source) {
         diag.error(output, verdict.at, "ownership proof found an ended source");
         diag.note(output, verdict.related, "the source storage ended here");

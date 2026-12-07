@@ -28,6 +28,11 @@ struct source {
     diag.loc retired;
 }
 
+struct retry {
+    model.operation_site operation;
+    bool checked;
+}
+
 struct state {
     source[MAX_STORAGE + 1] sources;
     bool mut@ visiting;
@@ -36,6 +41,7 @@ struct state {
     u64 depth;
     u32 issued;
     u32 steps;
+    retry mut* progress;
     model.result result;
 }
 
@@ -69,8 +75,11 @@ fn owner_signature(types.node* signature) bool {
     return owner != null && types.type_assignable(signature->elem, owner);
 }
 
-/// Selects replay for scalar addresses, pointer casts, and direct scalar owner transfers.
-fn required(fir.func*@ bodies) bool {
+enum strategy { summaries, borrowed_result, required }
+
+/// Keeps the summary path available for a direct call with a borrowed scalar result.
+fn select(fir.func*@ bodies) strategy {
+    strategy mut choice = strategy.summaries;
     u64 mut index = 0;
     while (index < bodies.len) {
         fir.func* body = bodies[index];
@@ -79,14 +88,23 @@ fn required(fir.func*@ bodies) bool {
             u32 mut i = 0;
             while (i < fir.block_statement_count(body, block)) {
                 fir.statement* stmt = fir.block_statement(body, block, i);
-                if (stmt->kind == fir.stmt_kind.st_assign &&
-                    ((stmt->value.kind == fir.rvalue_kind.rv_addr &&
-                      scalar(fir.place_type(body, stmt->value.place))) ||
-                     (stmt->value.kind == fir.rvalue_kind.rv_cast && reference(stmt->value.ty)) ||
-                     (stmt->value.kind == fir.rvalue_kind.rv_call &&
-                      stmt->value.callee == fir.callee_kind.cl_fn &&
-                      owner_signature(fir.callee_type(body, stmt->value))))) {
-                    return true;
+                if (stmt->kind == fir.stmt_kind.st_assign) {
+                    fir.rvalue value = stmt->value;
+                    if ((value.kind == fir.rvalue_kind.rv_addr &&
+                         scalar(fir.place_type(body, value.place))) ||
+                        (value.kind == fir.rvalue_kind.rv_cast && reference(value.ty))) {
+                        return strategy.required;
+                    }
+                    if (value.kind == fir.rvalue_kind.rv_call &&
+                        value.callee == fir.callee_kind.cl_fn) {
+                        types.node* signature = fir.callee_type(body, value);
+                        if (owner_signature(signature)) {
+                            return strategy.required;
+                        }
+                        if (model.borrowed(signature->elem)) {
+                            choice = strategy.borrowed_result;
+                        }
+                    }
                 }
                 i += 1;
             }
@@ -94,7 +112,7 @@ fn required(fir.func*@ bodies) bool {
         }
         index += 1;
     }
-    return false;
+    return choice;
 }
 
 fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
@@ -431,6 +449,14 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     return true;
 }
 
+fn record_checked(state mut* flow, fir.func* body, u32 block, u32 position) void {
+    retry mut* progress = flow->progress;
+    if (progress != null && progress->operation.body == body &&
+        progress->operation.block == block && progress->operation.position == position) {
+        progress->checked = true;
+    }
+}
+
 fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow,
     access.fact mut* returned) bool {
     fir.func* body = bodies[index];
@@ -457,9 +483,11 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         }
         if (local_at->kind != fir.local_kind.lk_named) {
             current->slots[i].active = true;
+            diag.loc created = local_at->kind == fir.local_kind.lk_param && local_at->sym != null
+                ? local_at->sym->decl : local_at->loc;
             // An unsupported temporary needs a model only when replay reaches its assignment.
             if (supported && ty->kind != types.type_kind.k_void &&
-                !fresh(flow, ty, false, local_at->loc, &current->slots[i].storage)) {
+                !fresh(flow, ty, false, created, &current->slots[i].storage)) {
                 return false;
             }
         }
@@ -474,7 +502,8 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
     while (!visited[block]) {
         visited[block] = true;
         i = 0;
-        while (i < fir.block_statement_count(body, block)) {
+        u32 statements = fir.block_statement_count(body, block);
+        while (i < statements) {
             if (flow->steps == MAX_STEPS) {
                 return fail(flow, model.reason.limit,
                     fir.block_statement(body, block, i)->loc, false);
@@ -483,6 +512,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             if (!apply(bodies, body, fir.block_statement(body, block, i), current, flow)) {
                 return false;
             }
+            record_checked(flow, body, block, i);
             i += 1;
         }
         fir.terminator term = fir.block_at(body, block)->term;
@@ -490,9 +520,9 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             if (body->ty->elem->kind != types.type_kind.k_void && !available(current, 0)) {
                 return fail(flow, model.reason.unavailable, term.loc, false);
             }
-            *returned = current->slots[0].value;
+            access.fact result = current->slots[0].value;
             if (returns_owner) {
-                if (!owner_source(flow, *returned, body->ty->elem, term.loc)) {
+                if (!owner_source(flow, result, body->ty->elem, term.loc)) {
                     return false;
                 }
                 current->slots[0].value = access.fact{};
@@ -509,18 +539,25 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
                 }
                 i += 1;
             }
-            if (returned->source != 0 && !live(flow, *returned, term.loc)) {
+            // Check the held result after the deferred operations and the end of the frame.
+            if (result.source != 0 && !live(flow, result, term.loc)) {
+                if (flow->result.outcome == model.outcome.violation) {
+                    flow->result.source = flow->sources[result.source].created;
+                    flow->result.returned_borrow = model.borrowed(body->ty->elem);
+                }
                 return false;
             }
             if (returns_owner) {
                 for (u32 mut id = boundary + 1; id <= flow->issued; id += 1) {
                     if (flow->sources[id].allocation && flow->sources[id].storage.live &&
-                        id != returned->source) {
+                        id != result.source) {
                         return fail(flow, model.reason.owner_obligation, term.loc, true);
                     }
                 }
             }
+            *returned = result;
             flow->checked[index] = true;
+            record_checked(flow, body, block, statements);
             return true;
         }
         if (term.kind == fir.term_kind.tk_check_overwrite) {
@@ -534,6 +571,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         } else if (term.kind != fir.term_kind.tk_goto) {
             return fail(flow, model.reason.unsupported, term.loc, false);
         }
+        record_checked(flow, body, block, statements);
         block = term.target;
     }
     return fail(flow, model.reason.unsupported, fir.block_at(body, block)->term.loc, false);
@@ -541,6 +579,14 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
 
 /// The caller verifies this closure. This path publishes no reusable callee summary.
 fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
+    return walk_with_retry(bodies, entry, facts, null);
+}
+
+fn walk_with_retry(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
+    retry mut* progress) model.result {
+    if (progress != null) {
+        progress->checked = false;
+    }
     if (bodies[entry]->ty->params.len != 0 || !scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -553,6 +599,7 @@ fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.
     flow->visiting = visiting[..];
     flow->checked = checked[..];
     flow->overwrites = facts;
+    flow->progress = progress;
     access.fact[1] arguments = {};
     access.fact mut returned = {};
     if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
