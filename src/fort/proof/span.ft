@@ -51,6 +51,7 @@ struct state {
     types.table mut* own layouts;
     bool mut@ visiting;
     bool mut@ checked;
+    model.overwrite_facts overwrites;
     u64 depth;
     u32 issued;
     u32 steps;
@@ -783,6 +784,26 @@ fn failed_check(state mut* flow, diag.loc at) bool {
     return true;
 }
 
+// The emitter reads every reported operand before it branches.
+fn check_operands(fir.func* body, fir.terminator* term, frame mut* current,
+    state mut* flow, datum mut* condition) bool {
+    if (!read_operand(body, term->cond, current, flow, term->loc, false, condition)) {
+        return false;
+    }
+    for (u32 mut i = 0; i < term->args_len; i += 1) {
+        fir.operand item = fir.operand_at(body, term->args_first + i);
+        // The verifier checks the literal type. A literal reads no storage.
+        if (item.kind == fir.operand_kind.ok_const) {
+            continue;
+        }
+        datum mut reported = {};
+        if (!read_operand(body, item, current, flow, term->loc, false, &reported)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* current,
     state mut* flow, bool concrete) bool {
     u32 mut block = enters;
@@ -804,7 +825,10 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
         fir.terminator* term = &fir.block_at(body, block)->term;
         if (induction.check_edge(term)) {
             datum mut condition = {};
-            if (!operand(body, term->cond, current, flow, term->loc, &condition)) {
+            if (!check_operands(body, term, current, flow, &condition)) {
+                if (!reached && flow->result.outcome == model.outcome.violation) {
+                    return fail(flow, model.reason.unsupported, flow->result.at, false);
+                }
                 return false;
             }
             if (term->check == fir.check_kind.chk_overflow) {
@@ -1017,10 +1041,13 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             if (flow->sources[identity].value.header.reference.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
+            model.record_overwrite(flow->overwrites, body, block);
         } else if (term.kind == fir.term_kind.tk_check) {
             datum mut condition = {};
-            if (!operand(body, term.cond, current, flow, term.loc, &condition) ||
-                !condition.known) {
+            if (!check_operands(body, &term, current, flow, &condition)) {
+                return false;
+            }
+            if (!condition.known) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
             bool failed = term.check == fir.check_kind.chk_user ? condition.integer == 0 :
@@ -1038,12 +1065,17 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
 }
 
 /// The caller verifies the closure and keeps it unchanged until replay returns.
-fn walk(fir.func*@ bodies, u64 entry) model.result {
-    return walk_entry(bodies, entry, null, null);
+fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
+    return walk_entry_checks(bodies, entry, null, null, facts);
 }
 
 /// The executable caller supplies the checked initial data and its unchanged module.
 fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code) model.result {
+    return walk_entry_checks(bodies, entry, globals, code, model.overwrite_facts{});
+}
+
+fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
+    model.overwrite_facts facts) model.result {
     if (bodies[entry]->ty->params.len != 0 || !model.scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -1075,6 +1107,7 @@ fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* cod
     defer del(checked);
     flow->visiting = visiting[..];
     flow->checked = checked[..];
+    flow->overwrites = facts;
     flow->globals = globals;
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);

@@ -618,7 +618,8 @@ fn record_nullness(state mut* flow, u32 source, u8 is_null, u32 locals) void {
 
 // Check both alternatives under the fact from this exact comparison.
 fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
-    fir.terminator term, bool[model.MAX_BLOCKS] visited, u32 mut* splits) model.result {
+    fir.terminator term, bool[model.MAX_BLOCKS] visited, u32 mut* splits,
+    bool mut@ checks) model.result {
     if (term.cond.kind != fir.operand_kind.ok_copy || !model.direct(body, term.cond.place)) {
         return model.missing(model.reason.unsupported, term.loc);
     }
@@ -641,11 +642,11 @@ fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
     if (present_next == 0 || empty_next == 0) {
         return model.missing(model.reason.unsupported, term.loc);
     }
-    model.result present = walk_path(body, known, flow, present_next - 1, visited, splits);
+    model.result present = walk_path(body, known, flow, present_next - 1, visited, splits, checks);
     if (present.outcome == model.outcome.violation) {
         return present;
     }
-    model.result absent = walk_path(body, known, empty, empty_next - 1, visited, splits);
+    model.result absent = walk_path(body, known, empty, empty_next - 1, visited, splits, checks);
     if (absent.outcome == model.outcome.violation ||
         (present.outcome == model.outcome.proved &&
          (absent.outcome != model.outcome.proved || present.source.file.len == 0))) {
@@ -655,7 +656,7 @@ fn walk_null_paths(fir.func* body, summary.relation@ known, state mut* flow,
 }
 
 fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut cursor,
-    bool[model.MAX_BLOCKS] mut visited, u32 mut* splits) model.result {
+    bool[model.MAX_BLOCKS] mut visited, u32 mut* splits, bool mut@ checks) model.result {
     while (!visited[cursor]) {
         visited[cursor] = true;
         u32 mut i = 0;
@@ -692,6 +693,7 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
                 violate(flow, model.reason.owner_obligation, term.loc);
                 return flow->result;
             }
+            checks[cursor] = true;
         } else if (term.kind == fir.term_kind.tk_switch) {
             if (term.cond.kind == fir.operand_kind.ok_copy &&
                 (!model.direct(body, term.cond.place) || !readable(flow, term.cond.place.local))) {
@@ -699,7 +701,7 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
             }
             u32 next = boolean.target(body, term, flow->booleans[..]);
             if (next == 0) {
-                return walk_null_paths(body, known, flow, term, visited, splits);
+                return walk_null_paths(body, known, flow, term, visited, splits, checks);
             }
             cursor = next - 1;
             continue;
@@ -718,8 +720,12 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
 }
 
 /// The proof driver verifies FIR and validates `known` before this walk.
-fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
+fn walk_case_checks(fir.func* body, summary.relation@ known, u32 input,
+    bool mut@ checks) model.result {
     diag.loc at = model.location(body);
+    if (checks.len < cast(fir.block_count(body), u64)) {
+        return model.missing(model.reason.body_identity, at);
+    }
     if (!model.scalar(body->ty->elem) || input >= boolean.count(body)) {
         return model.missing(model.reason.unsupported, at);
     }
@@ -748,11 +754,17 @@ fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
     }
     bool[model.MAX_BLOCKS] visited = {};
     u32 mut splits = 0;
-    return walk_path(body, known, &flow, 0, visited, &splits);
+    return walk_path(body, known, &flow, 0, visited, &splits, checks);
+}
+
+fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
+    bool[model.MAX_BLOCKS] mut checks = {};
+    return walk_case_checks(body, known, input, checks[..]);
 }
 
 /// An unconditioned entry checks the complete boolean input product with fresh states.
-fn walk(fir.func* body, summary.relation@ known) model.result {
+/// Use the collected guard facts only after all cases prove.
+fn walk_checks(fir.func* body, summary.relation@ known, bool mut@ checks) model.result {
     u32 cases = boolean.count(body);
     if (cases == 0) {
         return model.missing(model.reason.unsupported, model.location(body));
@@ -760,7 +772,7 @@ fn walk(fir.func* body, summary.relation@ known) model.result {
     model.result mut verdict = {};
     u32 mut input = 0;
     while (input < cases) {
-        model.result checked = walk_case(body, known, input);
+        model.result checked = walk_case_checks(body, known, input, checks);
         if (checked.outcome == model.outcome.violation) {
             return checked;
         }
@@ -770,4 +782,9 @@ fn walk(fir.func* body, summary.relation@ known) model.result {
         input += 1;
     }
     return verdict;
+}
+
+fn walk(fir.func* body, summary.relation@ known) model.result {
+    bool[model.MAX_BLOCKS] mut checks = {};
+    return walk_checks(body, known, checks[..]);
 }

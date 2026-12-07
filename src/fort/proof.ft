@@ -128,13 +128,39 @@ fn first_missing(fir.func* body, summary.relation@ known) model.result {
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
 /// Each invocation verifies the bodies and derives new summaries. No summary survives the call.
 /// Recursive calls can use checked borrowed result cases with boolean inputs.
-fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
+/// On success, `checks[b]` records a validated overwrite at block `b` of the selected entry.
+/// Failure clears the facts. These facts authorize no later invocation or changed body.
+fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    bool mut@ checks) model.result {
+    u64 mut k = 0;
+    while (k < checks.len) {
+        checks[k] = false;
+        k += 1;
+    }
     preflight verified = verify(bodies, entry, rt);
     if (!verified.valid) {
         return verified.failure;
     }
+    if (checks.len < cast(fir.block_count(bodies[entry]), u64)) {
+        return model.missing(model.reason.body_identity, model.location(bodies[entry]));
+    }
+    u32 blocks = fir.block_count(bodies[entry]);
+    bool[model.MAX_BLOCKS] mut reached = {};
+    model.result verdict = prove_verified(bodies, entry, reached[0 .. blocks]);
+    if (verdict.outcome == model.outcome.proved) {
+        for (u32 mut b = 0; b < blocks; b += 1) {
+            checks[b] = reached[b];
+        }
+    }
+    return verdict;
+}
+
+// The caller verifies the closure. Reaching facts remain private until the proof succeeds.
+fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result {
+    model.overwrite_facts facts = {bodies[entry], reached};
     if (bodies.len == 1 && loops.selected(bodies[entry])) {
-        return loops.prove(bodies[entry]);
+        field_summary.relation@ none = {};
+        return loops.prove_checks(bodies[entry], none, facts);
     }
     summary.relation mut@ own known = new(summary.relation, bodies.len);
     defer del(known);
@@ -152,10 +178,10 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     }
     u64 mut remaining = bodies.len - 1;
     if (span.required(bodies)) {
-        return span.walk(bodies, entry);
+        return span.walk_checks(bodies, entry, facts);
     }
     if (raw.required(bodies)) {
-        return raw.walk(bodies, entry);
+        return raw.walk_checks(bodies, entry, facts);
     }
     while (remaining > 0) {
         bool mut progress = false;
@@ -223,12 +249,16 @@ fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
         }
     }
     if (loops.selected(bodies[entry])) {
-        return loops.prove_with_fields(bodies[entry], fields[..]);
+        return loops.prove_checks(bodies[entry], fields[..], facts);
     }
-    if (field_mode) {
-        return field_replay.walk(bodies[entry], fields[..], known[..]);
-    }
-    return replay.walk(bodies[entry], known[..]);
+    return field_mode
+        ? field_replay.walk_checks(bodies[entry], fields[..], known[..], reached)
+        : replay.walk_checks(bodies[entry], known[..], reached);
+}
+
+fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
+    bool[model.MAX_BLOCKS] mut checks = {};
+    return prove_checks(bodies, entry, rt, checks[..]);
 }
 
 /// Checks explicit process termination with the initial data from its checked module.

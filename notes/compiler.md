@@ -801,6 +801,18 @@ came here.
   A direct typed access requires that exact element type for its width, alignment, and extent.
   The integer scalar predicate excludes boolean branch facts and pointer reinterpretation.
   Its signature check binds each parameter to its FIR local before `fir_verify.find_violation` runs.
+  `proof.program.build_mode` binds the prepared body IDs and derives fresh overwrite operation facts.
+  Each checked Boolean case and foreign null path can contribute facts.
+  Loop checks use the validated reaching states. Raw and span replay record checked operations
+  in the selected entry. A callee cannot supply an entry fact.
+  Only a successful proof publishes its collected facts.
+  It rejects a failed proof or a missing operation fact before the rewrite changes the entry.
+  It checks the reported count type and mask width of each release shift.
+  Each mode copies the entry before it rewrites a check.
+  Release guard rewrites also copy the affected callees and keep their overwrite checks.
+  The proof covers the release continuations of the entry and its callees.
+  The strict verifier checks the staged entry before the handoff replaces the prepared entry.
+  The handoff accepts no earlier proof result. It uses the existing rewrite operations.
 - **Field proof applies operations under actual slot equality** (D6.3, D17.22).
   `proof.field.inference` proposes an ordered operation certificate for each supported void callee.
   `proof.field.summary` checks its complete correspondence with the verified body before publication.
@@ -830,6 +842,8 @@ came here.
   `proof.span.window` checks exact narrowed byte windows against their reaching windows.
   A header length stays available after its designated allocation retires.
   A bounds failure ends the body-only path with abort. A passed check gives no liveness fact.
+  Replay checks reported operand reads before it takes a retained check edge.
+  The same rule applies to the concrete and symbolic laps of a counted loop.
   This path supports integer spans, exact nonnegative bounds, and acyclic direct calls.
   An owning span argument moves into a distinct parameter slot. Normal return requires an empty slot.
   `proof.span.induction` checks the FIR path from the true edge of `i < count` to its back edge.
@@ -914,6 +928,8 @@ came here.
   reaches. A forward dataflow over the masks, joined by intersection, finds those reads. The pass
   then removes the pure assignments to temporaries that nothing uses until nothing changes, folds
   the store after a removed overwrite check, and merges each continuation into its check block.
+  Two switches can share an arm. Block renumbering maps each used arm once.
+  The terminator kind identifies an overwrite check. Its proof bit controls removal in both modes.
   A use is a read of `fir.stmt_read` or `fir.term_read`, or an `addr` or a `slice` of the storage
   of the local. An `addr` is no read of its place, so a count of the reads alone removes a
   temporary that a pointer reads later (`test/fir/build_mode/020_addr_keeps.fir`). The width of
