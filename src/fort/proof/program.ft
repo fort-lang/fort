@@ -6,9 +6,11 @@ import fort.exec_entry;
 import fort.fir;
 import fort.fir_lower;
 import fort.fir_llvm;
+import fort.fir_passes;
 import fort.fir_verify;
 import fort.gen;
 import fort.modules;
+import fort.owner.prover;
 import fort.prim;
 import fort.proof;
 import fort.proof.data;
@@ -524,4 +526,154 @@ fn prove(input* prepared, u64 entry) model.result {
 fn prove_executable(input* prepared, u64 entry) model.result {
     return proof.prove_executable(bodies(prepared), entry, &prepared->rt, &prepared->initial,
         &prepared->code);
+}
+
+fn has_release_guard(fir.func* body) bool {
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        fir.terminator term = fir.block_at(body, b)->term;
+        if (term.kind == fir.term_kind.tk_check && fir.term_removable(term.check, true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn matches_entry(fir.func* body, fir.func*@ refs, u64 entry) bool {
+    return body != null && entry < refs.len && body == refs[entry];
+}
+
+fn rewrite_overwrites(fir.func mut* body, fir.func*@ refs, u64 entry,
+    fir_verify.runtime* premises) model.result {
+    if (!matches_entry(body, refs, entry)) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    bool[model.MAX_BLOCKS] mut checks = {};
+    model.result verdict = proof.prove_checks(refs, entry, premises, checks[..]);
+    if (verdict.outcome != model.outcome.proved) {
+        return verdict;
+    }
+    u32 count = fir.block_count(body);
+    prover.proof mut* own facts = prover.make();
+    defer prover.drop_made(move(facts));
+    del(facts->proved);
+    facts->proved = new(bool, count);
+    for (u32 mut b = 0; b < count; b += 1) {
+        fir.terminator term = fir.block_at(body, b)->term;
+        if (term.kind == fir.term_kind.tk_check_overwrite && !checks[b]) {
+            return model.missing(model.reason.unsupported, term.loc);
+        }
+        facts->proved[b] = checks[b];
+    }
+    fir_passes.build_mode(body, false, facts);
+    return verdict;
+}
+
+fn rewrite_release_guards(fir.func mut* body) void {
+    prover.proof mut* own empty = prover.make();
+    defer prover.drop_made(move(empty));
+    u32 count = fir.block_count(body);
+    del(empty->proved);
+    empty->proved = new(bool, count);
+    fir_passes.prepare_release(body, empty);
+}
+
+fn check_release_guards(fir.func*@ refs, u64 entry, fir_verify.runtime* premises) model.result {
+    proof.preflight before = proof.verify(refs, entry, premises);
+    if (!before.valid) {
+        return before.failure;
+    }
+    // V7 can excuse a missing fail_shift entry. The mask still reads the two operands.
+    for (u64 mut i = 0; i < refs.len; i += 1) {
+        fir.func* candidate = refs[i];
+        for (u32 mut b = 0; b < fir.block_count(candidate); b += 1) {
+            fir.terminator term = fir.block_at(candidate, b)->term;
+            if (term.kind == fir.term_kind.tk_check && term.check == fir.check_kind.chk_shift &&
+                (fir_passes.shift_width(candidate, &term) == 0 ||
+                 !types.is_prim(fir.operand_type(candidate,
+                     fir.operand_at(candidate, term.args_first)), prim.prim_kind.prim_i64))) {
+                return model.missing(model.reason.invalid_fir, term.loc);
+            }
+        }
+    }
+    return model.result{.outcome = model.outcome.proved};
+}
+
+fn rewrite_entry(fir.func mut* body, fir.func*@ refs, u64 entry,
+    fir_verify.runtime* premises, bool release_guards) model.result {
+    if (!matches_entry(body, refs, entry)) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    if (release_guards) {
+        model.result guards = check_release_guards(refs, entry, premises);
+        if (guards.outcome != model.outcome.proved) {
+            return guards;
+        }
+    }
+    fir.module mut* own staged = fir.module_make();
+    defer fir.module_drop_made(move(staged));
+    fir.func* mut@ own checked = new(fir.func*, refs.len);
+    defer del(checked);
+    u64 mut staged_entry = 0;
+    for (u64 mut i = 0; i < refs.len; i += 1) {
+        if (i == entry) {
+            staged_entry = staged->funcs.len;
+        } else if (!release_guards || !has_release_guard(refs[i])) {
+            checked[i] = refs[i];
+            continue;
+        }
+        fir.module_add_function(staged, fir.func_copy(refs[i]));
+    }
+
+    // Keep overwrite checks present while the proof reads the staged bodies.
+    u64 mut next = 0;
+    for (u64 mut i = 0; i < refs.len; i += 1) {
+        if (checked[i] == null) {
+            fir.func mut* trial = &staged->funcs.items[next];
+            if (release_guards && has_release_guard(trial)) {
+                rewrite_release_guards(trial);
+            }
+            checked[i] = trial;
+            next += 1;
+        }
+    }
+    fir.func mut* trial = &staged->funcs.items[staged_entry];
+    fir_verify.runtime strict = fir_verify.unexcused(premises);
+    model.result verdict = rewrite_overwrites(trial, checked[..], entry, &strict);
+    if (verdict.outcome != model.outcome.proved) {
+        return verdict;
+    }
+    fir_verify.violation mut issue = {};
+    if (fir_verify.find_violation(trial, &strict, &issue)) {
+        return model.missing(model.reason.invalid_fir, proof.invalid_location(trial, issue));
+    }
+    fir.func_drop(move(*body));
+    *body = move(staged->funcs.items[staged_entry]);
+    return verdict;
+}
+
+/// Validates fresh operation facts before it changes the prepared entry.
+/// Failure leaves the input unchanged. Success rewrites only the selected entry.
+/// No earlier proof result or caller-supplied fact can authorize this handoff.
+fn build_mode(input mut* prepared, u64 entry, bool release) model.result {
+    if (!prepared->ready || prepared->refs.len != prepared->code.funcs.len ||
+        entry >= prepared->refs.len) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    for (u64 mut i = 0; i < prepared->refs.len; i += 1) {
+        if (prepared->refs[i] != fir.module_function_at(&prepared->code, i)) {
+            return model.missing(model.reason.body_identity, diag.loc{});
+        }
+    }
+    fir.func mut* body = &prepared->code.funcs.items[entry];
+    fir_verify.runtime mut premises = prepared->rt;
+    fir_verify.excuse_mode(&premises, release);
+    fir.func*@ refs = bodies(prepared);
+    if (release) {
+        for (u64 mut i = 0; i < refs.len; i += 1) {
+            if (has_release_guard(refs[i])) {
+                return rewrite_entry(body, refs, entry, &premises, true);
+            }
+        }
+    }
+    return rewrite_entry(body, refs, entry, &premises, false);
 }
