@@ -12,6 +12,17 @@ struct candidate {
     u32 case_count;
 }
 
+struct validation {
+    model.result verdict;
+    bool empty_return;
+    u32 input;
+    fir.statement* stopped;
+}
+
+struct case_row {
+    validation[boolean.MAX_CASES] cases;
+}
+
 struct slot {
     bool active;
     bool initialized;
@@ -147,7 +158,14 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
     }
     if (ty->kind == types.type_kind.k_fn && stmt->value.kind == fir.rvalue_kind.rv_use) {
         ast.sym* symbol = code(body, item, slots[..]);
-        if (symbol == null || !types.type_equal(symbol->ty, ty)) {
+        if (symbol == null) {
+            if (!types.type_equal(fir.operand_type(body, item), ty) ||
+                (item.kind == fir.operand_kind.ok_const &&
+                 item.value.kind != fir.const_kind.ck_zero &&
+                 item.value.kind != fir.const_kind.ck_null)) {
+                return false;
+            }
+        } else if (!types.type_equal(symbol->ty, ty)) {
             return false;
         }
         slots[local] = slot{true, true, symbol};
@@ -157,7 +175,7 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
 }
 
 /// Each case must match its return edge. No candidate can omit a reaching boolean value.
-fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
+fn check_case(fir.func* body, u32 input, ast.sym* expected) validation {
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
@@ -174,47 +192,74 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) model.result {
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             if (!statement(body, stmt, slots[..], values[..])) {
-                return model.missing(model.reason.unsupported, stmt->loc);
+                return validation{.verdict = model.missing(model.reason.unsupported, stmt->loc),
+                    .input = input, .stopped = stmt};
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
         if (term.kind == fir.term_kind.tk_return) {
-            if (expected == null || !slots[0].initialized || slots[0].code != expected) {
-                return model.missing(model.reason.invalid_candidate, term.loc);
+            if (!slots[0].initialized || slots[0].code != expected) {
+                return validation{.verdict = model.missing(model.reason.invalid_candidate,
+                    term.loc), .input = input};
             }
-            return model.result{.outcome = model.outcome.proved};
+            if (expected == null) {
+                return validation{.verdict = model.missing(model.reason.unsupported, term.loc),
+                    .empty_return = true, .input = input};
+            }
+            return validation{.verdict = model.result{.outcome = model.outcome.proved}};
         }
         if (term.kind == fir.term_kind.tk_goto) {
             cursor = term.target;
         } else if (term.kind == fir.term_kind.tk_switch && available(body, term.cond, slots[..])) {
             u32 next = boolean.target(body, term, values[..]);
             if (next == 0) {
-                return model.missing(model.reason.unsupported, term.loc);
+                return validation{.verdict = model.missing(model.reason.unsupported, term.loc),
+                    .input = input};
             }
             cursor = next - 1;
         } else {
-            return model.missing(model.reason.unsupported, term.loc);
+            return validation{.verdict = model.missing(model.reason.unsupported, term.loc),
+                .input = input};
         }
     }
-    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+    return validation{.verdict = model.missing(model.reason.unsupported,
+        fir.block_at(body, cursor)->term.loc), .input = input};
 }
 
-fn validate(fir.func* body, candidate proposed) model.result {
+fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded) validation {
     if (proposed.body != body) {
-        return model.missing(model.reason.body_identity, model.location(body));
+        return validation{.verdict = model.missing(model.reason.body_identity,
+            model.location(body))};
     }
     u32 cases = count(body);
     if (cases == 0 || proposed.case_count != cases) {
-        return model.missing(model.reason.invalid_candidate, model.location(body));
+        return validation{.verdict = model.missing(model.reason.invalid_candidate,
+            model.location(body))};
     }
+    validation mut first = {};
+    validation mut fallback = {.verdict = model.result{.outcome = model.outcome.proved}};
     u32 mut input = 0;
     while (input < cases) {
-        model.result checked = check_case(body, input, proposed.targets[input]);
-        if (checked.outcome != model.outcome.proved) {
-            return checked;
+        validation checked = check_case(body, input, proposed.targets[input]);
+        if (checked.verdict.outcome == model.outcome.proved) {
+            input += 1;
+            continue;
+        }
+        recorded->cases[input] = checked;
+        if (checked.empty_return) {
+            if (!fallback.empty_return) {
+                fallback = checked;
+            }
+        } else if (first.verdict.reason == model.reason.none) {
+            first = checked;
         }
         input += 1;
     }
-    return model.result{.outcome = model.outcome.proved};
+    return first.verdict.reason == model.reason.none ? fallback : first;
+}
+
+fn validate(fir.func* body, candidate proposed) model.result {
+    case_row mut recorded = {};
+    return validate_cases(body, proposed, &recorded).verdict;
 }

@@ -1,0 +1,81 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| field frames 64 proved 3
+//| field frames 65 limit 72
+/// Checks the field replay frame limit and caller slot restoration.
+import fort.fir;
+import fort.proof.model;
+import fort.proof.program;
+import lower_env;
+import std.strbuf;
+
+fn append_hop(strbuf.str_buf mut* text, u64 index) void {
+    strbuf.append(text, "hop");
+    strbuf.append_u64(text, index);
+}
+
+struct work {
+    strbuf.str_buf text;
+    strbuf.str_buf name;
+}
+
+fn drop_work(work mut* own scratch) void {
+    strbuf.str_buf text = move(scratch->text);
+    strbuf.str_buf name = move(scratch->name);
+    del(scratch);
+    strbuf.drop(move(text));
+    strbuf.drop(move(name));
+}
+
+fn check_frames(u64 count) void {
+    work mut* own scratch = new(work);
+    defer drop_work(move(scratch));
+    strbuf.append(&scratch->text, "struct holder { i32* data; }\nfn main() i32 {\n");
+    strbuf.append(&scratch->text, "    i32 mut* own owner = new(i32);\n    *owner = 17;\n");
+    strbuf.append(&scratch->text, "    holder mut box = {};\n    hop0(&box, owner);\n");
+    strbuf.append(&scratch->text, "    i32 result = *box.data;\n");
+    strbuf.append(&scratch->text, "    del(owner); return result;\n}\n");
+    for (u64 mut index = 0; index + 1 < count; index += 1) {
+        strbuf.append(&scratch->text, "fn ");
+        append_hop(&scratch->text, index);
+        strbuf.append(&scratch->text, "(holder mut* box, i32* input) void { ");
+        if (index + 2 < count) {
+            append_hop(&scratch->text, index + 1);
+            strbuf.append(&scratch->text, "(box, input); ");
+        }
+        strbuf.append(&scratch->text, "box->data = input; }\n");
+    }
+    lower_env.env mut* own context = lower_env.make();
+    defer lower_env.drop_made(move(context));
+    string[1] source = {strbuf.view(&scratch->text)};
+    lower_env.check_lines(context, source[..], true);
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    program.failure mut problem = {};
+    assert(program.append(&context->c.ck, lower_env.decl(context, "main"), &context->rt, code,
+        &problem));
+    for (u64 mut index = 0; index + 1 < count; index += 1) {
+        strbuf.clear(&scratch->name);
+        append_hop(&scratch->name, index);
+        assert(program.append(&context->c.ck, lower_env.decl(context,
+            strbuf.view(&scratch->name)), &context->rt, code, &problem));
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    assert(program.prepare(move(*code), context->rt, prepared, &problem));
+    model.result verdict = program.prove(prepared, 0);
+    if (count <= model.MAX_FRAMES) {
+        assert(verdict.outcome == model.outcome.proved);
+        println("field frames ", count, " ", verdict.outcome, " ", verdict.source.line);
+    } else {
+        assert(verdict.outcome == model.outcome.incomplete);
+        println("field frames ", count, " ", verdict.reason, " ", verdict.at.line);
+    }
+}
+
+fn main() i32 {
+    check_frames(model.MAX_FRAMES);
+    check_frames(model.MAX_FRAMES + 1);
+    return 0;
+}

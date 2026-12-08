@@ -1809,7 +1809,98 @@ came here.
 - **The call graph uses the final FIR body order** (D17.22). Graph nodes and summary slots
   follow that order. The graph keeps each call position. Missing bodies, foreign declarations,
   and indirect calls have separate boundary kinds.
-  The graph records each direct call site and groups cycles among those sites.
+  The scheduler groups reaching direct dependencies and retains the full list of call sites.
+  A literal switch uses its selected edge. An exact local Boolean can select an edge.
+  Reaching edges carry facts between blocks. A join keeps only values that agree.
+  Revisit a block when a reaching input first arrives or weakens a fact.
+  Calls and indirect stores clear the local Boolean facts. Storage markers clear one fact.
+  Each body has its own reachability budget. Bodies reuse the reachability buffers.
+  A body that exceeds its budget keeps its structural dependencies.
+  An always-failing literal check stops traversal if both build modes keep the check.
+  A check that release mode removes keeps its continuation.
+  The entry has no relation. Its call sites stay in the graph without scheduling dependencies.
+  The entry uses no scheduling reachability work.
+  A helper with a checked relation uses no scheduling reachability work. Keep its call sites.
+  A body uses reachability work only if a call can require a relation.
+  A helper that reaches a call of the entry still needs a relation for that call.
+  The scheduler checks a ready component when its other dependencies have checked relations.
+  The borrowed-result checker validates each reaching call under its bound input case.
+  A Boolean copy needs a readable source. A switch or call case needs an exact value.
+  A known empty borrow can be copied. A live argument needs a nonempty origin.
+  A copy from a readable empty owner makes a known empty borrow.
+  It checks the members in FIR body order. It publishes a recursive component only after
+  the checker accepts each member and input case.
+  An absent relation cannot change a caller's state. A blocked caller checks its reaching
+  operations in order. Scalar diagnostic replay keeps local allocation identities separate from
+  symbolic parameter origins. A readable code copy preserves its target fact. A copy supplies
+  no relation when the target is unknown. Field diagnostics use replay with no incoming
+  reference facts.
+  They follow literal switches and readable locals with exact Boolean facts.
+  A suspended field frame keeps its slot facts in a bounded heap table.
+  The call restores the caller's facts after replay and retains the checked storage effects.
+  Field and scalar diagnostics use the same checked target and Boolean case bindings.
+  In field mode, a helper with field storage uses field replay for its diagnostic prefix.
+  A helper that can call a checked field relation also uses field replay for its prefix.
+  Diagnostics use the checked relations after the ready queue drains.
+  Scalar and field replay can refine a borrowed-result diagnostic under the failed Boolean case.
+  Replay must reach the failed operation or find a precise earlier violation.
+  Replay checks the returned borrow after the deferred operations and local storage ends.
+  A symbolic borrowed return can complete a diagnostic prefix.
+  Diagnostic replay uses the scalar checks for addition, subtraction, and overflow flags.
+  In a scalar pointer store, field diagnostics use field-aware source checks.
+  The scalar destination must pass its access check before and after the reads.
+  A guard that release mode removes supplies no ownership fact.
+  A call that returns a function value uses the same target resolution as a borrowed-result call.
+  Diagnostic calls use the checked code target and validate the bound arguments.
+  A symbolic borrow copy keeps its origin. The origin supplies no proof of a live argument.
+  A field prefix keeps symbolic origins in scalar and record copies.
+  Accesses and checked calls still need live storage facts.
+  An unresolved field argument uses the same copy rule as a direct argument.
+  Only validation publishes a relation.
+  The diagnostic scan reports a component validation failure at the member that produces it.
+  Each supported Boolean case checks its own prefix. It stops at its first unresolved operation.
+  A blocked case defers its missing relation when its stopped call leads to a recorded failure.
+  Replay a rejected code-result case to find the operation that stops its prefix.
+  A code-result prefix follows the verified edge of a literal switch.
+  Scalar and field diagnostic replay use the same literal enum cast rule for an exhaustive switch.
+  The switch still uses its original enum operand.
+  Follow only the stopped direct calls and their proved Boolean input cases.
+  Cache each visited body and input case, including a failed case that ends the walk.
+  An unknown case or a cycle stops the search.
+  Record the validation result for each failed input case.
+  Keep FIR body order. At that body, explain the first failure that an earlier caller selects.
+  Only the reportable member of a rejected component can supply a case for deferral.
+  A stopped call can reach a recorded failure through a peer's checked prefix.
+  Check scalar reads and borrow arguments in order before deferring an absent relation.
+  Check that recursive borrow arguments are nonempty before deferring an absent result origin.
+  Check arguments before selecting the result path. This includes function results.
+  Check arguments in order before selecting a Boolean result case.
+  Use the argument location for an argument failure and the call location for an absent relation.
+  Use the verified signature to check arguments of a readable callback with an unknown target.
+  A diagnostic prefix checks admitted foreign arguments before it checks the result model.
+  A typed copy of a known fort callback permits the next argument check.
+  Stop at the first projected argument whose load lacks proof.
+  A global load without proof stops the argument check.
+  Stop at an aggregate copy if replay cannot check its reference leaves.
+  An unproved owning argument stops the argument check.
+  An unreadable slot stops a borrow copy, including a copy from an owning slot.
+  A field projection needs a checked container and field.
+  A known nonempty record borrow needs a live container.
+  This container check also applies at a foreign call.
+  A record copy checks the container and each borrow leaf in field order.
+  This includes a copy through a tracked borrow.
+  A diagnostic prefix can copy a checked record into a live named slot.
+  Check a copy to an argument temporary before evaluating later arguments.
+  The other members of a failed component cannot replay calls to its unpublished relations.
+  A completed diagnostic path or empty borrow return publishes no relation.
+  A function result proposal with zero cases supplies no recorded operation failure.
+  An unsupported field signature supplies no recorded operation failure.
+  After a field local-type rejection, replay the prefix to check for an unproved operation.
+  Keep the rejected statement and input case for field and function result diagnostics.
+  A prefix that completes supplies no recorded operation failure.
+  Keep an empty return or missing peer origin as a fallback.
+  Check the later input cases when one case returns an empty function value.
+  These fallbacks cannot defer a caller. Check other cases and members of the same component.
   Proof tables use the exact size of the verified closure.
   The replay frame limit includes the entry frame. Report the limit at the next call.
   Raw replay allocates one visiting flag and one checked flag per verified body.
@@ -1826,6 +1917,12 @@ came here.
   same verified closure. Replay starts with a fresh overwrite table.
   If both attempts give incomplete proof, replay uses its diagnostic after it checks the
   FIR operation that the summary reports.
+  A fallback for a completed prefix keeps the return coordinates for this check.
+  Field replay keeps the coordinates at each statement and terminator in a diagnostic prefix.
+  A diagnostic null test reads a direct pointer slot without accessing its source.
+  A symbolic scalar borrow gives an unknown Boolean. A branch still needs its exact value.
+  Field replay gets a record pointer's nullness from the slot's object ID.
+  An incoming record pointer has a readable slot with unknown nullness and object identity.
   Scalar entry replay keeps the verdict and failed operation of the selected path together.
   Replay applies deferred operations and ends the callee's cells before it checks the held
   result. A successful transfer preserves an empty result or the original live source.
