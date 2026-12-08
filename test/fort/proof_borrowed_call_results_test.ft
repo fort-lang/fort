@@ -9,6 +9,7 @@
 import fort.diag;
 import fort.fir;
 import fort.proof.model;
+import lower_env;
 import proof_env;
 
 fn returns_a_live_caller_borrow() void {
@@ -152,6 +153,52 @@ fn checks_the_call_that_entry_replay_refuses(bool earlier) void {
     }
 }
 
+fn checks_past_a_replayed_helper(bool field, bool casts) void {
+    string[11] lines = {
+        casts ? "fn scalar() i32 { i16 value = 3; return cast(value, i32); }" :
+            "fn scalar() i32 { return 3; }",
+        "fn retain(i32* view) i32* { return view; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    defer del(owner);",
+        "    i32 factor = scalar();",
+        "    i32* view = retain(owner);",
+        "    i32 result = factor * *view;",
+        "    return result;",
+        "}",
+        "struct record { i32 value; }",
+    };
+    string[3] names = {"main", "scalar", "retain"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    if (field) {
+        fir.local_add(&context->bodies[1], lower_env.decl(context->lower, "record")->sym->ty,
+            fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete);
+    assert(checked.reason == model.reason.unsupported && checked.at.line == 8);
+}
+
+fn follows_a_known_null_test() void {
+    string[8] lines = {
+        "fn omitted() i32 { return 7; }",
+        "fn helper() i32 {",
+        "    i32* view = null;",
+        "    if (view == null) { return omitted(); }",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return helper(); }",
+        "",
+    };
+    string[2] names = {"main", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 4);
+}
+
 fn releases_the_result_before_return(bool discard) void {
     string[10] lines = {
         "fn expose() i32* {",
@@ -205,6 +252,10 @@ fn main() i32 {
     checks_the_statement_that_a_summary_refuses();
     checks_the_call_that_entry_replay_refuses(false);
     checks_the_call_that_entry_replay_refuses(true);
+    checks_past_a_replayed_helper(false, false);
+    checks_past_a_replayed_helper(true, false);
+    checks_past_a_replayed_helper(true, true);
+    follows_a_known_null_test();
     releases_the_result_before_return(true);
     releases_the_result_before_return(false);
     println("verified borrowed call results ok");
