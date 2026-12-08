@@ -266,7 +266,7 @@ EXPECTED_SHAPES = {
     "unreachable": {"after-fail", "after-trap", "no-path"},
     "intrinsic": {"overflow", "saturating", "copy", "memset", "trap"},
     "declare": {"extern"},
-    "global": {"bytes", "table", "words", "defined"},
+    "global": {"bytes", "table", "words", "defined", "environ"},
     "attributes": {0, 1, 3, 4, 5, 6, 7, 8},
     "define": {0, 1, 8},
     "call": {3},
@@ -287,6 +287,7 @@ CONTROL = """
  @.str.0 = private unnamed_addr constant [22 x i8] c"exact undef ; poison\\22\\00", align 1
  @.e.0 = private unnamed_addr constant [1 x %m.e] [%m.e { i64 0, ptr @.str.0 }], align 8
  @"lib.fast" = external dso_local global i32, align 4
+ @environ = external global ptr
 -@"m.tls" = dso_local thread_local global i32 0, align 4
 -@"m.weak" = weak global i32 0, align 4
 -@"m.addr" = dso_local global ptr getelementptr inbounds (i8, ptr @"m.nsw", i64 1), align 8
@@ -580,7 +581,11 @@ def scan(text):
             in_function = False
         elif head.startswith("@"):
             counts["global"] += 1
-            shape_of(GLOBALS, "global", line, head, "a global of no known form")
+            if head == "@environ = external global ptr":
+                shapes["global"].add("environ")
+                counts["environ declaration"] += 1
+            else:
+                shape_of(GLOBALS, "global", line, head, "a global of no known form")
             hold("global", line, head)
         elif head.startswith("%"):
             if not TYPE_LINE.match(line):
@@ -740,8 +745,9 @@ class Scan(unittest.TestCase):
             "alloca": 3, "load": 3, "store": 3, "memmove call": 2, "memcpy call": 1,
             "memcpy line": 2,
             "memset call": 2,
-            "global": 8, "global bytes": 1, "global table": 1, "global defined": 3,
+            "global": 9, "global bytes": 1, "global table": 1, "global defined": 3,
             "global external": 1,
+            "environ declaration": 1,
             "declare extern": 4, "declare interface": 2, "intrinsic saturating": 1,
             "header noalias": 0, "header nobuiltin": 4, "header willreturn": 1, "header memory": 1,
             "header nounwind": 2, "header nocapture": 1,
@@ -753,7 +759,7 @@ class Scan(unittest.TestCase):
         self.assertEqual(shapes["attributes"], {0, 4})
         self.assertEqual(shapes["intrinsic"], {"saturating"})
         self.assertEqual(shapes["declare"], {"extern", "interface"})
-        self.assertEqual(shapes["global"], {"bytes", "table", "defined", "external"})
+        self.assertEqual(shapes["global"], {"bytes", "table", "defined", "external", "environ"})
         self.assertEqual(kinds_of(problems), [
             "1 of the token fptosi",
             "1 of the token mustprogress",
@@ -960,7 +966,7 @@ class Scan(unittest.TestCase):
             changed = lines[:at] + [line.split(" ;")[0] + " noreturn"] + lines[at + 1:]
             with self.subTest(line=line):
                 self.assertNotEqual(scan("\n".join(changed))[2], [])
-        self.assertEqual(held, 51)
+        self.assertEqual(held, 52)
 
     def test_a_metadata_attachment_and_a_data_layout_are_problems(self):
         text = 'target datalayout = "e"\n' + control(True).replace(
@@ -981,6 +987,68 @@ class Scan(unittest.TestCase):
 
 
 class Corpus(unittest.TestCase):
+    def test_only_the_standard_environment_lookup_uses_the_data_symbol(self):
+        source = '''import extern;
+import std.sys;
+extern fn dlsym(void* handle, char* symbol) void*;
+extern fn __memcpy_chk(void mut* dst, void* src, u64 size, u64 capacity) void mut*;
+extern fn fort_linux_environment_slot() char***;
+string SYMBOL = "environ";
+fn copy_environment() bool {
+    return dlsym(null, &SYMBOL[0]) != null && fort_linux_environment_slot() != null;
+}
+fn main() i32 {
+    string[1] args = {"/bin/true"};
+    i32 mut status = 0;
+    return cast(copy_environment(), i32) + cast(sys.run(args[..], args[..0], &status), i32);
+}
+'''
+        for target, triple in TARGETS:
+            with tempfile.TemporaryDirectory() as out:
+                std = std_root(target, os.path.join(out, "std"))
+                entry = pathlib.Path(out) / "probe.ft"
+                entry.write_text(source)
+                ir = pathlib.Path(out) / "probe.ll"
+                for mode, flags in MODES:
+                    with self.subTest(target=target, mode=mode):
+                        proc = subprocess.run(
+                            [OPTIONS.fort, "--target", triple, "--std-dir", std, *flags,
+                             "-S", "-o", str(ir), str(entry)], capture_output=True, text=True)
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        text = ir.read_text()
+                        self.assertEqual(text.count("call ptr @dlsym("), 1)
+                        self.assertEqual(text.count("call ptr @fort_linux_environment_slot("), 1)
+                        self.assertEqual(text.count("@environ = external global ptr"),
+                                         int(target == "linux"))
+                        self.assertEqual(text.count("call ptr @_NSGetEnviron("),
+                                         int(target == "darwin"))
+
+    def test_a_mutable_standard_accessor_keeps_its_call(self):
+        with tempfile.TemporaryDirectory() as out:
+            std = std_root("linux", os.path.join(out, "std"))
+            module = pathlib.Path(std) / "environment.ft"
+            text = module.read_text()
+            normal = "extern fn fort_linux_environment_slot() char***;"
+            writable = "extern fn fort_linux_environment_slot() char mut***;"
+            self.assertEqual(text.count(normal), 1)
+            module.write_text(text.replace(normal, writable))
+            entry = pathlib.Path(out) / "probe.ft"
+            entry.write_text('''import std.sys;
+fn main() i32 {
+    string[1] args = {"/bin/true"};
+    i32 mut status = 0;
+    return cast(sys.run(args[..], args[..0], &status), i32);
+}
+''')
+            ir = pathlib.Path(out) / "probe.ll"
+            proc = subprocess.run(
+                [OPTIONS.fort, "--target", "x86_64-linux-gnu", "--std-dir", std,
+                 "-S", "-o", str(ir), str(entry)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            text = ir.read_text()
+            self.assertEqual(text.count("call ptr @fort_linux_environment_slot("), 1)
+            self.assertNotIn("@environ = external global ptr", text)
+
     def test_the_corpus_holds_its_entries(self):
         walked = walk_entries(pathlib.Path(OPTIONS.root) / "test" / "lang")
         self.assertNotEqual(walked, set())
@@ -1018,6 +1086,10 @@ class Corpus(unittest.TestCase):
                         self.assertEqual(failed[:10], [], "%d modules with a problem" % len(failed))
                         self.assertEqual(total["modules"], len(tests) + len(PRODUCTS))
                         self.assertEqual(total["memcpy line"], 0)
+                        if target == "linux":
+                            self.assertGreater(total["environ declaration"], 0)
+                        else:
+                            self.assertEqual(total["environ declaration"], 0)
         self.assertEqual(dict(seen), EXPECTED_SHAPES)
 
 

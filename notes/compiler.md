@@ -2925,6 +2925,9 @@ fn main() i32 {
   the 5 declarations when the input gives none, so the emitter claims nothing new. A program can
   make no attribute of this row false. The `immarg` argument is the literal `false`. State: guarded.
   Method: probed.
+  On Linux, the emitter can declare `@environ = external global ptr` for the standard environment
+  copy. It checks the source module, function and exact accessor declaration before it gives the
+  address of the data symbol. The linker binds it in dynamic and static builds.
 - **E45. `cold`, `nobuiltin`, `"frame-pointer"`, `"probe-stack"`; the call attributes.** Sites:
   `cold` (`gen_data.ft:40`, `gen_data.ft:42`; the group 2 of `gen_data.ft:30` is never emitted),
   `nobuiltin` (group 3, `gen_data.ft:32`; on an `extern` declaration, `gen_data.ft:549`), and the

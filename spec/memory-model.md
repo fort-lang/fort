@@ -624,7 +624,7 @@ itself in every operand position (D17.4); only `del` and `move` distinguish them
 | `*p`        | the object `p` points to, an lvalue    | a `T*`, never `void*` or a fn pointer    |
 | `p->f`      | `(*p).f`                               | a pointer to a struct                    |
 | `p == null` | `p` is null                            | a pointer, `void*` or fn pointer         |
-| `p[lo..hi]` | unchecked span of `hi - lo` elements   | in `str.from_cstr`, `rt.args_init` only  |
+| `p[lo..hi]` | unchecked span of `hi - lo` elements   | in a body that D6.9 lists                |
 
 ```fort
 i32 mut x = 10;
@@ -680,27 +680,27 @@ i32* elem = &pair[1];                // ok: the index is checked
 
 ### 3.1 From a raw pointer to a span
 
-There is no pointer arithmetic (D10.4), and a pointer has no length. No span expression takes a
-raw pointer, but in the bodies of `str.from_cstr` and `rt.args_init`: `p[lo..hi]`, `p[lo..]`,
-`p[..hi]` and `p[..]` on a `T*` or a `T mut*` are each the error `cannot take a span of T*: a
-pointer has no length` (D6.9). The
-bounds of such a span could reach past the object, and fort code would reach storage whose
-address it does not hold. A program gets a span from `new(T, n)` (D10.2), from a fixed array,
-from a span or a string, all with their checks, and a span of a C string from the one trusted
-form, `str.from_cstr(char* p) string` (`stdlib.md` 2.5). That form trusts that a NUL ends `p`
-inside its storage, as `strlen` does (A7 of `ownership-design.md` 5.1), and it takes no `.ptr`
-(D3.5). A buffer that C wrote a C string into goes to `str.from_cbuf(u8@ b) string`, which reads
-only the `b.len` bytes of `b` and panics when none of them is a NUL.
+There is no pointer arithmetic (D10.4), and a pointer has no length.
+Only the bodies that D6.9 lists can use `p[lo..hi]` on a `T*` or a `T mut*`.
+Outside those bodies, a raw pointer span gives the error
+`cannot take a span of T*: a pointer has no length`.
+The forms `p[lo..]`, `p[..hi]` and `p[..]` also give an error in the listed bodies.
+In those bodies, `p[lo..hi]` gives a `T@` or a `T mut@` with no check of its bounds.
+Its pointer advances by `lo` elements and its length is `hi - lo`.
+A range beyond the object or a range with `hi < lo` is a case of the trusted premise
+(D10.7, section 8).
 
-In those two bodies, `p[lo..hi]` yields a `T@` (or `T mut@` from a `T mut*`) with `ptr` advanced
-by `lo` elements and `len == hi - lo`, performing no check at all. `str.from_cstr` makes
-`p[0..libc.strlen(p)]`, and `rt.args_init` makes `argv[0..argc]` from the values that C passes to
-`main`; only the `main` that the compiler emits calls `rt.args_init`, and each name of it in
-source is an error (D6.9). Each other function of `std` takes a span or a
-string, the entries of `std.rt` that the compiler calls included. Only a trusted module calls
-`str.from_cstr`, with a call row (D9.8). So a range of the two functions that extends beyond the
-object, or `hi < lo`, is a case of the trusted premise: the arguments break the contract of the
-callee (D10.7, section 8).
+A program gets a checked span from `new(T, n)`, a fixed array, a span or a string (D10.2, D10.6).
+Only a trusted module calls `str.from_cstr`, with a call row (D9.8).
+The function makes `p[0..libc.strlen(p)]`.
+It trusts that a NUL ends `p` inside its storage and takes no `.ptr` (D3.5, `stdlib.md` 2.5).
+`rt.args_init` makes `argv[0..argc]` from the values that C passes to `main`.
+Only the emitted `main` calls `rt.args_init`. Each source name of it is an error (D6.9).
+The other runtime entries take a span or a string when they need a range.
+The standard-root definition of `std.sys.copy_environment` reads one vector slot at a time.
+It copies the NUL-ended strings into bounded fort storage (D6.9, `stdlib.md` 2.1).
+Use `str.from_cbuf(u8@ b) string` for a buffer that C wrote a C string into.
+It reads only the `b.len` bytes of `b` and panics when none of them is a NUL.
 
 ```fort
 import extern;                       // a trusted module (D9.8); rows omitted
@@ -1026,8 +1026,9 @@ Notes:
 
 - Index and span checks compare unsigned: a signed index is sign-extended and a negative value
   becomes a huge unsigned number that fails the single comparison (D6.8). A constant index out of
-  range for a fixed array is a compile error instead (D6.8). `p[lo..hi]` on a pointer is never
-  checked, and only `str.from_cstr` and `rt.args_init` can write it (D6.9).
+  range for a fixed array is a compile error instead (D6.8).
+  Only the bodies that D6.9 lists can use `p[lo..hi]` on a pointer.
+  The form has no runtime bounds check.
 - The check of `null` stands before each evaluation of a place that goes through a pointer, and
   before each call through a function value (D10.5, D10.6; `fir.md` 8). A load, a store, an `&`, a
   span expression, a `move` and a `del` of such a place take it, also when the operation reads no
@@ -1199,11 +1200,12 @@ C calls a fort function only while a call of C that fort code made runs, so no f
 between two operations of a run (D9.8, "Calls from C"). A call of C that fort code makes returns one
 time to its caller, or it ends the process. No row makes a declaration of `setjmp`, `_setjmp`,
 `sigsetjmp`, `__sigsetjmp`, `getcontext`, `longjmp`, `_longjmp`, `siglongjmp`, `setcontext` or
-`swapcontext` legal. The lint of D9.8 reports each one (D9.8, "Calls from C"). Only `str.from_cstr`
-and `rt.args_init` can write `p[lo..hi]` (D6.9), and only a trusted module calls them, with a call
-row (D9.8), so a span beyond the object is a case of the trusted premise. The compile errors are the
-four obligations of D17.11, which the type of a place selects: what the compiler cannot prove is an
-error. The compiler has no option that removes a check (D10.6).
+`swapcontext` legal. The lint of D9.8 reports each one (D9.8, "Calls from C").
+Only the bodies that D6.9 lists can take a span of a raw pointer.
+A span beyond the object is a case of the trusted premise.
+The type of a place selects its obligation from the four in D17.11.
+If the compiler cannot prove the obligation, it reports an error.
+The compiler has no option that removes a check (D10.6).
 
 ```fort
 i32 mut@ own a = new(i32, 4);
@@ -1360,8 +1362,8 @@ its object (D10.7). A pointer to dead storage is such a value: it derives from a
 storage that is now dead, and it reaches that dead storage only (D10.9). The compile-time rules and
 the checks of section 6 give this. No cast makes a pointer from an integer, gives a type to a
 `void*` or makes the pointee larger, and no view adds or changes a pointer place, an argument of an
-`extern fn` included (D3.14). No span expression takes a raw pointer but in `str.from_cstr` and
-`rt.args_init` (D6.9). No pointer arithmetic exists (D10.4). Each index and each span of a fixed
+`extern fn` included (D3.14). Only the bodies that D6.9 lists can take a span of a raw pointer.
+No pointer arithmetic exists (D10.4). Each index and each span of a fixed
 array, a span or a string is checked, and each place that goes through a pointer goes through a
 pointer that is not `null`; no option removes these checks (D10.6). The `.ptr` of a span or a string
 is legal only where no fort code loads or stores through it, so `&s[0]`, which is checked, names an

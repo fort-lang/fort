@@ -14,6 +14,7 @@ import fort.diag;
 import fort.fir;
 import fort.gen;
 import fort.gen_data;
+import fort.modules;
 import fort.prim;
 import fort.runtime_sig;
 import std.strbuf;
@@ -1052,6 +1053,30 @@ fn callee_value(translator mut* t, fir.rvalue r) gen.gen_val {
     return gen.gen_literal(t->g, "ptr", gen.gen_symbol_ref(t->g, r.callee_sym));
 }
 
+// Bind the standard environment accessor to the Linux data symbol.
+fn binds_environ(translator* t, fir.rvalue call) bool {
+    gen.emitter* g = t->g;
+    ast.sym* callee = call.callee_sym;
+    if (g->opts.target != "x86_64-linux-gnu" || g->module == null || g->module->interface ||
+        g->module->path != "std.environment" || g->ck == null || g->ck->set == null ||
+        !modules.from_trusted_root(g->ck->set, g->module->path) || t->f->sym->name != "load" ||
+        call.callee != fir.callee_kind.cl_extern || callee == null ||
+        callee->owner != t->f->sym->owner || callee->name != "fort_linux_environment_slot" ||
+        callee->kind != ast.sym_kind.s_extern_fn || callee->node == null ||
+        (callee->node->flags & ast.FLAG_VARIADIC) != 0 || call.ops_len != 0 ||
+        callee->ty->params.len != 0 || callee->ty->is_noreturn) {
+        return false;
+    }
+    types.node* mut ty = callee->ty->elem;
+    for (u32 mut i = 0; i < 3; i += 1) {
+        if (ty->kind != types.type_kind.k_ptr || ty->is_own || ty->is_mut) {
+            return false;
+        }
+        ty = ty->elem;
+    }
+    return types.is_prim(ty, prim.prim_kind.prim_char);
+}
+
 /// The call of the assignment `s`, with the signature of gen.signature_of (spec/fir.md 12.3):
 /// the callee, then each argument in order, then the address of the place of `s` as the `sret`
 /// pointer of an aggregate result, then the call. It gives the result, or a `void` value.
@@ -1064,6 +1089,10 @@ fn callee_value(translator mut* t, fir.rvalue r) gen.gen_val {
 fn call_of(translator mut* t, fir.statement* s) gen.gen_val {
     fir.rvalue r = s->value;
     gen.emitter mut* g = t->g;
+    if (binds_environ(t, r)) {
+        g->uses_environ = true;
+        return gen.gen_literal(g, "ptr", "@environ");
+    }
     ast.sym* mut ext = null;
     if (r.callee == fir.callee_kind.cl_extern) {
         ext = r.callee_sym;

@@ -471,9 +471,9 @@ module calls an `extern fn` (8.1), and the call row of the function says where t
 of `args` (D8.6); a string obtained as a span or read from a file is not. A C function expecting
 a terminator gets a copy: allocate `char mut@ own tmp = new(char, s.len + 1);` under a
 `defer del(tmp);`, copy the characters, and pass `tmp.ptr`; the last element is already `'\0'`
-(D10.2). Memory received from C as `T*` becomes no span: only `str.from_cstr` and
-`rt.args_init` take a span of a raw pointer (D6.9). In a trusted module a C string becomes a
-`string` through `str.from_cstr`. In each module a C string that C wrote into a buffer of fort
+(D10.2). Only the bodies that D6.9 lists can take a span of a raw pointer.
+In a trusted module a C string becomes a `string` through `str.from_cstr`.
+In each module a C string that C wrote into a buffer of fort
 code becomes a `string` through `str.from_cbuf`, and a trusted module copies other bytes into a
 buffer of fort code through `memcpy`. When C hands the
 memory over for good, its `extern` declares the result `own` (D17.13). The pointer is then the

@@ -94,6 +94,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(FORT_TARGET_TRIPLE "x86_64-linux-gnu")
     set(FORT_DEFAULT_TARGET_CC "clang")
     set(FORT_DEFAULT_OPT "opt-18")
+    # The predecessor uses dlsym to find the current environment.
+    foreach(FORT_DL_LIBRARY IN LISTS CMAKE_DL_LIBS)
+        list(APPEND FORT_HEAD_LINK_ARGS "-l${FORT_DL_LIBRARY}")
+    endforeach()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(FORT_TARGET "darwin")
     # The deployment target is the first macOS for Apple Silicon. std/darwin/os.ft
@@ -329,23 +333,34 @@ endif()
 set(FORT_HEAD_ENTRY "${FORT_FORT_SRC_DIR}/main.ft")
 if(FORT_ENABLE_BOOTSTRAP0)
     set(FORT_HEAD_DIR "${FORT_BOOTSTRAP_DIR}/head")
+else()
+    set(FORT_HEAD_DIR "${CMAKE_BINARY_DIR}/head")
+endif()
+if(FORT_ENABLE_BOOTSTRAP0 OR FORT_TARGET STREQUAL "linux")
     set(FORT_HEAD_STD "${FORT_HEAD_DIR}/std")
     set(FORT_HEAD_STD_STAMP "${FORT_HEAD_STD}/.assembled")
-    # Some predecessors load rt_float.ft for every closure; HEAD folded that module
-    # into std.rt, so the last pin builds HEAD with HEAD's root plus an empty one.
+    if(FORT_ENABLE_BOOTSTRAP0)
+        # The last pin expects rt_float. HEAD holds its functions in std.rt.
+        list(APPEND FORT_HEAD_STD_COMMANDS
+            COMMAND "${CMAKE_COMMAND}" -E touch "${FORT_HEAD_STD}/rt_float.ft")
+    endif()
+    if(FORT_TARGET STREQUAL "linux")
+        set(FORT_BOOTSTRAP_ENVIRONMENT "${CMAKE_SOURCE_DIR}/tools/bootstrap_environment.ft")
+        list(APPEND FORT_HEAD_STD_COMMANDS COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${FORT_BOOTSTRAP_ENVIRONMENT}" "${FORT_HEAD_STD}/environment.ft")
+    endif()
     add_custom_command(
         OUTPUT "${FORT_HEAD_STD_STAMP}"
         COMMAND "${CMAKE_COMMAND}" -E rm -rf "${FORT_HEAD_STD}"
         COMMAND "${CMAKE_COMMAND}" -E copy_directory "${FORT_STD_DIR}" "${FORT_HEAD_STD}"
-        COMMAND "${CMAKE_COMMAND}" -E touch "${FORT_HEAD_STD}/rt_float.ft"
+        ${FORT_HEAD_STD_COMMANDS}
         COMMAND "${CMAKE_COMMAND}" -E touch "${FORT_HEAD_STD_STAMP}"
-        DEPENDS fort_std ${FORT_STD_OUTPUTS}
-        COMMENT "Assembling the standard root the last pin builds HEAD with"
+        DEPENDS fort_std ${FORT_STD_OUTPUTS} ${FORT_BOOTSTRAP_ENVIRONMENT}
+        COMMENT "Assembling the predecessor's standard root"
         VERBATIM
     )
     set(FORT_HEAD_STD_DEPENDENCY "${FORT_HEAD_STD_STAMP}")
 else()
-    set(FORT_HEAD_DIR "${CMAKE_BINARY_DIR}/head")
     set(FORT_HEAD_STD "${FORT_STD_DIR}")
     set(FORT_HEAD_STD_DEPENDENCY fort_std)
 endif()
@@ -357,6 +372,7 @@ add_custom_command(
         --std-dir "${FORT_HEAD_STD}"
         -I "${FORT_SOURCE_ROOT}"
         --cc "${FORT_TARGET_CC_PATH}"
+        ${FORT_HEAD_LINK_ARGS}
         -o "${FORT_HEAD_BINARY}" "${FORT_HEAD_ENTRY}"
     DEPENDS ${FORT_HEAD_STD_DEPENDENCY} ${FORT_FORT_SOURCES}
             ${FORT_PREVIOUS_DEPENDENCY}

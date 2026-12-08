@@ -2,6 +2,7 @@
 //! stdout:
 //| hello from the script
 //| found in PATH: done 0 0
+//| child PATH override: done 37 0
 //| from sh
 //| a script with no #! line: done 0 0
 //| a #! line to a missing program: not started true
@@ -17,7 +18,14 @@ import std.strbuf;
 import std.str;
 import std.sys;
 
-// sys.run looks for a bare program name in PATH, as execvp(3) does (stdlib.md 2.1). A file that
+// C: posix_spawn, posix_spawn(3).
+// writes: one pid_t at child on success. C reads the path and both null-ended vectors.
+// Each non-null vector item names a NUL-ended string. C uses actions and attrs when present.
+// gives: 0 on success or an errno value. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn posix_spawn(i32 mut* child, char* path, void* actions, void* attrs,
+                      char mut** argv, char mut** envp) i32;
+
+// sys.run uses the child's PATH to find a bare command name (stdlib.md 2.1). A file that
 // the system cannot exec but may run, a script with no `#!` line, goes to /bin/sh, as execvp
 // does on both targets. A script whose `#!` line names a missing program does not start, with
 // ENOENT. Each of 100 arguments, and an argument of 10000 bytes, reach the program whole. The
@@ -60,6 +68,14 @@ fn main() i32 {
     string[1] hello = {"fort-t-hello"};
     sys.run_result found = sys.run(hello[..], hello[..0], &status);
     show("found in PATH: ", found, status);
+    os.make_dir("t-other-bin", 0o700);
+    program("t-other-bin/fort-t-hello", "#!/bin/sh\nexit 37\n");
+    string[4] overrides = {"PATH", "absent", "PATH", "t-other-bin"};
+    show("child PATH override: ", sys.run(hello[..], overrides[..], &status), status);
+    strbuf.str_buf mut parent_path = strbuf.create();
+    defer del(parent_path.data);
+    assert(sys.env("PATH", &parent_path));
+    assert(strbuf.view(&parent_path) == strbuf.view(&path));
     string[1] plain = {"fort-t-plain"};
     sys.run_result fallback = sys.run(plain[..], plain[..0], &status);
     show("a script with no #! line: ", fallback, status);

@@ -782,11 +782,12 @@ property of the compiler.
   no forged value; it states A8 as a guarantee. No cast takes an integer to a pointer or a
   `void*`, no cast takes a `void*` to a typed pointer, and no cast makes the pointee larger. No
   view adds or changes a pointer place, but for a drop of marks in a place that carries no mark.
-  An argument of an `extern fn` follows these rules, with no exemption (D3.14). No span
-  expression takes a raw pointer but in `str.from_cstr` and `rt.args_init` (D6.9), and no
-  source calls `rt.args_init`. The `.ptr` of a span is legal only as an operand of `==` or `!=` and
-  as an argument of an `extern fn` in a trusted module, so no fort code loads or stores through
-  it, and no cast takes it (D3.5). Only a trusted module declares or calls an `extern fn`, and the
+  An argument of an `extern fn` follows these rules, with no exemption (D3.14).
+  Only the bodies that D6.9 lists can take a span of a raw pointer.
+  Source code cannot call `rt.args_init`. The `.ptr` of a span is legal only as an operand of
+  `==` or `!=` or as an argument of an `extern fn` in a trusted module.
+  Fort code cannot load or store through it or give it to a cast (D3.5).
+  Only a trusted module declares or calls an `extern fn`, and the
   audit rows of each declaration and each call give A7 for it (D9.8). With A7 for C, a pointer
   that fort code holds is `null`, a value that derives from an address and keeps its whole pointee
   inside the object of that address, or a pointer to dead storage (D10.9). So A8 holds for each
@@ -818,8 +819,8 @@ property of the compiler.
   the rows for storage of C included; for each function that a module outside the set can call, A8
   for each argument that the checker accepts; a boundary function or a function pointer that C gave
   goes as a value only to C, and no function of the module breaks the third rule for storage of C
-  (D9.8); each compile rule, as each module does; and in `std`, the two functions of D6.9 that take
-  a span of a raw pointer. Rules (b) and (e) of V1 need A8 for such a read. Without A8 the
+  (D9.8); each compile rule, as each module does; and raw pointer spans within their objects in
+  the bodies that D6.9 lists. Rules (b) and (e) of V1 need A8 for such a read. Without A8 the
   read can name a local that is not memory, and it is then no use (5.5 rule (b)) and no borrow
   (lemma (ii)). Refinement R6 needs A8 for each local (section 7). Rules (a) and (c), and kill rule
   5 of D17.11, need only that no write and no release goes through a forged pointer. D3.14 gives
