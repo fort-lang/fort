@@ -1,0 +1,74 @@
+//! run
+import extern;
+import std.command;
+import std.io;
+import std.strbuf;
+import std.sys;
+
+$if ($cfg(target_os) == "macos") {
+    // C: signal, ISO C11 7.14.1.1 and signal(3).
+    // gives: the previous handler as bits. writes: no Fort storage. keeps: no Fort pointer.
+    // calls: no Fort function. frees: nothing.
+    extern fn signal(i32 sig, u64 handler) u64;
+
+    // C call signal x5: each action is a signal constant or a previous C action.
+    // C call command.sigprocmask x2: block and prior each hold one u32 signal set.
+    // C call command.sigpending x3: pending holds one u32 signal set.
+    // C call command.sigwait: block holds one u32 and received holds one i32.
+    fn check_broken_stderr() void {
+        i32 mut reader = -1;
+        i32 mut writer = -1;
+        assert(io.pipe(&reader, &writer));
+        assert(io.close(reader));
+        i32 saved = io.dup(io.STDERR);
+        assert(saved >= 0);
+        assert(io.dup2(writer, io.STDERR) == io.STDERR);
+        assert(io.close(writer));
+
+        strbuf.str_buf mut path = strbuf.create();
+        defer del(path.data);
+        for (u64 mut i = 0; i < 1024; i++) {
+            strbuf.push(&path, 'x');
+        }
+        strbuf.append(&path, ":/usr/bin");
+        string[2] env = {"PATH", strbuf.view(&path)};
+        string[1] argv = {"true"};
+        u64 pipe_action = signal(command.SIGPIPE, command.SIG_DFL);
+        defer signal(command.SIGPIPE, pipe_action);
+        i32 mut status = 77;
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done);
+        assert(status == command.SIGPIPE);
+
+        u64 child_action = signal(command.SIGCHLD, command.SIG_IGN);
+        status = 77;
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_not_waited);
+        assert(sys.errno() == command.ECHILD && status == 77);
+        signal(command.SIGCHLD, child_action);
+
+        u32 block = command.PIPE_MASK;
+        u32 mut prior = 0;
+        assert(command.sigprocmask(command.SIG_BLOCK, &block, &prior) == 0);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+        u32 mut pending = 0;
+        assert(command.sigpending(&pending) == 0 && (pending & block) == 0);
+        assert(sys.raise_signal(command.SIGPIPE));
+        assert(command.sigpending(&pending) == 0 && (pending & block) != 0);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+        assert(command.sigpending(&pending) == 0 && (pending & block) != 0);
+        i32 mut received = 0;
+        assert(command.sigwait(&block, &received) == 0 && received == command.SIGPIPE);
+        assert(command.sigprocmask(command.SIG_SETMASK, &prior, null) == 0);
+
+        signal(command.SIGPIPE, command.SIG_IGN);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+        assert(io.dup2(saved, io.STDERR) == io.STDERR);
+        assert(io.close(saved));
+    }
+}
+
+fn main() i32 {
+    $if ($cfg(target_os) == "macos") {
+        check_broken_stderr();
+    }
+    return 0;
+}

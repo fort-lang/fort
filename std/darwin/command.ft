@@ -1,0 +1,145 @@
+// Platform rules for command path search.
+import std.libc;
+
+i32 E2BIG = 7;
+i32 ENOMEM = 12;
+i32 ETXTBSY = 26;
+i32 ENAMETOOLONG = 63;
+i32 EPIPE = 32;
+i32 ECHILD = 10;
+
+string DEFAULT_PATH = "/usr/bin:/bin";
+
+// execvp uses a 1024-byte candidate buffer on Darwin arm64.
+u64 EXEC_PATH_MAX = 1024;
+
+i32 SIGPIPE = 13;
+i32 SIGCHLD = 20;
+u32 PIPE_MASK = 1 << (SIGPIPE - 1);
+i32 SIG_BLOCK = 1;
+i32 SIG_SETMASK = 3;
+u64 SIG_DFL = 0;
+u64 SIG_IGN = 1;
+i32 SA_NOCLDWAIT = 0x20;
+
+// The 16-byte Darwin arm64 layout of struct sigaction.
+struct signal_action {
+    u64 handler;
+    u32 mask;
+    i32 flags;
+}
+
+// C: sigaction, Darwin signal.h and sigaction(2).
+// writes: one signal_action at old on success. act is null and C installs no action.
+// gives: 0 or -1 with errno. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn sigaction(i32 sig, signal_action* act, signal_action mut* old) i32;
+
+// C: sigprocmask, Darwin signal.h and sigprocmask(2).
+// writes: one u32 sigset_t at old when old is non-null. C reads one u32 at mask.
+// gives: 0 or -1 with errno. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn sigprocmask(i32 how, u32* mask, u32 mut* old) i32;
+
+// C: sigpending, Darwin signal.h and sigpending(2).
+// writes: one u32 sigset_t at mask on success.
+// gives: 0 or -1 with errno. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn sigpending(u32 mut* mask) i32;
+
+// C: sigwait, Darwin signal.h and sigwait(2).
+// writes: one i32 at sig on success. C reads one u32 sigset_t at mask.
+// gives: 0 or an error code. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn sigwait(u32* mask, i32 mut* sig) i32;
+
+enum path_length {
+    fits,
+    too_long,
+    pipe_signal,
+    pipe_not_waited,
+}
+
+// C call libc.write: bytes keeps its span bound. C reads at most bytes.len bytes.
+// Keep the three writes in execvp's order, without flushing Fort output.
+fn write_long_path(string directory) bool {
+    string[3] parts = {"execvP: ", directory, ": path too long\n"};
+    bool mut broken_pipe = false;
+    for (u64 mut i = 0; i < parts.len; i++) {
+        u8@ bytes = cast(parts[i], u8@);
+        if (libc.write(2, bytes.ptr, bytes.len) < 0 && libc.errno() == EPIPE) {
+            broken_pipe = true;
+        }
+    }
+    return broken_pipe;
+}
+
+// C call sigprocmask x2: &block and &prior each keep one u32. The restore has no output.
+// C call sigpending x2: &before and &after each keep one u32.
+// C call sigwait x2: &block names one u32. &received names one i32.
+// C call sigaction x2: &action names one signal_action. Both calls query the current action.
+fn report_long_path(string directory) path_length {
+    u32 block = PIPE_MASK;
+    u32 mut prior = 0;
+    if (sigprocmask(SIG_BLOCK, &block, &prior) != 0) {
+        return path_length.too_long;
+    }
+    defer sigprocmask(SIG_SETMASK, &prior, null);
+    u32 mut before = 0;
+    u32 mut after = 0;
+    if (sigpending(&before) != 0) {
+        return path_length.too_long;
+    }
+    bool broken_pipe = write_long_path(directory);
+    sigpending(&after);
+    bool new_pipe = broken_pipe && (before & PIPE_MASK) == 0 && (after & PIPE_MASK) != 0;
+    if (!new_pipe) {
+        return path_length.too_long;
+    }
+    // Consume the signal from the diagnostic before the parent restores its mask.
+    i32 mut received = 0;
+    i32 mut failure = sigwait(&block, &received);
+    while (failure == libc.EINTR) {
+        failure = sigwait(&block, &received);
+    }
+    if ((prior & PIPE_MASK) != 0) {
+        return path_length.too_long;
+    }
+    signal_action mut action = {};
+    if (sigaction(SIGPIPE, null, &action) != 0 || action.handler != SIG_DFL) {
+        return path_length.too_long;
+    }
+    // The old execvp child ended here, before it tried the next path item.
+    if (sigaction(SIGCHLD, null, &action) == 0 &&
+        (action.handler == SIG_IGN || (action.flags & SA_NOCLDWAIT) != 0)) {
+        return path_length.pipe_not_waited;
+    }
+    return path_length.pipe_signal;
+}
+
+fn check_path_length(string component, u64 name_len) path_length {
+    string directory = component.len == 0 ? "." : component;
+    if (directory.len <= EXEC_PATH_MAX - 2 &&
+        name_len <= EXEC_PATH_MAX - 2 - directory.len) {
+        return path_length.fits;
+    }
+    return report_long_path(directory);
+}
+
+// C: stat, stat(2) of POSIX.1-2017 and Darwin arm64.
+// writes: one struct stat, 144 bytes, at buf. C reads path to its NUL.
+// gives: 0 or -1 with errno. keeps: no pointer. calls: no Fort function. frees: nothing.
+extern fn stat(char* path, u64 mut* buf) i32;
+
+// Matches the errors for which Darwin execvp continues its PATH search.
+// C call stat: path and its NUL are parameter sources. st holds 18 words, 144 bytes.
+fn spawn_path_error(i32 failure, char* path) i32 {
+    if (failure == libc.ENOENT || failure == libc.ENOTDIR || failure == libc.ELOOP ||
+        failure == ENAMETOOLONG) {
+        return 0;
+    }
+    if (failure == E2BIG || failure == ENOMEM || failure == ETXTBSY) {
+        return failure;
+    }
+    u64[18] mut st = {};
+    if (stat(path, &st[0]) != 0) {
+        return 0;
+    }
+    return failure;
+}

@@ -407,7 +407,7 @@ without a rewrite.
 
 - The target is x86-64 Linux. The compiler runs natively on arm64, emits LLVM IR and runs `clang
   --target=x86_64-linux-gnu` over it, so `--cc` names a clang (the guest `cc` is a native gcc and
-  would build for aarch64); generated programs run under `qemu-x86_64` transparently. The verified
+  would build for aarch64). The VM runs cross-compiled programs under `qemu-x86_64`. The verified
   line is in `spec/toolchain.md` 2 (D14.3), and `--target` names the triple (D14.1). Provisioning
   sets `QEMU_LD_PREFIX`; the test harness sets it itself. When a cross program dies by a signal,
   qemu-user appends `qemu: uncaught target signal 6 (Aborted) - core dumped` to the program's
@@ -422,6 +422,12 @@ without a rewrite.
   from the stripped line is *not* found; a `run` test that merely passes witnesses nothing here
   (T-071's review). The harness's unit tests that held it (`run_tests_test.py`) went on
   2026-09-26.
+- QEMU Linux-user 8.2.2 can lose the error from glibc `posix_spawn`.
+  It uses a private address space for the child when glibc expects shared memory.
+  In the command probe, failed execs gave exit 127, the same status as a command that exits 127.
+  Use native x86-64 Linux for command start results and the cross toolchain for x86-64 LLVM IR.
+  See [QEMU's clone handling](https://github.com/qemu/qemu/blob/v8.2.2/linux-user/syscall.c#L6162)
+  and [glibc](https://github.com/bminor/glibc/blob/glibc-2.39/sysdeps/unix/sysv/linux/spawni.c).
 
 ## 5. The build
 
@@ -453,6 +459,9 @@ without a rewrite.
   long imports `fort.<path>` of D9.11 needs. No compiler of the chain gets `--target`: each one
   builds for its own built target, `std.os.TARGET` of its standard root (D14.1).
   The last source compiler builds working-tree HEAD as `fort`.
+  In both bootstrap modes, the Linux predecessor gets a separate standard root. CMake copies
+  `tools/bootstrap_environment.ft` over its `environment.ft` and adds the dynamic loader library.
+  The built compiler uses the regular standard root for each subsequent build.
 - `FORT_BOOTSTRAP0_BUILD_TESTS` (default OFF; every preset sets it ON) adds the C unit tests on
   linux and on darwin. The contract suites read the standard root of the chain's first pin
   (`build/<Host>/<preset>/bootstrap/bootstrap-1/std`). The chain's build of bootstrap-1 is the

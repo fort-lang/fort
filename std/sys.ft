@@ -1,8 +1,13 @@
 /// Provides process arguments, environment access, errno, and termination.
+import std.command;
 import std.libc;
 import std.rt;
 import std.str;
 import std.strbuf;
+
+$if ($cfg(target_os) == "linux") {
+    import std.environment;
+}
 
 /// Flushes runtime output and exits with status code & 0xFF.
 /// Deferred statements in the calling function do not run.
@@ -120,19 +125,140 @@ enum run_result {
     rr_not_waited,  // the command started, but waitpid(2) failed; sys.errno() holds the reason
 }
 
-// The errno of a failed execvp(3), which the child writes to the pipe and the parent reads, four
-// bytes, the low byte first. Nothing else is written to that pipe, so a short read means that the
-// child reached the exec, and a full one that it did not.
-u64 ERRNO_BYTES = 4;
-u64 BYTE_BITS = 8;
-u64 BYTE_MASK = 255;
+$if ($cfg(target_os) == "macos") {
+    // C: _NSGetEnviron, crt_externs.h and environ(7).
+    // gives: the current environment slot, which holds a null-ended vector or null.
+    // Each non-null entry names a NUL-ended string. writes: nothing. keeps: no pointer.
+    // calls: no Fort function. frees: nothing.
+    extern fn _NSGetEnviron() char***;
+}
 
-// The status of a child that cannot exec. The parent reads the errno from the pipe first, so
-// run does not give this status.
-i32 EXEC_FAILED_STATUS = 127;
+// Keep the vector's byte offsets and the copied byte count in the signed 64-bit range.
+u64 ENV_BYTES_MAX = 9223372036854775807;
+u64 ENV_SLOT_BYTES = 8;
+u64 ENV_SLOTS_MAX = ENV_BYTES_MAX / ENV_SLOT_BYTES;
+i32 E2BIG = 7;
+i32 ENOEXEC = 8;
+string SHELL = "/bin/sh";
+
+// C: posix_spawn, posix_spawn(3) of POSIX.1-2017.
+// writes: one pid_t, an i32, at child on success. gives: 0, or an errno value on failure.
+// C reads path to its NUL and argv and envp to their final null pointers.
+// Each earlier pointer names a NUL-ended string. actions and attrs are always null.
+// keeps: no pointer after return. calls: no Fort function in either process.
+// frees: nothing. The new image starts in C without a Fort continuation in the child.
+extern fn posix_spawn(i32 mut* child, char* path, void* actions, void* attrs,
+                      char mut** argv, char mut** envp) i32;
+
+// C call _NSGetEnviron: no pointer argument.
+// C call environment.load: &entries names the live local that receives one char**.
+// C call str.from_cstr: item and its NUL come from the current environment vector (D9.8 rule 3).
+// writes: Fort-owned bytes with one NUL after each entry.
+// No reference to C storage leaves the copy.
+// Only one Fort thread runs. The calls in the copy cannot change or release the environment.
+fn copy_environment(strbuf.str_buf mut* data, u64 mut* count) i32 {
+    char** mut entries = null;
+    $if ($cfg(target_os) == "macos") {
+        char*** slot = _NSGetEnviron();
+        if (slot == null) {
+            return libc.ENOENT;
+        }
+        entries = *slot;
+    } else {
+        if (!environment.load(&entries)) {
+            return libc.ENOENT;
+        }
+    }
+    if (entries == null) {
+        *count = 0;
+        return 0;
+    }
+    for (u64 mut i = 0; i < ENV_SLOTS_MAX; i++) {
+        // The provider keeps the next slot live until the first null entry, inclusive.
+        char*@ next = entries[i..i + 1];
+        char* item = next[0];
+        if (item == null) {
+            *count = i;
+            return 0;
+        }
+        string value = str.from_cstr(item);
+        if (value.len >= ENV_BYTES_MAX - data->len) {
+            break;
+        }
+        strbuf.append(data, value);
+        strbuf.push(data, '\0');
+    }
+    return E2BIG;
+}
+
+// gives: a view of the input before its first NUL. The view keeps the input's storage.
+fn c_prefix(string value) string {
+    i64 end = str.index_of(value, '\0');
+    if (end < 0) {
+        return value;
+    }
+    return value[..cast(end, u64)];
+}
+
+fn environment_name_is(string entry, string name) bool {
+    return entry.len > name.len && entry[name.len] == '=' && str.starts_with(entry, name);
+}
+
+// Copies the inherited entries and applies valid pairs in order. The caller owns all buffers.
+fn apply_environment(string inherited, u64 count, string@ changes,
+                     string mut@ items, char mut@ values) u64 {
+    u64 mut at = 0;
+    for (u64 mut i = 0; i < count; i++) {
+        u64 mut end = at;
+        while (inherited[end] != '\0') {
+            end += 1;
+        }
+        items[i] = inherited[at..end];
+        at = end + 1;
+    }
+    u64 mut used = count;
+    u64 mut copied = 0;
+    for (u64 mut i = 0; i < changes.len; i += 2) {
+        string name = c_prefix(changes[i]);
+        if (name.len == 0 || str.index_of(name, '=') >= 0) {
+            continue;
+        }
+        u64 mut index = 0;
+        while (index < used && !environment_name_is(items[index], name)) {
+            index += 1;
+        }
+        u64 begin = copied;
+        for (char ch : name) {
+            values[copied] = ch;
+            copied += 1;
+        }
+        values[copied] = '=';
+        copied += 1;
+        for (char ch : c_prefix(changes[i + 1])) {
+            values[copied] = ch;
+            copied += 1;
+        }
+        items[index] = cast(values[begin..copied], string);
+        if (index == used) {
+            used += 1;
+        }
+    }
+    return used;
+}
+
+// gives: a view into the copied environment or the target's default path literal.
+fn command_path(string@ environment) string {
+    for (u64 mut i = 0; i < environment.len; i++) {
+        string entry = environment[i];
+        if (environment_name_is(entry, "PATH")) {
+            return entry[5..];
+        }
+    }
+    return command.DEFAULT_PATH;
+}
 
 // The C form of a list of strings: each string followed by its NUL in `bytes`, and in `items` a
-// pointer to each string and then null, the form of the `argv` of execvp(3).
+// pointer to each string and then null, the form of argv and envp of posix_spawn(3).
 struct c_strings {
     char mut@ own bytes;
     char mut* mut@ own items;
@@ -165,117 +291,261 @@ fn c_strings_of(string@ list) c_strings {
     return c;
 }
 
-/// Runs the command `argv` in a child process and waits for it. `argv[0]` names the program,
-/// which execvp(3) looks for in PATH. `env` holds pairs of a name and a value, which the child
-/// sets in its environment with setenv(3) before the exec; a pair that setenv refuses leaves the
-/// environment as it was. The command gets the descriptors of the calling process.
-/// Returns rr_done with the wait status of waitpid(2) in *status. Returns rr_not_started when
-/// pipe(2), fcntl(2), fork(2) or execvp(3) fails, with the errno of that call in sys.errno(), and
-/// with EINVAL for an empty `argv` or an odd count of strings in `env`. Returns rr_not_waited when
-/// waitpid fails with an errno other than EINTR, which it retries. A child that run started is
-/// waited for in each case but the last, so no zombie stays. A NUL in a string of `argv` or `env`
-/// ends that string. run flushes no runtime output buffer: a caller whose output must come before
-/// the output of the command calls io.flush first, and the child flushes nothing either.
-// C call libc.pipe: &fds[0] keeps the bound of fds, two i32 (D9.8 rule 2), and C writes two.
-// C call libc.fcntl: F_SETFD with the int FD_CLOEXEC in the tail; no pointer argument.
-// C call libc.close x7: no pointer argument.
-// C call libc.fork: no pointer argument.
-// C call libc.setenv: vars.items[k] and vars.items[k + 1], each a pointer &c.bytes[at] that
-// c_strings_of makes into the span vars.bytes (rule 2, where c_strings_of makes it), and each
-// string ends in the NUL that c_strings_of stores after it by a checked index (rule 4). Both
-// items are strings of env, because k + 1 < env.len: k < env.len, and env.len is even. The
-// storage of vars and of args lives until the call: the defers of run del it at its exit.
-// C call libc.execvp: path is args.items[0], a string of argv with its NUL as for setenv, and
-// argv.len > 0. c_argv is &args.items[0] cast to `void*`, which keeps the bound of args.items,
-// argv.len + 1 pointers (rule 2). C reads the items to the null item args.items[argv.len], which
-// c_strings_of stores by a checked index (rule 4), and each item before it is a string of argv.
-// C call libc.write: &buf[0] keeps the bound of buf, 4 bytes (rule 2), and the length
-// ERRNO_BYTES is 4.
-// C call libc._exit: no pointer argument.
-// C call libc.read x2: &got[0] keeps the bound of got, 4 bytes (rule 2), and the length
-// ERRNO_BYTES is 4.
-// C call libc.waitpid x2: &wait_status keeps one i32 (rule 2), and C writes one int there.
-fn run(string@ argv, string@ env, i32 mut* status) run_result {
-    if (argv.len == 0 || env.len % 2 != 0) {
-        set_errno(libc.EINVAL);
-        return run_result.rr_not_started;
-    }
-    // made before fork(2), so the child only calls close(2), setenv(3), execvp(3), the errno
-    // accessor of the C library through errno(), write(2) and _exit(2)
-    c_strings mut args = c_strings_of(argv);
-    defer {
-        del(args.bytes);
-        del(args.items);
-    }
-    c_strings mut vars = c_strings_of(env);
-    defer {
-        del(vars.bytes);
-        del(vars.items);
-    }
-    char* path = args.items[0];
-    void* c_argv = cast(&args.items[0], void*);
+// Reserves the descriptor budget that run requires before a command starts.
+// C call libc.pipe: &fds[0] keeps two i32. C writes both descriptors.
+// C call libc.fcntl: F_SETFD takes the int FD_CLOEXEC; no pointer argument.
+// C call libc.close x4: no pointer argument.
+fn command_descriptors() bool {
     i32[2] mut fds = {};
     if (libc.pipe(&fds[0]) != 0) {
-        return run_result.rr_not_started;
+        return false;
     }
-    // The write end closes at the exec: that tells the parent that the exec succeeded.
     if (libc.fcntl(fds[1], libc.F_SETFD, libc.FD_CLOEXEC) != 0) {
         i32 failure = errno();
         libc.close(fds[0]);
         libc.close(fds[1]);
         set_errno(failure);
-        return run_result.rr_not_started;
-    }
-    i32 child = libc.fork();
-    if (child < 0) {
-        i32 failure = errno();
-        libc.close(fds[0]);
-        libc.close(fds[1]);
-        set_errno(failure);
-        return run_result.rr_not_started;
-    }
-    if (child == 0) {
-        // The child: a return from execvp means that it failed, and the child sends its errno
-        // through the pipe.
-        libc.close(fds[0]);
-        u64 mut k = 0;
-        while (k < env.len) {
-            libc.setenv(vars.items[k], vars.items[k + 1], 1);
-            k += 2;
-        }
-        libc.execvp(path, c_argv);
-        u64 e = cast(errno(), u64);
-        u8[4] mut buf = {};
-        u64 mut i = 0;
-        while (i < ERRNO_BYTES) {
-            buf[i] = cast((e >> (i * BYTE_BITS)) & BYTE_MASK, u8);
-            i += 1;
-        }
-        libc.write(fds[1], &buf[0], ERRNO_BYTES);
-        libc._exit(EXEC_FAILED_STATUS);
-    }
-    libc.close(fds[1]);
-    u8[4] mut got = {};
-    i64 mut read = libc.read(fds[0], &got[0], ERRNO_BYTES);
-    while (read < 0 && errno() == libc.EINTR) {
-        read = libc.read(fds[0], &got[0], ERRNO_BYTES);
+        return false;
     }
     libc.close(fds[0]);
+    libc.close(fds[1]);
+    return true;
+}
+
+struct spawn_outcome {
+    i32 error;
+    bool tried_shell;
+}
+
+// Starts one path. ENOEXEC uses the shell with the original trailing arguments.
+// C call posix_spawn x2: child names one i32. text is the NUL-ended str.to_cstr buffer.
+// &argv[0] and &vars[0] keep their span bounds. Both arrays end in null.
+// Their earlier items name NUL-ended buffers in start_with_environment that live through the call.
+// shell has argv.len + 1 pointers. Its checked stores copy argv's final null.
+// interpreter is the NUL-ended str.to_cstr buffer for SHELL. Actions and attrs are null.
+fn spawn_command(string file, char mut*@ argv, char mut*@ vars, i32 mut* child) spawn_outcome {
+    char mut@ own text = str.to_cstr(file);
+    defer del(text);
+    i32 failure = posix_spawn(child, &text[0], null, null, &argv[0], &vars[0]);
+    if (failure != ENOEXEC) {
+        return spawn_outcome{failure, false};
+    }
+    char mut@ own interpreter = str.to_cstr(SHELL);
+    defer del(interpreter);
+    char mut* mut@ own shell = new(char mut*, argv.len + 1);
+    defer del(shell);
+    $if ($cfg(target_os) == "macos") {
+        shell[0] = argv[0];
+    } else {
+        shell[0] = &interpreter[0];
+    }
+    shell[1] = &text[0];
+    for (u64 mut i = 1; i < argv.len; i++) {
+        shell[i + 1] = argv[i];
+    }
+    i32 shell_error = posix_spawn(child, &interpreter[0], null, null, &shell[0], &vars[0]);
+    return spawn_outcome{shell_error, true};
+}
+
+enum command_state {
+    not_started,
+    started,
+    done,
+    not_waited,
+}
+
+// code holds errno on failure or the raw status of a completed command.
+struct command_start {
+    command_state state;
+    i32 code;
+}
+
+// Selects a path with the child's PATH. A slash disables the search.
+// C call spawn_command x2: argv and vars are parameter sources with their final nulls.
+// Their items name NUL-ended strings that the caller keeps through each call.
+// C call command.spawn_path_error: text is a bounded string with its NUL from str.to_cstr.
+fn start_command(string file, string path, char mut*@ argv, char mut*@ vars,
+                 i32 mut* child) command_start {
+    i32 mut last_failure = errno();
+    u64 mut name_len = 0;
+    while (name_len < file.len && file[name_len] != '\0') {
+        name_len += 1;
+    }
+    string name = file[..name_len];
+    u64 mut path_len = 0;
+    while (path_len < path.len && path[path_len] != '\0') {
+        path_len += 1;
+    }
+    string search_path = path[..path_len];
+    if (name.len == 0) {
+        return command_start{command_state.not_started, libc.ENOENT};
+    }
+    if (str.index_of(name, '/') >= 0) {
+        spawn_outcome attempt = spawn_command(name, argv, vars, child);
+        i32 failure = attempt.error;
+        command_state state = failure == 0 ? command_state.started : command_state.not_started;
+        return command_start{state, failure};
+    }
+    $if ($cfg(target_os) == "linux") {
+        if (name.len > 255) {
+            return command_start{command_state.not_started, command.ENAMETOOLONG};
+        }
+    }
+    bool mut denied = false;
+    u64 mut at = 0;
+    for (;;) {
+        u64 mut end = at;
+        while (end < search_path.len && search_path[end] != ':') {
+            end += 1;
+        }
+        $if ($cfg(target_os) == "linux") {
+            // glibc limits its PATH buffer to min(PATH length + 1, 4096).
+            u64 limit = search_path.len < 4095 ? search_path.len + 1 : 4096;
+            if (end - at >= limit) {
+                if (end == search_path.len) {
+                    break;
+                }
+                // glibc resumes at the colon. The next iteration tries an empty item.
+                at = end;
+                continue;
+            }
+        }
+        $if ($cfg(target_os) == "macos") {
+            command.path_length length = command.check_path_length(search_path[at..end],
+                                                                   name.len);
+            if (length == command.path_length.pipe_signal) {
+                return command_start{command_state.done, command.SIGPIPE};
+            }
+            if (length == command.path_length.pipe_not_waited) {
+                return command_start{command_state.not_waited, command.ECHILD};
+            }
+            if (length == command.path_length.too_long) {
+                if (end == search_path.len) {
+                    break;
+                }
+                at = end + 1;
+                continue;
+            }
+        }
+        strbuf.str_buf mut candidate = strbuf.create();
+        defer del(candidate.data);
+        if (end > at) {
+            strbuf.append(&candidate, search_path[at..end]);
+            strbuf.push(&candidate, '/');
+        } else {
+            $if ($cfg(target_os) == "macos") {
+                strbuf.append(&candidate, "./");
+            }
+        }
+        strbuf.append(&candidate, name);
+        spawn_outcome attempt = spawn_command(strbuf.view(&candidate), argv, vars, child);
+        i32 failure = attempt.error;
+        if (failure == 0) {
+            return command_start{command_state.started, 0};
+        }
+        $if ($cfg(target_os) == "macos") {
+            if (attempt.tried_shell) {
+                return command_start{command_state.not_started, failure};
+            }
+        }
+        last_failure = failure;
+        char mut@ own text = str.to_cstr(strbuf.view(&candidate));
+        defer del(text);
+        i32 reason = command.spawn_path_error(failure, &text[0]);
+        if (reason == libc.EACCES) {
+            denied = true;
+        } else if (reason != 0) {
+            return command_start{command_state.not_started, reason};
+        }
+        if (end == search_path.len) {
+            break;
+        }
+        at = end + 1;
+    }
+    if (denied) {
+        return command_start{command_state.not_started, libc.EACCES};
+    }
+    $if ($cfg(target_os) == "linux") {
+        return command_start{command_state.not_started, last_failure};
+    } else {
+        return command_start{command_state.not_started, libc.ENOENT};
+    }
+}
+
+// C call start_command: args.items and vars.items end in the nulls from c_strings_of.
+// Their other pointers name NUL-ended strings in args.bytes and vars.bytes.
+// All four allocations live through the call and end before the parent waits.
+fn start_with_environment(string@ argv, string@ env, i32 mut* child) command_start {
+    i32 prior_errno = errno();
+    strbuf.str_buf mut inherited = strbuf.create();
+    defer del(inherited.data);
+    u64 mut count = 0;
+    i32 error = copy_environment(&inherited, &count);
+    if (error != 0) {
+        return command_start{command_state.not_started, error};
+    }
+    u64 mut room = 0;
+    for (u64 mut i = 0; i < env.len; i++) {
+        u64 len = c_prefix(env[i]).len;
+        if (len >= ENV_BYTES_MAX - room) {
+            return command_start{command_state.not_started, E2BIG};
+        }
+        room += len + 1;
+    }
+    string mut@ own items = new(string, count + env.len / 2);
+    defer del(items);
+    char mut@ own values = new(char, room);
+    defer del(values);
+    u64 used = apply_environment(strbuf.view(&inherited), count, env, items, values);
+    string@ effective = items[..used];
+    c_strings mut args = c_strings_of(argv);
+    defer {
+        del(args.items);
+        del(args.bytes);
+    }
+    c_strings mut vars = c_strings_of(effective);
+    defer {
+        del(vars.items);
+        del(vars.bytes);
+    }
+    set_errno(prior_errno);
+    return start_command(argv[0], command_path(effective), args.items, vars.items, child);
+}
+
+/// Starts the command with a copy of the current environment and applies the given pairs.
+/// The child PATH selects the command when its name contains no slash.
+/// An invalid pair leaves the environment unchanged. A NUL ends each argument, name, or value.
+/// Returns rr_not_started and sets errno if the command cannot start.
+/// Returns rr_not_waited and sets errno if waitpid fails after retrying EINTR.
+/// Only rr_done stores the raw wait status in *status. The caller's environment stays unchanged.
+// C call libc.waitpid x2: &wait_status keeps one i32. C writes one int on success.
+fn run(string@ argv, string@ env, i32 mut* status) run_result {
+    if (argv.len == 0 || env.len % 2 != 0) {
+        set_errno(libc.EINVAL);
+        return run_result.rr_not_started;
+    }
+    if (!command_descriptors()) {
+        return run_result.rr_not_started;
+    }
+    i32 mut child = 0;
+    command_start started = start_with_environment(argv, env, &child);
+    switch (started.state) {
+    case command_state.not_started:
+        set_errno(started.code);
+        return run_result.rr_not_started;
+    case command_state.not_waited:
+        set_errno(started.code);
+        return run_result.rr_not_waited;
+    case command_state.done:
+        *status = started.code;
+        return run_result.rr_done;
+    case command_state.started:
+        break;
+    }
     i32 mut wait_status = 0;
-    // A signal that the caller catches while the child runs stops the wait, not the child.
     i32 mut waited = libc.waitpid(child, &wait_status, 0);
     while (waited < 0 && errno() == libc.EINTR) {
         waited = libc.waitpid(child, &wait_status, 0);
-    }
-    if (read == cast(ERRNO_BYTES, i64)) {
-        u64 mut e = 0;
-        u64 mut i = 0;
-        while (i < ERRNO_BYTES) {
-            e |= cast(got[i], u64) << (i * BYTE_BITS);
-            i += 1;
-        }
-        set_errno(cast(e, i32));
-        return run_result.rr_not_started;
     }
     if (waited < 0) {
         return run_result.rr_not_waited;

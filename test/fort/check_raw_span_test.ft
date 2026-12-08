@@ -4,13 +4,12 @@
 //| exception ok
 //| other functions ok
 //| args_init ok
-/// Checks the two functions of D6.9 that take a span of a raw pointer, `str.from_cstr` and
-/// `rt.args_init`, through a sandbox whose std/str.ft and std/rt.ft hold them. In their bodies
-/// `p[lo..hi]` checks, and each one-bound form stays the error of a pointer with no length. Each
-/// other function of a module of std, and a function of the same name in another module, takes no
-/// span of a raw pointer. Each name of `std.rt.args_init` in source is an error, in std.rt too.
+//| environment copy ok
+/// Checks the named raw span exceptions of D6.9 and rejects spans in other functions.
+/// Each name of `std.rt.args_init` in source is an error.
 import check_env;
 import modules_env;
+import std.str;
 import std.strbuf;
 
 // The error of a span of a raw pointer outside the two functions.
@@ -143,9 +142,27 @@ fn args_init_belongs_to_the_start_of_the_program() void {
     println("args_init ok");
 }
 
+fn environment_copy_needs_the_standard_root() void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    string own definition = str.concat("import extern;\nfn copy_environment() void {\n",
+                                       "    char** p = null;\n    char*@ slot = p[0..1];\n}\n");
+    defer del(definition);
+    check_env.add(e, "std/sys.ft", definition);
+    modules_env.std_dir(&e->m, "std");
+    e->want_main = false;
+    assert(check_env.check_src(e, "import std.sys;\n"));
+    check_env.reopen(e);
+    e->want_main = false;
+    assert(!check_env.check_src(e, definition));
+    one_error(e, "main.ft", "4:20: cannot take a span of char**: a pointer has no length");
+    println("environment copy ok");
+}
+
 fn main() i32 {
     the_two_functions_take_the_two_bound_span();
     each_other_function_takes_no_span_of_a_pointer();
     args_init_belongs_to_the_start_of_the_program();
+    environment_copy_needs_the_standard_root();
     return 0;
 }

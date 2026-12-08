@@ -1,0 +1,26 @@
+// Replaces std.environment only when the predecessor builds the Linux compiler.
+// C: dlsym, dlsym(3). A null handle selects RTLD_DEFAULT.
+// gives: the address of the selected symbol or null. writes: nothing. keeps: no pointer.
+// calls: no Fort function for the environment data symbol. frees: nothing.
+extern fn dlsym(void* handle, char* symbol) void*;
+
+// C: __memcpy_chk, glibc's checked memcpy, with the typed slots of this bootstrap module.
+// writes: one char** at dst. C reads one char** at src. Both objects hold eight bytes.
+// gives: dst, which this module discards. keeps: no pointer. calls: no Fort function.
+// frees: nothing.
+extern fn __memcpy_chk(char** mut* dst, void* src, u64 size, u64 capacity) void;
+
+string ENVIRON_SYMBOL = "environ";
+u64 ENV_SLOT_BYTES = 8;
+
+/// Loads the current vector into entries. A null vector is empty.
+// C call dlsym: ENVIRON_SYMBOL ends in its literal NUL.
+// C call __memcpy_chk: entries and the live environ object each hold one char**.
+fn load(char** mut* entries) bool {
+    void* slot = dlsym(null, &ENVIRON_SYMBOL[0]);
+    if (slot == null) {
+        return false;
+    }
+    __memcpy_chk(entries, slot, ENV_SLOT_BYTES, ENV_SLOT_BYTES);
+    return true;
+}

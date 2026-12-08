@@ -263,25 +263,43 @@ call it.
   name that is not there is no failure. Returns `false` with the errno of `unsetenv`: `EINVAL`
   for an empty name or a name that contains `=`. A NUL in `name` limits it to its prefix.
   Ownership: none.
-- `run`: runs the command `argv` in a child process and waits for it. `argv[0]` names the
-  program, which `execvp(3)` looks for in `PATH`. `env` holds pairs of a name and a value, which
-  the child sets with `setenv(3)` before the exec; a pair that `setenv` refuses leaves the
-  environment of the child as it was, and the environment of the caller does not change. The
-  child gets the descriptors of the caller. `run` makes each C string before `fork(2)`, so the
-  child calls only `close(2)`, `setenv`, `execvp`, the errno accessor of the C library through
-  `errno` (`__errno_location` on Linux, `__error` on Darwin), `write(2)` and `_exit(2)`. A pipe
-  whose write end closes at the exec tells the parent whether the exec succeeded: after a failed
-  exec the child writes its errno to the pipe and ends with status 127.
-  Returns `rr_done` with the wait status of
-  `waitpid(2)` in `*status`: the exit status in its second byte, and a signal that ended the
-  child in its low seven bits. Returns `rr_not_started` when `pipe(2)`, `fcntl(2)`, `fork(2)` or
-  `execvp` fails, with the errno of that call, and with `EINVAL` for an empty `argv` or an odd
-  count of strings in `env`. Returns `rr_not_waited` when `waitpid` fails with an errno other
-  than `EINTR`, which it retries. `run` waits for a child that it started in each case but the
-  last, so no zombie stays. `*status` changes only for `rr_done`. A NUL in a string of `argv` or
-  `env` ends that string. `run` flushes no runtime output buffer, and the child flushes none: a
-  caller whose output must come before the output of the command calls `io.flush` first.
-  Ownership: none; `run` frees the C strings that it makes.
+- `run` starts the command named by `argv[0]` in a child and waits for it.
+  It copies the current environment and applies the name and value pairs in `env` in order.
+  It ignores an empty name and a name that contains `=`. A NUL ends each input string.
+  The caller's environment stays unchanged.
+  For a name with no slash, `run` searches the effective child `PATH` as `execvp(3)` does.
+  It uses the target's default search path when `PATH` is absent.
+  It uses `posix_spawn(3)` with the selected path and tries `/bin/sh` after `ENOEXEC`.
+  On Darwin, a shell start error ends the search and gives the caller that error.
+  The child inherits the caller's descriptors according to their close-on-exec flags.
+  The parent reserves two descriptors with `pipe(2)` and sets the write end's close-on-exec flag.
+  It closes both descriptors before it starts the command.
+  On a successful wait, `run` returns `rr_done` and writes the raw `waitpid(2)` status.
+  The status holds the exit code in its second byte and the terminating signal in its low seven bits.
+  `run` returns `rr_not_started` with `EINVAL` for an empty `argv` or an odd count in `env`.
+  It returns `rr_not_started` with the error from descriptor reservation, environment copy or start.
+  It retries `waitpid` after `EINTR` and returns `rr_not_waited` with errno after another wait error.
+  Only `rr_done` changes `*status`. The parent releases the argument and environment copies.
+  Call `io.flush` first to put the caller's buffered output before the command's output.
+
+  On Darwin, an overlong PATH item produces an `execvP` diagnostic.
+  The parent blocks `SIGPIPE` during the write and consumes the signal that the write adds.
+  It keeps any signal that was pending before the write and restores the caller's mask.
+  If the write would kill the child with default, unblocked `SIGPIPE`, the search stops.
+  In that case `run` returns the raw `SIGPIPE` status, or `rr_not_waited` with `ECHILD` if
+  the caller set the system to discard child statuses.
+
+  The copy gets the environment slot from Darwin's `_NSGetEnviron()` or Linux's `environ`
+  data symbol. The Linux bootstrap root uses `dlsym(RTLD_DEFAULT, "environ")`.
+  A missing slot gives `ENOENT`. A null vector is empty.
+  The bootstrap root uses a checked libc copy to read one pointer from the slot.
+  The vector and its strings stay valid throughout the copy because the calls in it cannot change
+  the environment and fort admits one thread (D9.8).
+  The copy reads through the first null slot and copies each string through its NUL.
+  The copy checks that its vector offsets and byte count fit in the signed 64-bit range.
+  A size failure gives `E2BIG`. The argument and environment vectors each end in a null pointer.
+  Each prior pointer names a NUL-ended fort buffer that stays live through the spawn call.
+  No pointer to the original environment leaves the copy (D6.9).
 
 ```fort
 import std.strbuf;
@@ -763,9 +781,8 @@ fn is_hex(char ch) bool
   `libc.open(c.ptr, ...)`, since `.ptr` lends (D17.3).
 - `from_cstr`: wraps the C string at `p` as `p[0..libc.strlen(p)]` cast to `string`; no copy,
   so the result aliases `p` and stays valid as long as `p` does. `from_cstr(null)` is the zero
-  string. It is the one trusted form by which a program gets a span from a raw pointer: no other
-  function takes a span of a raw pointer but `rt.args_init`, which no source calls (D6.9). Only a
-  trusted module names `from_cstr`, because it takes a `char*` (D9.8).
+  string. D6.9 lists the bodies that can take a span of a raw pointer.
+  Only a trusted module names `from_cstr`, because it takes a `char*` (D9.8).
   It trusts that a NUL ends `p` inside its storage, as `strlen` does; a `p` with no such NUL is
   a case of the trusted premise of D10.7 (A7 of `ownership-design.md` 5.1). It takes no `.ptr`
   (D3.5): the
