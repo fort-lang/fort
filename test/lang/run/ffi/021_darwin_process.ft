@@ -1,0 +1,42 @@
+//! run
+import extern;
+$if ($cfg(target_os) == "macos") {
+    import std.libc;
+    import std.process;
+    import std.str;
+}
+
+$if ($cfg(target_os) == "macos") {
+    // C: posix_spawn, Darwin SDK spawn.h and posix_spawn(2).
+    // gives: zero or an error number. writes: one pid_t at pid on success. C reads name to its
+    // NUL and the vectors to their null slots. C reads non-null handle slots and their objects.
+    // keeps: no caller pointer after return. calls: no fort function. frees: no caller storage.
+    extern fn posix_spawn(i32 mut* pid, char* name, void mut** file_actions, void mut** attributes,
+                          char mut** args, char mut** vars) i32;
+
+    // C: _NSGetEnviron, Darwin SDK crt_externs.h.
+    // gives: the address of the writable environment slot. Environment changes can replace
+    // its vector or strings. writes: no fort storage. keeps: no pointer.
+    // calls: no fort function. frees: nothing.
+    extern fn _NSGetEnviron() char mut* mut* mut*;
+}
+
+// C call process._NSGetEnviron: no argument. The test reads no storage through the result.
+// C call process.posix_spawn: &pid names one i32. path ends in a NUL from str.to_cstr.
+// args has one pointer to path followed by null. vars has one null slot. Both handles are null.
+// C call libc.waitpid: pid comes from a successful spawn. &status names one writable i32.
+fn main() i32 {
+    $if ($cfg(target_os) == "macos") {
+        assert(process._NSGetEnviron() != null);
+        char mut@ own path = str.to_cstr("/usr/bin/true");
+        defer del(path);
+        char mut*[2] args = {&path[0], null};
+        char mut*[1] vars = {null};
+        i32 mut pid = 0;
+        assert(process.posix_spawn(&pid, path.ptr, null, null, &args[0], &vars[0]) == 0);
+        i32 mut status = 0;
+        assert(libc.waitpid(pid, &status, 0) == pid);
+        assert(status == 0);
+    }
+    return 0;
+}
