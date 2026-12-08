@@ -1,15 +1,11 @@
 /// Proposes and checks boolean cases for borrowed results in direct recursive components.
 import fort.fir;
+import fort.fir_verify;
 import fort.proof.boolean;
 import fort.proof.model;
+import fort.proof.replay;
 import fort.proof.summary;
 import fort.types;
-
-struct slot {
-    bool active;
-    bool initialized;
-    u32 origin;
-}
 
 fn copy_origin(fir.func* body, fir.operand item, u32@ origins) u32 {
     if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
@@ -17,6 +13,19 @@ fn copy_origin(fir.func* body, fir.operand item, u32@ origins) u32 {
         return 0;
     }
     return origins[item.place.local];
+}
+
+fn next_block(fir.func* body, fir.terminator term, u8@ values) u32 {
+    if (term.kind == fir.term_kind.tk_goto) {
+        return term.target + 1;
+    }
+    if (term.kind != fir.term_kind.tk_switch) {
+        return 0;
+    }
+    if (term.cond.kind == fir.operand_kind.ok_const) {
+        return fir_verify.selected_target(body, &term) + 1;
+    }
+    return boolean.target(body, term, values);
 }
 
 fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed) u32 {
@@ -83,17 +92,11 @@ fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
         if (term.kind == fir.term_kind.tk_return) {
             return origins[0];
         }
-        if (term.kind == fir.term_kind.tk_goto) {
-            cursor = term.target;
-        } else if (term.kind == fir.term_kind.tk_switch) {
-            u32 next = boolean.target(body, term, values[..]);
-            if (next == 0) {
-                return 0;
-            }
-            cursor = next - 1;
-        } else {
+        u32 next = next_block(body, term, values[..]);
+        if (next == 0) {
             return 0;
         }
+        cursor = next - 1;
     }
     return 0;
 }
@@ -133,88 +136,142 @@ fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
     }
 }
 
-fn available(fir.func* body, fir.operand item, slot@ slots) bool {
-    return item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
-        slots[item.place.local].active && slots[item.place.local].initialized;
+struct borrow_fact {
+    bool known;
+    u32 origin;
 }
 
-fn result_origin(fir.func* body, fir.rvalue item, slot@ slots, u8@ values,
-    summary.relation@ proposed) u32 {
+fn local_source(replay.state* flow, u32 identity) bool {
+    return identity != 0 && identity <= flow->issued;
+}
+
+fn borrow_result(fir.func* body, fir.statement* stmt, replay.state mut* flow,
+    summary.relation@ proposed, bool diagnostic) borrow_fact {
+    fir.rvalue item = stmt->value;
     if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
         fir.operand source = fir.rvalue_operand(body, item, 0);
-        if (available(body, source, slots) && model.borrowed(fir.operand_type(body, source))) {
-            return slots[source.place.local].origin;
+        if (!model.borrowed(fir.operand_type(body, source))) {
+            return borrow_fact{};
         }
-        return 0;
+        if (replay.null_literal(source)) {
+            return borrow_fact{.known = true};
+        }
+        if (replay.copy_available(body, source, flow->slots[..])) {
+            return borrow_fact{true, flow->slots[source.place.local].identity};
+        }
+        return borrow_fact{};
     }
     if (item.kind != fir.rvalue_kind.rv_call) {
-        return 0;
+        return borrow_fact{};
     }
-    u32 parameter = called_origin(body, item, values, proposed);
-    if (parameter == 0 || parameter > item.ops_len) {
-        return 0;
+    if (diagnostic) {
+        u32 mut binding = 0;
+        bool checked = replay.bind_call(body, item, flow, proposed, stmt->loc, &binding);
+        return borrow_fact{checked, binding};
     }
-    u32 mut i = 0;
-    while (i < item.ops_len) {
-        fir.operand source = fir.rvalue_operand(body, item, i);
-        types.node* target = item.callee_sym->ty->params[i];
-        if (!types.type_assignable(target, fir.operand_type(body, source))) {
-            return 0;
-        }
-        if (boolean.is_type(target)) {
-            if (boolean.operand(body, source, values) == 0) {
-                return 0;
-            }
-        } else if (!model.borrowed(target) || !available(body, source, slots) ||
-            slots[source.place.local].origin == 0) {
-            return 0;
-        }
-        i += 1;
+    summary.relation checked = item.callee == fir.callee_kind.cl_fn ?
+        summary.find(proposed, item.callee_sym) : summary.relation{};
+    if (checked.body == null || checked.body->ty != item.callee_sym->ty ||
+        cast(item.ops_len, u64) != checked.body->ty->params.len) {
+        replay.check_call_arguments(body, item, flow, stmt->loc);
+        return borrow_fact{};
+    }
+    u32 mut parameter = 0;
+    if (!replay.check_borrowed_arguments(body, item, checked.body->ty, flow, stmt->loc, true) ||
+        !replay.select_borrowed_parameter(body, item, flow, checked, stmt->loc, &parameter)) {
+        return borrow_fact{};
     }
     fir.operand source = fir.rvalue_operand(body, item, parameter - 1);
-    if (!model.borrowed(item.callee_sym->ty->params[parameter - 1]) ||
-        !available(body, source, slots)) {
-        return 0;
-    }
-    return slots[source.place.local].origin;
+    return borrow_fact{true, flow->slots[source.place.local].identity};
 }
 
-fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ values,
-    summary.relation@ proposed) bool {
+fn scalar_copy(fir.func* body, fir.rvalue value, replay.cell@ slots) bool {
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
+        return false;
+    }
+    fir.operand item = fir.rvalue_operand(body, value, 0);
+    if (!model.scalar(fir.operand_type(body, item))) {
+        return false;
+    }
+    if (item.kind == fir.operand_kind.ok_const) {
+        return item.value.kind == fir.const_kind.ck_int ||
+            item.value.kind == fir.const_kind.ck_zero;
+    }
+    return replay.copy_available(body, item, slots);
+}
+
+fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
+    summary.relation@ proposed, bool diagnostic) bool {
     switch (stmt->kind) {
     case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
         u32 local = stmt->local;
         bool starts = stmt->kind == fir.stmt_kind.st_live;
-        if (local == 0 || slots[local].active == starts) {
+        if (local == 0 || flow->slots[local].active == starts) {
             return false;
         }
-        slots[local] = slot{.active = starts};
-        values[local] = 0;
+        flow->slots[local] = replay.cell{.active = starts};
+        flow->booleans[local] = 0;
+        flow->targets[local] = null;
         return true;
     case fir.stmt_kind.st_assign:
         if (!model.direct(body, stmt->place)) {
             return false;
         }
         u32 local = stmt->place.local;
-        if (fir.local_at(body, local)->kind == fir.local_kind.lk_named && !slots[local].active) {
+        if (fir.local_at(body, local)->kind == fir.local_kind.lk_named &&
+            !flow->slots[local].active) {
             return false;
         }
         types.node* ty = fir.place_type(body, stmt->place);
         if (model.borrowed(ty)) {
-            u32 origin = result_origin(body, stmt->value, slots[..], values[..], proposed);
-            if (origin == 0) {
+            borrow_fact fact = borrow_result(body, stmt, flow, proposed, diagnostic);
+            if (!fact.known) {
                 return false;
             }
-            slots[local] = slot{true, true, origin};
+            flow->slots[local] = replay.cell{true, true, fact.origin};
             return true;
         }
+        fir.rvalue value = stmt->value;
+        if (value.kind == fir.rvalue_kind.rv_call &&
+            !replay.check_call_arguments(body, value, flow, stmt->loc)) {
+            return false;
+        }
         if (boolean.is_type(ty)) {
-            u8 value = boolean.value(body, stmt->value, values[..]);
-            if (value == 0) {
+            if (diagnostic && value.ops_len == 2 &&
+                (value.kind == fir.rvalue_kind.rv_eq || value.kind == fir.rvalue_kind.rv_ne)) {
+                if (!replay.assign_boolean(body, stmt, flow, true)) {
+                    return false;
+                }
+                flow->slots[local] = replay.cell{true, true, 0};
+                return true;
+            }
+            if (value.ops_len != 1 ||
+                (value.kind != fir.rvalue_kind.rv_use && value.kind != fir.rvalue_kind.rv_not)) {
                 return false;
             }
-            slots[local] = slot{true, true, 0};
-            values[local] = value;
+            fir.operand source = fir.rvalue_operand(body, value, 0);
+            if (!boolean.is_type(fir.operand_type(body, source))) {
+                return false;
+            }
+            u8 fact = boolean.value(body, value, flow->booleans[..]);
+            if (source.kind == fir.operand_kind.ok_const ? fact == 0 :
+                !replay.copy_available(body, source, flow->slots[..])) {
+                return false;
+            }
+            flow->slots[local] = replay.cell{true, true, 0};
+            flow->booleans[local] = fact;
+            return true;
+        }
+        if (ty->kind == types.type_kind.k_fn) {
+            if (!replay.code_assignment(body, stmt, flow, proposed, diagnostic)) {
+                return false;
+            }
+            flow->slots[local] = replay.cell{true, true, 0};
+            return true;
+        }
+        if (model.scalar(ty) && (scalar_copy(body, value, flow->slots[..]) ||
+            (diagnostic && model.literal_enum_report_cast(body, value)))) {
+            flow->slots[local] = replay.cell{true, true, 0};
             return true;
         }
         return false;
@@ -223,14 +280,93 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
     }
 }
 
-/// Checks the complete reaching path under one exhaustive boolean input case.
-fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed) model.result {
-    slot[model.MAX_LOCALS] mut slots = {};
-    u8[model.MAX_LOCALS] mut values = {};
-    boolean.seed(body, input, values[..]);
+fn statement_failure(fir.func* body, fir.statement* stmt, u8@ values,
+    summary.relation@ proposed) model.reason {
+    if (stmt->kind != fir.stmt_kind.st_assign || !model.direct(body, stmt->place)) {
+        return model.reason.unsupported;
+    }
+    if (fir.place_type(body, stmt->place)->kind == types.type_kind.k_fn) {
+        return model.reason.missing_summary;
+    }
+    if (stmt->value.kind != fir.rvalue_kind.rv_call ||
+        stmt->value.callee == fir.callee_kind.cl_extern) {
+        return model.reason.unsupported;
+    }
+    if (stmt->value.callee != fir.callee_kind.cl_fn ||
+        summary.find(proposed, stmt->value.callee_sym).body == null) {
+        return model.reason.missing_summary;
+    }
+    if (model.borrowed(fir.place_type(body, stmt->place)) &&
+        boolean.binding(body, stmt->value, values) != 0 &&
+        called_origin(body, stmt->value, values, proposed) == 0) {
+        return model.reason.missing_summary;
+    }
+    return model.reason.unsupported;
+}
+
+fn local_allocation(fir.func* body, fir.place at, replay.state* flow) bool {
+    return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
+        local_source(flow, flow->slots[at.local].identity);
+}
+
+// Use scalar replay for storage, local allocation operations, and checked arithmetic.
+fn scalar_diagnostic(fir.func* body, fir.statement* stmt, replay.state* flow) bool {
+    if (stmt->kind != fir.stmt_kind.st_assign) {
+        return true;
+    }
+    fir.rvalue value = stmt->value;
+    if (value.kind == fir.rvalue_kind.rv_call) {
+        return false;
+    }
+    fir.place at = stmt->place;
+    if (!model.direct(body, at)) {
+        return local_allocation(body, at, flow);
+    }
+    if (replay.add_or_subtract(value.kind) || replay.add_or_subtract_overflows(value.kind)) {
+        return true;
+    }
+    types.node* ty = fir.place_type(body, at);
+    if (model.reference(ty) && ty->is_own) {
+        return fir.local_at(body, at.local)->kind != fir.local_kind.lk_param ||
+            replay.readable(flow, at.local);
+    }
+    if (value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1 ||
+        (!model.reference(ty) && !model.scalar(ty))) {
+        return false;
+    }
+    fir.operand item = fir.rvalue_operand(body, value, 0);
+    if (item.kind == fir.operand_kind.ok_copy && local_allocation(body, item.place, flow)) {
+        return true;
+    }
+    if (!model.borrowed(ty) || !replay.copy_available(body, item, flow->slots[..]) ||
+        flow->slots[item.place.local].identity != 0) {
+        return false;
+    }
+    types.node* source = fir.operand_type(body, item);
+    return model.reference(source) && source->is_own;
+}
+
+struct path {
+    model.prefix prefix;
+    u32 origin;
+    bool reached;
+    bool exact;
+}
+
+// Check the operations before comparing the result origin at a return.
+fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagnostic,
+    fir.statement* mut stop) path {
+    replay.state mut flow = {};
+    if (input < boolean.MAX_CASES) {
+        boolean.seed(body, input, flow.booleans[..]);
+    }
     u32 mut i = 1;
     while (cast(i, u64) <= body->ty->params.len) {
-        slots[i] = slot{true, true, model.borrowed(fir.local_at(body, i)->ty) ? i : 0};
+        types.node* ty = fir.local_at(body, i)->ty;
+        // A symbolic parameter origin cannot identify a scalar allocation.
+        u32 symbolic = diagnostic ? replay.symbolic_borrow(i) : i;
+        flow.slots[i] = replay.cell{true, !diagnostic || !ty->is_own,
+            model.borrowed(ty) ? symbolic : 0};
         i += 1;
     }
     bool[model.MAX_BLOCKS] mut visited = {};
@@ -240,31 +376,125 @@ fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ propose
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
-            if (!statement(body, stmt, slots[..], values[..], proposed)) {
-                return model.missing(model.reason.unsupported, stmt->loc);
+            if (stmt == stop) {
+                stop = null;
+            }
+            bool checked = diagnostic && scalar_diagnostic(body, stmt, &flow) ?
+                replay.apply(body, stmt, &flow, proposed, true) :
+                statement(body, stmt, &flow, proposed, diagnostic);
+            if (!checked) {
+                if (flow.result.reason == model.reason.none) {
+                    model.reason why = statement_failure(body, stmt, flow.booleans[..], proposed);
+                    flow.result = model.missing(why, stmt->loc);
+                }
+                bool exact = flow.result.outcome == model.outcome.violation;
+                flow.result.outcome = model.outcome.incomplete;
+                flow.result.operation = model.operation_site{body, cursor, i};
+                model.prefix checked_prefix = {.verdict = flow.result, .stopped = stmt,
+                    .call_case = diagnostic ? replay.stopped_call_case(body, stmt, &flow) : 0};
+                return path{.prefix = checked_prefix, .reached = stop == null, .exact = exact};
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
         if (term.kind == fir.term_kind.tk_return) {
-            if (expected == 0 || !slots[0].initialized || slots[0].origin != expected) {
-                return model.missing(model.reason.invalid_candidate, term.loc);
+            types.node* result = body->ty->elem;
+            if (result->kind != types.type_kind.k_void && !flow.slots[0].initialized) {
+                return path{.prefix = model.prefix{.verdict =
+                    model.missing(model.reason.unavailable, term.loc)}, .reached = stop == null};
             }
-            return model.result{.outcome = model.outcome.proved};
+            u32 origin = flow.slots[0].identity;
+            // Deferred operations can retire the selected result's allocation.
+            if (diagnostic && model.borrowed(result) && local_source(&flow, origin) &&
+                !replay.live(&flow, origin, term.loc)) {
+                flow.result.outcome = model.outcome.incomplete;
+                flow.result.operation = model.operation_site{body, cursor, i};
+                return path{.prefix = model.prefix{.verdict = flow.result},
+                    .reached = stop == null, .exact = true};
+            }
+            return path{.prefix = model.prefix{.complete = true,
+                .verdict = model.result{.at = term.loc,
+                    .operation = model.operation_site{body, cursor, i}}}, .origin = origin};
         }
-        if (term.kind == fir.term_kind.tk_goto) {
+        if (diagnostic && term.kind == fir.term_kind.tk_check_overwrite &&
+            model.reference(fir.place_type(body, term.place))) {
+            if (!replay.check_overwrite(body, term, &flow)) {
+                bool exact = flow.result.outcome == model.outcome.violation;
+                flow.result.outcome = model.outcome.incomplete;
+                flow.result.operation = model.operation_site{body, cursor, i};
+                return path{.prefix = model.prefix{.verdict = flow.result}, .reached = stop == null,
+                    .exact = exact};
+            }
             cursor = term.target;
-        } else if (term.kind == fir.term_kind.tk_switch) {
-            u32 next = boolean.target(body, term, values[..]);
-            if (next == 0) {
-                return model.missing(model.reason.unsupported, term.loc);
-            }
-            cursor = next - 1;
-        } else {
-            return model.missing(model.reason.unsupported, term.loc);
+            continue;
         }
+        if (diagnostic && replay.overflow_guard(term)) {
+            if (!replay.boolean_operand(body, term.cond, &flow, term.loc)) {
+                return path{.prefix = model.prefix{.verdict = flow.result},
+                    .reached = stop == null};
+            }
+            cursor = term.target;
+            continue;
+        }
+        u32 next = next_block(body, term, flow.booleans[..]);
+        if (next == 0) {
+            return path{.prefix = model.prefix{.verdict =
+                model.missing(model.reason.unsupported, term.loc)}, .reached = stop == null};
+        }
+        cursor = next - 1;
     }
-    return model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc);
+    return path{.prefix = model.prefix{.verdict =
+        model.missing(model.reason.unsupported, fir.block_at(body, cursor)->term.loc)},
+        .reached = stop == null};
+}
+
+enum case_fallback { none, empty_return, missing_peer }
+
+struct case_check {
+    model.result verdict;
+    u32 input;
+    fir.statement* stopped;
+    case_fallback fallback;
+}
+
+struct case_row {
+    case_check[boolean.MAX_CASES] cases;
+}
+
+fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed) case_check {
+    path checked = check_path(body, input, proposed, false, null);
+    if (!checked.prefix.complete) {
+        return case_check{.verdict = checked.prefix.verdict, .input = input,
+            .stopped = checked.prefix.stopped};
+    }
+    if (expected == 0 && checked.origin == 0) {
+        model.result mut absent = model.missing(
+            model.reason.unsupported, checked.prefix.verdict.at);
+        absent.operation = checked.prefix.verdict.operation;
+        return case_check{.verdict = absent, .input = input,
+            .fallback = case_fallback.empty_return};
+    }
+    if (checked.origin != expected) {
+        model.result rejected = model.missing(model.reason.invalid_candidate,
+            checked.prefix.verdict.at);
+        return case_check{.verdict = rejected, .input = input};
+    }
+    return case_check{.verdict = model.result{.outcome = model.outcome.proved}};
+}
+
+/// Checks one input case without a candidate relation.
+fn diagnose_case(fir.func* body, summary.relation@ known, u32 input) model.prefix {
+    u32 selected = input < boolean.count(body) ? input : boolean.MAX_CASES;
+    return check_path(body, selected, known, true, null).prefix;
+}
+
+/// Refine the failed case after checking its prefix or finding a precise earlier failure.
+fn refine(fir.func* body, summary.relation@ known, case_check validation) model.result {
+    path checked = check_path(body, validation.input, known, true, validation.stopped);
+    if (!checked.prefix.complete && (checked.reached || checked.exact)) {
+        return checked.prefix.verdict;
+    }
+    return validation.verdict;
 }
 
 fn same_relation(summary.relation left, summary.relation right) bool {
@@ -282,6 +512,170 @@ fn same_relation(summary.relation left, summary.relation right) bool {
     return true;
 }
 
+fn ready_cases(fir.func* body) u32 {
+    return model.borrowed(body->ty->elem) ? boolean.count(body) : 0;
+}
+
+fn check_shape(fir.func* body, summary.relation candidate) model.result {
+    if (candidate.body != body) {
+        return model.missing(model.reason.body_identity, model.location(body));
+    }
+    u32 count = ready_cases(body);
+    if (count == 0 || candidate.case_count != count || candidate.origin != 0) {
+        return model.missing(model.reason.invalid_candidate, model.location(body));
+    }
+    for (u32 mut input = 0; input < count; input += 1) {
+        u32 origin = candidate.cases[input];
+        if (origin != 0 && (cast(origin, u64) > body->ty->params.len ||
+            !model.borrowed(body->ty->params[origin - 1]) ||
+            !types.type_assignable(body->ty->elem, body->ty->params[origin - 1]))) {
+            return model.missing(model.reason.invalid_candidate, model.location(body));
+        }
+    }
+    return model.result{.outcome = model.outcome.proved};
+}
+
+fn check_member(summary.relation candidate, summary.relation@ proposed, case_row mut* recorded)
+    case_check {
+    case_check mut first = {};
+    case_check mut absent = {.verdict = model.result{.outcome = model.outcome.proved}};
+    for (u32 mut input = 0; input < candidate.case_count; input += 1) {
+        case_check checked = check_case(candidate.body, input, candidate.cases[input],
+            proposed);
+        if (checked.verdict.outcome == model.outcome.proved) {
+            continue;
+        }
+        recorded->cases[input] = checked;
+        if (checked.fallback == case_fallback.empty_return) {
+            if (absent.fallback == case_fallback.none) {
+                absent = checked;
+            }
+        } else if (first.verdict.reason == model.reason.none) {
+            first = checked;
+        }
+    }
+    return first.verdict.reason == model.reason.none ? absent : first;
+}
+
+/// Checks one callee with published relations only. An absent origin cannot skip a statement.
+fn derive_ready(fir.func* body, summary.relation@ known, summary.relation mut* out,
+    case_row mut* recorded) case_check {
+    u32 count = ready_cases(body);
+    summary.relation mut candidate = {.body = body, .case_count = count};
+    for (u32 mut input = 0; input < count; input += 1) {
+        candidate.cases[input] = guess(body, input, known);
+    }
+    model.result shape = check_shape(body, candidate);
+    if (shape.outcome != model.outcome.proved) {
+        return case_check{.verdict = shape};
+    }
+    case_check checked = check_member(candidate, known, recorded);
+    if (checked.verdict.outcome == model.outcome.proved) {
+        if (count == 1) {
+            candidate.origin = candidate.cases[0];
+            candidate.case_count = 0;
+        }
+        *out = candidate;
+    }
+    return checked;
+}
+
+struct component_check {
+    case_check validation;
+    u64 member;
+}
+
+// The proposal table has published relations and the current component's candidates.
+fn missing_peer_origin(case_check checked, summary.relation@ known, summary.relation@ proposed)
+    bool {
+    fir.statement* stopped = checked.stopped;
+    if (checked.verdict.reason != model.reason.missing_summary || stopped == null ||
+        stopped->kind != fir.stmt_kind.st_assign ||
+        stopped->value.kind != fir.rvalue_kind.rv_call ||
+        stopped->value.callee != fir.callee_kind.cl_fn) {
+        return false;
+    }
+    return summary.find(known, stopped->value.callee_sym).body == null &&
+        summary.find(proposed, stopped->value.callee_sym).body != null;
+}
+
+/// Restricts inference and checking to one component. Only checked callers can use its result.
+fn derive_component(fir.func*@ bodies, u64@ members, summary.relation mut@ known,
+    summary.relation mut@ proposed, case_row mut@ recorded) component_check {
+    for (u64 mut i = 0; i < members.len; i += 1) {
+        u64 id = members[i];
+        fir.func* body = bodies[id];
+        u32 count = ready_cases(body);
+        if (count == 0) {
+            model.result rejected = model.missing(model.reason.unsupported, model.location(body));
+            return component_check{case_check{.verdict = rejected}, id};
+        }
+        proposed[id] = summary.relation{.body = body, .case_count = count};
+    }
+    bool mut changed = true;
+    for (u64 mut round = 0; changed && round < members.len * cast(boolean.MAX_CASES, u64);
+        round += 1) {
+        changed = false;
+        for (u64 mut i = 0; i < members.len; i += 1) {
+            u64 id = members[i];
+            for (u32 mut input = 0; input < proposed[id].case_count; input += 1) {
+                u32 origin = guess(bodies[id], input, proposed[..]);
+                if (origin != proposed[id].cases[input]) {
+                    proposed[id].cases[input] = origin;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (u64 mut i = 0; i < members.len; i += 1) {
+        u64 id = members[i];
+        model.result shape = check_shape(bodies[id], proposed[id]);
+        if (shape.outcome != model.outcome.proved) {
+            return component_check{case_check{.verdict = shape}, id};
+        }
+    }
+    component_check mut first = {};
+    component_check mut absent = {};
+    for (u64 mut i = 0; i < members.len; i += 1) {
+        u64 id = members[i];
+        summary.relation candidate = proposed[id];
+        for (u32 mut input = 0; input < candidate.case_count; input += 1) {
+            case_check mut checked = check_case(candidate.body, input, candidate.cases[input],
+                proposed[..]);
+            if (checked.verdict.outcome == model.outcome.proved) {
+                continue;
+            }
+            if (missing_peer_origin(checked, known[..], proposed[..])) {
+                checked.fallback = case_fallback.missing_peer;
+            }
+            recorded[id].cases[input] = checked;
+            if (checked.fallback == case_fallback.none) {
+                if (first.validation.verdict.reason == model.reason.none) {
+                    first = component_check{checked, id};
+                }
+                continue;
+            }
+            if (absent.validation.verdict.reason == model.reason.none ||
+                (absent.validation.fallback == case_fallback.empty_return &&
+                 checked.fallback == case_fallback.missing_peer)) {
+                absent = component_check{checked, id};
+            }
+        }
+    }
+    if (first.validation.verdict.reason != model.reason.none) {
+        return first;
+    }
+    if (absent.validation.verdict.reason != model.reason.none) {
+        return absent;
+    }
+    for (u64 mut i = 0; i < members.len; i += 1) {
+        u64 id = members[i];
+        known[id] = proposed[id];
+    }
+    case_check accepted = {.verdict = model.result{.outcome = model.outcome.proved}};
+    return component_check{accepted, bodies.len};
+}
+
 /// Validates all unpublished bodies before the driver publishes any relation.
 /// Recursive hypotheses describe normal returns. They supply no termination fact.
 fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
@@ -294,22 +688,9 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
                 return model.missing(model.reason.invalid_candidate, model.location(body));
             }
         } else {
-            if (proposed[i].body != body) {
-                return model.missing(model.reason.body_identity, model.location(body));
-            }
-            u32 count = boolean.count(body);
-            if (count == 0 || proposed[i].case_count != count || proposed[i].origin != 0 ||
-                !model.borrowed(body->ty->elem)) {
-                return model.missing(model.reason.invalid_candidate, model.location(body));
-            }
-            u32 mut input = 0;
-            while (input < count) {
-                u32 origin = proposed[i].cases[input];
-                if (origin != 0 && (cast(origin, u64) > body->ty->params.len ||
-                    !model.borrowed(body->ty->params[origin - 1]))) {
-                    return model.missing(model.reason.invalid_candidate, model.location(body));
-                }
-                input += 1;
+            model.result shape = check_shape(body, proposed[i]);
+            if (shape.outcome != model.outcome.proved) {
+                return shape;
             }
         }
         i += 1;
@@ -317,14 +698,10 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
     i = 0;
     while (i < bodies.len) {
         if (i != entry && known[i].body == null) {
-            u32 mut input = 0;
-            while (input < proposed[i].case_count) {
-                model.result checked = check_case(bodies[i], input, proposed[i].cases[input],
-                    proposed);
-                if (checked.outcome != model.outcome.proved) {
-                    return checked;
-                }
-                input += 1;
+            case_row mut recorded = {};
+            model.result checked = check_member(proposed[i], proposed, &recorded).verdict;
+            if (checked.outcome != model.outcome.proved) {
+                return checked;
             }
         }
         i += 1;
@@ -345,15 +722,4 @@ fn derive(fir.func*@ bodies, u64 entry, summary.relation mut@ known) model.resul
         }
     }
     return checked;
-}
-
-fn has_cases(fir.func*@ bodies, u64 entry, summary.relation@ known) bool {
-    u64 mut i = 0;
-    while (i < bodies.len) {
-        if (i != entry && known[i].body == null && boolean.count(bodies[i]) > 1) {
-            return true;
-        }
-        i += 1;
-    }
-    return false;
 }

@@ -1,6 +1,7 @@
 /// Records call sites and components from a verified FIR closure.
 import fort.ast;
 import fort.fir;
+import fort.proof.schedule.reaching;
 import fort.types;
 
 enum boundary { invalid, fort_body, foreign, missing, indirect }
@@ -13,18 +14,34 @@ struct site {
     u32 position;
     u64 next_out;
     u64 next_in;
+    bool required;
 }
 
 struct body {
     u64 outgoing;
     u64 incoming;
     u64 component;
+    u64 next_member;
+}
+
+struct component {
+    u64 first;
+    u64 pending;
+    bool recursive;
+}
+
+struct measurement {
+    u64 ready;
+    u64 validations;
+    u64 recursive;
+    u64 diagnostic_prefixes;
 }
 
 struct graph {
     site mut@ own sites;
     body mut@ own nodes;
     u64 mut@ own sizes;
+    component mut@ own groups;
     u64 components;
     u64 direct;
     u64 edges;
@@ -41,6 +58,7 @@ fn drop(graph mut edges) void {
     del(edges.sites);
     del(edges.nodes);
     del(edges.sizes);
+    del(edges.groups);
 }
 
 fn drop_made(graph mut* own edges) void {
@@ -153,7 +171,7 @@ fn finish(graph* edges, u64 mut@ order) void {
                 } else {
                     site selected = edges->sites[next];
                     cursor[top] = selected.next_out;
-                    if (!seen[selected.target]) {
+                    if (selected.required && !seen[selected.target]) {
                         seen[selected.target] = true;
                         stack[depth] = selected.target;
                         cursor[depth] = edges->nodes[selected.target].outgoing;
@@ -181,6 +199,7 @@ fn group(graph mut* edges) void {
         if (edges->nodes[root].component == edges->nodes.len) {
             u64 component = edges->components;
             edges->components += 1;
+            edges->groups[component].first = edges->nodes.len;
             u64 mut depth = 1;
             stack[0] = root;
             edges->nodes[root].component = component;
@@ -192,7 +211,7 @@ fn group(graph mut* edges) void {
                 while (next != edges->sites.len) {
                     site selected = edges->sites[next];
                     u64 caller = selected.caller;
-                    if (edges->nodes[caller].component == edges->nodes.len) {
+                    if (selected.required && edges->nodes[caller].component == edges->nodes.len) {
                         edges->nodes[caller].component = component;
                         stack[depth] = caller;
                         depth += 1;
@@ -202,13 +221,56 @@ fn group(graph mut* edges) void {
             }
         }
     }
+    // Prepend from the last body to keep each member list in FIR order.
+    u64 mut remaining = edges->nodes.len;
+    while (remaining != 0) {
+        remaining -= 1;
+        u64 component = edges->nodes[remaining].component;
+        edges->nodes[remaining].next_member = edges->groups[component].first;
+        edges->groups[component].first = remaining;
+    }
+    for (site selected : edges->sites) {
+        if (!selected.required) {
+            continue;
+        }
+        u64 caller = edges->nodes[selected.caller].component;
+        if (caller == edges->nodes[selected.target].component) {
+            edges->groups[caller].recursive = true;
+        } else {
+            edges->groups[caller].pending += 1;
+        }
+    }
 }
 
-/// Builds exact call-site storage from unchanged, verified bodies with distinct symbols.
-/// Missing bodies and foreign declarations never become direct dependencies.
-fn build(fir.func*@ refs, graph mut* out) bool {
+fn needs_relation(u64 id, u64 entry, bool@ checked) bool {
+    return id != entry && (checked.len == 0 || !checked[id]);
+}
+
+fn prune_dependencies(fir.func*@ refs, graph mut* edges, u32 max_blocks, u64 max_cells) void {
+    reaching.workspace mut* own facts = reaching.make(cast(max_blocks, u64), max_cells);
+    defer reaching.drop(move(facts));
+    u64 end = edges->sites.len;
+    for (u64 mut id = 0; id < refs.len; id += 1) {
+        u64 mut next = edges->nodes[id].outgoing;
+        while (next != end && !edges->sites[next].required) {
+            next = edges->sites[next].next_out;
+        }
+        if (next == end || !reaching.blocks(refs[id], facts)) {
+            continue;
+        }
+        while (next != end) {
+            if (!facts->reached[edges->sites[next].block]) {
+                edges->sites[next].required = false;
+            }
+            next = edges->sites[next].next_out;
+        }
+    }
+}
+
+fn build_graph(fir.func*@ refs, graph mut* out, bool prune, u64 entry, bool@ checked) bool {
     drop(move(*out));
-    if (refs.len > (types.U64_MAX - 1) / 2) {
+    if (refs.len > (types.U64_MAX - 1) / 2 || entry > refs.len ||
+        (checked.len != 0 && checked.len != refs.len)) {
         return false;
     }
     u64 mut@ own table = new(u64, refs.len * 2 + 1);
@@ -243,6 +305,8 @@ fn build(fir.func*@ refs, graph mut* out) bool {
     out->nodes = new(body, refs.len);
     del(out->sizes);
     out->sizes = new(u64, refs.len);
+    del(out->groups);
+    out->groups = new(component, refs.len);
     u64 mut id = 0;
     while (id < refs.len) {
         out->nodes[id] = body{.outgoing = count, .incoming = count, .component = refs.len};
@@ -250,12 +314,17 @@ fn build(fir.func*@ refs, graph mut* out) bool {
     }
     u64 mut@ own marked = new(u64, refs.len);
     defer del(marked);
+    u32 mut max_blocks = 0;
+    u64 mut max_cells = 0;
     id = 0;
     u64 mut used = 0;
     while (id < refs.len) {
         fir.func* item = refs[id];
+        bool caller_needs_relation = needs_relation(id, entry, checked);
+        bool mut has_dependency = false;
+        u32 blocks = fir.block_count(item);
         u32 mut b = 0;
-        while (b < fir.block_count(item)) {
+        while (b < blocks) {
             u32 mut p = 0;
             while (p < fir.block_statement_count(item, b)) {
                 fir.statement* stmt = fir.block_statement(item, b, p);
@@ -264,6 +333,9 @@ fn build(fir.func*@ refs, graph mut* out) bool {
                     selected.next_out = count;
                     selected.next_in = count;
                     if (selected.kind == boundary.fort_body) {
+                        selected.required = caller_needs_relation &&
+                            needs_relation(selected.target, entry, checked);
+                        has_dependency = has_dependency || selected.required;
                         selected.next_out = out->nodes[id].outgoing;
                         selected.next_in = out->nodes[selected.target].incoming;
                         out->nodes[id].outgoing = used;
@@ -287,9 +359,56 @@ fn build(fir.func*@ refs, graph mut* out) bool {
             }
             b += 1;
         }
+        if (prune && has_dependency) {
+            u64 cells = cast(blocks, u64) * cast(fir.local_count(item), u64);
+            if (blocks > max_blocks) {
+                max_blocks = blocks;
+            }
+            if (cells > max_cells) {
+                max_cells = cells;
+            }
+        }
         id += 1;
     }
     assert(used == count);
+    if (max_blocks != 0) {
+        prune_dependencies(refs, out, max_blocks, max_cells);
+    }
     group(out);
     return true;
+}
+
+/// Records all verified calls and groups the structural graph.
+fn build(fir.func*@ refs, graph mut* out) bool {
+    bool@ none = {};
+    return build_graph(refs, out, false, refs.len, none);
+}
+
+/// Groups reaching dependencies that still need a checked relation.
+/// A checked body already has a relation. The entry has no relation.
+fn build_reaching(fir.func*@ refs, graph mut* out, u64 entry, bool@ checked) bool {
+    return build_graph(refs, out, true, entry, checked);
+}
+
+/// Releases caller dependencies only after the full component validates.
+fn complete(graph mut* edges, u64 component_id, u64 mut@ queue, u64 mut* used) void {
+    u64 mut member = edges->groups[component_id].first;
+    while (member != edges->nodes.len) {
+        u64 mut next = edges->nodes[member].incoming;
+        while (next != edges->sites.len) {
+            site selected = edges->sites[next];
+            next = selected.next_in;
+            u64 caller = edges->nodes[selected.caller].component;
+            if (!selected.required || caller == component_id) {
+                continue;
+            }
+            assert(edges->groups[caller].pending != 0);
+            edges->groups[caller].pending -= 1;
+            if (edges->groups[caller].pending == 0) {
+                queue[*used] = caller;
+                *used += 1;
+            }
+        }
+        member = edges->nodes[member].next_member;
+    }
 }

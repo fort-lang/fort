@@ -3,18 +3,18 @@
 import fort.diag;
 import fort.fir;
 import fort.fir_verify;
+import fort.proof.boolean;
 import fort.proof.data;
 import fort.proof.field.inference;
 import fort.proof.field.replay as field_replay;
 import fort.proof.field.summary as field_summary;
-import fort.proof.infer;
 import fort.proof.loops;
 import fort.proof.model;
 import fort.proof.recursion;
 import fort.proof.replay;
 import fort.proof.summary;
 import fort.proof.targets;
-import fort.proof.foreign;
+import fort.proof.schedule;
 import fort.types;
 import fort.proof.raw;
 import fort.proof.span;
@@ -102,31 +102,262 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
     return preflight{.valid = true};
 }
 
-fn first_missing(fir.func* body, summary.relation@ known,
-    model.operation_site mut* operation) model.result {
-    u32 mut block = 0;
-    while (block < fir.block_count(body)) {
-        u32 mut i = 0;
-        while (i < fir.block_statement_count(body, block)) {
+fn has_field_storage(fir.func* body) bool {
+    for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
+        types.node* ty = fir.local_at(body, local)->ty;
+        if (ty->kind == types.type_kind.k_struct ||
+            (ty->kind == types.type_kind.k_ptr && ty->elem->kind == types.type_kind.k_struct)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn uses_field_replay(fir.func* body, bool field_mode, field_summary.relation@ fields) bool {
+    if (has_field_storage(body)) {
+        return true;
+    }
+    if (!field_mode) {
+        return false;
+    }
+    if (body->ty->elem->kind == types.type_kind.k_void) {
+        return true;
+    }
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            if (stmt->kind == fir.stmt_kind.st_assign &&
-                stmt->value.kind == fir.rvalue_kind.rv_call) {
-                if (foreign.admitted(stmt->value)) {
-                    return model.missing_operation(model.reason.unsupported,
-                        model.operation_site{body, block, i}, operation);
-                }
-                if (stmt->value.callee != fir.callee_kind.cl_fn ||
-                    summary.find(known, stmt->value.callee_sym).body == null) {
-                    return model.missing_operation(model.reason.missing_summary,
-                        model.operation_site{body, block, i}, operation);
+            if (stmt->kind != fir.stmt_kind.st_assign ||
+                stmt->value.kind != fir.rvalue_kind.rv_call) {
+                continue;
+            }
+            fir.rvalue call = stmt->value;
+            if (call.callee == fir.callee_kind.cl_fn &&
+                field_summary.find(fields, call.callee_sym) != null) {
+                return true;
+            }
+            if (call.callee == fir.callee_kind.cl_value) {
+                types.node* signature = fir.callee_type(body, call);
+                for (u64 mut j = 0; j < fields.len; j += 1) {
+                    fir.func* target = fields[j].body;
+                    if (target != null && types.type_equal(signature, target->ty)) {
+                        return true;
+                    }
                 }
             }
-            i += 1;
         }
-        block += 1;
     }
-    return model.missing_operation(model.reason.unsupported,
-        model.operation_site{body, 0, fir.block_statement_count(body, 0)}, operation);
+    return false;
+}
+
+fn diagnose_case(fir.func* body, bool field_mode, field_summary.relation@ fields,
+    summary.relation@ known, u32 input) model.prefix {
+    if (uses_field_replay(body, field_mode, fields)) {
+        return field_replay.diagnose_case(body, fields, known, input);
+    }
+    return recursion.diagnose_case(body, known, input);
+}
+
+fn diagnostic_cases(fir.func* body) u32 {
+    u32 count = boolean.count(body);
+    return count == 0 ? 1 : count;
+}
+
+enum blocked_result { unchecked, active, recorded, independent }
+
+struct blocked_walk {
+    blocked_result outcome;
+    u64 failure;
+}
+
+struct diagnostic_search {
+    fir.func*@ bodies;
+    schedule.graph* edges;
+    u64 entry;
+    bool field_mode;
+    field_summary.relation@ fields;
+    summary.relation@ known;
+    recursion.case_check@ failures;
+    recursion.component_check@ components;
+    recursion.case_row@ recorded;
+    model.result mut@ preferred;
+    blocked_walk mut@ results;
+    u64 mut@ path;
+    schedule.measurement mut* measured;
+}
+
+struct failure_anchor {
+    recursion.case_check validation;
+    bool skipped;
+}
+
+// The final scan reports one member of a rejected component.
+fn reporting_anchor(diagnostic_search* scan, u64 id) failure_anchor {
+    recursion.case_check checked = scan->failures[id];
+    if (checked.verdict.reason != model.reason.none) {
+        return failure_anchor{.validation = checked};
+    }
+    recursion.component_check component = scan->components[scan->edges->nodes[id].component];
+    if (component.validation.verdict.reason == model.reason.none) {
+        return failure_anchor{};
+    }
+    if (component.member != id) {
+        return failure_anchor{.skipped = true};
+    }
+    return failure_anchor{.validation = component.validation};
+}
+
+// The independent code-result checker can stop before the failure that replay finds.
+fn code_case_needs_replay(fir.func* body, recursion.case_check checked) bool {
+    return body->ty->elem->kind == types.type_kind.k_fn &&
+        checked.verdict.reason == model.reason.unsupported &&
+        checked.fallback == recursion.case_fallback.none;
+}
+
+fn recorded_case(diagnostic_search* scan, u64 id, u32 input, recursion.case_check anchor)
+    recursion.case_check {
+    if (anchor.verdict.reason == model.reason.none) {
+        return recursion.case_check{};
+    }
+    recursion.case_check mut checked = scan->recorded[id].cases[input];
+    if (checked.verdict.reason == model.reason.none && anchor.input == input) {
+        checked = anchor;
+    }
+    return checked.fallback == recursion.case_fallback.none ? checked : recursion.case_check{};
+}
+
+// Use the graph to identify the stopped statement's target. The graph supplies no path fact.
+fn stopped_target(diagnostic_search* scan, u64 caller, model.prefix checked) u64 {
+    if (checked.call_case == 0) {
+        return scan->results.len;
+    }
+    u64 mut next = scan->edges->nodes[caller].outgoing;
+    while (next != scan->edges->sites.len) {
+        schedule.site selected = scan->edges->sites[next];
+        if (fir.block_statement(scan->bodies[caller], selected.block, selected.position) ==
+            checked.stopped) {
+            u64 target = selected.target;
+            if (target != scan->entry && scan->known[target].body == null &&
+                scan->fields[target].body == null) {
+                fir.func* called = scan->bodies[target];
+                u32 mut count = boolean.count(called);
+                if (count == 0) {
+                    u64 mut i = 0;
+                    while (i < called->ty->params.len) {
+                        if (boolean.is_type(called->ty->params[i])) {
+                            return scan->results.len;
+                        }
+                        i += 1;
+                    }
+                    count = 1;
+                }
+                if (checked.call_case <= count) {
+                    return target * cast(boolean.MAX_CASES, u64) + cast(checked.call_case - 1, u64);
+                }
+            }
+            return scan->results.len;
+        }
+        next = selected.next_out;
+    }
+    return scan->results.len;
+}
+
+fn replay_case(diagnostic_search* scan, u64 id, u32 input) model.prefix {
+    scan->measured->diagnostic_prefixes += 1;
+    return diagnose_case(scan->bodies[id], scan->field_mode, scan->fields, scan->known, input);
+}
+
+// Follow the selected input cases. An active case ends a cycle.
+fn follows_recorded_failure(diagnostic_search mut* scan, u64 start) bool {
+    u64 mut used = 0;
+    u64 mut current = start;
+    u64 mut failure = scan->results.len;
+    u64 cases = cast(boolean.MAX_CASES, u64);
+    while (current < scan->results.len) {
+        blocked_walk cached = scan->results[current];
+        if (cached.outcome != blocked_result.unchecked) {
+            if (cached.outcome == blocked_result.recorded) {
+                failure = cached.failure;
+            }
+            break;
+        }
+        u64 id = current / cases;
+        u32 input = cast(current % cases, u32);
+        fir.func* body = scan->bodies[id];
+        recursion.case_check anchor = reporting_anchor(scan, id).validation;
+        recursion.case_check validation = recorded_case(scan, id, input, anchor);
+        bool needs_replay = code_case_needs_replay(body, validation);
+        bool recorded = validation.verdict.reason != model.reason.none;
+        u64 mut next = scan->results.len;
+        model.prefix mut checked = {};
+        if (!recorded || needs_replay) {
+            checked = replay_case(scan, id, input);
+            next = stopped_target(scan, id, checked);
+        }
+        if (recorded && (!needs_replay || (!checked.complete && next == scan->results.len))) {
+            failure = current;
+            scan->results[current] = blocked_walk{blocked_result.recorded, current};
+            if (scan->preferred[id].reason == model.reason.none) {
+                scan->preferred[id] = needs_replay ? checked.verdict :
+                    explain_failure(body, scan->field_mode, scan->fields, scan->known, validation);
+            }
+            break;
+        }
+        scan->results[current].outcome = blocked_result.active;
+        scan->path[used] = current;
+        used += 1;
+        current = next;
+    }
+    bool recorded = failure < scan->results.len;
+    blocked_result outcome = recorded ? blocked_result.recorded : blocked_result.independent;
+    for (u64 mut i = 0; i < used; i += 1) {
+        scan->results[scan->path[i]] = blocked_walk{outcome, failure};
+    }
+    return recorded;
+}
+
+fn explain_failure(fir.func* body, bool field_mode, field_summary.relation@ fields,
+    summary.relation@ known, recursion.case_check validation) model.result {
+    if (validation.stopped == null || (validation.verdict.reason != model.reason.unsupported &&
+        validation.verdict.reason != model.reason.missing_summary)) {
+        return validation.verdict;
+    }
+    if (uses_field_replay(body, field_mode, fields)) {
+        return field_replay.refine(body, fields, known, validation.input, validation.stopped,
+            validation.verdict);
+    }
+    return recursion.refine(body, known, validation);
+}
+
+// Keep validation results until the ready queue drains.
+fn check_ready(fir.func* body, bool field_mode, field_summary.relation mut@ fields,
+    summary.relation mut@ known, u64 id, schedule.measurement mut* measured,
+    recursion.case_row mut* recorded) recursion.case_check {
+    measured->ready += 1;
+    if (field_mode && field_summary.supports_signature(body)) {
+        field_summary.candidate proposed = inference.suggest(body, fields[..], known[..]);
+        if (!proposed.complete) {
+            return recursion.case_check{};
+        }
+        measured->validations += 1;
+        field_summary.validation mut checked =
+            field_summary.validate_operations(body, proposed, fields[..], known[..]);
+        if (checked.verdict.outcome == model.outcome.proved) {
+            fields[id] = field_summary.relation{body};
+        } else if (checked.verdict.reason == model.reason.unsupported && checked.stopped == null &&
+            field_summary.unsupported_local(body) != null) {
+            model.prefix replayed = field_replay.diagnose_case(body, fields[..], known[..], 0);
+            if (replayed.complete) {
+                return recursion.case_check{};
+            }
+            checked.verdict = replayed.verdict;
+        }
+        return recursion.case_check{.verdict = checked.verdict, .stopped = checked.stopped};
+    }
+    if (recursion.ready_cases(body) != 0) {
+        measured->validations += 1;
+        return recursion.derive_ready(body, known[..], &known[id], recorded);
+    }
+    return recursion.case_check{};
 }
 
 /// Consumes unchanged FIR synchronously, after lowering and before build-mode rewriting.
@@ -134,8 +365,9 @@ fn first_missing(fir.func* body, summary.relation@ known,
 /// Recursive calls can use checked borrowed result cases with boolean inputs.
 /// On success, `checks[b]` records a validated overwrite at block `b` of the selected entry.
 /// Failure clears the facts. These facts authorize no later invocation or changed body.
-fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
-    bool mut@ checks) model.result {
+fn prove_measured_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    bool mut@ checks, schedule.measurement mut* measured) model.result {
+    *measured = schedule.measurement{};
     u64 mut k = 0;
     while (k < checks.len) {
         checks[k] = false;
@@ -150,7 +382,7 @@ fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     }
     u32 blocks = fir.block_count(bodies[entry]);
     bool[model.MAX_BLOCKS] mut reached = {};
-    model.result verdict = prove_verified(bodies, entry, reached[0 .. blocks]);
+    model.result verdict = prove_verified(bodies, entry, reached[0 .. blocks], measured);
     if (verdict.outcome == model.outcome.proved) {
         for (u32 mut b = 0; b < blocks; b += 1) {
             checks[b] = reached[b];
@@ -160,7 +392,8 @@ fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
 }
 
 // The caller verifies the closure. Reaching facts remain private until the proof succeeds.
-fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result {
+fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
+    schedule.measurement mut* measured) model.result {
     model.overwrite_facts facts = {bodies[entry], reached};
     if (bodies.len == 1 && loops.selected(bodies[entry])) {
         field_summary.relation@ none = {};
@@ -173,111 +406,225 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached) model.result 
     if (choice == raw.strategy.required) {
         return raw.walk_checks(bodies, entry, facts);
     }
-    raw.retry mut progress = {};
-    model.result checked = prove_summaries(bodies, entry, facts, &progress.operation);
+    model.result checked = prove_summaries(bodies, entry, facts, measured);
     if (checked.outcome != model.outcome.incomplete || choice != raw.strategy.borrowed_result) {
         return checked;
     }
     for (u64 mut b = 0; b < reached.len; b += 1) {
         reached[b] = false;
     }
+    raw.retry mut progress = {.operation = checked.operation};
     model.result replayed = raw.walk_with_retry(bodies, entry, facts, &progress);
     return replayed.outcome == model.outcome.incomplete && !progress.checked ? checked : replayed;
 }
 
 fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
-    model.operation_site mut* operation) model.result {
+    schedule.measurement mut* measured) model.result {
+    bool field_mode = has_field_storage(bodies[entry]);
     summary.relation mut@ own known = new(summary.relation, bodies.len);
     defer del(known);
+    summary.relation mut@ own proposals = new(summary.relation, bodies.len);
+    defer del(proposals);
     field_summary.relation mut@ own fields = new(field_summary.relation, bodies.len);
     defer del(fields);
-    bool mut field_mode = false;
-    u32 mut local = 0;
-    while (local < fir.local_count(bodies[entry])) {
-        types.node* ty = fir.local_at(bodies[entry], local)->ty;
-        if (ty->kind == types.type_kind.k_struct ||
-            (ty->kind == types.type_kind.k_ptr && ty->elem->kind == types.type_kind.k_struct)) {
-            field_mode = true;
-        }
-        local += 1;
+    bool mut@ own independent = new(bool, bodies.len);
+    defer del(independent);
+    recursion.case_check mut@ own failures = new(recursion.case_check, bodies.len);
+    defer del(failures);
+    if (bodies.len > types.U64_MAX / sizeof(recursion.case_row)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
     }
-    u64 mut remaining = bodies.len - 1;
-    while (remaining > 0) {
-        bool mut progress = false;
-        u64 mut i = 0;
-        while (i < bodies.len) {
-            if (i != entry && known[i].body == null && fields[i].body == null) {
-                if (bodies[i]->ty->elem->kind == types.type_kind.k_fn) {
-                    targets.candidate proposed = targets.suggest(bodies[i]);
-                    model.result checked = targets.validate(bodies[i], proposed);
-                    if (checked.outcome != model.outcome.proved) {
-                        return checked;
-                    }
-                    known[i] = summary.relation{.body = bodies[i],
-                        .case_count = proposed.case_count, .targets = proposed.targets};
-                    remaining -= 1;
-                    progress = true;
-                    i += 1;
-                    continue;
-                }
-                if (field_mode && bodies[i]->ty->elem->kind == types.type_kind.k_void) {
-                    field_summary.candidate proposed = inference.suggest(bodies[i],
-                        fields[..], known[..]);
-                    if (proposed.complete) {
-                        model.result checked = field_summary.validate(bodies[i], proposed,
-                            fields[..], known[..]);
-                        if (checked.outcome != model.outcome.proved) {
-                            return checked;
-                        }
-                        fields[i] = field_summary.relation{bodies[i]};
-                        remaining -= 1;
-                        progress = true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                summary.candidate proposed = infer.suggest(bodies[i], known[..]);
-                if (proposed.origin != 0) {
-                    model.result checked = summary.validate_with_operation(bodies[i], proposed,
-                        known[..], operation);
-                    if (checked.outcome != model.outcome.proved) {
-                        return checked;
-                    }
-                    known[i] = summary.relation{.body = bodies[i], .origin = proposed.origin};
-                    remaining -= 1;
-                    progress = true;
-                }
-            }
-            i += 1;
+    recursion.case_row mut@ own recorded = new(recursion.case_row, bodies.len);
+    defer del(recorded);
+    // The target checker validates its own reaching paths without callee relations.
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
+        fir.func* body = bodies[i];
+        if (i == entry || body->ty->elem->kind != types.type_kind.k_fn) {
+            continue;
         }
-        if (!progress) {
-            if (recursion.has_cases(bodies, entry, known[..])) {
-                model.result checked = recursion.derive(bodies, entry, known[..]);
-                if (checked.outcome != model.outcome.proved) {
-                    return checked;
-                }
-                break;
+        targets.candidate proposed = targets.suggest(body);
+        if (proposed.case_count == 0) {
+            continue;
+        }
+        measured->ready += 1;
+        measured->validations += 1;
+        targets.case_row mut checked_cases = {};
+        targets.validation checked = targets.validate_cases(body, proposed, &checked_cases);
+        if (checked.verdict.outcome != model.outcome.proved) {
+            failures[i].verdict = checked.verdict;
+            failures[i].input = checked.input;
+            failures[i].stopped = checked.stopped;
+            if (checked.empty_return) {
+                failures[i].fallback = recursion.case_fallback.empty_return;
             }
-            i = 0;
-            while (i < bodies.len) {
-                if (i != entry && known[i].body == null && fields[i].body == null) {
-                    return first_missing(bodies[i], known[..], operation);
+            for (u32 mut input = 0; input < proposed.case_count; input += 1) {
+                targets.validation item = checked_cases.cases[input];
+                if (item.verdict.reason != model.reason.none && !item.empty_return) {
+                    recorded[i].cases[input] = recursion.case_check{.verdict = item.verdict,
+                        .input = input, .stopped = item.stopped};
                 }
-                i += 1;
+            }
+            continue;
+        }
+        independent[i] = true;
+        known[i] = summary.relation{.body = body, .case_count = proposed.case_count,
+            .targets = proposed.targets};
+        proposals[i] = known[i];
+    }
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    if (!schedule.build_reaching(bodies, edges, entry, independent[..])) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
+    for (u64 mut i = 0; i < edges->sites.len; i += 1) {
+        schedule.site selected = edges->sites[i];
+        if (selected.kind == schedule.boundary.invalid) {
+            return model.missing(model.reason.body_identity,
+                fir.block_statement(bodies[selected.caller], selected.block,
+                    selected.position)->loc);
+        }
+    }
+    u64 entry_group = edges->nodes[entry].component;
+    recursion.component_check mut@ own component_failures = new(recursion.component_check,
+        edges->components);
+    defer del(component_failures);
+    u64 mut@ own queue = new(u64, edges->components);
+    defer del(queue);
+    u64 mut@ own members = new(u64, bodies.len);
+    defer del(members);
+    u64 mut used = 0;
+    for (u64 mut group = 0; group < edges->components; group += 1) {
+        if (group != entry_group && edges->groups[group].pending == 0) {
+            queue[used] = group;
+            used += 1;
+        }
+    }
+    for (u64 mut cursor = 0; cursor < used; cursor += 1) {
+        u64 group = queue[cursor];
+        u64 id = edges->groups[group].first;
+        if (independent[id] || failures[id].verdict.reason != model.reason.none) {
+            continue;
+        }
+        if (edges->groups[group].recursive) {
+            u64 mut count = 0;
+            bool mut supported = true;
+            for (u64 mut member = id; member < bodies.len;
+                member = edges->nodes[member].next_member) {
+                supported = supported && recursion.ready_cases(bodies[member]) != 0;
+                members[count] = member;
+                count += 1;
+            }
+            measured->recursive += 1;
+            if (!supported) {
+                continue;
+            }
+            recursion.component_check checked = recursion.derive_component(bodies,
+                members[0 .. count], known[..], proposals[..], recorded[..]);
+            if (checked.validation.verdict.outcome != model.outcome.proved) {
+                for (u64 member : members[0 .. count]) {
+                    proposals[member] = known[member];
+                }
+                component_failures[group] = checked;
+                continue;
+            }
+        } else {
+            recursion.case_check checked = check_ready(bodies[id], field_mode, fields[..],
+                known[..], id, measured, &recorded[id]);
+            if (checked.verdict.outcome != model.outcome.proved) {
+                if (checked.verdict.reason != model.reason.none) {
+                    failures[id] = checked;
+                }
+                continue;
+            }
+            proposals[id] = known[id];
+        }
+        schedule.complete(edges, group, queue[..], &used);
+    }
+    // Diagnostics can use every relation that passed validation.
+    u64 cases = cast(boolean.MAX_CASES, u64);
+    if (bodies.len > types.U64_MAX / cases / sizeof(blocked_walk)) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
+    u64 case_slots = bodies.len * cases;
+    blocked_walk mut@ own results = new(blocked_walk, case_slots);
+    defer del(results);
+    model.result mut@ own preferred = new(model.result, bodies.len);
+    defer del(preferred);
+    u64 mut@ own path = new(u64, case_slots);
+    defer del(path);
+    diagnostic_search mut scan = {.bodies = bodies, .edges = edges, .entry = entry,
+        .field_mode = field_mode, .fields = fields[..], .known = known[..],
+        .failures = failures[..], .components = component_failures[..], .recorded = recorded[..],
+        .preferred = preferred[..], .results = results[..], .path = path[..], .measured = measured};
+    model.result mut absent = {};
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
+        if (i == entry || known[i].body != null || fields[i].body != null) {
+            continue;
+        }
+        failure_anchor anchor = reporting_anchor(&scan, i);
+        if (anchor.skipped) {
+            continue;
+        }
+        if (preferred[i].reason != model.reason.none) {
+            return preferred[i];
+        }
+        recursion.case_check validation = anchor.validation;
+        if (validation.verdict.reason != model.reason.none &&
+            !code_case_needs_replay(bodies[i], validation)) {
+            if (validation.fallback != recursion.case_fallback.empty_return) {
+                return explain_failure(bodies[i], field_mode, fields[..], known[..], validation);
+            }
+            if (absent.reason == model.reason.none) {
+                absent = validation.verdict;
+            }
+            continue;
+        }
+        model.result mut fallback = {};
+        u32 count = diagnostic_cases(bodies[i]);
+        for (u32 mut input = 0; input < count; input += 1) {
+            model.prefix checked = replay_case(&scan, i, input);
+            if (!checked.complete) {
+                if (!follows_recorded_failure(&scan, stopped_target(&scan, i, checked))) {
+                    return checked.verdict;
+                }
+                if (absent.reason == model.reason.none) {
+                    absent = checked.verdict;
+                }
+            } else if (fallback.reason == model.reason.none) {
+                fallback = model.missing(model.reason.unsupported, checked.verdict.at);
+                fallback.operation = checked.verdict.operation;
             }
         }
+        if (absent.reason == model.reason.none) {
+            absent = fallback;
+        }
+    }
+    if (absent.reason != model.reason.none) {
+        return absent;
     }
     if (loops.selected(bodies[entry])) {
         return loops.prove_checks(bodies[entry], fields[..], facts);
     }
     return field_mode
         ? field_replay.walk_checks(bodies[entry], fields[..], known[..], facts.reached)
-        : replay.walk_with_operation(bodies[entry], known[..], facts.reached, operation);
+        : replay.walk_checks(bodies[entry], known[..], facts.reached);
+}
+
+fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    bool mut@ checks) model.result {
+    schedule.measurement mut measured = {};
+    return prove_measured_checks(bodies, entry, rt, checks, &measured);
+}
+
+fn prove_measured(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    schedule.measurement mut* measured) model.result {
+    bool[model.MAX_BLOCKS] mut checks = {};
+    return prove_measured_checks(bodies, entry, rt, checks[..], measured);
 }
 
 fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
-    bool[model.MAX_BLOCKS] mut checks = {};
-    return prove_checks(bodies, entry, rt, checks[..]);
+    schedule.measurement mut measured = {};
+    return prove_measured(bodies, entry, rt, &measured);
 }
 
 /// Checks explicit process termination with the initial data from its checked module.

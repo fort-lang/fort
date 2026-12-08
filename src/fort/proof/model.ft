@@ -27,6 +27,12 @@ enum reason {
     ended_source,
 }
 
+struct operation_site {
+    fir.func* body;
+    u32 block;
+    u32 position;
+}
+
 /// A proved result applies only to the selected entry and supplied closure.
 /// `source` locates the origin of the last indirect read or a rejected result.
 /// `returned_borrow` identifies a source error at a borrowed return.
@@ -38,12 +44,7 @@ struct result {
     diag.loc source;
     termination termination;
     bool returned_borrow;
-}
-
-struct operation_site {
-    fir.func* body;
-    u32 block;
-    u32 position;
+    operation_site operation;
 }
 
 struct overwrite_facts {
@@ -58,6 +59,15 @@ fn record_overwrite(overwrite_facts facts, fir.func* body, u32 block) void {
     }
 }
 
+/// Records a checked prefix. Completion supplies no call relation.
+struct prefix {
+    bool complete;
+    result verdict;
+    fir.statement* stopped;
+    // The stopped direct call's Boolean case plus one. Zero gives no case.
+    u32 call_case;
+}
+
 fn missing(reason why, diag.loc at) result {
     return result{.outcome = outcome.incomplete, .reason = why, .at = at};
 }
@@ -70,7 +80,7 @@ fn missing_operation(reason why, operation_site site, operation_site mut* operat
     diag.loc at = site.position == fir.block_statement_count(site.body, site.block)
         ? fir.block_at(site.body, site.block)->term.loc
         : fir.block_statement(site.body, site.block, site.position)->loc;
-    return missing(why, at);
+    return result{.outcome = outcome.incomplete, .reason = why, .at = at, .operation = site};
 }
 
 fn scalar(types.node* ty) bool {
@@ -81,6 +91,18 @@ fn scalar(types.node* ty) bool {
 fn integer32(types.node* ty) bool {
     return ty != null && ty->kind == types.type_kind.k_prim &&
         ty->prim == prim.prim_kind.prim_i32;
+}
+
+// An exhaustive enum switch widens its literal for the failure report.
+fn literal_enum_report_cast(fir.func* body, fir.rvalue value) bool {
+    if (value.kind != fir.rvalue_kind.rv_cast || value.ops_len != 1 ||
+        !types.is_prim(value.ty, prim.prim_kind.prim_i64)) {
+        return false;
+    }
+    fir.operand item = fir.rvalue_operand(body, value, 0);
+    return item.kind == fir.operand_kind.ok_const &&
+        (item.value.kind == fir.const_kind.ck_int || item.value.kind == fir.const_kind.ck_zero) &&
+        fir.operand_type(body, item)->kind == types.type_kind.k_enum;
 }
 
 fn reference(types.node* ty) bool {
@@ -105,7 +127,7 @@ fn report(result verdict, diag.sink mut* output) void {
     if (verdict.outcome == outcome.proved) {
         return;
     }
-    if (verdict.reason == reason.released_source) {
+    if (verdict.outcome == outcome.violation && verdict.reason == reason.released_source) {
         diag.error(output, verdict.at, "ownership proof found a released source");
         diag.note(output, verdict.related, "the source was released here");
         if (verdict.returned_borrow && verdict.source.file.len != 0) {
