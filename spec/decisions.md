@@ -1199,7 +1199,7 @@ Sections:
   that C wrote a C string into, as `getcwd` does, and it trusts that a NUL ends `p` inside its
   storage; it takes no `.ptr` (D3.5); and `rt.args_init(i32
   argc, char* mut* argv)` makes `argv[0..argc]` from the values that C passes to `main`.
-  On Linux, the body of `std.sys.copy_environment` in a standard source root can take a span
+  The body of `std.sys.copy_environment` in a standard source root can take a span
   of a `char**`. It reads one vector slot at a time through the first null slot (D9.8).
   In these bodies, `p[lo..hi]` on an allowed pointer type produces a span with no bounds check.
   The forms `p[lo..]`, `p[..hi]` and `p[..]` stay errors. All other bodies reject a span of a
@@ -1254,6 +1254,7 @@ Sections:
   trusted-only (D9.8); `str.from_cstr` is one, because its parameter is a `char*`.
   Amended 2026-12-08: The Linux environment copy reads one slot of the current vector at a time.
   The exception applies to `char**` in the body of `std.sys.copy_environment` only.
+  Amended 2026-12-12: Darwin uses the same bounded copy with its platform environment slot.
 
 ### D6.10 The arrow operator
 - owner: `core-language.md` (Expressions).

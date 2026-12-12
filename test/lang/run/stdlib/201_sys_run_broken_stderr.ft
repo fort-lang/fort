@@ -1,0 +1,112 @@
+//! run
+import extern;
+import std.command;
+import std.io;
+import std.strbuf;
+import std.sys;
+
+$if ($cfg(target_os) == "macos") {
+    // C: signal, ISO C11 7.14.1.1 and signal(3).
+    // gives: the previous handler as bits. writes: no Fort storage. keeps: no Fort pointer.
+    // calls: no Fort function. frees: nothing.
+    extern fn signal(i32 sig, u64 handler) u64;
+
+    i32 RLIMIT_FSIZE = 1;
+
+    struct file_limit {
+        u64 current;
+        u64 max;
+    }
+
+    // C: getrlimit, Darwin sys/resource.h and getrlimit(2).
+    // writes: one 16-byte rlimit at limit on success. gives: zero or -1 with errno.
+    // keeps: no pointer. calls: no Fort function. frees: nothing.
+    extern fn getrlimit(i32 resource, file_limit mut* limit) i32;
+
+    // C: setrlimit, Darwin sys/resource.h and setrlimit(2).
+    // C reads one 16-byte rlimit from limit. gives: zero or -1 with errno.
+    // writes: no Fort storage. keeps: no pointer. calls: no Fort function. frees: nothing.
+    extern fn setrlimit(i32 resource, file_limit* limit) i32;
+
+    // C call signal x5: each action is a signal constant or a previous C action.
+    // C call command.sigprocmask x2: block and prior each hold one u32 signal set.
+    // C call command.sigpending x3: pending holds one u32 signal set.
+    // C call command.sigwait: block holds one u32 and received holds one i32.
+    fn check_signal(i32 sig) void {
+        strbuf.str_buf mut path = strbuf.create();
+        defer del(path.data);
+        for (u64 mut i = 0; i < 1024; i++) {
+            strbuf.push(&path, 'x');
+        }
+        strbuf.append(&path, ":/usr/bin");
+        string[2] env = {"PATH", strbuf.view(&path)};
+        string[1] argv = {"true"};
+        u64 prior_action = signal(sig, command.SIG_DFL);
+        defer signal(sig, prior_action);
+        i32 mut status = 77;
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done);
+        assert(status == sig);
+
+        u64 child_action = signal(command.SIGCHLD, command.SIG_IGN);
+        status = 77;
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_not_waited);
+        assert(sys.errno() == command.ECHILD && status == 77);
+        signal(command.SIGCHLD, child_action);
+
+        u32 block = 1 << (sig - 1);
+        u32 mut prior = 0;
+        assert(command.sigprocmask(command.SIG_BLOCK, &block, &prior) == 0);
+        assert((prior & block) == 0);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+        u32 mut pending = 0;
+        assert(command.sigpending(&pending) == 0 && (pending & block) == 0);
+        assert(sys.raise_signal(sig));
+        assert(command.sigpending(&pending) == 0 && (pending & block) != 0);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+        assert(command.sigpending(&pending) == 0 && (pending & block) != 0);
+        i32 mut received = 0;
+        assert(command.sigwait(&block, &received) == 0 && received == sig);
+        assert(command.sigprocmask(command.SIG_SETMASK, &prior, null) == 0);
+
+        signal(sig, command.SIG_IGN);
+        assert(sys.run(argv[..], env[..], &status) == sys.run_result.rr_done && status == 0);
+    }
+
+    fn check_broken_stderr(i32 writer, i32 sig) void {
+        assert(writer >= 0);
+        i32 saved = io.dup(io.STDERR);
+        assert(saved >= 0);
+        assert(io.dup2(writer, io.STDERR) == io.STDERR);
+        assert(io.close(writer));
+        check_signal(sig);
+        assert(io.dup2(saved, io.STDERR) == io.STDERR);
+        assert(io.close(saved));
+    }
+
+    fn check_pipe() void {
+        i32 mut reader = -1;
+        i32 mut writer = -1;
+        assert(io.pipe(&reader, &writer));
+        assert(io.close(reader));
+        check_broken_stderr(writer, command.SIGPIPE);
+    }
+
+    // C call getrlimit: &prior names one file_limit that C writes on success.
+    // C call setrlimit x2: &cap and &prior each name one initialized file_limit.
+    fn check_file() void {
+        file_limit mut prior = {};
+        assert(getrlimit(RLIMIT_FSIZE, &prior) == 0);
+        file_limit cap = file_limit{0, prior.max};
+        assert(setrlimit(RLIMIT_FSIZE, &cap) == 0);
+        check_broken_stderr(io.open_write("capped-stderr"), command.SIGXFSZ);
+        assert(setrlimit(RLIMIT_FSIZE, &prior) == 0);
+    }
+}
+
+fn main() i32 {
+    $if ($cfg(target_os) == "macos") {
+        check_pipe();
+        check_file();
+    }
+    return 0;
+}
