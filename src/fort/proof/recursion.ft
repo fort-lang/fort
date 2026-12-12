@@ -2,6 +2,7 @@
 import fort.fir;
 import fort.fir_verify;
 import fort.proof.boolean;
+import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.replay;
 import fort.proof.summary;
@@ -315,10 +316,14 @@ fn scalar_diagnostic(fir.func* body, fir.statement* stmt, replay.state* flow) bo
         return true;
     }
     fir.rvalue value = stmt->value;
-    if (value.kind == fir.rvalue_kind.rv_call) {
-        return false;
-    }
     fir.place at = stmt->place;
+    if (value.kind == fir.rvalue_kind.rv_call) {
+        bool fort_call = value.callee == fir.callee_kind.cl_fn &&
+            model.call_result(value.callee_sym->ty->elem);
+        bool foreign_call = foreign.returning(value) && foreign.scalar(value.callee_sym->ty->elem);
+        return (fort_call || foreign_call) && model.call_result(fir.place_type(body, at)) &&
+            (model.direct(body, at) || local_allocation(body, at, flow));
+    }
     if (!model.direct(body, at)) {
         return local_allocation(body, at, flow);
     }
@@ -357,6 +362,8 @@ struct path {
 fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagnostic,
     fir.statement* mut stop) path {
     replay.state mut flow = {};
+    flow.active[0] = body;
+    flow.depth = 1;
     if (input < boolean.MAX_CASES) {
         boolean.seed(body, input, flow.booleans[..]);
     }
@@ -379,9 +386,12 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             if (stmt == stop) {
                 stop = null;
             }
-            bool checked = diagnostic && scalar_diagnostic(body, stmt, &flow) ?
-                replay.apply(body, stmt, &flow, proposed, true) :
-                statement(body, stmt, &flow, proposed, diagnostic);
+            bool mut checked = !diagnostic || replay.charge(&flow, stmt->loc);
+            if (checked) {
+                checked = diagnostic && scalar_diagnostic(body, stmt, &flow) ?
+                    replay.apply(body, stmt, &flow, proposed, true) :
+                    statement(body, stmt, &flow, proposed, diagnostic);
+            }
             if (!checked) {
                 if (flow.result.reason == model.reason.none) {
                     model.reason why = statement_failure(body, stmt, flow.booleans[..], proposed);
@@ -389,7 +399,9 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
                 }
                 bool exact = flow.result.outcome == model.outcome.violation;
                 flow.result.outcome = model.outcome.incomplete;
-                flow.result.operation = model.operation_site{body, cursor, i};
+                if (flow.result.operation.body == null) {
+                    flow.result.operation = model.operation_site{body, cursor, i};
+                }
                 model.prefix checked_prefix = {.verdict = flow.result, .stopped = stmt,
                     .call_case = diagnostic ? replay.stopped_call_case(body, stmt, &flow) : 0};
                 return path{.prefix = checked_prefix, .reached = stop == null, .exact = exact};
@@ -397,6 +409,11 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (diagnostic && !replay.charge(&flow, term.loc)) {
+            return path{.prefix = model.prefix{.verdict = model.missing_operation(
+                model.reason.limit, model.operation_site{body, cursor, i}, null)},
+                .reached = stop == null};
+        }
         if (term.kind == fir.term_kind.tk_return) {
             types.node* result = body->ty->elem;
             if (result->kind != types.type_kind.k_void && !flow.slots[0].initialized) {

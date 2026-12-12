@@ -328,30 +328,102 @@ fn explain_failure(fir.func* body, bool field_mode, field_summary.relation@ fiel
     return recursion.refine(body, known, validation);
 }
 
+fn needs_field_callee(schedule.graph* edges, u64 id, field_summary.relation@ fields,
+    summary.relation@ known) bool {
+    u64 mut next = edges->nodes[id].outgoing;
+    while (next != edges->sites.len) {
+        schedule.site selected = edges->sites[next];
+        if (selected.required && fields[selected.target].body != null &&
+            known[selected.target].body == null) {
+            return true;
+        }
+        next = selected.next_out;
+    }
+    return false;
+}
+
+// A direct call from the entry can supply the actual arguments for scalar replay.
+fn mark_entry_calls(schedule.graph* edges, u64 entry, u64 mut@ queue, bool mut@ called) void {
+    called[entry] = true;
+    queue[0] = entry;
+    u64 mut used = 1;
+    for (u64 mut i = 0; i < used; i += 1) {
+        u64 mut next = edges->nodes[queue[i]].outgoing;
+        while (next != edges->sites.len) {
+            schedule.site selected = edges->sites[next];
+            if (!called[selected.target]) {
+                called[selected.target] = true;
+                queue[used] = selected.target;
+                used += 1;
+            }
+            next = selected.next_out;
+        }
+    }
+}
+
+// Check supplied bodies that depend on replay when entry replay did not check them.
+fn check_unreplayed_bodies(diagnostic_search* scan, bool@ replayed) model.result {
+    model.result mut fallback = {};
+    for (u64 mut id = 0; id < scan->bodies.len; id += 1) {
+        fir.func* body = scan->bodies[id];
+        field_summary.relation field = scan->fields[id];
+        bool needs_replay = field.body != null ? field.needs_scalar_replay :
+            scan->known[id].body != null && model.call_result(body->ty->elem);
+        if (replayed[id] || !needs_replay) {
+            continue;
+        }
+        u32 count = diagnostic_cases(body);
+        for (u32 mut input = 0; input < count; input += 1) {
+            model.prefix checked = replay_case(scan, id, input);
+            if (!checked.complete) {
+                return checked.verdict;
+            }
+            if (fallback.reason == model.reason.none) {
+                fallback = model.missing(model.reason.unsupported, checked.verdict.at);
+                fallback.operation = checked.verdict.operation;
+            }
+        }
+    }
+    return fallback;
+}
+
 // Keep validation results until the ready queue drains.
-fn check_ready(fir.func* body, bool field_mode, field_summary.relation mut@ fields,
-    summary.relation mut@ known, u64 id, schedule.measurement mut* measured,
-    recursion.case_row mut* recorded) recursion.case_check {
+fn check_ready(fir.func* body, bool field_mode, bool scalar_calls, schedule.graph* edges,
+    field_summary.relation mut@ fields, summary.relation mut@ known, u64 id,
+    schedule.measurement mut* measured, recursion.case_row mut* recorded) recursion.case_check {
     measured->ready += 1;
+    bool scalar = scalar_calls && model.call_result(body->ty->elem) &&
+        !body->ty->is_noreturn && !has_field_storage(body);
     if (field_mode && field_summary.supports_signature(body)) {
         field_summary.candidate proposed = inference.suggest(body, fields[..], known[..]);
-        if (!proposed.complete) {
-            return recursion.case_check{};
-        }
-        measured->validations += 1;
-        field_summary.validation mut checked =
-            field_summary.validate_operations(body, proposed, fields[..], known[..]);
-        if (checked.verdict.outcome == model.outcome.proved) {
-            fields[id] = field_summary.relation{body};
-        } else if (checked.verdict.reason == model.reason.unsupported && checked.stopped == null &&
-            field_summary.unsupported_local(body) != null) {
-            model.prefix replayed = field_replay.diagnose_case(body, fields[..], known[..], 0);
-            if (replayed.complete) {
-                return recursion.case_check{};
+        if (proposed.complete) {
+            measured->validations += 1;
+            field_summary.validation mut checked =
+                field_summary.validate_operations(body, proposed, fields[..], known[..]);
+            if (checked.verdict.outcome == model.outcome.proved) {
+                fields[id] = field_summary.relation{.body = body,
+                    .needs_scalar_replay = checked.needs_scalar_replay};
+                if (!scalar || needs_field_callee(edges, id, fields[..], known[..])) {
+                    return recursion.case_check{.verdict = checked.verdict};
+                }
+            } else if (!scalar) {
+                if (checked.verdict.reason == model.reason.unsupported &&
+                    checked.stopped == null && field_summary.unsupported_local(body) != null) {
+                    model.prefix replayed = field_replay.diagnose_case(body, fields[..],
+                        known[..], 0);
+                    if (replayed.complete) {
+                        return recursion.case_check{};
+                    }
+                    checked.verdict = replayed.verdict;
+                }
+                return recursion.case_check{.verdict = checked.verdict, .stopped = checked.stopped};
             }
-            checked.verdict = replayed.verdict;
         }
-        return recursion.case_check{.verdict = checked.verdict, .stopped = checked.stopped};
+    }
+    if (scalar) {
+        // The relation supplies a verified body. Each actual call checks its reaching operations.
+        known[id] = summary.relation{.body = body};
+        return recursion.case_check{.verdict = model.result{.outcome = model.outcome.proved}};
     }
     if (recursion.ready_cases(body) != 0) {
         measured->validations += 1;
@@ -395,7 +467,8 @@ fn prove_measured_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
 fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
     schedule.measurement mut* measured) model.result {
     model.overwrite_facts facts = {bodies[entry], reached};
-    if (bodies.len == 1 && loops.selected(bodies[entry])) {
+    bool loop_mode = loops.selected(bodies[entry]);
+    if (bodies.len == 1 && loop_mode) {
         field_summary.relation@ none = {};
         return loops.prove_checks(bodies[entry], none, facts);
     }
@@ -406,7 +479,7 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
     if (choice == raw.strategy.required) {
         return raw.walk_checks(bodies, entry, facts);
     }
-    model.result checked = prove_summaries(bodies, entry, facts, measured);
+    model.result checked = prove_summaries(bodies, entry, facts, measured, loop_mode);
     if (checked.outcome != model.outcome.incomplete || choice != raw.strategy.borrowed_result) {
         return checked;
     }
@@ -419,7 +492,7 @@ fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
 }
 
 fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
-    schedule.measurement mut* measured) model.result {
+    schedule.measurement mut* measured, bool loop_mode) model.result {
     bool field_mode = has_field_storage(bodies[entry]);
     summary.relation mut@ own known = new(summary.relation, bodies.len);
     defer del(known);
@@ -492,6 +565,9 @@ fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
     defer del(queue);
     u64 mut@ own members = new(u64, bodies.len);
     defer del(members);
+    bool mut@ own called = new(bool, bodies.len);
+    defer del(called);
+    mark_entry_calls(edges, entry, members[..], called[..]);
     u64 mut used = 0;
     for (u64 mut group = 0; group < edges->components; group += 1) {
         if (group != entry_group && edges->groups[group].pending == 0) {
@@ -528,8 +604,10 @@ fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
                 continue;
             }
         } else {
-            recursion.case_check checked = check_ready(bodies[id], field_mode, fields[..],
-                known[..], id, measured, &recorded[id]);
+            bool scalar_calls = called[id] &&
+                !(field_mode && loop_mode && bodies[id]->ty->elem->kind == types.type_kind.k_void);
+            recursion.case_check checked = check_ready(bodies[id], field_mode, scalar_calls, edges,
+                fields[..], known[..], id, measured, &recorded[id]);
             if (checked.verdict.outcome != model.outcome.proved) {
                 if (checked.verdict.reason != model.reason.none) {
                     failures[id] = checked;
@@ -602,12 +680,22 @@ fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
     if (absent.reason != model.reason.none) {
         return absent;
     }
-    if (loops.selected(bodies[entry])) {
-        return loops.prove_checks(bodies[entry], fields[..], facts);
+    bool mut@ own replayed = new(bool, bodies.len);
+    defer del(replayed);
+    model.result mut verdict = {};
+    if (loop_mode) {
+        verdict = loops.prove_checks(bodies[entry], fields[..], facts);
+    } else if (field_mode) {
+        verdict = field_replay.walk_checks(bodies[entry], fields[..], known[..],
+            facts.reached, replayed[..]);
+    } else {
+        verdict = replay.walk_entry(bodies[entry], known[..], facts.reached, replayed[..]);
     }
-    return field_mode
-        ? field_replay.walk_checks(bodies[entry], fields[..], known[..], facts.reached)
-        : replay.walk_checks(bodies[entry], known[..], facts.reached);
+    if (verdict.outcome != model.outcome.proved) {
+        return verdict;
+    }
+    model.result missing = check_unreplayed_bodies(&scan, replayed[..]);
+    return missing.reason == model.reason.none ? verdict : missing;
 }
 
 fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,

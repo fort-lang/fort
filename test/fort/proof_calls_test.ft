@@ -1,0 +1,592 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| scalar and void fort calls ok
+/// Checks direct body replay with caller origins and separate callee cells.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import proof_env;
+
+fn expect(string@ lines, string@ names, model.outcome expected, model.reason why,
+    u32 line) model.result {
+    proof_env.env mut* own context = proof_env.make(lines, names);
+    defer proof_env.drop_made(move(context));
+    model.result mut verdict = proof_env.prove(context);
+    if (verdict.outcome != expected || verdict.reason != why) {
+        eprintln(lines[0], " reports outcome ", cast(verdict.outcome, u32),
+            " and reason ", cast(verdict.reason, u32), " at line ", verdict.at.line);
+    }
+    assert(verdict.outcome == expected && verdict.reason == why);
+    if (line != 0) {
+        assert(verdict.at.line == line);
+    }
+    verdict.at.file = "";
+    verdict.related.file = "";
+    verdict.source.file = "";
+    return verdict;
+}
+
+fn a_scalar_helper_reads_a_live_caller_source() void {
+    string[10] lines = {
+        "fn read(i32* value) i32 { return *value; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 23;",
+        "    i32* view = owner;",
+        "    i32 answer = read(view);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 8);
+    assert(verdict.source.line == 3);
+}
+
+fn a_void_helper_writes_a_live_caller_source() void {
+    string[10] lines = {
+        "fn write(i32 mut* value) void { *value = 29; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 mut* view = owner;",
+        "    write(view);",
+        "    i32 answer = *owner;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 8);
+    assert(verdict.source.line == 3);
+}
+
+fn scalar_parameters_and_results_name_no_storage() void {
+    string[8] lines = {
+        "fn identity(i32 value) i32 { i32 copied = value; return copied; }",
+        "fn main() i32 {",
+        "    i32 first = identity(23);",
+        "    i32 second = identity(first);",
+        "    return second;",
+        "}",
+        "",
+        "",
+    };
+    string[2] names = {"main", "identity"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 5);
+    assert(verdict.source.line == 0);
+}
+
+fn scalar_helpers_wait_for_later_bodies() void {
+    string[4] lines = {
+        "fn wrap(i32 n) i32 { leaf(); return n; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return wrap(23); }",
+        "",
+    };
+    string[3] wrapper_first = {"main", "wrap", "leaf"};
+    string[3] leaf_first = {"main", "leaf", "wrap"};
+    expect(lines[..], wrapper_first[..], model.outcome.proved, model.reason.none, 3);
+    expect(lines[..], leaf_first[..], model.outcome.proved, model.reason.none, 3);
+}
+
+fn void_helpers_wait_for_later_bodies() void {
+    string[4] lines = {
+        "fn wrap(i32 n) void { leaf(); }",
+        "fn leaf() void {}",
+        "fn main() i32 { wrap(23); return 0; }",
+        "",
+    };
+    string[3] wrapper_first = {"main", "wrap", "leaf"};
+    string[3] leaf_first = {"main", "leaf", "wrap"};
+    expect(lines[..], wrapper_first[..], model.outcome.proved, model.reason.none, 3);
+    expect(lines[..], leaf_first[..], model.outcome.proved, model.reason.none, 3);
+}
+
+fn empty_arguments_require_only_the_operations_that_use_them() void {
+    string[9] lines = {
+        "fn ignore(i32* value, i32 number) i32 { return number; }",
+        "fn main() i32 {",
+        "    i32* empty = null;",
+        "    i32 first = ignore(null, 23);",
+        "    return ignore(empty, first);",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "ignore"};
+    expect(lines[..], names[..], model.outcome.proved, model.reason.none, 5);
+    string[5] dereference = {
+        "fn read(i32* value) i32 {",
+        "    return *value;",
+        "}",
+        "fn main() i32 { return read(null); }",
+        "",
+    };
+    string[2] read_names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(dereference[..], read_names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.empty_source && verdict.at.line == 2);
+    assert(verdict.at.file.len > 0 && verdict.at.col > 0);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diagnostics->errors == 1 && diag.record_count(diagnostics) == 1);
+    assert(diag.record_at(diagnostics, 0).loc.line == 2);
+}
+
+fn empty_void_writes_report_the_callee_operation() void {
+    string[5] lines = {
+        "fn write(i32 mut* value) void {",
+        "    *value = 29;",
+        "}",
+        "fn main() i32 { write(null); return 0; }",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    expect(lines[..], names[..], model.outcome.violation, model.reason.empty_source, 2);
+}
+
+fn released_arguments_fail_before_the_body_runs() void {
+    string[10] lines = {
+        "fn ignore(i32* value) i32 { return 23; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return ignore(view);",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "ignore"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.released_source);
+    assert(verdict.at.line == 6 && verdict.related.line == 5);
+    diag.sink mut* own diagnostics = diag.make();
+    defer diag.drop_made(move(diagnostics));
+    model.report(verdict, diagnostics);
+    assert(diagnostics->errors == 1 && diag.record_count(diagnostics) == 2);
+    assert(diag.record_at(diagnostics, 0).loc.line == 6);
+    assert(diag.record_at(diagnostics, 1).loc.line == 5);
+}
+
+fn each_argument_keeps_its_actual_origin() void {
+    string[12] lines = {
+        "fn read(i32* first, i32* second) i32 { return *second; }",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    i32 answer = read(left, right);",
+        "    del(left);",
+        "    del(right);",
+        "    return answer;",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 8);
+    assert(verdict.source.line == 4);
+}
+
+fn assigning_a_parameter_does_not_assign_the_caller_cell() void {
+    string[17] lines = {
+        "fn replace(i32* mut first, i32* second) void {",
+        "    first = second;",
+        "    i32 ignored = *first;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    i32* view = left;",
+        "    replace(view, right);",
+        "    del(right);",
+        "    i32 answer = *view;",
+        "    del(left);",
+        "    return answer;",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "replace"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 13);
+    assert(verdict.source.line == 6);
+}
+
+fn local_allocations_do_not_replace_caller_cells() void {
+    string[17] lines = {
+        "fn local(i32* value) i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    *owner = 7;",
+        "    i32 answer = *value;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 answer = local(owner);",
+        "    i32 again = local(owner);",
+        "    del(owner);",
+        "    return again;",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "local"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 13);
+    assert(verdict.source.line == 9);
+}
+
+fn callee_owners_require_release_before_return() void {
+    string[13] lines = {
+        "fn leak(i32* value) i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return *value;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 answer = leak(owner);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "leak"};
+    expect(lines[..], names[..], model.outcome.violation, model.reason.owner_obligation, 3);
+    string[5] void_lines = {
+        "fn leak() void {",
+        "    i32 mut* own owner = new(i32);",
+        "}",
+        "fn main() i32 { leak(); return 0; }",
+        "",
+    };
+    expect(void_lines[..], names[..], model.outcome.violation, model.reason.owner_obligation, 3);
+}
+
+fn a_callee_cannot_discharge_the_caller_owner() void {
+    string[12] lines = {
+        "fn local(i32* value) i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    del(owner);",
+        "    return *value;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return local(owner);",
+        "}",
+        "",
+        "",
+        "",
+    };
+    string[2] names = {"main", "local"};
+    expect(lines[..], names[..], model.outcome.violation, model.reason.owner_obligation, 8);
+}
+
+fn deferred_effects_finish_before_the_callee_returns() void {
+    string[17] lines = {
+        "fn local(i32* value) i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    defer del(owner);",
+        "    return *value;",
+        "}",
+        "fn write(i32 mut* value) void {",
+        "    i32 mut* own owner = new(i32);",
+        "    defer del(owner);",
+        "    defer *value = 29;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    write(owner);",
+        "    i32 answer = local(owner);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[3] names = {"main", "local", "write"};
+    expect(lines[..], names[..], model.outcome.proved, model.reason.none, 16);
+}
+
+fn nested_calls_keep_the_original_source() void {
+    string[15] lines = {
+        "fn choose(i32* first, i32* second) i32* { return second; }",
+        "fn read(i32* first, i32* second) i32 {",
+        "    i32* view = choose(first, second);",
+        "    return *view;",
+        "}",
+        "fn wrap(i32* first, i32* second) i32 { return read(second, first); }",
+        "fn main() i32 {",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    i32 answer = wrap(left, right);",
+        "    del(left);",
+        "    del(right);",
+        "    return answer;",
+        "}",
+        "",
+    };
+    string[4] names = {"main", "wrap", "read", "choose"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 13);
+    assert(verdict.source.line == 8);
+}
+
+fn void_entries_check_their_call_effects() void {
+    string[8] lines = {
+        "fn write(i32 mut* value) void { *value = 29; }",
+        "fn main() void {",
+        "    i32 mut* own owner = new(i32);",
+        "    write(owner);",
+        "    del(owner);",
+        "}",
+        "",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    expect(lines[..], names[..], model.outcome.proved, model.reason.none, 6);
+    string[3] empty = {"fn noop() void {}", "fn main() void { noop(); }", ""};
+    string[2] no_names = {"main", "noop"};
+    expect(empty[..], no_names[..], model.outcome.proved, model.reason.none, 2);
+}
+
+fn a_released_void_argument_keeps_its_history() void {
+    string[9] lines = {
+        "fn write(i32 mut* value) void { *value = 29; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 mut* view = owner;",
+        "    del(owner);",
+        "    write(view);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "write"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.violation,
+        model.reason.released_source, 6);
+    assert(verdict.related.line == 5);
+}
+
+fn missing_bodies_and_cycles_supply_no_result_fact() void {
+    string[4] missing = {
+        "fn read(i32 value) i32 { return value; }",
+        "fn main() i32 { return read(23); }",
+        "",
+        "",
+    };
+    string[1] main_only = {"main"};
+    expect(missing[..], main_only[..], model.outcome.incomplete, model.reason.missing_summary, 2);
+    string[9] after_extern = {
+        "import extern;",
+        "extern fn lookup() i32*;",
+        "fn omitted() i32 { return 23; }",
+        "fn wrap() i32 {",
+        "    i32* view = lookup();",
+        "    return omitted();",
+        "}",
+        "fn main() i32 { return wrap(); }",
+        "",
+    };
+    string[2] wrap_names = {"main", "wrap"};
+    expect(after_extern[..], wrap_names[..], model.outcome.incomplete,
+        model.reason.missing_summary, 6);
+    string[5] cycle = {
+        "fn first(i32 value) i32 { return second(value); }",
+        "fn second(i32 value) i32 { return first(value); }",
+        "fn main() i32 { return first(23); }",
+        "",
+        "",
+    };
+    string[3] names = {"main", "first", "second"};
+    expect(cycle[..], names[..], model.outcome.incomplete, model.reason.missing_summary, 1);
+    string[3] recursive = {
+        "fn recur() void { recur(); }",
+        "fn main() i32 { recur(); return 0; }",
+        "",
+    };
+    string[2] recursive_names = {"main", "recur"};
+    expect(recursive[..], recursive_names[..], model.outcome.incomplete,
+        model.reason.missing_summary, 1);
+}
+
+fn unsupported_callee_operations_remain_incomplete() void {
+    string[4] binary = {
+        "fn product(i32 value) i32 { return value * 2; }",
+        "fn main() i32 { return product(23); }",
+        "",
+        "",
+    };
+    string[2] names = {"main", "product"};
+    expect(binary[..], names[..], model.outcome.incomplete, model.reason.unsupported, 1);
+    string[4] global = {
+        "i32 mut number = 0;",
+        "fn write() void { number = 29; }",
+        "fn main() i32 { write(); return 0; }",
+        "",
+    };
+    string[2] write_names = {"main", "write"};
+    expect(global[..], write_names[..], model.outcome.incomplete, model.reason.unsupported, 2);
+    string[5] branch = {
+        "fn select(i32* value) i32 { if (*value == 0) { return 23; } return 29; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32 answer = select(owner); del(owner); return answer;",
+        "}",
+    };
+    string[2] branch_names = {"main", "select"};
+    expect(branch[..], branch_names[..], model.outcome.incomplete, model.reason.unsupported, 0);
+}
+
+fn unsupported_argument_types_supply_no_fact() void {
+    string[7] owner = {
+        "fn consume(i32 mut* own value) i32 { del(value); return 23; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    return consume(move(owner));",
+        "}",
+        "",
+        "",
+    };
+    string[2] names = {"main", "consume"};
+    expect(owner[..], names[..], model.outcome.incomplete, model.reason.unsupported, 4);
+    string[4] floating = {
+        "fn ignore(f64 value) i32 { return 23; }",
+        "fn main() i32 { return ignore(7.0); }",
+        "",
+        "",
+    };
+    string[2] float_names = {"main", "ignore"};
+    expect(floating[..], float_names[..], model.outcome.incomplete, model.reason.unsupported, 2);
+}
+
+fn a_body_relation_supplies_no_borrowed_return_origin() void {
+    string[8] lines = {
+        "fn choose(i32* value) i32* { return value; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = choose(owner);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    summary.relation[1] bodies = {summary.relation{.body = context->closure[1]}};
+    model.result verdict = replay.walk(context->closure[0], bodies[..]);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 4);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn calls_keep_foreign_null_facts_in_the_caller() void {
+    string[13] lines = {
+        "import extern;",
+        "extern fn lookup() i32*;",
+        "fn identity(i32 value) i32 { bool temporary = false; return value; }",
+        "fn read(i32* value) i32 { return *value; }",
+        "fn main() i32 {",
+        "    i32* view = lookup();",
+        "    bool ready = view != null;",
+        "    i32 fallback = identity(3);",
+        "    if (ready) { return read(view); }",
+        "    return fallback;",
+        "}",
+        "",
+        "",
+    };
+    string[3] names = {"main", "identity", "read"};
+    expect(lines[..], names[..], model.outcome.proved, model.reason.none, 0);
+}
+
+fn an_unknown_callee_branch_cannot_publish_one_return_state() void {
+    string[10] lines = {
+        "import extern;",
+        "extern fn lookup() i32*;",
+        "fn read() i32 {",
+        "    i32* view = lookup();",
+        "    if (view == null) { return 0; }",
+        "    return *view;",
+        "}",
+        "fn main() i32 { return read(); }",
+        "",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    expect(lines[..], names[..], model.outcome.incomplete, model.reason.unsupported, 5);
+}
+
+fn a_scalar_call_can_read_the_argument_from_a_field() void {
+    string[13] lines = {
+        "struct box { i32* view; }",
+        "fn store(box mut* item, i32* view) void { item->view = view; }",
+        "fn read(i32* view) i32 { return *view; }",
+        "fn discard() void { i32 mut* own other = new(i32); del(other); }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box mut item = {};",
+        "    store(&item, owner);",
+        "    i32 result = read(item.view);",
+        "    discard();",
+        "    del(owner);",
+        "    return result;",
+        "}",
+    };
+    string[4] names = {"main", "store", "read", "discard"};
+    model.result verdict = expect(lines[..], names[..], model.outcome.proved,
+        model.reason.none, 0);
+    assert(verdict.source.line == 6);
+}
+
+fn main() i32 {
+    calls_keep_foreign_null_facts_in_the_caller();
+    an_unknown_callee_branch_cannot_publish_one_return_state();
+    a_scalar_call_can_read_the_argument_from_a_field();
+    a_scalar_helper_reads_a_live_caller_source();
+    a_void_helper_writes_a_live_caller_source();
+    scalar_parameters_and_results_name_no_storage();
+    scalar_helpers_wait_for_later_bodies();
+    void_helpers_wait_for_later_bodies();
+    empty_arguments_require_only_the_operations_that_use_them();
+    empty_void_writes_report_the_callee_operation();
+    released_arguments_fail_before_the_body_runs();
+    each_argument_keeps_its_actual_origin();
+    assigning_a_parameter_does_not_assign_the_caller_cell();
+    local_allocations_do_not_replace_caller_cells();
+    callee_owners_require_release_before_return();
+    a_callee_cannot_discharge_the_caller_owner();
+    deferred_effects_finish_before_the_callee_returns();
+    nested_calls_keep_the_original_source();
+    void_entries_check_their_call_effects();
+    a_released_void_argument_keeps_its_history();
+    missing_bodies_and_cycles_supply_no_result_fact();
+    unsupported_callee_operations_remain_incomplete();
+    unsupported_argument_types_supply_no_fact();
+    a_body_relation_supplies_no_borrowed_return_origin();
+    println("scalar and void fort calls ok");
+    return 0;
+}
