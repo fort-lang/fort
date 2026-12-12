@@ -18,20 +18,27 @@ struct candidate {
 
 struct relation {
     fir.func* body;
+    bool needs_scalar_replay;
 }
 
 struct validation {
     model.result verdict;
     fir.statement* stopped;
+    bool needs_scalar_replay;
+}
+
+fn find_index(relation@ known, ast.sym* target) u64 {
+    for (u64 mut i = 0; i < known.len; i += 1) {
+        if (known[i].body != null && known[i].body->sym == target) {
+            return i;
+        }
+    }
+    return known.len;
 }
 
 fn find(relation@ known, ast.sym* target) fir.func* {
-    for (relation item : known) {
-        if (item.body != null && item.body->sym == target) {
-            return item.body;
-        }
-    }
-    return null;
+    u64 index = find_index(known, target);
+    return index < known.len ? known[index].body : null;
 }
 
 fn is_structure(types.node* ty) bool {
@@ -91,40 +98,59 @@ fn is_input(fir.func* body, fir.operand value) bool {
         (model.direct(body, value.place) || is_projected(body, value.place));
 }
 
-fn is_supported(fir.func* body, fir.statement* stmt, relation@ known,
-    summary.relation@ scalar) bool {
+fn is_scalar_input(fir.func* body, fir.operand value, types.node* ty) bool {
+    if (!model.scalar(ty) || !types.type_assignable(ty, fir.operand_type(body, value))) {
+        return false;
+    }
+    if (value.kind == fir.operand_kind.ok_const) {
+        return value.value.kind == fir.const_kind.ck_int ||
+            value.value.kind == fir.const_kind.ck_zero;
+    }
+    return value.kind == fir.operand_kind.ok_copy && value.place.base == fir.base_kind.bk_local;
+}
+
+enum operation_support { unsupported, checked, needs_scalar_replay }
+
+fn support(fir.func* body, fir.statement* stmt, relation@ known,
+    summary.relation@ scalar) operation_support {
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
-        return stmt->local != 0 && is_borrowed(fir.local_at(body, stmt->local)->ty);
+        return stmt->local != 0 && is_borrowed(fir.local_at(body, stmt->local)->ty) ?
+            operation_support.checked : operation_support.unsupported;
     }
     if (stmt->kind != fir.stmt_kind.st_assign ||
         (!model.direct(body, stmt->place) && !is_projected(body, stmt->place))) {
-        return false;
+        return operation_support.unsupported;
     }
     fir.rvalue value = stmt->value;
     types.node* target = fir.place_type(body, stmt->place);
     if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1 && is_borrowed(target)) {
-        return is_input(body, fir.rvalue_operand(body, value, 0));
+        return is_input(body, fir.rvalue_operand(body, value, 0)) ?
+            operation_support.checked : operation_support.unsupported;
     }
     if (!model.direct(body, stmt->place) || value.kind != fir.rvalue_kind.rv_call ||
         value.callee != fir.callee_kind.cl_fn) {
-        return false;
+        return operation_support.unsupported;
     }
-    fir.func* mut called = find(known, value.callee_sym);
-    if (called == null) {
-        called = summary.find(scalar, value.callee_sym).body;
-    }
+    summary.relation checked = summary.find(scalar, value.callee_sym);
+    u64 index = find_index(known, value.callee_sym);
+    relation field = index < known.len ? known[index] : relation{};
+    fir.func* called = field.body != null ? field.body : checked.body;
     if (called == null || cast(value.ops_len, u64) != called->ty->params.len ||
         called->ty != value.callee_sym->ty) {
-        return false;
+        return operation_support.unsupported;
     }
+    bool scalar_call = checked.body != null && model.call_result(called->ty->elem);
     u32 mut i = 0;
     while (i < value.ops_len) {
-        if (!is_input(body, fir.rvalue_operand(body, value, i))) {
-            return false;
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        if (!is_input(body, item) &&
+            !(scalar_call && is_scalar_input(body, item, called->ty->params[i]))) {
+            return operation_support.unsupported;
         }
         i += 1;
     }
-    return true;
+    return field.needs_scalar_replay || (field.body == null && scalar_call) ?
+        operation_support.needs_scalar_replay : operation_support.checked;
 }
 
 fn unsupported_local(fir.func* body) fir.local* {
@@ -162,6 +188,7 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
     bool[model.MAX_BLOCKS] mut visited = {};
     u32 mut cursor = 0;
     u32 mut count = 0;
+    bool mut needs_scalar_replay = false;
     while (!visited[cursor]) {
         visited[cursor] = true;
         u32 mut i = 0;
@@ -171,9 +198,13 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
                 return validation{.verdict = model.missing(model.reason.invalid_candidate,
                     stmt->loc)};
             }
-            if (!is_supported(body, stmt, known, scalar)) {
-                return validation{model.missing(model.reason.unsupported, stmt->loc), stmt};
+            operation_support checked = support(body, stmt, known, scalar);
+            if (checked == operation_support.unsupported) {
+                return validation{.verdict = model.missing(model.reason.unsupported, stmt->loc),
+                    .stopped = stmt};
             }
+            needs_scalar_replay = needs_scalar_replay ||
+                checked == operation_support.needs_scalar_replay;
             count += 1;
             i += 1;
         }
@@ -183,7 +214,8 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
                 return validation{.verdict = model.missing(model.reason.invalid_candidate,
                     term.loc)};
             }
-            return validation{.verdict = model.result{.outcome = model.outcome.proved}};
+            return validation{.verdict = model.result{.outcome = model.outcome.proved},
+                .needs_scalar_replay = needs_scalar_replay};
         }
         if (term.kind != fir.term_kind.tk_goto) {
             return validation{.verdict = model.missing(model.reason.unsupported, term.loc)};

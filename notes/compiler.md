@@ -1831,10 +1831,12 @@ came here.
   It checks the members in FIR body order. It publishes a recursive component only after
   the checker accepts each member and input case.
   An absent relation cannot change a caller's state. A blocked caller checks its reaching
-  operations in order. Scalar diagnostic replay keeps local allocation identities separate from
-  symbolic parameter origins. A readable code copy preserves its target fact. A copy supplies
-  no relation when the target is unknown. Field diagnostics use replay with no incoming
-  reference facts.
+  operations in order. This includes available scalar and void callees.
+  Scalar and field diagnostics use the admitted declaration of a returning scalar foreign call.
+  They check the call's actual arguments before they continue.
+  Scalar diagnostic replay keeps local allocation identities separate from symbolic parameter
+  origins. A readable code copy preserves its target fact. A copy supplies no relation when the
+  target is unknown. Field diagnostics use replay with no incoming reference facts.
   They follow literal switches and readable locals with exact Boolean facts.
   A suspended field frame keeps its slot facts in a bounded heap table.
   The call restores the caller's facts after replay and retains the checked storage effects.
@@ -1843,7 +1845,8 @@ came here.
   A helper that can call a checked field relation also uses field replay for its prefix.
   Diagnostics use the checked relations after the ready queue drains.
   Scalar and field replay can refine a borrowed-result diagnostic under the failed Boolean case.
-  Replay must reach the failed operation or find a precise earlier violation.
+  Replay can refine a failure when it reaches the failed operation or finds an earlier violation.
+  Field refinement also keeps an earlier callee's failure site after it checks the call arguments.
   Replay checks the returned borrow after the deferred operations and local storage ends.
   A symbolic borrowed return can complete a diagnostic prefix.
   Diagnostic replay uses the scalar checks for addition, subtraction, and overflow flags.
@@ -1906,8 +1909,8 @@ came here.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
   Raw and span replay check each argument read before they advance to the next argument.
-  The frame limit applies after these checks. A diagnostic uses the actual's source location
-  when the lowerer records it.
+  The frame limit applies after these checks and before replay checks callee locals.
+  A diagnostic uses the actual's source location when the lowerer records it.
   Replay checks support for a temporary type when it reaches the operation that needs the type.
   A temporary after a proved abort requires no model on that path.
 - **Replay distinguishes local storage end from allocation release** (D17.22).
@@ -1919,6 +1922,11 @@ came here.
   FIR operation that the summary reports.
   A fallback for a completed prefix keeps the return coordinates for this check.
   Field replay keeps the coordinates at each statement and terminator in a diagnostic prefix.
+  A scalar callee starts with empty operation coordinates. Its failure keeps its own coordinates.
+  Diagnostics preserve these coordinates when they report a violation as incomplete proof.
+  Scalar replay reports a reached loop at the branch that selects an already visited block.
+  Each alternative of a foreign null test starts with the site of its branch.
+  A successful scalar call restores the caller's operation coordinates.
   A diagnostic null test reads a direct pointer slot without accessing its source.
   A symbolic scalar borrow gives an unknown Boolean. A branch still needs its exact value.
   Field replay gets a record pointer's nullness from the slot's object ID.
@@ -1926,6 +1934,29 @@ came here.
   Scalar entry replay keeps the verdict and failed operation of the selected path together.
   Replay applies deferred operations and ends the callee's cells before it checks the held
   result. A successful transfer preserves an empty result or the original live source.
+
+- **Scalar call replay keeps caller allocation identities and separate callee cells**
+  (`src/fort/proof/replay.ft`, `test/fort/proof_calls_test.ft`). An origin-zero body relation
+  supplies no borrowed result fact. Replay checks that body with actual arguments before return.
+  Each frame checks its new allocation obligations. The caller keeps its earlier obligations.
+  Scalar and field replay count frames in the same stack.
+  The callee cannot change the caller's local Boolean or null-test facts.
+  An unresolved foreign null branch in a scalar callee gives incomplete proof at the branch.
+  The frame limit and total replay work limit give incomplete proof when reached.
+  Boolean entry cases use fresh storage facts and share the work count.
+  Field-compatible wrappers can use field certificates without field locals.
+  A field certificate can coexist with a scalar body relation.
+  If an optional field certificate fails, the driver can still make a scalar body relation.
+  The component graph orders scalar and void bodies that have a direct call chain from the entry.
+  Scalar replay checks the availability of each reached callee body.
+  Only a successful actual call records that its body completed replay.
+  The driver uses these records after the entry proof succeeds.
+  A body that depends on scalar replay needs a closure check if entry replay did not check it.
+  A field certificate inherits this dependency from each checked field callee.
+  A completed diagnostic prefix supplies no proof for that body.
+  Field certificates can admit scalar arguments for a callee with a scalar body relation.
+  Field replay checks these arguments with the actual caller facts.
+  A field call with an empty scalar borrow uses scalar replay if its scalar body is available.
 
 ## 7. The runtime and the standard library
 
