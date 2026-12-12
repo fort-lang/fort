@@ -721,9 +721,8 @@ error); a missing `lo` is 0 and a missing `hi` is the length. The result is a sp
 a view: never `own` at its outermost reference, while `own` marks inside the element type stay
 (`kids[1..]` on a `node mut* own mut@ own kids` is `node mut* own mut@`) (D17.3). The runtime
 check is `0 <= lo <= hi <= len` relative to the operand, not the original allocation; the result
-may be empty. `p[lo..hi]` on a `T*` or `T mut*` yields a `T@` or `T mut@` with no check: this
-is the explicit unsafe escape for foreign memory. Only `str.from_cstr` and `rt.args_init` can write
-it (D6.9), and a range beyond the object is a case of the trusted premise (D10.7). Only the
+may be empty. In the bodies listed in D6.9, `p[lo..hi]` on an admitted pointer type gives a span
+with no bounds check. A range beyond the object is a case of the trusted premise (D10.7). Only the
 two-bound form exists for pointers: `p[lo..]`, `p[..hi]` and `p[..]`
 are errors because a pointer has no length (D10.4). No span can be taken of a `void*`.
 

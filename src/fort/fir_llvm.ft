@@ -9,11 +9,13 @@
 // and, through gen_data.emit_extern, every extern `declare`. This module imports no module that
 // writes a whole program, so that gen_fir.ft can call it.
 import fort.ast;
+import fort.check;
 import fort.consts;
 import fort.diag;
 import fort.fir;
 import fort.gen;
 import fort.gen_data;
+import fort.modules;
 import fort.prim;
 import fort.runtime_sig;
 import std.strbuf;
@@ -1052,6 +1054,18 @@ fn callee_value(translator mut* t, fir.rvalue r) gen.gen_val {
     return gen.gen_literal(t->g, "ptr", gen.gen_symbol_ref(t->g, r.callee_sym));
 }
 
+// Identifies the exact declaration that binds to the Linux environment data symbol.
+fn binds_environ(gen.emitter* g, ast.sym* callee) bool {
+    return g->opts.target == "x86_64-linux-gnu" && g->module != null && !g->module->interface &&
+        g->module->path == check.ENV_MODULE && g->ck != null && g->ck->set != null &&
+        modules.from_trusted_root(g->ck->set, g->module->path) &&
+        callee != null && callee->kind == ast.sym_kind.s_extern_fn &&
+        callee->name == check.ENV_SLOT_FN && check.declared_in(callee, check.ENV_MODULE) &&
+        callee->node != null && (callee->node->flags & ast.FLAG_VARIADIC) == 0 &&
+        callee->ty->params.len == 0 && !callee->ty->is_noreturn &&
+        check.has_const_char_pointers(callee->ty->elem, 3);
+}
+
 /// The call of the assignment `s`, with the signature of gen.signature_of (spec/fir.md 12.3):
 /// the callee, then each argument in order, then the address of the place of `s` as the `sret`
 /// pointer of an aggregate result, then the call. It gives the result, or a `void` value.
@@ -1067,6 +1081,11 @@ fn call_of(translator mut* t, fir.statement* s) gen.gen_val {
     ast.sym* mut ext = null;
     if (r.callee == fir.callee_kind.cl_extern) {
         ext = r.callee_sym;
+        if (r.ops_len == 0 && t->f->sym->name == check.ENV_LOAD_FN &&
+            ext != null && ext->owner == t->f->sym->owner && binds_environ(g, ext)) {
+            g->uses_environ = true;
+            return gen.gen_literal(g, "ptr", "@environ");
+        }
     }
     gen.signature mut sig = gen.signature_of(g, fir.callee_type(t->f, r), ext);
     defer del(sig.params);
@@ -1756,7 +1775,10 @@ fn translate_function(gen.emitter mut* g, fir.func* f) void {
 fn declare_externs(gen.emitter mut* g, fir.module* m) void {
     u64 mut i = 0;
     while (i < fir.module_extern_count(m)) {
-        gen.gen_use_extern(g, fir.module_extern_at(m, i));
+        ast.sym* callee = fir.module_extern_at(m, i);
+        if (!binds_environ(g, callee)) {
+            gen.gen_use_extern(g, callee);
+        }
         i += 1;
     }
 }

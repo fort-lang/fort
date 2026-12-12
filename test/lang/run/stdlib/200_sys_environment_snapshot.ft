@@ -1,0 +1,47 @@
+//! run
+import std.sys;
+$if ($cfg(target_os) == "linux") {
+    import std.str;
+    import std.strbuf;
+}
+
+$if ($cfg(target_os) == "linux") {
+    fn count_entries(string bytes) u64 {
+        u64 mut count = 0;
+        for (char byte : bytes) {
+            if (byte == '\0') {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    fn check_copy() void {
+        string key = "FORT_SNAPSHOT_FIXTURE_201";
+        assert(sys.set_env(key, "first"));
+        sys.environment_snapshot mut snapshot = {};
+        defer del(snapshot.bytes.data);
+        assert(sys.copy_environment(&snapshot) == 0);
+        string copy = strbuf.view(&snapshot.bytes);
+        assert(str.find(copy, "FORT_SNAPSHOT_FIXTURE_201=first\0") >= 0);
+        assert(sys.set_env(key, "second"));
+        assert(str.find(copy, "FORT_SNAPSHOT_FIXTURE_201=first\0") >= 0);
+        assert(str.find(copy, "FORT_SNAPSHOT_FIXTURE_201=second\0") < 0);
+
+        assert(sys.copy_environment(&snapshot) == 0);
+        string updated = strbuf.view(&snapshot.bytes);
+        assert(str.find(updated, "FORT_SNAPSHOT_FIXTURE_201=second\0") >= 0);
+        assert(count_entries(updated) == snapshot.count);
+
+        assert(sys.unset_env(key));
+        assert(sys.copy_environment(&snapshot) == 0);
+        assert(str.find(strbuf.view(&snapshot.bytes), "FORT_SNAPSHOT_FIXTURE_201=") < 0);
+    }
+}
+
+fn main() i32 {
+    $if ($cfg(target_os) == "linux") {
+        check_copy();
+    }
+    return 0;
+}

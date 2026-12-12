@@ -2264,8 +2264,8 @@ library (T-160).
     `default` (D7.6). The bootstrap uses none of the three today; keep it that way.
   - **No pointer arithmetic at all** (D10.4): `p + 1`, `p++` and `p[i]` are errors, and
     `bootstrap0/src/str.c` is the file that uses them (`p->cur + p->used`, `b->data + b->len`).
-    The fort form is a span and an index. No span of a raw pointer exists either: only
-    `str.from_cstr` and `rt.args_init` take `p[lo..hi]` of one (D6.9). Foreign memory reaches fort
+    The fort form is a span and an index. D6.9 lists the only raw pointer spans.
+    Foreign memory reaches fort
     code through `str.from_cstr` for a C string that C gave, through `str.from_cbuf` for a C
     string in a buffer of fort code, or through an `extern fn` that copies into a span of fort
     code (`libc.memcpy(&buf[0], src, n)`).
@@ -3022,6 +3022,9 @@ fn main() i32 {
   the 5 declarations when the input gives none, so the emitter claims nothing new. A program can
   make no attribute of this row false. The `immarg` argument is the literal `false`. State: guarded.
   Method: probed.
+  The Linux environment copy can emit `@environ = external global ptr, align 8`. The emitter
+  checks the source root, calling body and exact accessor declaration. The linker binds the data
+  symbol in static and dynamic builds.
 - **E45. `cold`, `nobuiltin`, `"frame-pointer"`, `"probe-stack"`; the call attributes.** Sites:
   `cold` (`gen_data.ft:40`, `gen_data.ft:42`; the group 2 of `gen_data.ft:30` is never emitted),
   `nobuiltin` (group 3, `gen_data.ft:32`; on an `extern` declaration, `gen_data.ft:549`), and the

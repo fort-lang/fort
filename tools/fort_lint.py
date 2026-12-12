@@ -123,7 +123,10 @@ SOURCE_SETS = (
 # language test exercises the language rather than the conventions (notes/testing.md 8).
 ROWS_ONLY = ("test/lang/",)
 SOURCE_GLOBS = tuple(glob for glob, _ in SOURCE_SETS)
-TARGETS = ("linux", "darwin")
+TARGETS = {
+    "linux": "x86_64-linux-gnu",
+    "darwin": "arm64-apple-macosx11.0.0",
+}
 
 
 def source_sets(target):
@@ -2022,11 +2025,11 @@ def link_std_root(root, target, out):
 def std_documents(fort, root, entries, cache, target):
     """Run `fort --index` over the modules of `std/` among `entries`, as `std.<name>`.
 
-    D6.9 names two functions of `std` by their modules, `str.from_cstr` and `rt.args_init`, so
-    a module of `std/` checks as `std.<name>` and not as an entry module named by its file. A
-    module of `std/<target>/` checks under the standard root of its target, and a shared module
-    under the root of `target`. Each run uses a standard root of symbolic links to each file of
-    `std/` that the root of its target holds, so a closure finds each module that it imports.
+    D6.9 names standard library functions by their modules. A module of `std/` checks as
+    `std.<name>` so the compiler can apply those rules. A module of `std/<target>/` checks under
+    the standard root of its target. A shared module checks under the root of `target`.
+    Pass the matching compiler target so `$cfg` selects the declarations in that root.
+    Each standard root has symbolic links to its files of `std/`.
     One entry module imports each module that the run judges. Returns a list of
     (indexes, records by real path, diagnostics, error), one item for each run.
     """
@@ -2046,7 +2049,8 @@ def std_documents(fort, root, entries, cache, target):
             lines = ["import %s;" % module for module in sorted({module for _, module in members})]
             lines.append("fn main() i32 {\n    return 0;\n}")
             entry.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            document, error = index_document(fort, root, str(entry), (), std_root)
+            options = ("--target", TARGETS[run_target])
+            document, error = index_document(fort, root, str(entry), (), std_root, options)
             indexes = [index for index, _ in members]
             if error is not None:
                 runs.append((indexes, {}, [], error))

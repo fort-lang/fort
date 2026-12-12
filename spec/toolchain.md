@@ -1554,6 +1554,9 @@ emitter's text is a change here.
    without changing intrinsic lowering driver-wide.
    A function-pointer call is fixed (D3.10); an extern name is not a pointer value.
 
+   The Linux environment snapshot calls its scoped accessor (D9.8). The emitter gives the address
+   of `@environ = external global ptr, align 8` at that call site.
+
    The runtime needs no declaration at all: `std.rt` is in the closure (D9.10), so the module
    that holds a call to `@"std.rt.print_i64"` holds its definition, emitted from fort source like
    every other function (item 7). A `declare` beside a `define` is a redefinition `opt` rejects,

@@ -35,6 +35,9 @@ OPTIONS = None
 PROBLEM = re.compile(r"^(?P<file>[^:\s]+):(?P<line>\d+):(?P<col>\d+): (?P<message>.*)$")
 # The message of the compiler for a name of a boundary function in a module that is not trusted.
 REFUSED = re.compile(r"'(std\.[A-Za-z0-9_.]+|[A-Za-z0-9_]+\.[A-Za-z0-9_]+)' is a boundary function")
+SCOPED_REFUSAL = re.compile(
+    r"'(std\.environment\.load)' can only be called by 'std\.sys\.copy_environment'"
+)
 
 
 def lint(root, files):
@@ -2737,7 +2740,9 @@ def compiler_refusals(root, probe, includes=()):
     for include in includes:
         argv.extend(["-I", include])
     proc = subprocess.run(argv + [probe], cwd=root, capture_output=True, text=True)
-    return {found.group(1) for found in REFUSED.finditer(proc.stdout + proc.stderr)}
+    output = proc.stdout + proc.stderr
+    return {found.group(1) for pattern in (REFUSED, SCOPED_REFUSAL)
+            for found in pattern.finditer(output)}
 
 
 def lint_boundaries(root, entry, includes=()):

@@ -2542,6 +2542,12 @@ fn struct_field(ast.sym* s, string name) ast.node* {
 fn value_of_sym(checker mut* ck, ast.node* n, ast.sym mut* s, expr mut* out) void {
     resolve_sym(ck, s);
     out->sym = s;
+    string name_error = compiler_name_error(ck, s, n == ck->callee);
+    if (name_error.len != 0) {
+        check_error(ck, n->name_loc, name_error);
+        out->ty = types.type_error(&ck->types);
+        return;
+    }
     if (s->ty != null) {
         out->ty = s->ty;
     } else {
@@ -2583,13 +2589,6 @@ fn value_of_sym(checker mut* ck, ast.node* n, ast.sym mut* s, expr mut* out) voi
             out->init_const = true;
         }
     case ast.sym_kind.s_fn:
-        if (is_args_init(s)) {
-            // only the `main` that the compiler emits calls it (D6.9), and the error of D9.8
-            // gives way to it
-            check_error(ck, n->name_loc, ARGS_INIT_ERROR);
-            out->ty = types.type_error(&ck->types);
-            return;
-        }
         if (!checking_trusted(ck) && is_boundary(ck, s)) {
             report_boundary_name(ck, s, n->name_loc);
         }
@@ -2680,11 +2679,19 @@ string PTR_POSITION_ERROR = "'.ptr' can name the byte after the last element: wr
 // The error of each name of `std.rt.args_init` in source (D6.9).
 string ARGS_INIT_ERROR = "'std.rt.args_init' belongs to the start of the program";
 
-// The two functions whose bodies take `p[lo..hi]` of a raw pointer, and their modules (D6.9).
+// The standard module and function names that the checker uses for D6.9 and D9.8.
 string CSTR_MODULE = "std.str";
 string CSTR_FN = "from_cstr";
 string ARGS_MODULE = "std.rt";
 string ARGS_FN = "args_init";
+string ENV_COPY_MODULE = "std.sys";
+string ENV_COPY_FN = "copy_environment";
+string ENV_MODULE = "std.environment";
+string ENV_LOAD_FN = "load";
+string ENV_SLOT_FN = "fort_linux_environment_slot";
+string ENV_LOAD_ERROR = "'std.environment.load' can only be called by 'std.sys.copy_environment'";
+string ENV_SLOT_ERROR =
+    "'std.environment.fort_linux_environment_slot' can only be called by 'std.environment.load'";
 
 // `n` when it is a `.ptr` or a `->ptr` node, and null otherwise. The checker gives such a node of
 // a span or a string the pseudo-field `.ptr`, and of a struct the field of that name.
@@ -2708,14 +2715,57 @@ fn is_args_init(ast.sym* s) bool {
     return s->kind == ast.sym_kind.s_fn && s->name == ARGS_FN && declared_in(s, ARGS_MODULE);
 }
 
-// Whether the checker checks the body of `str.from_cstr` or of `rt.args_init`, the two functions
-// that take `p[lo..hi]` of a raw pointer (D6.9).
-fn raw_span_allowed(checker* ck) bool {
+fn targets_linux(checker* ck) bool {
+    string mut os = "";
+    return session.config_get(ck->sess, "target_os", &os) && os == "linux";
+}
+
+fn in_linux_standard_body(checker* ck, string path, string name) bool {
+    return ck->in_function && ck->fn_sym != null && ck->fn_sym->name == name &&
+        ck->module != null && ck->module->path == path && !ck->module->interface &&
+        ck->set != null && modules.from_trusted_root(ck->set, path) && targets_linux(ck);
+}
+
+// Rejects a name of a compiler-owned function in a source position that cannot use it.
+fn compiler_name_error(checker* ck, ast.sym* s, bool direct_call) string {
+    if (is_args_init(s)) {
+        return ARGS_INIT_ERROR;
+    }
+    if (!declared_in(s, ENV_MODULE)) {
+        return "";
+    }
+    if (s->kind == ast.sym_kind.s_fn && s->name == ENV_LOAD_FN &&
+        !(direct_call && in_linux_standard_body(ck, ENV_COPY_MODULE, ENV_COPY_FN))) {
+        return ENV_LOAD_ERROR;
+    }
+    if (s->kind == ast.sym_kind.s_extern_fn && s->name == ENV_SLOT_FN &&
+        !(direct_call && in_linux_standard_body(ck, ENV_MODULE, ENV_LOAD_FN))) {
+        return ENV_SLOT_ERROR;
+    }
+    return "";
+}
+
+// Whether `ty` has exactly `depth` unmarked pointer levels over char.
+fn has_const_char_pointers(types.node* mut ty, u32 depth) bool {
+    for (u32 mut i = 0; i < depth; i += 1) {
+        if (ty->kind != types.type_kind.k_ptr || ty->is_own || ty->is_mut) {
+            return false;
+        }
+        ty = ty->elem;
+    }
+    return types.is_prim(ty, prim.prim_kind.prim_char);
+}
+
+// The standard bodies that can take a span of a raw pointer (D6.9).
+fn raw_span_allowed(checker* ck, types.node* ty) bool {
     if (!ck->in_function || ck->fn_sym == null || ck->module == null) {
         return false;
     }
     string name = ck->fn_sym->name;
     string path = ck->module->path;
+    if (path == ENV_COPY_MODULE && name == ENV_COPY_FN) {
+        return in_linux_standard_body(ck, path, name) && has_const_char_pointers(ty, 2);
+    }
     return (path == CSTR_MODULE && name == CSTR_FN) || (path == ARGS_MODULE && name == ARGS_FN);
 }
 
@@ -2962,9 +3012,7 @@ fn imported_name_loc(scope.binding* b) diag.loc {
     return b->loc;
 }
 
-// Reports each symbol import of the module `m` that names `std.rt.args_init` (D6.9), in each
-// module, and in a module that is not trusted each one that names a boundary function (D9.8). The
-// name of `std.rt.args_init` gets the error of D6.9 alone.
+// Checks symbol imports of compiler-owned functions and boundary functions (D6.9, D9.8).
 fn check_symbol_imports(checker mut* ck, modules.module* m) void {
     u64 mut k = 0;
     while (k < scope.count(&m->names)) {
@@ -2974,15 +3022,17 @@ fn check_symbol_imports(checker mut* ck, modules.module* m) void {
             continue;
         }
         ast.sym mut* s = sym_of_binding(ck, b);
-        if (s == null || s->kind != ast.sym_kind.s_fn) {
+        if (s == null) {
             continue;
         }
-        resolve_sym(ck, s);
-        bool start = is_args_init(s);
-        if (start) {
-            check_error(ck, imported_name_loc(b), ARGS_INIT_ERROR);
-        } else if (!modules.trusted(m) && is_boundary(ck, s)) {
-            report_boundary_name(ck, s, imported_name_loc(b));
+        string name_error = compiler_name_error(ck, s, false);
+        if (name_error.len != 0) {
+            check_error(ck, imported_name_loc(b), name_error);
+        } else if (s->kind == ast.sym_kind.s_fn) {
+            resolve_sym(ck, s);
+            if (!modules.trusted(m) && is_boundary(ck, s)) {
+                report_boundary_name(ck, s, imported_name_loc(b));
+            }
         }
     }
 }
@@ -3405,7 +3455,7 @@ fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
         return;
     }
     if (a.ty->kind == types.type_kind.k_ptr) {
-        if (!raw_span_allowed(ck)) {
+        if (!raw_span_allowed(ck, a.ty)) {
             // the bounds of a span of a pointer could reach past its object (D6.9)
             check_msg_begin(ck);
             msg_str(ck, "cannot take a span of ");
@@ -5710,6 +5760,11 @@ fn check_extern_agreement(checker mut* ck, ast.node* decl, ast.sym mut* s) bool 
 fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
     ast.node mut* decl = s->node;
     bool is_extern = s->kind == ast.sym_kind.s_extern_fn;
+    if (is_extern && s->name == "environ" && targets_linux(ck)) {
+        check_error(ck, decl->name_loc, "'environ' is a data symbol on Linux");
+        sym_fail(ck, s);
+        return;
+    }
     if (is_extern && is_reserved_c_name(s->name)) {
         // the compiler emits this definition
         check_msg_begin(ck);
