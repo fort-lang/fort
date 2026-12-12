@@ -263,6 +263,15 @@ call it.
   name that is not there is no failure. Returns `false` with the errno of `unsetenv`: `EINVAL`
   for an empty name or a name that contains `=`. A NUL in `name` limits it to its prefix.
   Ownership: none.
+- On Linux, `copy_environment` replaces the contents of an `environment_snapshot`. Its `bytes`
+  hold the entries in C vector order. One NUL ends each of its `count` entries. The caller owns
+  the buffer. It can read the copy after a later environment change. The function gives zero on
+  success, or an errno value and an empty snapshot on failure. A null vector is empty.
+
+  The source standard root reads the live `environ` data symbol. The bootstrap root uses a
+  dynamic lookup. The copy reads one slot at a time through the first null slot. It checks the
+  vector offsets and byte count against the signed 64-bit limit. A missing slot gives `ENOENT`.
+  A size failure gives `E2BIG`. The copy keeps no C pointer after it returns (D6.9, D9.8).
 - `run`: runs the command `argv` in a child process and waits for it. `argv[0]` names the
   program, which `execvp(3)` looks for in `PATH`. `env` holds pairs of a name and a value, which
   the child sets with `setenv(3)` before the exec; a pair that `setenv` refuses leaves the

@@ -4,6 +4,57 @@ import std.rt;
 import std.str;
 import std.strbuf;
 
+$if ($cfg(target_os) == "linux") {
+    import std.environment;
+}
+
+$if ($cfg(target_os) == "linux") {
+    // A slot holds one pointer. Keep its byte offset and the copied size in the i64 range.
+    u64 ENV_BYTES_MAX = 9223372036854775807;
+    u64 ENV_SLOTS_MAX = ENV_BYTES_MAX / sizeof(char*);
+    i32 ENV_TOO_LARGE = 7; // E2BIG
+
+    /// Holds a copy of the process environment. Each of its count entries ends in one NUL.
+    struct environment_snapshot {
+        strbuf.str_buf bytes;
+        u64 count;
+    }
+
+    /// Replaces the snapshot in out with the current environment.
+    /// Returns zero on success or an errno value and an empty snapshot on failure.
+    // C call environment.load: &entries names a live local that holds one char**.
+    // C call str.from_cstr: item and its NUL come from the writes: of environment.load.
+    // The calls in the copy cannot change or release the environment.
+    fn copy_environment(environment_snapshot mut* out) i32 {
+        strbuf.clear(&out->bytes);
+        out->count = 0;
+        char** mut entries = null;
+        if (!environment.load(&entries)) {
+            return libc.ENOENT;
+        }
+        if (entries == null) {
+            return 0;
+        }
+        for (u64 mut i = 0; i < ENV_SLOTS_MAX; i++) {
+            // The vector holds the next slot through its first null entry.
+            char*@ next = entries[i..i + 1];
+            char* item = next[0];
+            if (item == null) {
+                out->count = i;
+                return 0;
+            }
+            string value = str.from_cstr(item);
+            if (value.len >= ENV_BYTES_MAX - out->bytes.len) {
+                break;
+            }
+            strbuf.append(&out->bytes, value);
+            strbuf.push(&out->bytes, '\0');
+        }
+        strbuf.clear(&out->bytes);
+        return ENV_TOO_LARGE;
+    }
+}
+
 /// Flushes runtime output and exits with status code & 0xFF.
 /// Deferred statements in the calling function do not run.
 fn exit(i32 code) noreturn {

@@ -453,6 +453,8 @@ without a rewrite.
   long imports `fort.<path>` of D9.11 needs. No compiler of the chain gets `--target`: each one
   builds for its own built target, `std.os.TARGET` of its standard root (D14.1).
   The last source compiler builds working-tree HEAD as `fort`.
+  The Linux predecessor uses a separate standard root and the dynamic loader library. CMake
+  copies `tools/bootstrap_environment.ft.in` to `environment.ft` in that root.
 - `FORT_BOOTSTRAP0_BUILD_TESTS` (default OFF; every preset sets it ON) adds the C unit tests on
   linux and on darwin. The contract suites read the standard root of the chain's first pin
   (`build/<Host>/<preset>/bootstrap/bootstrap-1/std`). The chain's build of bootstrap-1 is the

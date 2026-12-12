@@ -1191,18 +1191,19 @@ Sections:
   only), a span, or a string; bounds are any integer type or untyped constants; the result is a span
   (or string) whose mutability is that of `e`'s elements. The runtime check is `0 <= lo <= hi <=
   len`, relative to the operand, not the original allocation. No span can be taken of a `void*`.
-  **A span of a raw pointer only in two functions.** Each span expression of a `T*` or a
-  `T mut*` is the error `cannot take a span of T*: a pointer has no length`, but in the body of
-  two functions of the standard library. A pointer holds no length, so the bounds of such a span
-  could reach past the object. The two functions take a pointer with no length that fort can
-  check (A7 of `ownership-design.md` 5.1): `str.from_cstr(char* p) string` makes
+  **Spans of raw pointers in the standard library.** Each span expression of a `T*` or a
+  `T mut*` is the error `cannot take a span of T*: a pointer has no length`, except in the
+  bodies below. A pointer holds no length, so the bounds can reach past the object.
+  `str.from_cstr(char* p) string` makes
   `p[0..libc.strlen(p)]` of a C string that C gave, or of the address of an element of a buffer
   that C wrote a C string into, as `getcwd` does, and it trusts that a NUL ends `p` inside its
   storage; it takes no `.ptr` (D3.5); and `rt.args_init(i32
-  argc, char* mut* argv)` makes `argv[0..argc]` from the values that C passes to `main`. In their
-  bodies, `p[lo..hi]` on a `T*` or a `T mut*` produces a
-  `T@` or a `T mut@` with no check, and `p[lo..]`, `p[..hi]` and `p[..]` stay errors. Each other
-  function, of `std` too, takes no span of a raw pointer. So the functions of `std.rt` that made
+  argc, char* mut* argv)` makes `argv[0..argc]` from the values that C passes to `main`.
+  On Linux, the body of `std.sys.copy_environment` in a standard source root can take a span
+  of a `char**`. It reads one vector slot at a time through the first null slot (D9.8).
+  In these bodies, `p[lo..hi]` on an allowed pointer type produces a span with no bounds check.
+  The forms `p[lo..]`, `p[..hi]` and `p[..]` stay errors. All other bodies reject a span of a
+  raw pointer. So the functions of `std.rt` that made
   a span of a pointer and a length take a span or a string: `rt.print_str` and `rt.panic` take a
   `string`, `rt.print_enum` takes an `enum_member@`, and `rt.scan` takes the span of its buffer.
   `rt.emit_cstr` and `rt.message_cstr` do not exist: a caller gives `str.from_cstr(p)` to
@@ -1251,6 +1252,8 @@ Sections:
   `str.from_cstr` outside `std`: 25 in `src`, 10 in `test/fort`, 3 in `test/lang/run` and 7 in
   `test/lang/fail`. On 2026-11-03 the coordinator ruled that each boundary function is
   trusted-only (D9.8); `str.from_cstr` is one, because its parameter is a `char*`.
+  Amended 2026-12-08: The Linux environment copy reads one slot of the current vector at a time.
+  The exception applies to `char**` in the body of `std.sys.copy_environment` only.
 
 ### D6.10 The arrow operator
 - owner: `core-language.md` (Expressions).
@@ -1755,6 +1758,12 @@ Sections:
     copies the bytes into storage of fort code and gives the copy gives no such value, when the
     copy holds no pointer, no span and no string to storage of C. A copy that holds one is the
     same case: the function gives that value, and the rule holds for it at any depth.
+     The Linux standard environment loader writes the current vector into a local of
+     `std.sys.copy_environment`. Only that body can call `std.environment.load`. Only the body
+     of that loader can call `std.environment.fort_linux_environment_slot`. Both bodies must
+     come from a standard source root. Source cannot import either symbol or use it as a
+     function value. The copy keeps the vector only while C cannot change it or release it.
+     The Linux data symbol `environ` cannot be declared as an extern function.
   - A function of a trusted module makes no load and no store through a pointer, a span or a
     string to storage of C after a call that can release that storage, or its row says why the
     call released no byte that the access reaches. The rule holds in the same way for storage
@@ -1882,8 +1891,9 @@ Sections:
   index. So it sees a declaration in a module that is not trusted, and in each branch of a `$if`. It
   reports those 15 names and no other name. Each other check of this decision reads the index of a
   compile. Such a check sees nothing in a branch of a `$if` that this compile does not take (D21.2).
-  The compiler that the lint runs takes a branch by its own target and by the `--cfg` options of a
-  language test. The `--target` option of the lint changes no key of `$cfg`. A program of
+  For a standard-root check, the lint passes the target of that root to the compiler. Other files
+  use the compiler's own target. The compiler also reads the `--cfg` options of a language test.
+  A program of
   `test/lang/fail` does not run, and a program that a test suite holds as text is outside the files
   of the lint, so they need no row. The interface file of a library writes `import extern;` first in
   the section of each trusted module that is not of `std` (D9.11). The reason: no rule can check C,
@@ -2492,10 +2502,8 @@ Sections:
   of another pointer to a
   pointee no larger, or of any pointer to `void*` (D3.14). No cast takes an integer to a pointer,
   and no cast takes a `void*` to a typed pointer, so arithmetic on the `u64` of an address gives
-  no pointer: `cast(cast(p, u64) + 8, i32*)` is an error. Only the bodies of `str.from_cstr` and
-  `rt.args_init` get a span from a raw pointer, with the two-bound form `p[lo..hi]` (D6.9); each
-  other span expression of a raw pointer is an error, and `p[lo..]`, `p[..hi]` and `p[..]` are
-  errors because a pointer has no length.
+  no pointer: `cast(cast(p, u64) + 8, i32*)` is an error. D6.9 lists the only bodies and pointer
+  types that can use `p[lo..hi]`. The forms `p[lo..]`, `p[..hi]` and `p[..]` are errors.
 - history: Amended 2026-10-31: a cast from a `u64` gave a pointer, so the arithmetic that this
   decision refuses on a pointer was legal on the `u64` of its address, and each module could take
   `p[lo..hi]` of a raw pointer. The user ruled "(A) Close R1-R7" (user, 2026-10-31).
@@ -2644,10 +2652,9 @@ Sections:
   runs between two operations of a run. A call of C that fort code makes returns one time to its
   caller, or it ends the process (D9.8, "Calls from C"). So the code after a call in a fort function
   runs at most one time for each run of the call. Control leaves a block only on one of the paths of
-  D7.8, or the process ends. The compiler has no option that removes a check (D10.6). Only
-  `str.from_cstr` and `rt.args_init` can write `p[lo..hi]` (D6.9), and only a trusted module calls
-  them, with a call row (D9.8), so a span beyond the object is case 3 of the trusted premise. The
-  compile errors are the four obligations of D17.11, which the type of a place selects: what the
+  D7.8, or the process ends. The compiler has no option that removes a check (D10.6). D6.9 gives
+  the bodies that can write `p[lo..hi]`. A span beyond the object is case 3 of the trusted premise.
+  The compile errors are the four obligations of D17.11, which the type of a place selects: what the
   compiler cannot prove is an error.
   There is no strict-aliasing rule:
   reading an object through a pointer to another type of the same size or a smaller one (`*cast(&x,
@@ -2717,8 +2724,8 @@ Sections:
   or more aligned, and no view adds or changes a pointer place, an argument of an `extern fn`
   included. D3.5: the `.ptr` of a span or a string is legal only as an operand of `==` or `!=` and
   as an argument of an `extern fn` in a trusted module, so no fort code loads or stores through
-  it. D6.9: only `str.from_cstr` and `rt.args_init` take a span of a raw pointer,
-  and no source calls `rt.args_init`. D10.4: no pointer arithmetic. D10.6: each index and each
+  it. D6.9 lists the only raw pointer spans. Source cannot call `rt.args_init`. D10.4: no pointer
+  arithmetic. D10.6: each index and each
   span expression of a fixed array, a span or a string is in bounds, and each place that goes
   through a pointer goes through a pointer that is not `null`. No option removes these checks.
   D9.8: only a trusted module
