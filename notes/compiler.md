@@ -1815,6 +1815,7 @@ came here.
   Revisit a block when a reaching input first arrives or weakens a fact.
   Calls and indirect stores clear the local Boolean facts. Storage markers clear one fact.
   Each body has its own reachability budget. Bodies reuse the reachability buffers.
+  The current value row uses the local count of the verified body.
   A body that exceeds its budget keeps its structural dependencies.
   An always-failing literal check stops traversal if both build modes keep the check.
   A check that release mode removes keeps its continuation.

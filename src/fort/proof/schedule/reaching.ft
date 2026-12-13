@@ -11,6 +11,7 @@ struct workspace {
     bool mut@ own queued;
     u32 mut@ own queue;
     u8 mut@ own inputs;
+    u8 mut@ own values;
     u64 left;
 }
 
@@ -29,6 +30,7 @@ fn drop(workspace mut* own scratch) void {
     del(scratch->queued);
     del(scratch->queue);
     del(scratch->inputs);
+    del(scratch->values);
     del(scratch);
 }
 
@@ -105,10 +107,16 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
     u32 count = fir.block_count(body);
     u64 size = cast(count, u64);
     u64 slots = cast(fir.local_count(body), u64);
-    if (count == 0 || slots > cast(model.MAX_LOCALS, u64) || size > scratch->reached.len ||
+    if (count == 0 || size > scratch->reached.len ||
         size * slots > scratch->inputs.len || !charge(scratch, size * (slots + 2))) {
         return false;
     }
+    // The value row fits in the checked input table.
+    if (slots > scratch->values.len) {
+        del(scratch->values);
+        scratch->values = new(u8, slots);
+    }
+    u8 mut@ values = scratch->values[..slots];
     for (u32 mut i = 0; i < count; i += 1) {
         scratch->reached[i] = false;
         scratch->queued[i] = false;
@@ -120,7 +128,6 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
     scratch->queued[0] = true;
     scratch->queue[0] = 0;
     u32 mut used = 1;
-    u8[model.MAX_LOCALS] mut values = {};
     while (used != 0) {
         used -= 1;
         u32 block = scratch->queue[used];
@@ -134,7 +141,7 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
         }
         for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
             if (!charge(scratch, 1) ||
-                !apply(body, fir.block_statement(body, block, i), values[..slots], scratch)) {
+                !apply(body, fir.block_statement(body, block, i), values, scratch)) {
                 return false;
             }
         }
@@ -143,7 +150,7 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
             continue;
         }
         if (term.kind == fir.term_kind.tk_switch) {
-            u8 value = boolean.operand(body, term.cond, values[..slots]);
+            u8 value = boolean.operand(body, term.cond, values);
             if (value != 0) {
                 term.cond = fir.operand_const(fir.const_bool(value == boolean.TRUE));
             }
@@ -152,7 +159,7 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
                     return false;
                 }
                 u32 selected = fir_verify.selected_target(body, &term);
-                if (selected >= count || !join(scratch, selected, values[..slots], &used)) {
+                if (selected >= count || !join(scratch, selected, values, &used)) {
                     return false;
                 }
                 continue;
@@ -160,7 +167,7 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
         }
         u32 mut target = 0;
         for (u32 mut edge = 0; fir.term_targets(body, &term, edge, &target); edge += 1) {
-            if (target >= count || !join(scratch, target, values[..slots], &used)) {
+            if (target >= count || !join(scratch, target, values, &used)) {
                 return false;
             }
         }
