@@ -3,14 +3,22 @@
 //! stdout:
 //| closure scheduler ok
 /// Checks the call graph and the order of callee validation.
+import fort.ast;
+import fort.consts;
 import fort.diag;
 import fort.fir;
+import fort.prim;
 import fort.proof;
+import fort.proof.field.summary as field_summary;
 import fort.proof.model;
 import fort.proof.program;
 import fort.proof.schedule;
+import fort.proof.schedule.reaching;
+import fort.proof.summary;
+import fort.types;
 import lower_env;
 import proof_env;
+import std.str;
 import std.strbuf;
 
 struct work {
@@ -159,13 +167,16 @@ fn cycles_supply_no_summary() void {
 }
 
 fn unresolved_calls_supply_no_summary() void {
-    string[7] lines = {
+    string[10] lines = {
         "import extern;",
         "extern fn foreign(i32* value) i32*;",
         "fn missing(i32* value) i32* { return value; }",
         "fn wrap(i32* value) i32* { return missing(value); }",
         "fn host(i32* value) i32* { return foreign(value); }",
-        "fn indirect(fn (i32*) i32* cb, i32* value) i32* { return cb(value); }",
+        "fn indirect(fn (i32*) i32* cb, i32* value) i32* {",
+        "    i32* view = missing(value);",
+        "    return cb(view);",
+        "}",
         "fn main() i32 { return 0; }",
     };
     string[4] names = {"main", "wrap", "host", "indirect"};
@@ -174,11 +185,30 @@ fn unresolved_calls_supply_no_summary() void {
     schedule.graph mut* own edges = schedule.make();
     defer schedule.drop_made(move(edges));
     assert(schedule.build(context->closure[..], edges));
-    assert(edges->sites.len == 3 && edges->direct == 0 && edges->edges == 0);
-    assert(edges->missing == 1 && edges->foreign == 1 && edges->indirect == 1);
+    assert(edges->sites.len == 4 && edges->direct == 0 && edges->edges == 0);
+    assert(edges->missing == 2 && edges->foreign == 1 && edges->indirect == 1);
     assert(edges->sites[0].kind == schedule.boundary.missing);
     assert(edges->sites[1].kind == schedule.boundary.foreign);
-    assert(edges->sites[2].kind == schedule.boundary.indirect);
+    for (u64 mut i = 0; i < edges->nodes.len; i += 1) {
+        assert(edges->nodes[i].first_field == edges->sites.len);
+        assert(edges->nodes[i].mode == model.replay_mode.unclassified);
+    }
+    assert(schedule.call_sites(edges, 0).len == 0);
+    assert(schedule.call_sites(edges, 1)[0].kind == schedule.boundary.missing);
+    assert(schedule.call_sites(edges, 2)[0].kind == schedule.boundary.foreign);
+    schedule.site@ mixed = schedule.call_sites(edges, 3);
+    assert(mixed.len == 2);
+    assert(mixed[0].kind == schedule.boundary.missing);
+    assert(mixed[1].kind == schedule.boundary.indirect);
+    model.summary_budget mut work = {.left = 2};
+    diag.loc at = model.location(context->closure[3]);
+    assert(schedule.find_site(edges, 3, mixed[0].block, mixed[0].position, &work, at).kind ==
+        schedule.boundary.missing);
+    assert(!work.exhausted && work.left == 0);
+    work = model.summary_budget{.left = 1};
+    assert(schedule.find_site(edges, 3, mixed[1].block, mixed[1].position, &work, at).kind ==
+        schedule.boundary.indirect);
+    assert(!work.exhausted && work.left == 0);
     model.result missing = proof_env.prove(context);
     assert(missing.outcome == model.outcome.incomplete);
     assert(missing.reason == model.reason.missing_summary && missing.at.line == 4);
@@ -191,6 +221,252 @@ fn unresolved_calls_supply_no_summary() void {
     assert(schedule.build(context->closure[..], changed));
     assert(changed->sites[0].kind == schedule.boundary.invalid);
     stmt->value.callee = fir.callee_kind.cl_fn;
+}
+
+fn field_mode_selectors_keep_first_site_order() void {
+    string[5] lines = {
+        "fn main() i32 { return 0; }",
+        "fn first() void {}",
+        "fn second() void {}",
+        "fn scalar() i32 { return 0; }",
+        "struct box { i32* view; }",
+    };
+    string[4] names = {"main", "first", "second", "scalar"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* first = context->closure[1];
+    fir.func* second = context->closure[2];
+    fir.func* scalar = context->closure[3];
+    assert(first->ty == second->ty);
+    types.table mut* own others = types.table_make();
+    defer types.table_drop_made(move(others));
+    ast.sym mut twin = *first->sym;
+    twin.ty = types.type_fn(others, first->ty->elem, first->ty->params, false);
+    assert(twin.ty != first->ty && types.type_equal(twin.ty, first->ty));
+    fir.operand alias = fir.operand_const(fir.const_fn(&twin));
+    fir.operand first_value = fir.operand_const(fir.const_fn(first->sym));
+    fir.operand second_value = fir.operand_const(fir.const_fn(second->sym));
+    fir.operand scalar_value = fir.operand_const(fir.const_fn(scalar->sym));
+    fir.rvalue[8] calls = {
+        fir.rvalue_call_fn(first->sym, 0, 0),
+        fir.rvalue_call_value(first_value, 0, 0),
+        fir.rvalue_call_fn(second->sym, 0, 0),
+        fir.rvalue_call_fn(first->sym, 0, 0),
+        fir.rvalue_call_value(second_value, 0, 0),
+        fir.rvalue_call_value(alias, 0, 0),
+        fir.rvalue_call_value(alias, 0, 0),
+        fir.rvalue_call_value(scalar_value, 0, 0),
+    };
+    diag.loc at = {.line = 100, .col = 2};
+    u32 discard = fir.local_add(entry, first->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 value = fir.local_add(entry, scalar->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 block = fir.block_new(entry);
+    for (u64 mut i = 0; i < calls.len; i += 1) {
+        u32 local = i == calls.len - 1 ? value : discard;
+        fir.block_append(entry, block, fir.stmt_assign(fir.place_local(local), calls[i], at, 0));
+    }
+    fir.block_set_terminator(entry, block, fir.term_unreachable(at, 0));
+    fir.func mut* void_caller = &context->bodies[1];
+    u32 void_block = fir.block_new(void_caller);
+    u32 void_sink = fir.local_add(void_caller, first->ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.block_append(void_caller, void_block, fir.stmt_assign(fir.place_local(void_sink),
+        fir.rvalue_call_value(first_value, 0, 0), at, 0));
+    fir.block_set_terminator(void_caller, void_block, fir.term_unreachable(at, 0));
+    fir.func mut* other = &context->bodies[3];
+    u32 other_block = fir.block_new(other);
+    u32 other_sink = fir.local_add(other, first->ty->elem, fir.local_kind.lk_temp, null, at);
+    types.node* pointer = types.type_ptr(others, first->ty, false, false);
+    u32 holder = fir.local_add(other, pointer, fir.local_kind.lk_temp, null, at);
+    fir.operand projected = fir.operand_copy(fir.place_deref(other, fir.place_local(holder)));
+    fir.block_append(other, other_block, fir.stmt_assign(fir.place_local(other_sink),
+        fir.rvalue_call_value(projected, 0, 0), at, 0));
+    fir.block_set_terminator(other, other_block, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    u64 other_site = calls.len + 1;
+    assert(edges->sites.len == other_site + 1 && edges->nodes[0].first_field == 0);
+    assert(edges->sites[0].next_field == 1 && edges->sites[1].next_field == 2);
+    assert(edges->sites[2].next_field == 4 && edges->sites[4].next_field == 5);
+    assert(edges->sites[5].next_field == 6 && edges->sites[6].next_field == edges->sites.len);
+    assert(edges->nodes[1].first_field == edges->sites.len);
+    assert(edges->nodes[1].mode == model.replay_mode.unclassified);
+    assert(edges->nodes[3].first_field == other_site);
+    assert(edges->sites[other_site].next_field == edges->sites.len);
+
+    bool@ checked = {};
+    model.summary_budget mut scalar_graph = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        false, &scalar_graph));
+    assert(edges->sites.len == other_site + 1 && edges->nodes[0].first_field == edges->sites.len);
+    assert(edges->nodes[3].first_field == edges->sites.len);
+    assert(edges->nodes[3].mode == model.replay_mode.unclassified);
+
+    model.summary_budget mut field_graph = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked, true,
+        &field_graph));
+    assert(edges->nodes[0].first_field == edges->sites.len);
+    assert(edges->nodes[3].first_field == other_site);
+    assert(edges->nodes[3].mode == model.replay_mode.selectors);
+    assert(field_graph.left == scalar_graph.left);
+
+    bool[4] independent = {false, false, false, true};
+    model.summary_budget mut independent_graph = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, independent[..], true,
+        &independent_graph));
+    assert(edges->sites.len == other_site + 1 && edges->nodes[3].first_field == edges->sites.len);
+    assert(edges->nodes[3].mode == model.replay_mode.unclassified);
+    assert(independent_graph.left == scalar_graph.left);
+
+    types.node* box = lower_env.decl(context->lower, "box")->sym->ty;
+    fir.local_add(other, box, fir.local_kind.lk_temp, null, at);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_graph = model.summary_budget{.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked, true,
+        &field_graph));
+    assert(edges->nodes[3].mode == model.replay_mode.field);
+    assert(edges->nodes[3].first_field == edges->sites.len);
+    assert(field_graph.left == scalar_graph.left);
+    model.summary_budget mut mode_work = {.left = cast(fir.local_count(other), u64)};
+    proof.diagnostic_search scan = {.bodies = context->closure[..], .edges = edges,
+        .field_mode = true, .work = &mode_work};
+    assert(proof.uses_field_replay(&scan, 3));
+    assert(!mode_work.exhausted && mode_work.left == 0);
+}
+
+fn projection_keys_charge_only_diagnostic_work() void {
+    string[3] lines = {"fn main() i32 { return 0; }",
+        "fn caller() i32 { return 0; }", "fn callee() void {}"};
+    string[3] names = {"main", "caller", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* caller = &context->bodies[1];
+    types.node* signature = context->closure[2]->ty;
+    types.table mut* own other_types = types.table_make();
+    defer types.table_drop_made(move(other_types));
+    types.node* twin = types.type_fn(other_types, signature->elem, signature->params, false);
+    types.node* pointer = types.type_ptr(caller->tt, signature, false, false);
+    types.node* other_pointer = types.type_ptr(other_types, twin, false, false);
+    diag.loc at = {.line = 120, .col = 4};
+    u32 holder = fir.local_add(caller, pointer, fir.local_kind.lk_temp, null, at);
+    u32 other = fir.local_add(caller, other_pointer, fir.local_kind.lk_temp, null, at);
+    u32 sink = fir.local_add(caller, signature->elem, fir.local_kind.lk_temp, null, at);
+    fir.place first = fir.place_deref(caller, fir.place_local(holder));
+    fir.place second = fir.place_deref(caller, fir.place_local(holder));
+    fir.place mut third = first;
+    third.local = other;
+    assert(first.proj_first != second.proj_first);
+    assert(twin != signature && types.type_equal(twin, signature));
+    fir.place[9] sources = {first, second, third, first, second, third, second, third, first};
+    u32 block = fir.block_new(caller);
+    for (u64 mut i = 0; i < sources.len; i += 1) {
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(sources[i]), 0, 0);
+        fir.block_append(caller, block, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    fir.block_set_terminator(caller, block, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ checked = {};
+    model.summary_budget mut scalar_graph = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        false, &scalar_graph));
+    model.summary_budget mut field_graph = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        true, &field_graph));
+    assert(edges->sites.len == sources.len && edges->nodes[1].first_field == 0);
+    assert(edges->sites[0].next_field == 1 && edges->sites[2].next_field == 3);
+    assert(field_graph.left == scalar_graph.left);
+    schedule.projection_types mut projected = {};
+    model.summary_budget mut work = {.left = 3};
+    for (u64 mut i = 0; i < sources.len; i += 1) {
+        fir.statement* stmt = fir.block_statement(caller, block, cast(i, u32));
+        types.node* expected = sources[i].local == other ? twin : signature;
+        assert(schedule.indirect_selector_type(caller, stmt, &projected, &work) == expected);
+    }
+    assert(!work.exhausted && work.left == 0);
+
+    projected = schedule.projection_types{};
+    work = model.summary_budget{.left = 2};
+    for (u32 mut i = 0; i < 2; i += 1) {
+        fir.statement* stmt = fir.block_statement(caller, block, i);
+        assert(schedule.indirect_selector_type(caller, stmt, &projected, &work) == signature);
+    }
+    fir.statement* stopped = fir.block_statement(caller, block, 2);
+    assert(schedule.indirect_selector_type(caller, stopped, &projected, &work) == null);
+    assert(work.exhausted && work.at.line == at.line && work.at.col == at.col);
+    assert(projected.used == 2);
+
+    u32 more = fir.block_new(caller);
+    fir.place mut latest = first;
+    fir.place mut prior = first;
+    for (u32 mut i = 0; i < 10; i += 1) {
+        fir.place mut extra = first;
+        extra.local = fir.local_add(caller, pointer, fir.local_kind.lk_temp, null, at);
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(extra), 0, 0);
+        fir.block_append(caller, more, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+        prior = latest;
+        latest = extra;
+    }
+    fir.place[5] repeated = {latest, third, prior, prior, latest};
+    for (u64 mut i = 0; i < repeated.len; i += 1) {
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(repeated[i]), 0, 0);
+        fir.block_append(caller, more, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    fir.block_set_terminator(caller, more, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    scalar_graph = model.summary_budget{.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        false, &scalar_graph));
+    field_graph = model.summary_budget{.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        true, &field_graph));
+    assert(edges->sites.len == sources.len + 10 + repeated.len);
+    assert(edges->sites[0].next_field == 1 && edges->sites[2].next_field == 3);
+    assert(field_graph.left == scalar_graph.left);
+    projected = schedule.projection_types{};
+    work = model.summary_budget{.left = 13};
+    for (u64 mut i = 0; i < edges->sites.len; i += 1) {
+        schedule.site selected = edges->sites[i];
+        fir.statement* stmt = fir.block_statement(caller, selected.block, selected.position);
+        types.node* expected = stmt->value.callee_op.place.local == other ? twin : signature;
+        assert(schedule.indirect_selector_type(caller, stmt, &projected, &work) == expected);
+    }
+    assert(!work.exhausted && work.left == 0);
+}
+
+fn unreachable_first_site_keeps_the_reachable_selector() void {
+    string[3] lines = {"fn main() i32 { return 0; }", "fn caller() i32 { return 0; }",
+        "fn leaf() void {}"};
+    string[3] names = {"main", "caller", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* caller = &context->bodies[1];
+    fir.func* leaf = context->closure[2];
+    diag.loc at = {.line = 107, .col = 3};
+    u32 discard = fir.local_add(caller, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.rvalue call = fir.rvalue_call_fn(leaf->sym, 0, 0);
+    fir.statement stmt = fir.stmt_assign(fir.place_local(discard), call, at, 0);
+    fir.terminator returned = fir.block_at(caller, 0)->term;
+    u32 dead = fir.block_new(caller);
+    u32 live = fir.block_new(caller);
+    fir.block_mut(caller, 0)->term = fir.term_goto(live, at, 0);
+    fir.block_append(caller, dead, stmt);
+    fir.block_set_terminator(caller, dead, fir.term_unreachable(at, 0));
+    fir.block_append(caller, live, stmt);
+    fir.block_set_terminator(caller, live, returned);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ checked = {};
+    model.summary_budget mut work = {.left = 1024};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked, true, &work));
+    assert(edges->sites.len == 2 && edges->nodes[1].reachability_scanned);
+    assert(edges->sites[0].block == dead && !edges->sites[0].required);
+    assert(edges->sites[1].block == live && edges->sites[1].required);
+    assert(edges->nodes[1].first_field == 1 && edges->sites[1].next_field == edges->sites.len);
 }
 
 fn a_dead_call_stays_in_the_structural_graph() void {
@@ -1110,6 +1386,25 @@ fn pad_guard_return(fir.func mut* body, u32 block) void {
     fir.block_set_terminator(body, block, term);
 }
 
+// The reachability table exceeds its work limit. Two summary walks fit.
+fn pad_guard_blocks(fir.func mut* body, u32 block) void {
+    fir.terminator returned = fir.block_at(body, block)->term;
+    assert(returned.kind == fir.term_kind.tk_return);
+    u32 mut prior = block;
+    for (u32 mut i = 0; i < 12000; i += 1) {
+        u32 next = fir.block_new(body);
+        fir.block_mut(body, prior)->term = fir.term_goto(next, returned.loc, returned.stmt);
+        fir.block_mut(body, prior)->terminated = true;
+        prior = next;
+    }
+    fir.block_set_terminator(body, prior, returned);
+    u64 blocks = cast(fir.block_count(body), u64);
+    u64 cells = blocks * cast(fir.local_count(body), u64);
+    reaching.workspace mut* own scratch = reaching.make(blocks, cells);
+    defer reaching.drop(move(scratch));
+    assert(!reaching.boolean_blocks(body, scratch, fir.block_count(body)));
+}
+
 fn check_cross_block_guard(guard_padding padding) void {
     string[18] lines = {
         "fn bad(i32 mut* value) i32* {",
@@ -1152,7 +1447,7 @@ fn check_cross_block_guard(guard_padding padding) void {
             returned += 1;
         }
         assert(returned < fir.block_count(helper));
-        pad_guard_return(helper, returned);
+        pad_guard_blocks(helper, returned);
     }
     assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
     assert(schedule.build_reaching(context->closure[..], edges, 0,
@@ -1200,7 +1495,7 @@ fn check_helper_budget(bool large_first, bool writes, bool dependency) void {
         large_first ? first[0 .. count] : last[0 .. count]);
     defer proof_env.drop_made(move(context));
     u64 large = large_first ? 1 : 3;
-    pad_guard_return(&context->bodies[large], 0);
+    pad_guard_blocks(&context->bodies[large], 0);
     schedule.measurement mut measured = {};
     model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
         &measured);
@@ -1268,6 +1563,66 @@ fn check_weakened_guards() void {
     }
 }
 
+fn structural_reaching_charges_literal_arms() void {
+    string[1] lines = {"fn main() i32 { return 0; }"};
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    assert(returned.kind == fir.term_kind.tk_return);
+    u32 live = fir.block_new(body);
+    u32 dead = fir.block_new(body);
+    fir.block_set_terminator(body, live, returned);
+    fir.block_set_terminator(body, dead, fir.term_unreachable(returned.loc, returned.stmt));
+    u32 arm = fir.arm_push(body, consts.cv_from_bool(true), live);
+    fir.arm_push(body, consts.cv_from_bool(false), dead);
+    fir.block_mut(body, 0)->term = fir.term_switch(fir.operand_const(fir.const_bool(true)),
+        arm, 2, dead, returned.loc, returned.stmt);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+
+    reaching.workspace mut* own facts = reaching.make(3, 0);
+    defer reaching.drop(move(facts));
+    assert(reaching.blocks(body, facts));
+    assert(facts->reached[0] && facts->reached[live] && !facts->reached[dead]);
+    // Charge three resets, two visits, two arm reads, and one edge.
+    assert(facts->left == reaching.MAX_WORK - 8);
+}
+
+fn structural_reaching_checks_continuations(fir.check_kind kind, bool value, bool reaches) void {
+    string[1] lines = {"fn main() i32 { return 0; }"};
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    assert(returned.kind == fir.term_kind.tk_return);
+    u32 next = fir.block_new(body);
+    fir.block_set_terminator(body, next, returned);
+    u32 mut first = 0;
+    u32 mut count = 0;
+    if (kind == fir.check_kind.chk_shift) {
+        types.node* wide = types.type_prim(body->tt, prim.prim_kind.prim_i64);
+        first = fir.operand_push(body, fir.operand_const(fir.const_int(wide,
+            consts.cv_from_i64(32))));
+        fir.operand_push(body, fir.operand_const(fir.const_bytes("i32")));
+        count = 2;
+    } else {
+        assert(kind == fir.check_kind.chk_user);
+        first = fir.operand_push(body, fir.operand_const(fir.const_bytes("condition")));
+        count = 1;
+    }
+    fir.operand condition = fir.operand_const(fir.const_bool(value));
+    fir.block_mut(body, 0)->term =
+        fir.term_check(condition, kind, first, count, next, returned.loc, returned.stmt);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+
+    reaching.workspace mut* own facts = reaching.make(2, 0);
+    defer reaching.drop(move(facts));
+    assert(reaching.blocks(body, facts));
+    assert(facts->reached[0] && facts->reached[next] == reaches);
+}
+
 fn a_reachability_limit_keeps_calls() void {
     string[8] lines = {
         "fn leaf(i32* value) i32* { return value; }",
@@ -1302,10 +1657,37 @@ fn a_reachability_limit_keeps_calls() void {
         fir.block_append(body, 0, assignment);
     }
     fir.block_set_terminator(body, 0, term);
+    fir.statement call = *fir.block_statement(body, block, position);
+    u32 dead = fir.block_new(body);
+    fir.block_append(body, dead, call);
+    fir.block_set_terminator(body, dead, fir.term_unreachable(term.loc, term.stmt));
 
     assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
     assert(schedule.build_reaching(context->closure[..], edges, 0, none));
-    assert(edges->sites.len == 1 && edges->sites[0].required);
+    assert(edges->sites.len == 2 && edges->sites[0].required);
+    assert(edges->sites[1].block == dead && !edges->sites[1].required);
+    assert(edges->sites[0].block == block && edges->sites[0].position == position);
+
+    // Move the first terminator past a path that exhausts the structural budget.
+    fir.block_mut(body, 0)->terminated = false;
+    u32 mut prior = 0;
+    for (u32 mut i = 0; i < 22000; i += 1) {
+        u32 next = fir.block_new(body);
+        fir.block_set_terminator(body, prior, fir.term_goto(next, term.loc, term.stmt));
+        prior = next;
+    }
+    fir.block_set_terminator(body, prior, term);
+    u64 blocks = cast(fir.block_count(body), u64);
+    u64 locals = cast(fir.local_count(body), u64);
+    assert(blocks * (locals + 2) > reaching.MAX_WORK);
+    reaching.workspace mut* own facts = reaching.make(blocks, blocks * locals);
+    defer reaching.drop(move(facts));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(!reaching.blocks(body, facts));
+    assert(facts->reached[0] && !facts->reached[block]);
+    assert(schedule.build_reaching(context->closure[..], edges, 0, none));
+    assert(edges->sites.len == 2 && edges->sites[0].required);
+    assert(edges->sites[1].block == dead && edges->sites[1].required);
     assert(edges->sites[0].block == block && edges->sites[0].position == position);
 }
 
@@ -1401,7 +1783,52 @@ fn a_blocked_cycle_has_no_recorded_failure() void {
     assert(verdict.reason == model.reason.missing_summary && verdict.at.line == 1);
 }
 
+fn lookup_charges_each_bucket() void {
+    types.table mut* own tt = types.table_make();
+    defer types.table_drop_made(move(tt));
+    types.node*@ params = {};
+    types.node* signature = types.type_fn(tt, types.type_void(tt), params, false);
+    ast.sym mut first_symbol = {
+        .name = "same", .has_name_hash = true, .name_hash = str.hash("same"),
+        .ty = signature,
+    };
+    ast.sym mut second_symbol = first_symbol;
+    fir.func mut* own first = fir.func_make();
+    defer fir.func_drop_made(move(first));
+    first->sym = &first_symbol;
+    first->ty = signature;
+    fir.func mut* own second = fir.func_make();
+    defer fir.func_drop_made(move(second));
+    second->sym = &second_symbol;
+    second->ty = signature;
+    fir.func*[2] bodies = {first, second};
+    u64[5] mut table = {};
+    assert(schedule.index(bodies[..], table[..], null));
+
+    summary.relation[2] mut known = {{.body = first}, {.body = second}};
+    diag.loc at = {.line = 7, .col = 11};
+    model.summary_budget mut work = {.left = 1, .bodies = bodies[..], .directory = table[..]};
+    assert(summary.find_limited(known[..], &second_symbol, &work, at).body == null);
+    assert(work.exhausted && work.at.line == 7 && work.at.col == 11);
+
+    work = model.summary_budget{.left = 2, .bodies = bodies[..], .directory = table[..]};
+    assert(summary.find_limited(known[..], &second_symbol, &work, at).body == bodies[1]);
+    assert(work.left == 0 && !work.exhausted);
+
+    known[1].body = first;
+    work.left = 2;
+    assert(summary.find_limited(known[..], &second_symbol, &work, at).body == null);
+    field_summary.relation[2] fields = {{.body = first}, {.body = second}};
+    work.left = 2;
+    assert(field_summary.call_body(fields[..], known[..], &second_symbol, &work, at) == bodies[1]);
+    assert(work.left == 0 && !work.exhausted);
+}
+
 fn main() i32 {
+    field_mode_selectors_keep_first_site_order();
+    projection_keys_charge_only_diagnostic_work();
+    unreachable_first_site_keeps_the_reachable_selector();
+    lookup_charges_each_bucket();
     u64[2] counts = {64, 65};
     for (u64 count : counts) {
         chain(count, false, false, false);
@@ -1530,6 +1957,10 @@ fn main() i32 {
         check_helper_budget(large_first, true, true);
     }
     check_weakened_guards();
+    structural_reaching_charges_literal_arms();
+    structural_reaching_checks_continuations(fir.check_kind.chk_user, false, false);
+    structural_reaching_checks_continuations(fir.check_kind.chk_user, true, true);
+    structural_reaching_checks_continuations(fir.check_kind.chk_shift, true, true);
     a_reachability_limit_keeps_calls();
     check_scalar_pointer_field_store(false);
     check_scalar_pointer_field_store(true);

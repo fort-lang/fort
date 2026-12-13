@@ -4,6 +4,7 @@ import fort.fir;
 import fort.proof.field.summary as field_summary;
 import fort.proof.loops.state;
 import fort.proof.model;
+import fort.proof.visits;
 import fort.types;
 
 fn success() model.result {
@@ -162,7 +163,8 @@ fn object_value(fir.func* root, fir.func* body, fir.rvalue value, state.frame* f
 }
 
 fn call(fir.func* root, fir.func* body, fir.rvalue value, state.frame mut* flow,
-    field_summary.relation@ known, u32 mut* work, u64 depth, diag.loc at,
+    field_summary.relation@ known, u32 mut* work, visits.cache mut* saved_visits,
+    u64 depth, diag.loc at,
     bool mut* outward_write) model.result {
     if (value.callee != fir.callee_kind.cl_fn) {
         return model.missing(model.reason.unsupported, at);
@@ -207,7 +209,8 @@ fn call(fir.func* root, fir.func* body, fir.rvalue value, state.frame mut* flow,
     state.cell[model.MAX_LOCALS] saved = flow->slots;
     flow->slots = arguments;
     bool mut written = false;
-    model.result checked = walk(root, called, flow, known, work, depth + 1, &written);
+    model.result checked = walk(root, called, flow, known, work, saved_visits,
+        depth + 1, &written);
     flow->slots = saved;
     *outward_write = *outward_write || written;
     if (checked.outcome == model.outcome.proved && written &&
@@ -218,7 +221,8 @@ fn call(fir.func* root, fir.func* body, fir.rvalue value, state.frame mut* flow,
 }
 
 fn apply(fir.func* root, fir.func* body, fir.statement* stmt, state.frame mut* flow,
-    field_summary.relation@ known, u32 mut* work, u64 depth, bool mut* written) model.result {
+    field_summary.relation@ known, u32 mut* work, visits.cache mut* saved_visits,
+    u64 depth, bool mut* written) model.result {
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
         if (stmt->local == 0 ||
             (!model.borrowed(fir.local_at(body, stmt->local)->ty) &&
@@ -262,7 +266,8 @@ fn apply(fir.func* root, fir.func* body, fir.statement* stmt, state.frame mut* f
     state.cell mut next = {.active = true, .initialized = true};
     model.result mut checked = success();
     if (stmt->value.kind == fir.rvalue_kind.rv_call && ty->kind == types.type_kind.k_void) {
-        checked = call(root, body, stmt->value, flow, known, work, depth, stmt->loc, written);
+        checked = call(root, body, stmt->value, flow, known, work, saved_visits, depth,
+            stmt->loc, written);
     } else if (state.object_reference(ty)) {
         checked = object_value(root, body, stmt->value, flow, stmt->loc, &next.object);
     } else if (model.borrowed(ty) && stmt->value.kind == fir.rvalue_kind.rv_use &&
@@ -279,11 +284,15 @@ fn apply(fir.func* root, fir.func* body, fir.statement* stmt, state.frame mut* f
 }
 
 fn walk(fir.func* root, fir.func* body, state.frame mut* flow,
-    field_summary.relation@ known, u32 mut* work, u64 depth, bool mut* written) model.result {
-    bool[model.MAX_BLOCKS] mut visited = {};
+    field_summary.relation@ known, u32 mut* work, visits.cache mut* saved_visits,
+    u64 depth, bool mut* written) model.result {
+    bool mut@ visited = visits.acquire(saved_visits, depth - 1, body);
+    u32 mut marked = 0;
+    defer visits.clear_path(body, visited, marked);
     u32 mut cursor = 0;
     while (!visited[cursor]) {
         visited[cursor] = true;
+        marked += 1;
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
@@ -291,7 +300,7 @@ fn walk(fir.func* root, fir.func* body, state.frame mut* flow,
             if (checked.outcome != model.outcome.proved) {
                 return checked;
             }
-            checked = apply(root, body, stmt, flow, known, work, depth, written);
+            checked = apply(root, body, stmt, flow, known, work, saved_visits, depth, written);
             if (checked.outcome != model.outcome.proved) {
                 return checked;
             }

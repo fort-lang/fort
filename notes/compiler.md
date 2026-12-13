@@ -773,6 +773,8 @@ came here.
   It validates the direct callee certificates before loop inference and checking.
   Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
   The field loop path checks the same finite state after each checked void call and at each loop edge.
+  Field calls reuse visit tables by call depth within each loop traversal.
+  Each call clears the marks on its path before the next call uses the table.
   It supports one named container with one borrowed `i32*` field. Parameter cells remain separate.
   Release retires both field and local sources. A field replacement reads no prior borrow.
   Repeated container storage entry stays incomplete.
@@ -827,6 +829,15 @@ came here.
   Flat borrowed `i32*` fields are supported. Other field layouts give incomplete proof.
   The field path permits 16 fields and 256 certificate operations per body.
   Replay stops with incomplete proof after 16,384 statements and terminators across calls.
+  Raw, scalar, and field replay keep visit tables by active frame depth. Sequential calls reuse
+  their capacity. Each exit clears only the marks on its verified path. Replay records the
+  blocks that it visits, including blocks on selected switch arms.
+  Diagnostic replay grows each frame's tables geometrically. It charges both tables at their
+  allocated capacity and exposes only the current body's block count.
+  Scalar diagnostic replay starts in the cache at depth zero.
+  Summary inference and validation use a separate exact-size table.
+  The cache drains its frame span at the proof boundary. The drop of each frame releases both
+  visit tables (D17.9).
 - **Span proof reads a stored header after its bound calls** (D6.3, D17.22).
   `proof.span` gives each local header separate storage from its designated allocation.
   Borrowed parameters copy references and keep those header identities.
@@ -849,6 +860,10 @@ came here.
   `proof.span.induction` checks the FIR path from the true edge of `i < count` to its back edge.
   The path preserves the count, span headers, and identities. Its last write to the index adds one.
   Replay checks the first iteration with its actual index. It checks the remaining accesses over the index interval.
+  Span calls reuse block marks by call depth. They record the actual blocks on each path.
+  After counted replay succeeds, clear the head mark before checking the exit.
+  Frame cleanup clears the recorded marks without following new edges.
+  Counted validation uses a separate scratch table. It clears only its checked prefix.
   Each symbolic access needs a live source and a byte window that covers all its elements.
   Executable replay continues past an overflow guard only when it proves the condition false.
   An unknown or true overflow condition requires a separate proof of the failure path.
@@ -1814,10 +1829,15 @@ came here.
   Reaching edges carry facts between blocks. A join keeps only values that agree.
   Revisit a block when a reaching input first arrives or weakens a fact.
   Calls and indirect stores clear the local Boolean facts. Storage markers clear one fact.
-  Each body has its own reachability budget. Bodies reuse the reachability buffers.
+  The Boolean walk has a 65,536-unit limit per body. Bodies reuse the reachability buffers.
   The current value row uses the local count of the verified body.
-  A body that exceeds its budget keeps its structural dependencies.
-  An always-failing literal check stops traversal if both build modes keep the check.
+  Boolean operand facts use literals and direct local copies.
+  The walk rejects a projected copy before it reads the type of the place.
+  If the Boolean walk stops, reset its marks and walk the structural successors.
+  The structural walk takes only the selected edge of a literal switch (V9).
+  Its 65,536-unit limit covers block resets, visits, edges, and the full literal arm search.
+  If both walks stop, keep all dependencies and mode selectors.
+  Both walks stop at an always-failing literal check if both build modes keep the check.
   A check that release mode removes keeps its continuation.
   The entry has no relation. Its call sites stay in the graph without scheduling dependencies.
   The entry uses no scheduling reachability work.
@@ -1831,6 +1851,12 @@ came here.
   A copy from a readable empty owner makes a known empty borrow.
   It checks the members in FIR body order. It publishes a recursive component only after
   the checker accepts each member and input case.
+  A recursive proposal waits only for the unresolved origin of its returned borrow.
+  A copy can carry that wait. A retry can wait for a different case.
+  An established origin stays fixed. Borrow origins do not change the Boolean path.
+  A shared position table locates each peer by its verified body index.
+  The current member list checks the position before the proposal uses a case dependency.
+  Independent validation also checks calls whose results the proposal discards.
   An absent relation cannot change a caller's state. A blocked caller checks its reaching
   operations in order. This includes available scalar and void callees.
   Scalar and field diagnostics use the admitted declaration of a returning scalar foreign call.
@@ -1845,6 +1871,49 @@ came here.
   In field mode, a helper with field storage uses field replay for its diagnostic prefix.
   A helper that can call a checked field relation also uses field replay for its prefix.
   Diagnostics use the checked relations after the ready queue drains.
+  A helper still uses these storage and void rules when no field relation was published.
+  Without a published field relation, the diagnostic mode selection skips the call scan.
+  The graph uses the same static mode rules. Only a body whose mode depends on its calls
+  can receive selectors. Entry replay has a fixed mode. An independently checked body needs no
+  selectors. The summary graph needs at least one possible publisher before it builds selectors.
+  A possible publisher needs a non-entry body, a void result, and a supported parameter count.
+  Trace sizing and ready validation reuse eligibility for each exact signature pointer.
+  Verified body count bounds the storage for those eligibility results.
+  At the first possible selector, the graph classifies at most 256 verified locals in the body.
+  The diagnostic scan reuses that mode after it pays the local charge.
+  The graph links the possible field mode sites in FIR order.
+  Complete reaching facts exclude unreachable sites from mode selection.
+  The graph reuses dependency facts for this filter. A diagnostic body can find missing facts
+  with the same bounded walk. An incomplete walk keeps all possible selectors.
+  It leaves callee projection reads to the diagnostic mode scan.
+  V7 gives an indirect call the exact parameter count of its signature.
+  The diagnostic scan checks for a published count before it projects the operand.
+  In one diagnostic body, a repeated indirect operand reuses the type of the same base and
+  projection range when its key is in a fixed cache. A miss pays for its projection reads.
+  After the cache fills, it usually replaces one of four rotating entries in order.
+  A match for one of four recent evictions replaces a retained entry. It first looks for a
+  retained entry that has not recurred. A site can check eight active keys, four eviction
+  keys, and four retained flags.
+  The graph site charge covers the fixed work to read each linked site.
+  A new exact type decision pays for its lookup. A completed decision is available to later sites.
+  A checked projected destination cannot be void (D3.1, V3, V4). It needs no callee type read to
+  exclude a field selector.
+  Foreign calls, missing targets, and non-void results supply no selectors.
+  The full site table still supplies the stopped-operation search.
+  Publication records each checked field signature's arity and no-return flag.
+  An indirect candidate needs a void result and a checked arity and no-return flag pair.
+  The lookup checks this shape and then queries the checked structural signature index.
+  A complete structural miss skips eligibility. An exact type from a checked row uses its proof.
+  A structural match from another type table still checks the candidate's eligibility.
+  A parameter count outside the arity index reaches the ordinary eligibility check.
+  One cursor scans the field table in FIR order. A query indexes only rows with its shape.
+  The scan defers other rows to the index for their shape. Each shape takes its deferred rows first.
+  The shared budget pays for row inspection, deferred rows, and index storage.
+  An indirect lookup checks structural type equality. It charges each examined parameter
+  when comparing distinct signature pointers. A stopped comparison supplies no decision.
+  A direct lookup checks the exact body.
+  Each verified body keeps its completed mode decision across its diagnostic input cases.
+  A mode scan that runs out of work supplies no decision.
   Scalar and field replay can refine a borrowed-result diagnostic under the failed Boolean case.
   Replay can refine a failure when it reaches the failed operation or finds an earlier violation.
   Field refinement also keeps an earlier callee's failure site after it checks the call arguments.
@@ -1863,16 +1932,40 @@ came here.
   Only validation publishes a relation.
   The diagnostic scan reports a component validation failure at the member that produces it.
   Each supported Boolean case checks its own prefix. It stops at its first unresolved operation.
+  If optional replay or target lookup exceeds the work budget, keep the case's recorded failure.
+  A replay's local limit also keeps the recorded failure. Charge a statement before marking it reached.
+  If there is no recorded failure, keep the checked stopped call when lookup exhausts work.
   A blocked case defers its missing relation when its stopped call leads to a recorded failure.
   Replay a rejected code-result case to find the operation that stops its prefix.
   A code-result prefix follows the verified edge of a literal switch.
   Scalar and field diagnostic replay use the same literal enum cast rule for an exhaustive switch.
   The switch still uses its original enum operand.
   Follow only the stopped direct calls and their proved Boolean input cases.
+  Match the stopped operation to its recorded site by body, block, and statement.
+  A charged binary search finds the site in the body's FIR-order call table.
   Cache each visited body and input case, including a failed case that ends the walk.
   An unknown case or a cycle stops the search.
   Record the validation result for each failed input case.
+  A standalone recursive proposal limit restores the known relations in the proposal table.
+  Derivation returns that limit before validation. It publishes only checked relations.
+  A completed diagnostic replay keeps its recorded failure as a fallback for a later replay limit.
+  A validation limit keeps an earlier operation failure in FIR body and input order.
+  Proposal and recursive setup limits use their body and input order.
+  A graph construction limit keeps the earliest saved failure.
+  Exhaustion publishes no relation.
   Keep FIR body order. At that body, explain the first failure that an earlier caller selects.
+  A saved verdict keeps that input case and its replay limit status.
+  Compare a limited verdict with earlier recorded fallbacks when the scan reports it.
+  After work exhaustion, read the saved verdicts in the remaining scan order.
+  Each return after shared exhaustion compares the selected verdict with the earlier fallback
+  in FIR body and input order.
+  Save the caller's recorded case before replay. Keep that fallback for shared exhaustion
+  even when a deferral selects another body. Merge saved cases from the followed path.
+  Keep a completed diagnostic when the fallback has the same body and input.
+  A diagnostic that reached a limit before the scan saved it still uses its fallback on a tie.
+  After shared exhaustion, read earlier validation records for the preferred body.
+  This check starts no replay.
+  If a local limit leaves shared work, clear the unfinished search marks before the next replay.
   Only the reportable member of a rejected component can supply a case for deferral.
   A stopped call can reach a recorded failure through a peer's checked prefix.
   Check scalar reads and borrow arguments in order before deferring an absent relation.
@@ -1914,6 +2007,75 @@ came here.
   A diagnostic uses the actual's source location when the lowerer records it.
   Replay checks support for a temporary type when it reaches the operation that needs the type.
   A temporary after a proved abort requires no model on that path.
+  Each block table uses the block count of its verified FIR body. A nullness split keeps the
+  prefix marks and clears marks from the first alternative before it checks the second.
+  Standalone scalar proposals and validation charge reached operations and relation probes.
+  They share the same budget size. Validation reports exhaustion at the first uncharged operation.
+  A counted span path check uses a work limit before it supplies a widened index.
+  Loop selection uses an explicit stack. Scalar, raw, and span replay charge each statement and
+  terminator to a step budget. Scalar alternatives share the same budget. Scalar, raw, and span
+  calls share the budget with their callers. Step, frame, state, and split limits apply independently
+  of block count.
+  The checker caches the hash of each full function name and module path.
+  The body directory uses the hash for the bucket and the symbol pointer for identity.
+  Summary construction charges each call site before it allocates the site table.
+  It charges each directory probe before it reads a bucket.
+  Within a walk, a saved body index still requires the current relation and the exact FIR body.
+  The exact index retains verified directory results, including complete misses. It binds both the
+  directory and its body table. A stopped probe supplies no entry. The verified proof shares this
+  index from graph construction through ready checks, recursive components, and budgeted replay.
+  Each call checks the exact type and reads the current relation. A graph rebuild clears the old
+  results. A standalone graph owns its lookup storage.
+  Without a directory, require the same relation table, table length, and symbol.
+  A fixed exact front can supply the result. The spill hashes the full stable name and declaration
+  data. It keeps a full uncached hash by exact symbol. Additional probes charge the shared budget.
+  Fixed field and scalar tables each use one exact index for completed row lookups and misses.
+  Each index binds a table address and length. A phase can use the shared lookup for another table.
+  A repeat tests at most 64 ordered bits and checks the current FIR body and symbol.
+  The walk reads the current relation payload. The row visit covers up to three inline keys.
+  Spill insertion and growth charge record counts to a separate phase allowance.
+  A stopped optional insertion leaves the completed row result available to the caller.
+  A walk with fixed tables can retain a complete miss. A budgeted lookup charges each uncached row.
+  A bounded standalone phase keeps its resolved query indexes until the phase ends.
+  Recursive cases and proposal rounds share the index. They read the current relation payload.
+  Nested field and scalar calls share the replay index with their callers.
+  The index grows from resolved queries. Growth and hash probes use the same work budget.
+  They resolve field relations before scalar relations. A field match supplies the replay status.
+  Field inference, validation, and replay each keep eligibility for the exact callee type.
+  The first check charges each inspected parameter and field. Each call still checks its arguments.
+  A separate allowance of 65,536 units covers optional type index storage.
+  Storage needs one unit per node added and per node allocated or copied during growth.
+  An incomplete check supplies no entry. A failed insertion preserves the checked result.
+  Inference, validation, entry replay, diagnostic replay, and direct mode selection reuse the
+  eligibility of an exact published body. Inference and validation also require the verified
+  directory and the exact current type. Supplied relations retain their eligibility checks.
+  Standalone entry replay finds an exact field match before it spends its separate eligibility
+  budget. A budgeted standalone diagnostic compares the supplied field table length with the
+  callee's parameter count. A row visit and a parameter inspection each cost one work unit.
+  When the row count is at most the parameter count, it looks for a match before the full check.
+  The fixed field index has at most 64 bit tests per lookup.
+  A completed result skips the row scan and the optional prefix check.
+  Entry replay with a separate eligibility budget retains two recent field miss slots.
+  An uncached scan of more than four rows checks the first parameter's shape before probing the
+  spill index or reading rows. This check reads no record fields. It checks the full eligibility
+  of each exact match.
+  Other diagnostic tables, proposals, and validation check eligibility before a flat
+  field-table scan.
+  A non-void call skips the field lookup before it reads the relation cache.
+  A structural match with a different type pointer still checks eligibility.
+  The scan charges the first eligibility check per parameter and field. A stopped check supplies
+  no result.
+  The checked signature index hashes all parameters and confirms structural equality.
+  Insertion reuses the hash from the probe. An inline key receives its hash when it enters
+  the spill index.
+  When the index first grows, the scan can reject a row by its first parameter before it hashes
+  the current query. The comparison charges one unit. A query hash remains available to later rows.
+  After an equal hash, the scan confirms canonical equality and reuses a completed first comparison.
+  A checked row with a completed exact type key reuses its structural match.
+  The scan retains each completed signature decision by exact type pointer. The exact index tests
+  at most 64 ordered bits. The enclosing site or row pays for that fixed work. Insertion and growth
+  charge record counts. Pointer layout does not change those charges.
+  Field replay checks a scalar alternative when an empty borrow requires it.
 - **Replay distinguishes local storage end from allocation release** (D17.22).
   Raw replay keeps the source identity across a direct call and its return.
   The first address of a local instance reserves its source record with the storage start location.

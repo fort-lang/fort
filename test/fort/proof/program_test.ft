@@ -608,7 +608,8 @@ fn fresh_facts_authorize_each_selected_check() void {
         fir.func mut* body = &prepared->code.funcs.items[0];
         assert(fir.block_count(body) == 3);
         assert(check_count(body, fir.term_kind.tk_check_overwrite) == 2);
-        bool[model.MAX_BLOCKS] mut facts = {};
+        bool mut@ own facts = new(bool, fir.block_count(body) + 1);
+        defer del(facts);
         u64 mut k = 0;
         while (k < facts.len) {
             facts[k] = true;
@@ -712,16 +713,17 @@ fn equal_block_counts_and_changed_predecessors_supply_no_facts() void {
     assert(removed == 1 && fir.block_count(body) == 3);
     fir_verify.verify(body, &empty->rt);
     no_rewrite(empty, model.outcome.violation, model.reason.owner_obligation, 4);
-    bool[model.MAX_BLOCKS] mut facts = {};
+    bool mut@ own facts = new(bool, fir.block_count(body) + 1);
+    defer del(facts);
     b = 0;
-    while (b < model.MAX_BLOCKS) {
+    while (cast(b, u64) < facts.len) {
         facts[b] = true;
         b += 1;
     }
     assert(proof.prove_checks(program.bodies(empty), 0, &empty->rt, facts[..]).outcome ==
         model.outcome.violation);
     b = 0;
-    while (b < model.MAX_BLOCKS) {
+    while (cast(b, u64) < facts.len) {
         assert(!facts[b]);
         b += 1;
     }
@@ -745,7 +747,8 @@ fn a_successful_entry_verdict_needs_each_operation_fact() void {
         fir.term_check_overwrite(original.place, continuation, at, 88));
     fir.block_set_terminator(body, continuation, fir.term_return(at, 89));
     fir_verify.verify(body, &prepared->rt);
-    bool[model.MAX_BLOCKS] mut facts = {};
+    bool mut@ own facts = new(bool, fir.block_count(body));
+    defer del(facts);
     assert(proof.prove_checks(program.bodies(prepared), 0, &prepared->rt, facts[..]).outcome ==
         model.outcome.proved);
     assert(facts[0] && !facts[isolated]);
@@ -769,7 +772,8 @@ fn incomplete_proofs_cannot_rewrite_an_earlier_check() void {
     };
     prepare_entry(context, source[..], prepared);
     assert(check_count(&prepared->code.funcs.items[0], fir.term_kind.tk_check_overwrite) == 1);
-    bool[model.MAX_BLOCKS] mut facts = {};
+    bool mut@ own facts = new(bool, fir.block_count(&prepared->code.funcs.items[0]));
+    defer del(facts);
     assert(proof.prove_checks(program.bodies(prepared), 0, &prepared->rt, facts[..]).outcome ==
         model.outcome.incomplete);
     u64 mut k = 0;
@@ -1016,7 +1020,8 @@ fn scalar_calls_keep_overwrite_facts_for_the_selected_entry() void {
     fir.func*@ refs = program.bodies(prepared);
     assert(fir.block_at(refs[1], 0)->term.kind == fir.term_kind.tk_check_overwrite);
     assert(check_count(refs[0], fir.term_kind.tk_check_overwrite) == 0);
-    bool[model.MAX_BLOCKS] mut facts = {};
+    bool mut@ own facts = new(bool, fir.block_count(refs[0]));
+    defer del(facts);
     model.result verdict = proof.prove_checks(refs, 0, &prepared->rt, facts[..]);
     assert(verdict.outcome == model.outcome.proved);
     for (bool fact : facts[..]) {
@@ -1055,7 +1060,8 @@ fn field_calls_keep_overwrite_facts_for_the_selected_entry() void {
         assert(program.prepare(move(*code), context->rt, prepared, &why));
         fir.func mut* body = &prepared->code.funcs.items[0];
         assert(check_count(body, fir.term_kind.tk_check_overwrite) == 2);
-        bool[model.MAX_BLOCKS] mut facts = {};
+        bool mut@ own facts = new(bool, fir.block_count(body));
+        defer del(facts);
         model.result verdict = proof.prove_checks(program.bodies(prepared), 0,
             &prepared->rt, facts[..]);
         assert(verdict.outcome == model.outcome.proved && verdict.source.line == 4);
@@ -1144,7 +1150,8 @@ fn reaching_overwrites(string@ source, string@ names, u32 rejected_line, u32 cou
         assert(program.prepare(move(*code), context->rt, prepared, &why));
         fir.func* body = program.bodies(prepared)[0];
         assert(check_count(body, fir.term_kind.tk_check_overwrite) == count);
-        bool[model.MAX_BLOCKS] mut facts = {};
+        bool mut@ own facts = new(bool, fir.block_count(body) + 1);
+        defer del(facts);
         model.result verdict = proof.prove_checks(program.bodies(prepared), 0, &prepared->rt,
             facts[..]);
         if (rejected_line != 0) {
@@ -1158,7 +1165,7 @@ fn reaching_overwrites(string@ source, string@ names, u32 rejected_line, u32 cou
         }
         assert(verdict.outcome == model.outcome.proved);
         u32 mut reached = 0;
-        for (u32 mut b = 0; b < model.MAX_BLOCKS; b += 1) {
+        for (u32 mut b = 0; cast(b, u64) < facts.len; b += 1) {
             bool overwrite = b < fir.block_count(body) &&
                 fir.block_at(body, b)->term.kind == fir.term_kind.tk_check_overwrite;
             assert(facts[b] == overwrite);
@@ -1284,7 +1291,9 @@ fn retained_checks_read_reported_operands(bool counted, u64 short_report_laps) v
 
     body->ops.items[report] = report_element(body, selected, "saved");
     assert(proof.verify(program.bodies(prepared), 0, &prepared->rt).valid);
-    bool[model.MAX_BLOCKS] mut facts = {};
+    fir.func* root = program.bodies(prepared)[0];
+    bool mut@ own facts = new(bool, fir.block_count(root) + 1);
+    defer del(facts);
     for (u64 mut i = 0; i < facts.len; i += 1) {
         facts[i] = true;
     }

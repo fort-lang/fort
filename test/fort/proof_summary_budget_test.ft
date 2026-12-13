@@ -1,0 +1,3237 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| proof summary budget ok
+import fort.ast;
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof;
+import fort.proof.boolean;
+import fort.proof.field.inference as field_inference;
+import fort.proof.field.replay as field_replay;
+import fort.proof.field.signatures;
+import fort.proof.field.summary as field_summary;
+import fort.proof.model;
+import fort.proof.recursion;
+import fort.proof.schedule;
+import fort.proof.schedule.reaching;
+import fort.proof.summary;
+import fort.proof.targets;
+import fort.proof.visits;
+import fort.types;
+import lower_env;
+import proof_env;
+import std.strbuf;
+
+fn report(string name, model.result verdict, bool passed) bool {
+    if (!passed) {
+        eprintln(name, " outcome ", cast(verdict.outcome, u32), " reason ",
+            cast(verdict.reason, u32), " at ", verdict.at.line, ":", verdict.at.col);
+    }
+    return passed;
+}
+
+fn drop_name_buffer(strbuf.str_buf buffer) void {
+    del(buffer.data);
+}
+
+fn module_names_use_the_middle() bool {
+    string[2] lines = {
+        "fn main() i32 { return 0; }",
+        "fn relay(i32* value) i32* { return value; }",
+    };
+    string[2] names = {"main", "relay"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    u64 count = 432;
+    strbuf.str_buf mut@ own module_names = new(strbuf.str_buf, count);
+    ast.sym mut@ own modules = new(ast.sym, count);
+    ast.sym mut@ own symbols = new(ast.sym, count);
+    fir.func mut@ own helpers = new(fir.func, count);
+    fir.func* mut@ own closure = new(fir.func*, count + 1);
+    defer {
+        del(closure);
+        proof_env.drop_bodies(move(helpers));
+        del(symbols);
+        del(modules);
+        del(module_names, drop_name_buffer);
+    }
+    closure[0] = context->closure[0];
+    for (u64 mut i = 0; i < count; i += 1) {
+        strbuf.append(&module_names[i], "shared_prefix.module_");
+        strbuf.append_u64(&module_names[i], 1000 + i);
+        strbuf.append(&module_names[i], ".shared_suffix");
+        modules[i] = ast.sym{.kind = ast.sym_kind.s_module, .name = strbuf.view(&module_names[i])};
+        symbols[i] = *context->bodies[1].sym;
+        symbols[i].owner = &modules[i];
+        helpers[i] = fir.func_copy(context->closure[1]);
+        helpers[i].sym = &symbols[i];
+        closure[i + 1] = &helpers[i];
+    }
+    model.result verdict = proof.prove(closure[..], 0, &context->lower->rt);
+    return report("432 modules", verdict, verdict.outcome == model.outcome.proved);
+}
+
+fn caller_first_cases(bool nested) bool {
+    u64 count = nested ? 10 : 100;
+    strbuf.str_buf mut source = {};
+    defer del(source.data);
+    strbuf.str_buf mut@ own spellings = new(strbuf.str_buf, count);
+    string mut@ own names = new(string, count + 1);
+    defer {
+        del(spellings, drop_name_buffer);
+        del(names);
+    }
+    names[0] = "main";
+    for (u64 mut i = 0; i < count; i += 1) {
+        strbuf.append(&spellings[i], "relay_");
+        strbuf.append_u64(&spellings[i], i);
+        names[i + 1] = strbuf.view(&spellings[i]);
+    }
+    strbuf.append(&source, "fn main() i32 { i32 mut* own owner = new(i32); ");
+    strbuf.append(&source, "i32 result = *relay_0(true, owner); del(owner); return result; }\n");
+    for (u64 mut i = 0; i < count; i += 1) {
+        strbuf.append(&source, "fn ");
+        strbuf.append(&source, names[i + 1]);
+        strbuf.append(&source, "(bool again, i32* value) i32* { ");
+        if (i + 1 == count) {
+            strbuf.append(&source,
+                "if (again) { return relay_0(false, value); } return value; }\n");
+        } else {
+            strbuf.append(&source, "return ");
+            strbuf.append(&source, names[i + 2]);
+            if (nested) {
+                strbuf.append(&source, "(again, ");
+                strbuf.append(&source, names[i + 2]);
+                strbuf.append(&source, "(false, value)); }\n");
+            } else {
+                strbuf.append(&source, "(again, value); }\n");
+            }
+        }
+    }
+    string[1] lines = {strbuf.view(&source)};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    return report(nested ? "nested recursive calls" : "100 recursive helpers", verdict,
+        verdict.outcome == model.outcome.proved && measured.recursive == 1);
+}
+
+fn repeated_calls(u32 count, bool unreachable, bool expect_limit, bool four_targets) bool {
+    string[10] lines = {
+        "fn leaf(i32* value) i32* { return value; }",
+        "fn forward(i32* value) i32* {",
+        "    leaf(value);",
+        "    return value;",
+        "}",
+        "fn main() i32 { i32 mut* own owner = new(i32);",
+        "    i32 result = *forward(owner); del(owner); return result; }",
+        "fn second(i32* value) i32* { return value; }",
+        "fn third(i32* value) i32* { return value; }",
+        "fn fourth(i32* value) i32* { return value; }",
+    };
+    string[6] names = {"main", "leaf", "second", "third", "forward", "fourth"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(four_targets ? 6 : 5)]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[4];
+    fir.statement mut discarded = *fir.block_statement(body, 0, 0);
+    assert(discarded.value.kind == fir.rvalue_kind.rv_call && discarded.place.local != 0);
+    fir.func*[4] callees = {context->closure[1], context->closure[2], context->closure[3],
+        four_targets ? context->closure[5] : null};
+    u32 block = unreachable ? fir.block_new(body) : 0;
+    fir.terminator end = unreachable ? fir.term_unreachable(discarded.loc, 0) :
+        fir.block_at(body, block)->term;
+    fir.block_mut(body, block)->terminated = false;
+    for (u32 mut i = unreachable ? 0 : 1; i < count; i += 1) {
+        discarded.value.callee_sym = callees[i % (four_targets ? 4 : 3)]->sym;
+        fir.block_append(body, block, discarded);
+    }
+    fir.block_set_terminator(body, block, end);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    if (expect_limit) {
+        return report(unreachable ? "66000 unreachable calls" : "17000 discarded calls", verdict,
+            verdict.reason == model.reason.limit && verdict.at.line == 3);
+    }
+    string name = four_targets ? "10000 calls through four checked callees" :
+        "12000 discarded calls";
+    return report(name, verdict, verdict.outcome == model.outcome.proved);
+}
+
+fn site_construction_and_lookup_share_work() void {
+    string[4] lines = {
+        "fn leaf(i32* value) void {}",
+        "fn second(i32* value) void {}",
+        "fn helper(i32* value) void { second(value); }",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "leaf", "second", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    ast.sym twin = *context->bodies[1].sym;
+    context->bodies[2].sym = &twin;
+    fir.statement mut* stmt = &context->bodies[3].blocks.items[0].statements.items[0];
+    assert(stmt->value.kind == fir.rvalue_kind.rv_call);
+    stmt->value.callee_sym = &twin;
+    fir.func*@ refs = context->closure[..];
+    assert(proof.verify(refs, 0, &context->lower->rt).valid);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ none = {};
+    u64[9] mut directory = {};
+    model.summary_budget mut insertion = {.left = 100};
+    assert(schedule.index(refs, directory[..], &insertion));
+    u64 prefix = directory.len + 100 - insertion.left;
+
+    model.summary_budget mut count = {.left = prefix};
+    assert(!schedule.build_summary_graph(refs, edges, 0, none, false, &count));
+    assert(count.exhausted && count.at.line == 3 && edges->sites.len == 0);
+    model.summary_budget mut probes = {.left = prefix + 2};
+    assert(!schedule.build_summary_graph(refs, edges, 0, none, false, &probes));
+    assert(probes.exhausted && probes.at.line == 3);
+    model.summary_budget mut publish = {.left = prefix + 3};
+    assert(!schedule.build_summary_graph(refs, edges, 0, none, false, &publish));
+    assert(publish.exhausted && publish.at.line == 3);
+    model.summary_budget mut exact = {.left = prefix + 4};
+    assert(schedule.build_summary_graph(refs, edges, 0, none, false, &exact));
+    assert(!exact.exhausted && exact.left == 0 && edges->sites[0].target == 2);
+
+    model.directory_index mut* own phase = new(model.directory_index);
+    defer model.drop_directory_index(move(phase));
+    exact.left = prefix + 4;
+    exact.body_index = phase;
+    assert(schedule.build_summary_graph(refs, edges, 0, none, false, &exact));
+    assert(!exact.exhausted && exact.left == 0 && phase->results.count == 1);
+
+    summary.relation[4] mut known = {};
+    known[2] = summary.relation{.body = refs[2], .origin = 1};
+    model.call_cache mut calls = {};
+    assert(summary.find_cached(known[..], &twin, &calls, &exact, stmt->loc).origin == 1);
+    assert(exact.left == 0);
+    known[2].origin = 2;
+    model.call_cache mut next = {};
+    assert(summary.find_cached(known[..], &twin, &next, &exact, stmt->loc).origin == 2);
+    known[2].body = refs[1];
+    assert(summary.find_cached(known[..], &twin, &calls, &exact, stmt->loc).body == null);
+    assert(!exact.exhausted && exact.left == 0);
+    known[2].body = refs[2];
+    assert(summary.find_cached(known[..], &twin, &next, &exact, stmt->loc).origin == 2);
+    assert(!exact.exhausted && exact.left == 0);
+    context->bodies[2].ty = refs[0]->ty;
+    assert(summary.find_cached(known[..], &twin, null, &exact, stmt->loc).body == null);
+    context->bodies[2].ty = twin.ty;
+    known[2].body = refs[1];
+
+    model.field_type_cache mut* own types_seen = model.make_field_types(true);
+    defer model.drop_field_types(move(types_seen));
+    model.call_cache mut field_calls = {.field_types = types_seen};
+    field_summary.relation[4] mut fields = {};
+    fields[2].body = refs[2];
+    assert(field_summary.find_call_relation(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc, field_summary.relation_source.published_summary).body == refs[2]);
+    assert(!exact.exhausted && exact.left == 0 && types_seen->keys.count == 0);
+    fields[2].needs_scalar_replay = true;
+    assert(field_summary.find_call_relation(fields[..], known[..], &twin, null,
+        &exact, stmt->loc, field_summary.relation_source.published_summary).needs_scalar_replay);
+    fields[2].body = refs[1];
+    assert(field_summary.find_call_relation(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc, field_summary.relation_source.published_summary).body == null);
+    assert(!exact.exhausted && exact.left == 0 && types_seen->keys.count == 0);
+    fields[2].body = refs[2];
+    assert(field_summary.cached_call_body(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc) == null);
+    assert(exact.exhausted && exact.at.line == stmt->loc.line && types_seen->keys.count == 0);
+    exact.exhausted = false;
+    exact.left = 1;
+    assert(field_summary.cached_call_body(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc) == refs[2]);
+    assert(types_seen->keys.count == 1);
+    fields[2].body = refs[1];
+    assert(field_summary.cached_call_body(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc) == null);
+    known[2].body = refs[2];
+    assert(field_summary.cached_call_body(fields[..], known[..], &twin, &field_calls,
+        &exact, stmt->loc) == refs[2]);
+    assert(!exact.exhausted && exact.left == 0);
+
+    assert(!schedule.build_summary_graph(refs, edges, 0, none, false, &exact));
+    assert(exact.exhausted && exact.directory.len == 0 && phase->results.count == 0);
+}
+
+fn failed_selection_keeps_the_operation(bool nested) bool {
+    string[9] lines = {
+        "struct record { i32 item; }",
+        "fn helper(i32 mut* value) i32* {",
+        "    *value = 7;",
+        "    return value;",
+        "}",
+        "fn main() i32 {",
+        "    record local = {0}; return local.item;",
+        "}",
+        "fn wrapper(i32 mut* value) i32* { return helper(value); }",
+    };
+    string[3] names = {"main", nested ? "wrapper" : "helper", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(nested ? 3 : 2)]);
+    defer proof_env.drop_made(move(context));
+    model.result first = proof_env.prove(context);
+    assert(first.reason == model.reason.unsupported && first.at.line == 3);
+    fir.func mut* body = &context->bodies[nested ? 2 : 1];
+    fir.statement mut tail = *fir.block_statement(body, 0, 0);
+    tail.loc.line = 100;
+    u32 block = fir.block_new(body);
+    for (u32 mut i = 0; i < 66000; i += 1) {
+        fir.block_append(body, block, tail);
+    }
+    fir.block_set_terminator(body, block, fir.term_unreachable(tail.loc, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    return report("recorded failure", verdict, verdict.reason == first.reason &&
+        verdict.at.line == first.at.line && verdict.at.col == first.at.col &&
+        verdict.operation.body == first.operation.body && verdict.operation.body != null &&
+        verdict.operation.block == first.operation.block &&
+        verdict.operation.position == first.operation.position);
+}
+
+fn prepend(fir.func mut* body, u32 block, fir.statement item, u32 count) void {
+    fir.terminator term = fir.block_at(body, block)->term;
+    fir.statement_vec prior = move(fir.block_mut(body, block)->statements);
+    defer del(prior.items);
+    fir.block_mut(body, block)->terminated = false;
+    for (u32 mut i = 0; i < count; i += 1) {
+        fir.block_append(body, block, item);
+    }
+    for (u64 mut i = 0; i < prior.len; i += 1) {
+        fir.block_append(body, block, prior.items[i]);
+    }
+    fir.block_set_terminator(body, block, term);
+}
+
+fn exhausted_refinement_keeps_the_store(bool ordered) bool {
+    string[8] lines = {
+        "fn helper(i32 mut* value) i32* {",
+        "",
+        "    *value = 7;",
+        "    return value;",
+        "}",
+        "fn main() i32 { return 0; }",
+        "fn wrapper(i32 mut* value) i32* { return helper(value); }",
+        "fn other(i32 mut* value) i32* { *value = 8; return value; }",
+    };
+    string[4] names = {"main", ordered ? "wrapper" : "helper", "other", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(ordered ? 4 : 2)]);
+    defer proof_env.drop_made(move(context));
+    u64 id = ordered ? 3 : 1;
+    fir.func*[2] isolated = {context->closure[0], context->closure[id]};
+    model.result mut saved = proof.prove(isolated[..], 0, &context->lower->rt);
+    assert(saved.reason == model.reason.unsupported && saved.at.line == 3);
+    fir.func mut* body = &context->bodies[id];
+    u32 block = saved.operation.block;
+    u32 last = fir.block_statement_count(body, block) - 1;
+    fir.statement mut copy = *fir.block_statement(body, block, last);
+    assert(copy.kind == fir.stmt_kind.st_assign && copy.place.local == 0 &&
+        copy.value.kind == fir.rvalue_kind.rv_use && copy.value.ops_len == 1);
+    copy.loc.line = 2;
+    prepend(body, block, copy, 12000);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    fir.statement* stopped = fir.block_statement(body, block, saved.operation.position + 12000);
+    model.result verdict = proof_env.prove(context);
+    if (ordered) {
+        return report("FIR order after refinement", verdict,
+            verdict.reason == model.reason.unsupported && verdict.at.line == 8 &&
+            verdict.operation.body == context->closure[2]);
+    }
+    u32 position = saved.operation.position + 12000;
+    bool scalar = report("12000 copies", verdict, verdict.reason == saved.reason &&
+        verdict.at.line == 3 && verdict.operation.body == saved.operation.body &&
+        verdict.operation.block == block && verdict.operation.position == position);
+
+    saved.operation.position = position;
+    field_summary.relation@ fields = {};
+    summary.relation@ known = {};
+    model.summary_budget mut work = {.left = 4};
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    model.refinement refined = field_replay.refine(body, fields, known, 0, stopped, saved, &work,
+        scratch);
+    model.result checked = refined.verdict;
+    bool field = report("field refinement", checked, refined.limited && work.exhausted &&
+        checked.reason == saved.reason && checked.at.line == 3 &&
+        checked.operation.body == saved.operation.body &&
+        checked.operation.block == block && checked.operation.position == saved.operation.position);
+    return scalar && field;
+}
+
+fn append_interleaved_calls(fir.func mut* body, fir.statement@ calls, u32 count) void {
+    u32 block = fir.block_new(body);
+    for (u32 mut i = 0; i < count; i += 1) {
+        fir.block_append(body, block, calls[cast(i, u64) % calls.len]);
+    }
+    fir.block_set_terminator(body, block, fir.term_unreachable(calls[0].loc, 0));
+}
+
+fn append_dead_calls(fir.func mut* body, fir.statement item, u32 count) void {
+    fir.statement[1] calls = {item};
+    append_interleaved_calls(body, calls[..], count);
+}
+
+enum omitted_pattern { single, interleaved, uncached, uncached_last, same_sample, same_key,
+    cycle_key }
+
+fn repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern pattern) bool {
+    string[7] lines = {
+        "fn main() i32 { return 0; }", "fn a() void {}", "fn b() void {}",
+        "fn c() void {}", "fn d() void {}", "fn e() void {}", "fn f() void {}",
+    };
+    string[7] names = {"main", "a", "b", "c", "d", "e", "f"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* omitted = context->closure[1];
+    diag.loc at = {.line = 100, .col = 1};
+    u32 sink = fir.local_add(entry, omitted->ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.statement[6] mut calls = {};
+    ast.sym[6] mut uncached = {};
+    string[4] sampled_names = {"a0b0c", "a1b0c", "a2b0c", "a3b0c"};
+    bool has_uncached_names = pattern == omitted_pattern.uncached ||
+        pattern == omitted_pattern.uncached_last || pattern == omitted_pattern.same_sample ||
+        pattern == omitted_pattern.same_key || pattern == omitted_pattern.cycle_key;
+    u64 count = pattern == omitted_pattern.single ? 1 :
+        (pattern == omitted_pattern.cycle_key ? 6 : 4);
+    for (u64 mut i = 0; i < count; i += 1) {
+        ast.sym* mut target = context->closure[i + 1]->sym;
+        if (has_uncached_names) {
+            uncached[i] = *target;
+            uncached[i].has_name_hash = false;
+            if (pattern == omitted_pattern.same_sample) {
+                uncached[i].name = sampled_names[i];
+                uncached[i].decl = omitted->sym->decl;
+            }
+            if (pattern == omitted_pattern.same_key || pattern == omitted_pattern.cycle_key) {
+                uncached[i].name = "a0b0c";
+                uncached[i].decl = omitted->sym->decl;
+            }
+            target = &uncached[i];
+        }
+        calls[i] = fir.stmt_assign(fir.place_local(sink),
+            fir.rvalue_call_fn(target, 0, 0), at, 0);
+    }
+    if (has_uncached_names && pattern != omitted_pattern.cycle_key) {
+        u32 block = fir.block_new(entry);
+        u32 repeat = pattern == omitted_pattern.uncached ? 0 : 3;
+        for (u32 mut i = 0; i < 34000; i += 1) {
+            fir.block_append(entry, block, calls[i < 4 ? i : repeat]);
+        }
+        fir.block_set_terminator(entry, block, fir.term_unreachable(at, 0));
+    } else {
+        append_interleaved_calls(entry, calls[..count], 34000);
+    }
+    fir.func*@ refs = context->closure[..1];
+    assert(proof.verify(refs, 0, &context->lower->rt).valid);
+    model.result verdict = proof.prove(refs, 0, &context->lower->rt);
+    string name = pattern == omitted_pattern.cycle_key ? "34000 calls cycling six colliding keys" :
+        pattern == omitted_pattern.same_key ? "34000 calls with colliding name keys" :
+        pattern == omitted_pattern.same_sample ? "34000 calls with shared name samples" :
+        has_uncached_names ? "34000 calls with uncached names" :
+        (pattern == omitted_pattern.interleaved ? "34000 interleaved omitted calls" :
+            "34000 omitted calls");
+    return report(name, verdict, verdict.outcome == model.outcome.proved);
+}
+
+fn repeated_signatures_differ_in_the_second_parameter() bool {
+    string[18] lines = {
+        "fn code() fn () void {",
+        "    if (false) { return leaf; }",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    fn (i32*, i8*, i32*, i32*) void first = one; first(null, null, null, null);",
+        "    fn (i32*, u8*, i32*, i32*) void second = two; second(null, null, null, null);",
+        "    fn (i32*, i16*, i32*, i32*) void third = three; third(null, null, null, null);",
+        "    fn (i32*, u16*, i32*, i32*) void fourth = four; fourth(null, null, null, null);",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "fn one(i32* a, i8* b, i32* c, i32* d) void {}",
+        "fn two(i32* a, u8* b, i32* c, i32* d) void {}",
+        "fn three(i32* a, i16* b, i32* c, i32* d) void {}",
+        "fn four(i32* a, u16* b, i32* c, i32* d) void {}",
+        "struct box { i32* view; }",
+        "fn checked(box* value) void {}",
+        "fn main() i32 { box value = {}; return 0; }",
+    };
+    string[3] names = {"main", "code", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    u32 mut calls = 0;
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement item = *fir.block_statement(body, block, i);
+            if (item.kind == fir.stmt_kind.st_assign &&
+                item.value.kind == fir.rvalue_kind.rv_call &&
+                item.value.callee == fir.callee_kind.cl_value) {
+                calls += 1;
+                if (calls == 4) {
+                    append_dead_calls(body, item, 23000);
+                    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+                    model.result verdict = proof_env.prove(context);
+                    return report("23000 calls with shared signature samples", verdict,
+                        verdict.reason == model.reason.unsupported && verdict.at.line == 4 &&
+                        verdict.at.col == 25);
+                }
+            }
+        }
+    }
+    assert(false);
+    return false;
+}
+
+fn a_directory_miss_requires_the_complete_probe() bool {
+    string[2] lines = {"fn main() i32 { return 0; }", "fn other() i32 { return 7; }"};
+    string[2] names = {"main", "other"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ refs = context->closure[..1];
+    ast.sym target = *refs[0]->sym;
+    context->bodies[1].sym = &target;
+    fir.func*@ other = context->closure[1 .. 2];
+    assert(proof.verify(refs, 0, &context->lower->rt).valid);
+    assert(proof.verify(other, 0, &context->lower->rt).valid);
+    u64[3] mut table = {};
+    assert(schedule.index(refs, table[..], null));
+    model.relation_index mut* own indexes = new(model.relation_index);
+    defer model.drop_relation_index(move(indexes));
+    model.call_cache mut calls = {.index = indexes};
+    diag.loc at = {.line = 17, .col = 2};
+
+    // The occupied bucket has the same hash and a different symbol.
+    model.summary_budget mut work = {.left = 1};
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    assert(work.exhausted && work.at.line == at.line && work.at.col == at.col);
+    assert(indexes->body_directory.results.count == 0);
+    work = model.summary_budget{.left = 1};
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    assert(work.exhausted);
+
+    work = model.summary_budget{.left = 2};
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    assert(work.exhausted && indexes->body_directory.results.count == 0);
+    work = model.summary_budget{.left = 3};
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    assert(!work.exhausted && work.left == 0);
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    bool reused = !work.exhausted;
+    if (!reused) {
+        eprintln("complete directory miss required another probe");
+    }
+
+    u64[3] second = table;
+    work = model.summary_budget{};
+    assert(model.cached_body(refs, second[..], &target, &calls, &work, at) == refs.len);
+    assert(work.exhausted);
+
+    work = model.summary_budget{.left = 3};
+    assert(model.cached_body(refs, table[..], &target, &calls, &work, at) == refs.len);
+    assert(!work.exhausted && work.left == 0);
+    table = u64[3]{};
+    assert(schedule.index(other, table[..], null));
+    work = model.summary_budget{.left = 2};
+    assert(model.cached_body(other, table[..], &target, &calls, &work, at) == 0);
+    assert(!work.exhausted && work.left == 0);
+    return reused;
+}
+
+fn directory_query_work_ignores_storage_order() bool {
+    string[5] lines = {
+        "fn main() i32 { return 0; }", "fn a() void {}", "fn b() void {}",
+        "fn c() void {}", "fn d() void {}",
+    };
+    string[5] names = {"main", "a", "b", "c", "d"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ bodies = context->closure[..1];
+    assert(proof.verify(bodies, 0, &context->lower->rt).valid);
+    diag.loc at = model.location(bodies[0]);
+    u64 mut remaining = 0;
+    u64 mut different = 0;
+    for (u64 mut order = 0; order < 32; order += 1) {
+        ast.sym[40] mut symbols = {};
+        ast.sym*[4] mut queries = {};
+        for (u64 mut i = 0; i < queries.len; i += 1) {
+            u64 slot = (order * (i + 1) + i) % 37;
+            symbols[slot] = *context->closure[i + 1]->sym;
+            symbols[slot].has_name_hash = false;
+            queries[i] = &symbols[slot];
+        }
+        u64[8] mut slots = {};
+        u64 offset = order % 4;
+        u64 mut@ directory = slots[offset..offset + 4];
+        fir.func*[5] mut refs = {};
+        refs[offset] = bodies[0];
+        fir.func*@ closure = refs[offset..offset + 1];
+        assert(schedule.index(closure, directory, null));
+        model.relation_index mut* own index = new(model.relation_index);
+        defer model.drop_relation_index(move(index));
+        model.call_cache mut cached = {.index = index};
+        model.summary_budget mut work = {.left = 128};
+        for (u64 mut i = 0; i < queries.len; i += 1) {
+            assert(model.cached_body(closure, directory, queries[i], &cached, &work, at) == 1);
+        }
+        assert(index->body_directory.results.count == 4 &&
+            index->body_directory.results.extra.len == 8);
+        assert(model.cached_body(closure, directory, queries[3], &cached, &work, at) == 1);
+        assert(!work.exhausted);
+        if (order == 0) {
+            remaining = work.left;
+        }
+        if (work.left != remaining) {
+            different += 1;
+        }
+        assert(index->names.count == 0);
+        work = model.summary_budget{};
+        assert(model.cached_body(closure, directory, queries[0], &cached, &work, at) == 1);
+        assert(!work.exhausted);
+        u64[4] mut next_directory = {};
+        assert(schedule.index(closure, next_directory[..], null));
+        work = model.summary_budget{.left = 1};
+        assert(model.cached_body(closure, next_directory[..], queries[0], &cached, &work, at) == 1);
+        assert(work.exhausted && index->body_directory.results.count == 0);
+    }
+    if (different != 0) {
+        eprintln("directory work differs for ", different, " layouts");
+    }
+    return different == 0;
+}
+
+fn exact_keys_have_a_fixed_path_limit() void {
+    diag.loc at = {.line = 100, .col = 1};
+    u64 all = types.U64_MAX;
+    for (u64 mut order = 0; order < 2; order += 1) {
+        model.key_index mut* own keys = new(model.key_index);
+        defer model.drop_keys(move(keys));
+        model.summary_budget mut work = {.left = 497};
+        assert(model.remember_key(keys, all, 64, &work, at));
+        for (u64 mut i = 0; i < 64; i += 1) {
+            u64 bit = order == 0 ? i : 63 - i;
+            assert(model.remember_key(keys, all ^ (cast(1, u64) << bit), bit, &work, at));
+        }
+        assert(keys->used == 129 && keys->count == 65);
+        assert(work.left == 0 && !work.exhausted);
+        assert(model.completed_key(keys, all)->value == 64);
+        assert(model.completed_key(keys, 0) == null);
+        for (u64 mut bit = 0; bit < 64; bit += 1) {
+            assert(model.completed_key(keys, all ^ (cast(1, u64) << bit))->value == bit);
+        }
+    }
+
+    model.key_index mut* own stopped = new(model.key_index);
+    defer model.drop_keys(move(stopped));
+    model.summary_budget mut work = {.left = 7};
+    for (u64 mut i = 1; i <= 3; i += 1) {
+        assert(model.remember_key(stopped, i, i, &work, at));
+    }
+    assert(!model.remember_key(stopped, 4, 4, &work, at));
+    assert(work.exhausted && work.at.line == at.line && stopped->count == 3);
+    assert(model.completed_key(stopped, 2)->value == 2 && model.completed_key(stopped, 4) == null);
+    work = model.summary_budget{.left = 10};
+    assert(model.remember_key(stopped, 4, 4, &work, at));
+    assert(!work.exhausted && work.left == 0 && model.completed_key(stopped, 4)->value == 4);
+}
+
+fn repeated_calls_leave_work_for_diagnostic_replay(bool void_callee) bool {
+    string[11] lines = {
+        "fn code() fn () void {",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        void_callee ? "    scalar(null);" : "    scalar(19);",
+        "    return leaf;",
+        "}",
+        "fn omitted() void {}",
+        void_callee ? "fn scalar(i32* value) void { omitted(); }"
+            : "fn scalar(i32 value) i32 { return value; }",
+        "fn leaf() void {}",
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return 0; }",
+    };
+    string[3] names = {"main", "code", "scalar"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement item = *fir.block_statement(body, block, i);
+            if (item.kind == fir.stmt_kind.st_assign &&
+                item.value.kind == fir.rvalue_kind.rv_call &&
+                item.value.callee_sym == context->closure[2]->sym) {
+                append_dead_calls(body, item, 23000);
+                assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+                schedule.measurement mut measured = {};
+                model.result verdict =
+                    proof.prove_measured(context->closure[..], 0, &context->lower->rt, &measured);
+                return report(void_callee ? "void replay mode" : "scalar replay mode",
+                    verdict, verdict.reason == model.reason.unsupported &&
+                    verdict.at.line == 3 && measured.diagnostic_prefixes == 1);
+            }
+        }
+    }
+    assert(false);
+    return false;
+}
+
+fn repeated_indirect_misses_leave_work_for_replay(bool two_cases, bool interleaved,
+    u32 sites) bool {
+    string[17] lines = {
+        two_cases ? "fn code(bool late) fn () void {" : "fn code() fn () void {",
+        two_cases ? "    if (!late) { return leaf; }" : "",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    fn () void action = leaf;",
+        "    action();",
+        interleaved ? "    fn (i32*) void first = one; first(null);" : "",
+        interleaved ? "    fn (u32*) void second = two; second(null);" : "",
+        interleaved ? "    fn (i64*) void third = three; third(null);" : "",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "fn one(i32* value) void {}",
+        "fn two(u32* value) void {}",
+        "fn three(i64* value) void {}",
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return 0; }",
+    };
+    string[2] names = {"main", "code"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    fir.statement[4] mut calls = {};
+    u64 mut count = 0;
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement item = *fir.block_statement(body, block, i);
+            if (item.kind == fir.stmt_kind.st_assign &&
+                item.value.kind == fir.rvalue_kind.rv_call &&
+                item.value.callee == fir.callee_kind.cl_value) {
+                assert(count < calls.len);
+                assert(field_summary.supports_call_type(fir.callee_type(body, item.value)));
+                calls[count] = item;
+                count += 1;
+            }
+        }
+    }
+    assert(count == (interleaved ? 4 : 1));
+    append_interleaved_calls(body, calls[..count], sites);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict =
+        proof.prove_measured(context->closure[..], 0, &context->lower->rt, &measured);
+    string name = sites == 33000 ? "33000 calls with no published field relation" :
+        interleaved ? "interleaved indirect replay mode" :
+        (two_cases ? "Boolean replay mode" : "indirect replay mode");
+    return report(name, verdict, verdict.reason == model.reason.unsupported &&
+        verdict.at.line == 4 && measured.diagnostic_prefixes == (two_cases ? 2 : 1));
+}
+
+fn a_missing_middle_signature_leaves_work_for_replay() bool {
+    string[16] lines = {
+        "fn code() fn () void {",
+        "    if (false) { return leaf; }",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    fn (i32*, u16*, i32*) void action = omitted;",
+        "    action(null, null, null);",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "fn omitted(i32* first, u16* middle, i32* last) void {}",
+        "fn one(i32* first, i8* middle, i32* last) void {}",
+        "fn two(i32* first, u8* middle, i32* last) void {}",
+        "fn three(i32* first, i16* middle, i32* last) void {}",
+        "fn four(i32* first, i32* middle, i32* last) void {}",
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return 0; }",
+    };
+    string[6] names = {"main", "code", "one", "two", "three", "four"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement item = *fir.block_statement(body, block, i);
+            if (item.kind == fir.stmt_kind.st_assign &&
+                item.value.kind == fir.rvalue_kind.rv_call &&
+                item.value.callee == fir.callee_kind.cl_value) {
+                append_dead_calls(body, item, 23000);
+                assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+                schedule.measurement mut measured = {};
+                model.result verdict =
+                    proof.prove_measured(context->closure[..], 0, &context->lower->rt, &measured);
+                return report("missing middle signature", verdict,
+                    verdict.reason == model.reason.unsupported && verdict.at.line == 4 &&
+                    verdict.at.col == 25 && measured.diagnostic_prefixes == 1);
+            }
+        }
+    }
+    assert(false);
+    return false;
+}
+
+fn omitted_wide_signatures_leave_work_for_replay(bool indirect, bool same_arity) bool {
+    string[15] lines = {
+        "fn code() fn () void {",
+        "    if (false) { return leaf; }",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "struct box { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn checked(box* value) void {}",
+        "fn main() i32 { box value = {}; return 0; }",
+        "struct other { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn other_checked(other* value) void {}",
+        "",
+    };
+    string[3] names = {"main", "code", same_arity ? "other_checked" : "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.table mut* own signatures_by_type = types.table_make();
+    defer types.table_drop_made(move(signatures_by_type));
+    fir.func mut* body = &context->bodies[1];
+    fir.func mut* checked = &context->bodies[2];
+    types.node* mut box = checked->ty->params[0];
+    ast.sym mut checked_target = *checked->sym;
+    if (same_arity) {
+        types.node*[255] mut params = {};
+        for (u64 mut i = 0; i < params.len; i += 1) {
+            params[i] = box;
+            if (i != 0) {
+                fir.local_add(checked, box, fir.local_kind.lk_param, null, model.location(checked));
+            }
+        }
+        checked_target.ty = types.type_fn(signatures_by_type, checked->ty->elem, params[..], false);
+        checked->ty = checked_target.ty;
+        checked->sym = &checked_target;
+        for (u32 mut local = 0; local < fir.local_count(context->closure[0]); local += 1) {
+            types.node* ty = fir.local_at(context->closure[0], local)->ty;
+            if (ty->kind == types.type_kind.k_struct) {
+                box = types.type_ptr(signatures_by_type, ty, false, false);
+                break;
+            }
+        }
+        assert(!types.type_equal(box, params[0]));
+    }
+    types.node* writable = types.type_ptr(signatures_by_type, box->elem, false, true);
+    ast.sym[16] mut targets = {};
+    diag.loc at = {.line = 100, .col = 2};
+    u32 sink = fir.local_add(body, checked->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 block = fir.block_new(body);
+    for (u64 mut i = 0; i < targets.len; i += 1) {
+        types.node*[255] mut params = {};
+        u32 first = cast(body->ops.len, u32);
+        for (u64 mut j = 0; j < params.len; j += 1) {
+            params[j] = j < 4 && (i & (cast(1, u64) << j)) != 0 ? writable : box;
+            fir.operand_push(body, fir.operand_const(fir.const_null(params[j])));
+        }
+        targets[i] = *checked->sym;
+        targets[i].ty = types.type_fn(signatures_by_type, checked->ty->elem, params[..], false);
+        fir.operand target = fir.operand_const(fir.const_fn(&targets[i]));
+        u32 arity = cast(params.len, u32);
+        fir.rvalue call = indirect ? fir.rvalue_call_value(target, first, arity) :
+            fir.rvalue_call_fn(&targets[i], first, arity);
+        fir.block_append(body, block, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    fir.block_set_terminator(body, block, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    string name = same_arity ? "sixteen indirect nominal misses" :
+        (indirect ? "sixteen indirect arity misses" : "sixteen omitted wide signatures");
+    return report(name, verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 4 && verdict.at.col == 25);
+}
+
+enum mode_noise { direct_nonvoid, indirect_nonvoid, foreign_void, missing_void, direct_void,
+    indirect_void, projected_indirect_void, distinct_projected_indirect_void,
+    alternating_projected_indirect_void, cyclic_projected_indirect_void,
+    recurring_projected_indirect_void, projected_indirect_nonvoid }
+
+fn append_projected_calls(fir.func mut* body, types.node* signature, diag.loc at,
+    mode_noise noise, u32 count, u32 recurring) void {
+    types.node* pointer = types.type_ptr(body->tt, signature, false, false);
+    u32 holder = fir.local_add(body, pointer, fir.local_kind.lk_temp, null, at);
+    bool nonvoid = noise == mode_noise.projected_indirect_nonvoid;
+    types.node* sink_type = nonvoid ?
+        types.type_ptr(body->tt, signature->elem, false, true) : signature->elem;
+    u32 sink = fir.local_add(body, sink_type, fir.local_kind.lk_temp, null, at);
+    fir.place mut result = fir.place_local(sink);
+    if (nonvoid) {
+        result = fir.place_deref(body, result);
+    }
+    u32 first = cast(body->ops.len, u32);
+    u32 arity = cast(signature->params.len, u32);
+    for (u64 mut i = 0; i < signature->params.len; i += 1) {
+        fir.operand_push(body, fir.operand_const(fir.const_null(signature->params[i])));
+    }
+    if (noise == mode_noise.projected_indirect_void) {
+        fir.place callee = fir.place_deref(body, fir.place_local(holder));
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(callee), first, arity);
+        append_dead_calls(body, fir.stmt_assign(result, call, at, 0), count);
+        return;
+    }
+    bool alternating = noise == mode_noise.alternating_projected_indirect_void;
+    bool cyclic = noise == mode_noise.cyclic_projected_indirect_void;
+    fir.place[12] mut operands = {};
+    if (alternating || cyclic || recurring != 0) {
+        u32 keys = recurring != 0 ? 4 + recurring : 9;
+        for (u32 mut i = 0; i < keys; i += 1) {
+            operands[i] = fir.place_deref(body, fir.place_local(holder));
+        }
+    }
+    u32 dead = fir.block_new(body);
+    for (u32 mut i = 0; i < count; i += 1) {
+        fir.place mut callee = {};
+        if (recurring != 0) {
+            callee = operands[i < 4 ? i : 4 + (i - 4) % recurring];
+        } else if (cyclic) {
+            callee = operands[i % 9];
+        } else if (alternating) {
+            callee = operands[i < 7 ? i : 7 + i % 2];
+        } else {
+            callee = fir.place_deref(body, fir.place_local(holder));
+        }
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(callee), first, arity);
+        fir.block_append(body, dead, fir.stmt_assign(result, call, at, 0));
+    }
+    fir.block_set_terminator(body, dead, fir.term_unreachable(at, 0));
+}
+
+fn fixed_field_mode_keeps_record_calls_out_of_selection() bool {
+    string[2] lines = {
+        "struct box { fn () void callback; }",
+        "fn main() i32 { box holder = {}; return 0; }",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    u32 mut record = fir.local_count(entry);
+    for (u32 mut i = 0; i < fir.local_count(entry); i += 1) {
+        if (fir.local_at(entry, i)->ty->kind == types.type_kind.k_struct) {
+            record = i;
+            break;
+        }
+    }
+    assert(record < fir.local_count(entry));
+    fir.local* holder = fir.local_at(entry, record);
+    diag.loc expected = holder->loc;
+    types.node* signature = fir.struct_field_type(holder->ty, 0);
+    fir.place member = fir.place_field(entry, fir.place_local(record), 0);
+    fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(member), 0, 0);
+    diag.loc at = {.line = 100, .col = 2};
+    u32 sink = fir.local_add(entry, signature->elem, fir.local_kind.lk_temp, null, at);
+    append_dead_calls(entry, fir.stmt_assign(fir.place_local(sink), call, at, 0), 34000);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    bool precise = report("fixed field mode with record calls", verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == expected.line &&
+        verdict.at.col == expected.col);
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    assert(edges->sites.len == 34000 && edges->indirect == 34000);
+    return precise && edges->nodes[0].first_field == edges->sites.len;
+}
+
+fn check_projected_site_work(fir.func*@ bodies, mode_noise noise, u32 recurring) void {
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ checked = {};
+    model.summary_budget mut scalar_graph = {.left = model.MAX_SUMMARY_WORK};
+    assert(schedule.build_summary_graph(bodies, edges, 0, checked, false, &scalar_graph));
+    model.summary_budget mut field_graph = {.left = model.MAX_SUMMARY_WORK};
+    assert(schedule.build_summary_graph(bodies, edges, 0, checked, true, &field_graph));
+    assert(edges->sites.len == 34000 && edges->indirect == edges->sites.len);
+    assert(field_graph.left == scalar_graph.left);
+    if (noise == mode_noise.projected_indirect_nonvoid) {
+        assert(edges->nodes[1].first_field == edges->sites.len);
+        return;
+    }
+    assert(edges->nodes[1].first_field == 0);
+    fir.func* caller = bodies[1];
+    schedule.site selected = edges->sites[0];
+    fir.statement* stmt = fir.block_statement(caller, selected.block, selected.position);
+    types.node* signature = fir.callee_type(caller, stmt->value);
+    field_summary.relation[6] mut fields = {};
+    assert(bodies.len == fields.len);
+    fir.func* published = bodies[bodies.len - 1];
+    fields[fields.len - 1].body = published;
+
+    signatures.index mut* own lookup = new(signatures.index);
+    defer signatures.drop(move(lookup));
+    signatures.record_published(&lookup->published, published->ty);
+    lookup->checked_rows = true;
+    model.summary_budget mut tested = {.left = 64};
+    assert(!signatures.contains(lookup, fields[..], signature, &tested, stmt->loc));
+    assert(!tested.exhausted);
+    u64 reads = recurring != 0 ? 2 * cast(recurring, u64) :
+        (noise == mode_noise.cyclic_projected_indirect_void ? 6807 : 9);
+    // Charge the exact operand misses and one new signature decision.
+    model.summary_budget mut work = {.left = cast(fir.local_count(caller), u64) +
+        reads + 1 + (64 - tested.left)};
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    indexed->published = lookup->published;
+    indexed->checked_rows = true;
+    // A structural graph keeps the candidates for this operand-cache probe.
+    assert(schedule.build(bodies, edges));
+    proof.diagnostic_search scan = {.bodies = bodies, .edges = edges, .field_mode = true,
+        .fields = fields[..], .work = &work, .field_signatures = indexed};
+    assert(!proof.uses_field_replay(&scan, 1));
+    assert(!work.exhausted && work.left == 0);
+}
+
+fn irrelevant_calls_leave_work_for_replay(mode_noise noise, u32 recurring) bool {
+    string[18] lines = {
+        "import extern;",
+        "extern fn host() void;",
+        "fn code() fn () void {",
+        "    if (false) { return leaf; }",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "struct box { i32* view; }",
+        "fn checked(box* value) void {}",
+        "fn scalar() i32 { return 0; }",
+        "fn candidate(i32 value) void {}",
+        "fn main() i32 { box value = {}; return 0; }",
+        "fn projected_leaf(i32* value) void {}",
+        "fn projected_value(i32* value) i32 { return 0; }",
+        "fn other_arity(i32* first, i32* second) void {}",
+        "fn ineligible_arity(i32 value) void {}",
+    };
+    string[6] names = {"main", "code", "other_arity",
+        noise == mode_noise.direct_void ? "candidate" : "scalar", "ineligible_arity", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    ast.sym* host = lower_env.decl(context->lower, "host")->sym;
+    ast.sym* omitted = lower_env.decl(context->lower, "leaf")->sym;
+    diag.loc at = {.line = 100, .col = 2};
+    u64 noise_id = cast(noise, u64);
+    u64 first_projected = cast(mode_noise.projected_indirect_void, u64);
+    if (noise_id >= first_projected) {
+        bool alternating = noise == mode_noise.alternating_projected_indirect_void;
+        bool cyclic = noise == mode_noise.cyclic_projected_indirect_void;
+        bool nonvoid = noise == mode_noise.projected_indirect_nonvoid;
+        u32 count = noise == mode_noise.distinct_projected_indirect_void ? 10000 : 34000;
+        string target_name = nonvoid ? "projected_value" : "projected_leaf";
+        types.node* signature = lower_env.decl(context->lower, target_name)->sym->ty;
+        append_projected_calls(body, signature, at, noise, count, recurring);
+        assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+        model.result verdict = proof_env.prove(context);
+        string[6] projected_names = {"repeated projected indirect void",
+            "distinct projected indirect void", "alternating projected indirect void",
+            "cyclic projected indirect void", "recurring projected keys",
+            "projected indirect non-void"};
+        string name = projected_names[noise_id - first_projected];
+        bool precise = report(name, verdict,
+            verdict.reason == model.reason.unsupported && verdict.at.line == 6 &&
+            verdict.at.col == 25);
+        if (precise && (alternating || cyclic || recurring != 0 || nonvoid)) {
+            check_projected_site_work(context->closure[..], noise, recurring);
+        }
+        return precise;
+    }
+    ast.sym* target = noise == mode_noise.foreign_void ? host :
+        (noise == mode_noise.missing_void || noise == mode_noise.indirect_void ?
+            omitted : context->closure[3]->sym);
+    u32 sink = fir.local_add(body, target->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 first = cast(body->ops.len, u32);
+    u32 count = cast(target->ty->params.len, u32);
+    if (count != 0) {
+        fir.operand_push(body, fir.operand_const(fir.const_zero(target->ty->params[0])));
+    }
+    fir.rvalue mut call = fir.rvalue_call_fn(target, first, count);
+    if (noise == mode_noise.foreign_void) {
+        call = fir.rvalue_call_extern(target, first, count);
+    } else if (noise == mode_noise.indirect_nonvoid || noise == mode_noise.indirect_void) {
+        call = fir.rvalue_call_value(fir.operand_const(fir.const_fn(target)), first, count);
+    }
+    append_dead_calls(body, fir.stmt_assign(fir.place_local(sink), call, at, 0), 34000);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    string[6] names_by_call = {"direct non-void", "indirect non-void", "foreign void",
+        "missing void", "repeated direct void", "repeated indirect void"};
+    return report(names_by_call[noise_id], verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 6 && verdict.at.col == 25);
+}
+
+fn dead_projected_calls_leave_work(bool publisher, bool eligible, bool matching) bool {
+    bool ineligible_publisher = publisher && !eligible;
+    string[12] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    box* mut alias = null;",
+        "    i32 value = *box{owner}.view;",
+        "    del(owner);",
+        ineligible_publisher ? "    publish(0); return relay();" : "    return relay();",
+        "}",
+        "fn relay() i32 { return 0; }",
+        "fn leaf() void {}",
+        eligible ? "fn publish(i32* view) void {}" : "fn publish(i32 value) void {}",
+        "fn leaf_with_parameter(i32 value) void {}",
+    };
+    string[3] names = {"main", "relay", "publish"};
+    u64 body_count = publisher ? 3 : 2;
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..body_count]);
+    defer proof_env.drop_made(move(context));
+    string target = matching ? "publish" : (ineligible_publisher ? "leaf_with_parameter" : "leaf");
+    ast.sym* omitted = lower_env.decl(context->lower, target)->sym;
+    diag.loc at = {.line = 100, .col = 2};
+    fir.func mut* relay = &context->bodies[1];
+    types.node* pointer = types.type_ptr(relay->tt, omitted->ty, false, false);
+    ast.sym storage = {.kind = ast.sym_kind.s_global, .ty = pointer};
+    fir.place base = fir.place_global(&storage);
+    u32 sink = fir.local_add(relay, omitted->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 first = cast(relay->ops.len, u32);
+    u32 arity = cast(omitted->ty->params.len, u32);
+    if (arity != 0) {
+        types.node* parameter = omitted->ty->params[0];
+        fir.constant argument = matching ? fir.const_null(parameter) : fir.const_zero(parameter);
+        fir.operand_push(relay, fir.operand_const(argument));
+    }
+    u32 dead = fir.block_new(relay);
+    for (u32 mut i = 0; i < 34000; i += 1) {
+        fir.place callee = fir.place_deref(relay, base);
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(callee), first, arity);
+        fir.block_append(relay, dead, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    fir.block_set_terminator(relay, dead, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(model.has_field_storage(context->closure[0]));
+    model.result verdict = proof_env.prove(context);
+    string name = matching ? "dead calls with a matching field publisher" :
+        (ineligible_publisher ? "one-argument calls with an ineligible publisher" :
+         (publisher ? "zero-argument calls with a one-parameter publisher" :
+          "closure without a field publisher"));
+    bool passed = report(name, verdict, verdict.outcome == model.outcome.proved);
+    if (!passed) {
+        return false;
+    }
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    bool@ checked = {};
+    model.summary_budget mut scalar_graph = {.left = model.MAX_SUMMARY_WORK};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        false, &scalar_graph));
+    model.summary_budget mut field_graph = {.left = model.MAX_SUMMARY_WORK};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, checked,
+        true, &field_graph));
+    assert(edges->sites.len == (ineligible_publisher ? 34002 : 34001) && edges->indirect == 34000);
+    assert(field_graph.left == scalar_graph.left);
+    u64 selector = edges->nodes[1].first_field;
+    assert(selector == (publisher ? edges->nodes[1].first_site : edges->sites.len));
+    return true;
+}
+
+enum selector_gate { disconnected, literal_switch, failing_check }
+
+fn live_diagnostic_ignores_dead_selectors(u32 locals, selector_gate gate) bool {
+    string[9] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return 0; }",
+        "fn checked(box* value) void {}",
+        "fn code(i32 input) fn () void {",
+        "    i32 product = input * 2;",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "fn projected(i32* value) void {}",
+    };
+    string[3] names = {"main", "code", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    ast.sym* projected = lower_env.decl(context->lower, "projected")->sym;
+    u32 dead = fir.block_count(body);
+    append_projected_calls(body, projected->ty, diag.loc{.line = 104, .col = 2},
+        mode_noise.distinct_projected_indirect_void, 34000, 0);
+    if (gate != selector_gate.disconnected) {
+        u32 mut trailer = 0;
+        while (trailer < dead &&
+            fir.block_at(body, trailer)->term.kind != fir.term_kind.tk_return) {
+            trailer += 1;
+        }
+        assert(trailer < dead);
+        fir.statement* call = fir.block_statement(body, dead, 0);
+        u32 holder = call->value.callee_op.place.local;
+        types.node* holder_type = fir.local_at(body, holder)->ty;
+        fir.rvalue empty = fir.rvalue_use(body, fir.operand_const(fir.const_null(holder_type)));
+        fir.terminator returned = fir.block_at(body, trailer)->term;
+        fir.block_insert(body, trailer, fir.block_statement_count(body, trailer),
+            fir.stmt_assign(fir.place_local(holder), empty, returned.loc, returned.stmt));
+        fir.operand selected = fir.operand_const(fir.const_bool(true));
+        if (gate == selector_gate.failing_check) {
+            fir.block_mut(body, dead)->term = returned;
+            fir.block_mut(body, trailer)->term =
+                fir.term_check(selected, fir.check_kind.chk_div_zero, 0, 0, dead,
+                    returned.loc, returned.stmt);
+        } else {
+            u32 live = fir.block_new(body);
+            fir.block_set_terminator(body, live, returned);
+            u32 arm = fir.arm_push(body, consts.cv_from_bool(true), live);
+            fir.arm_push(body, consts.cv_from_bool(false), dead);
+            fir.block_mut(body, trailer)->term =
+                fir.term_switch(selected, arm, 2, dead, returned.loc, returned.stmt);
+        }
+    }
+    if (locals != 0) {
+        diag.loc at = {.line = 104, .col = 3};
+        while (fir.block_count(body) < 256) {
+            u32 block = fir.block_new(body);
+            fir.block_set_terminator(body, block, fir.term_unreachable(at, 0));
+        }
+        while (fir.local_count(body) < locals) {
+            fir.local_add(body, body->ty->params[0], fir.local_kind.lk_temp, null, at);
+        }
+        assert(fir.block_count(body) == 256 && fir.local_count(body) == locals);
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    string name = gate == selector_gate.failing_check ?
+        "live multiplication before a failed check" :
+        gate == selector_gate.literal_switch ? "live multiplication beside a dead literal arm" :
+        locals == 0 ? "live multiplication before the dead selector block" :
+        locals == 254 ? "live multiplication at the Boolean setup boundary" :
+        "live multiplication in a padded body";
+    return report(name, verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 5 &&
+        verdict.at.col == 25);
+}
+
+fn selector_reaching_keeps_projected_copies_unknown() void {
+    string[4] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 { return 0; }",
+        "fn selector() i32 { return 0; }",
+        "fn checked(box* value) void {}",
+    };
+    string[3] names = {"main", "selector", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    fir.func* checked = context->closure[2];
+    types.node* bit = types.type_prim(body->tt, prim.prim_kind.prim_bool);
+    types.node* mut pointer = bit;
+    u32 depth = 128;
+    u32 copies = 4096;
+    for (u32 mut i = 0; i < depth; i += 1) {
+        pointer = types.type_ptr(body->tt, pointer, false, false);
+    }
+    fir.terminator returned = fir.block_at(body, 0)->term;
+    assert(returned.kind == fir.term_kind.tk_return);
+    diag.loc at = {.line = 108, .col = 2};
+    u32 base = fir.local_add(body, pointer, fir.local_kind.lk_temp, null, at);
+    u32 result = fir.local_add(body, bit, fir.local_kind.lk_temp, null, at);
+    u32 discard = fir.local_add(body, checked->ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.place destination = fir.place_local(result);
+    fir.place mut projected = fir.place_local(base);
+    fir.block_mut(body, 0)->terminated = false;
+    fir.rvalue empty = fir.rvalue_use(body, fir.operand_const(fir.const_null(pointer)));
+    fir.block_append(body, 0, fir.stmt_assign(projected, empty, at, 0));
+    for (u32 mut i = 0; i < depth; i += 1) {
+        projected = fir.place_deref(body, projected);
+    }
+    fir.rvalue copy = fir.rvalue_use(body, fir.operand_copy(projected));
+    for (u32 mut i = 0; i < copies; i += 1) {
+        fir.block_append(body, 0, fir.stmt_assign(destination, copy, at, 0));
+    }
+    u32 calling = fir.block_new(body);
+    u32 other = fir.block_new(body);
+    u32 arm = fir.arm_push(body, consts.cv_from_bool(true), calling);
+    fir.block_set_terminator(body, 0,
+        fir.term_switch(fir.operand_copy(destination), arm, 1, other, at, 0));
+    u32 arg = fir.operand_push(body, fir.operand_const(fir.const_null(checked->ty->params[0])));
+    fir.operand callee = fir.operand_const(fir.const_fn(checked->sym));
+    fir.block_append(body, calling,
+        fir.stmt_assign(fir.place_local(discard), fir.rvalue_call_value(callee, arg, 1), at, 0));
+    fir.block_set_terminator(body, calling, returned);
+    fir.block_set_terminator(body, other, returned);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+
+    u8[8] mut values = {};
+    assert(base < values.len && result < values.len);
+    values[base] = boolean.TRUE;
+    values[result] = boolean.TRUE;
+    assert(boolean.operand(body, fir.operand_copy(fir.place_local(base)), values[..]) == 0);
+    assert(boolean.operand(body, fir.operand_copy(destination), values[..]) == boolean.TRUE);
+    fir.operand truth = fir.operand_const(fir.const_bool(true));
+    fir.operand zero = fir.operand_const(fir.const_zero(bit));
+    assert(boolean.operand(body, truth, values[..]) == boolean.TRUE);
+    assert(boolean.operand(body, zero, values[..]) == boolean.FALSE);
+    assert(boolean.operand(body, fir.operand_const(fir.const_zero(pointer)), values[..]) == 0);
+
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    bool@ none = {};
+    assert(schedule.build_summary_graph(context->closure[..], edges, 0, none, true, &work));
+    assert(edges->sites.len == 1 && edges->sites[0].kind == schedule.boundary.indirect);
+    assert(edges->nodes[1].mode == model.replay_mode.selectors);
+    assert(edges->nodes[1].first_field == 0 && !edges->nodes[1].reachability_scanned);
+    reaching.workspace mut* own facts = schedule.selector_reachability(edges, body, 1);
+    defer reaching.drop(move(facts));
+    assert(facts != null && facts->reached[calling] && facts->reached[other]);
+    assert(facts->values.len == cast(fir.local_count(body), u64));
+    assert(facts->left < reaching.MAX_WORK - cast(copies, u64));
+}
+
+fn ready_summaries_share_the_verified_directory(bool borrowed_result) bool {
+    string[4] lines = {
+        "struct box { i32* view; }",
+        borrowed_result ? "fn main() i32 { i32 mut* own value = new(i32); del(value); return 0; }" :
+            "fn main() i32 { box value = {}; return 0; }",
+        borrowed_result ? "fn leaf(i32* value) i32* { return value; }" : "fn leaf() void {}",
+        borrowed_result ? "fn wrapper(i32* value) i32* { return value; }" :
+            "fn wrapper() void {}",
+    };
+    string[3] names = {"main", "leaf", "wrapper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* leaf = context->closure[1];
+    fir.func* wrapper = context->closure[2];
+    u64 leaves = 32;
+    ast.sym[232] mut symbols = {};
+    fir.func mut@ own helpers = new(fir.func, symbols.len);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[233] mut bodies = {};
+    bodies[0] = entry;
+    diag.loc at = {.line = 106, .col = 8};
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 mut entry_arg = 0;
+    u32 args = borrowed_result ? 1 : 0;
+    u32 block = borrowed_result ? fir.block_at(entry, 0)->term.target : 0;
+    u32 mut position = fir.block_statement_count(entry, block);
+    if (borrowed_result) {
+        u32 count = position;
+        position = 0;
+        while (position < count &&
+            fir.block_statement(entry, block, position)->kind != fir.stmt_kind.st_del) {
+            position += 1;
+        }
+        assert(position < count);
+        fir.place owner = fir.block_statement(entry, block, position)->place;
+        entry_arg = fir.operand_push(entry, fir.operand_copy(owner));
+    }
+    for (u64 mut i = 0; i < helpers.len; i += 1) {
+        fir.func* source = i < leaves ? leaf : wrapper;
+        helpers[i] = fir.func_copy(source);
+        fir.func mut* helper = &helpers[i];
+        symbols[i] = *source->sym;
+        symbols[i].decl.line = 300 + cast(i, u32);
+        helper->sym = &symbols[i];
+        bodies[i + 1] = helper;
+        if (i < leaves) {
+            continue;
+        }
+        u32 result = borrowed_result ? 0 :
+            fir.local_add(helper, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+        fir.place destination = fir.place_local(result);
+        u32 arg = borrowed_result ? fir.operand_push(helper, fir.operand_copy(destination)) : 0;
+        u32 first = fir.block_statement_count(helper, 0);
+        for (u64 mut j = 0; j < leaves; j += 1) {
+            fir.rvalue call_leaf = fir.rvalue_call_fn(bodies[j + 1]->sym, arg, args);
+            fir.block_insert(helper, 0, first + cast(j, u32),
+                fir.stmt_assign(destination, call_leaf, at, 0));
+        }
+        fir.rvalue call_wrapper = fir.rvalue_call_fn(helper->sym, entry_arg, args);
+        fir.block_insert(entry, block, position,
+            fir.stmt_assign(fir.place_local(sink), call_wrapper, at, 0));
+        position += 1;
+    }
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(bodies[..], 0, &context->lower->rt, &measured);
+    string name = borrowed_result ? "200 wrappers call the same 32 borrowed-result helpers" :
+        "200 wrappers call the same 32 checked field helpers";
+    return report(name, verdict,
+        verdict.outcome == model.outcome.proved && measured.validations == helpers.len);
+}
+
+fn tight_borrowed_summaries_reuse_graph_directory() bool {
+    string[3] lines = {
+        "fn main() i32 { i32 mut* own value = new(i32); del(value); return 0; }",
+        "fn leaf(i32* value) i32* { return value; }",
+        "fn wrapper(i32* value) i32* { return value; }",
+    };
+    string[3] names = {"main", "leaf", "wrapper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* leaf = context->closure[1];
+    fir.func* wrapper = context->closure[2];
+    u32 wrappers = 512;
+    u32 copies = 26600;
+    ast.sym[1024] mut symbols = {};
+    fir.func mut@ own helpers = new(fir.func, symbols.len);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[1025] mut bodies = {};
+    bool[2051] mut occupied = {};
+    bodies[0] = entry;
+    occupied[model.body_bucket(entry->sym, occupied.len)] = true;
+    diag.loc at = {.line = 107, .col = 8};
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 block = fir.block_at(entry, 0)->term.target;
+    assert(fir.block_statement(entry, block, 1)->kind == fir.stmt_kind.st_del);
+    fir.place owner = fir.block_statement(entry, block, 1)->place;
+    u32 entry_arg = fir.operand_push(entry, fir.operand_copy(owner));
+    u32 mut position = 1;
+    u32 mut line = 300;
+    for (u32 mut i = 0; i < symbols.len; i += 1) {
+        fir.func* source = i < wrappers ? leaf : wrapper;
+        helpers[i] = fir.func_copy(source);
+        fir.func mut* helper = &helpers[i];
+        symbols[i] = *source->sym;
+        u64 mut bucket = occupied.len;
+        while (bucket == occupied.len || occupied[bucket]) {
+            symbols[i].decl.line = line;
+            line += 1;
+            bucket = model.body_bucket(&symbols[i], occupied.len);
+        }
+        occupied[bucket] = true;
+        helper->sym = &symbols[i];
+        bodies[i + 1] = helper;
+        if (i < wrappers) {
+            continue;
+        }
+        fir.place destination = fir.place_local(0);
+        fir.operand source_value = fir.operand_copy(destination);
+        u32 argument = fir.operand_push(helper, source_value);
+        u32 first = fir.block_statement_count(helper, 0);
+        u32 index = i - wrappers;
+        fir.rvalue call_leaf = fir.rvalue_call_fn(bodies[index + 1]->sym, argument, 1);
+        fir.block_insert(helper, 0, first, fir.stmt_assign(destination, call_leaf, at, 0));
+        u32 count = copies / wrappers + (index < copies % wrappers ? 1 : 0);
+        fir.rvalue copy = fir.rvalue_use(helper, source_value);
+        for (u32 mut j = 0; j < count; j += 1) {
+            fir.block_insert(helper, 0, first + j + 1, fir.stmt_assign(destination, copy, at, 0));
+        }
+        fir.rvalue call_wrapper = fir.rvalue_call_fn(helper->sym, entry_arg, 1);
+        fir.block_insert(entry, block, position,
+            fir.stmt_assign(fir.place_local(sink), call_wrapper, at, 0));
+        position += 1;
+    }
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(bodies[..], 0, &context->lower->rt, &measured);
+    return report("512 wrappers call distinct borrowed-result helpers", verdict,
+        verdict.outcome == model.outcome.proved && measured.validations == helpers.len);
+}
+
+fn wide_field_wrappers_reuse_published_eligibility() bool {
+    string[5] lines = {
+        "struct box { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn main() i32 { box value = {}; return 0; }",
+        "fn leaf(box* value) void {}",
+        "fn wrapper() void {}",
+    };
+    string[3] names = {"main", "leaf", "wrapper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func mut* leaf = &context->bodies[1];
+    fir.func* template = context->closure[2];
+    diag.loc at = {.line = 105, .col = 4};
+    types.node* box = leaf->ty->params[0];
+    types.node*[255] mut params = {};
+    for (u64 mut i = 0; i < params.len; i += 1) {
+        params[i] = box;
+        if (i != 0) {
+            fir.local_add(leaf, box, fir.local_kind.lk_param, null, at);
+        }
+    }
+    ast.sym mut leaf_symbol = *leaf->sym;
+    leaf_symbol.ty = types.type_fn(leaf->tt, leaf->ty->elem, params[..], false);
+    leaf->ty = leaf_symbol.ty;
+    leaf->sym = &leaf_symbol;
+    ast.sym[9] mut targets = {};
+    fir.func mut@ own wrappers = new(fir.func, targets.len);
+    defer proof_env.drop_bodies(move(wrappers));
+    fir.func*[11] mut bodies = {};
+    bodies[0] = entry;
+    bodies[1] = leaf;
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 position = fir.block_statement_count(entry, 0);
+    for (u64 mut i = 0; i < targets.len; i += 1) {
+        wrappers[i] = fir.func_copy(template);
+        fir.func mut* wrapper = &wrappers[i];
+        targets[i] = *template->sym;
+        targets[i].decl.line = 200 + cast(i, u32);
+        wrapper->sym = &targets[i];
+        bodies[i + 2] = wrapper;
+        u32 discard = fir.local_add(wrapper, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+        u32 first = cast(wrapper->ops.len, u32);
+        for (u64 mut j = 0; j < params.len; j += 1) {
+            fir.operand_push(wrapper, fir.operand_const(fir.const_null(box)));
+        }
+        fir.rvalue call = fir.rvalue_call_fn(leaf->sym, first, cast(params.len, u32));
+        fir.block_insert(wrapper, 0, fir.block_statement_count(wrapper, 0),
+            fir.stmt_assign(fir.place_local(discard), call, at, 0));
+        fir.rvalue call_wrapper = fir.rvalue_call_fn(wrapper->sym, 0, 0);
+        fir.block_insert(entry, 0, position + cast(i, u32),
+            fir.stmt_assign(fir.place_local(sink), call_wrapper, at, 0));
+    }
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(bodies[..], 0, &context->lower->rt, &measured);
+    return report("nine wrappers of a checked wide field helper", verdict,
+        verdict.outcome == model.outcome.proved && measured.validations == targets.len + 1);
+}
+
+fn shared_wide_helpers_leave_work_for_proof() bool {
+    string[5] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return relay(); }",
+        "fn zero() void {}",
+        "fn relay() i32 { return 0; }",
+        "fn leaf(i32* value) void {}",
+    };
+    string[4] names = {"main", "zero", "relay", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func mut* relay = &context->bodies[2];
+    fir.func* leaf = context->closure[3];
+    types.node* borrowed = leaf->ty->params[0];
+    types.node*[255] mut params = {};
+    diag.loc at = {.line = 103, .col = 4};
+    u32 entry_first = cast(entry->ops.len, u32);
+    u32 relay_first = cast(relay->ops.len, u32);
+    for (u64 mut i = 0; i < params.len; i += 1) {
+        params[i] = i == params.len - 1 ? borrowed->elem : borrowed;
+        fir.constant argument = i == params.len - 1 ? fir.const_zero(params[i]) :
+            fir.const_null(params[i]);
+        fir.operand_push(entry, fir.operand_const(argument));
+        fir.operand_push(relay, fir.operand_const(argument));
+    }
+    types.node* signature = types.type_fn(entry->tt, leaf->ty->elem, params[..], false);
+    ast.sym[400] mut targets = {};
+    fir.func mut@ own helpers = new(fir.func, targets.len);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[403] mut bodies = {};
+    for (u64 mut i = 0; i < 3; i += 1) {
+        bodies[i] = context->closure[i];
+    }
+    u32 sink = fir.local_add(entry, signature->elem, fir.local_kind.lk_temp, null, at);
+    u32 position = fir.block_statement_count(entry, 0);
+    for (u64 mut i = 0; i < targets.len; i += 1) {
+        helpers[i] = fir.func_copy(leaf);
+        fir.func mut* helper = &helpers[i];
+        for (u64 mut j = 1; j < params.len; j += 1) {
+            fir.local_add(helper, params[j], fir.local_kind.lk_param, null, at);
+        }
+        targets[i] = *leaf->sym;
+        targets[i].ty = signature;
+        targets[i].decl.line = 400 + cast(i, u32);
+        helper->sym = &targets[i];
+        helper->ty = signature;
+        bodies[i + 3] = helper;
+        fir.rvalue call = fir.rvalue_call_fn(&targets[i], entry_first, cast(params.len, u32));
+        fir.block_insert(entry, 0, position + cast(i, u32),
+            fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    types.node* pointer = types.type_ptr(relay->tt, signature, false, false);
+    ast.sym storage = {.kind = ast.sym_kind.s_global, .ty = pointer};
+    fir.place callee = fir.place_deref(relay, fir.place_global(&storage));
+    u32 discard = fir.local_add(relay, signature->elem, fir.local_kind.lk_temp, null, at);
+    fir.rvalue indirect = fir.rvalue_call_value(fir.operand_copy(callee), relay_first,
+        cast(params.len, u32));
+    append_dead_calls(relay, fir.stmt_assign(fir.place_local(discard), indirect, at, 0), 1);
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(bodies[..], 0, &context->lower->rt, &measured);
+    return report("400 helpers with one ineligible signature", verdict,
+        verdict.outcome == model.outcome.proved);
+}
+
+fn independently_checked_caller_skips_selectors() bool {
+    string[4] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 { box value = {}; return 0; }",
+        "fn code() fn () void { return leaf; }",
+        "fn leaf() void {}",
+    };
+    string[3] names = {"main", "code", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    append_projected_calls(body, context->closure[2]->ty, diag.loc{.line = 100, .col = 2},
+        mode_noise.projected_indirect_void, 34000, 0);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    return report("independent code result with projected calls", verdict,
+        verdict.outcome == model.outcome.proved);
+}
+
+fn noncall_sites_leave_work_for_replay() bool {
+    string[10] lines = {
+        "fn code() fn () void {",
+        "    if (false) { return leaf; }",
+        "    i32 local = 7;",
+        "    i32 product = local * 2;",
+        "    return leaf;",
+        "}",
+        "fn leaf() void {}",
+        "struct box { i32* view; }",
+        "fn checked(box* value) void {}",
+        "fn main() i32 { box value = {}; return 0; }",
+    };
+    string[3] names = {"main", "code", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    fir.statement mut first = {.kind = fir.stmt_kind.st_live};
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* item = fir.block_statement(body, b, i);
+            if (item->kind == fir.stmt_kind.st_assign) {
+                first = *item;
+                break;
+            }
+        }
+        if (first.kind == fir.stmt_kind.st_assign) {
+            break;
+        }
+    }
+    assert(first.kind == fir.stmt_kind.st_assign && first.value.kind != fir.rvalue_kind.rv_call);
+    u32 block = fir.block_new(body);
+    for (u32 mut i = 0; i < 66000; i += 1) {
+        fir.block_append(body, block, first);
+    }
+    fir.block_set_terminator(body, block, fir.term_unreachable(first.loc, 0));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    return report("66000 unreachable noncall statements", verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 4 && verdict.at.col == 25);
+}
+
+fn narrow_query_defers_wide_field_signatures(field_summary.relation@ fields, fir.func* leaf,
+    types.table mut* signature_types, types.node* writable) bool {
+    types.node*[1] params = {writable};
+    types.node* missing = types.type_fn(signature_types, leaf->ty->elem, params[..], false);
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    indexed->checked_rows = true;
+    for (u64 mut i = 0; i < fields.len; i += 1) {
+        signatures.record_published(&indexed->published, fields[i].body->ty);
+    }
+    diag.loc at = model.location(leaf);
+    model.summary_budget mut work = {.left = 128};
+    assert(!signatures.contains(indexed, fields, missing, &work, at));
+    if (work.exhausted) {
+        eprintln("narrow miss exhausted after ", indexed->inspected, " rows");
+        return false;
+    }
+    assert(indexed->inspected == fields.len && work.left == 57);
+    assert(indexed->used == 16);
+    u64 wide_shape = signatures.arity_bit(fields[1].body->ty);
+    assert(indexed->shapes[wide_shape]->checked.count == 0);
+    assert(signatures.remembered(indexed, missing) == signatures.decision.unchecked_absent);
+    work = model.summary_budget{.left = 2};
+    assert(signatures.contains(indexed, fields, fields[1].body->ty, &work, at));
+    assert(!work.exhausted && work.left == 0 && indexed->inspected == fields.len);
+
+    signatures.index mut* own resumed = new(signatures.index);
+    defer signatures.drop(move(resumed));
+    resumed->checked_rows = true;
+    resumed->published = indexed->published;
+    work = model.summary_budget{.left = 12};
+    assert(!signatures.contains(resumed, fields, missing, &work, at));
+    assert(work.exhausted && resumed->inspected == 1 && resumed->used == 0);
+    assert(signatures.remembered(resumed, missing) == signatures.decision.unknown);
+    work = model.summary_budget{.left = 128};
+    assert(!signatures.contains(resumed, fields, missing, &work, at));
+    assert(!work.exhausted && resumed->inspected == fields.len && resumed->used == 16);
+    return true;
+}
+
+fn repeated_checked_shape_is_indexed_once(field_summary.relation@ fields,
+    types.table mut* signature_types, types.node* writable) bool {
+    field_summary.relation[324] mut repeated = {};
+    for (u64 mut i = 0; i < repeated.len; i += 1) {
+        repeated[i] = fields[1 + (i < 4 ? i : 0)];
+    }
+    fir.func* first = repeated[0].body;
+    types.node*[255] mut params = {};
+    for (u64 mut i = 0; i < params.len; i += 1) {
+        params[i] = writable;
+    }
+    types.node* missing = types.type_fn(signature_types, first->ty->elem, params[..], false);
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    indexed->checked_rows = true;
+    signatures.record_published(&indexed->published, first->ty);
+    diag.loc at = model.location(first);
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    assert(!signatures.contains(indexed, repeated[..], missing, &work, at));
+    if (work.exhausted) {
+        eprintln("repeated wide signature exhausted after ", indexed->inspected, " rows");
+        return false;
+    }
+    assert(indexed->inspected == repeated.len);
+    u64 shape = signatures.arity_bit(first->ty);
+    assert(indexed->shapes[shape]->checked.slots.len == 8 && indexed->queries.count == 5);
+    work = model.summary_budget{};
+    assert(signatures.contains(indexed, repeated[..], first->ty, &work, at) && !work.exhausted);
+
+    types.table mut* own other = types.table_make();
+    defer types.table_drop_made(move(other));
+    types.node* twin = types.type_fn(other, first->ty->elem, first->ty->params, false);
+    assert(twin != first->ty && types.type_equal(twin, first->ty));
+    work = model.summary_budget{.left = 8192};
+    assert(signatures.contains(indexed, repeated[..], twin, &work, at));
+    assert(!work.exhausted && indexed->queries.count == 6);
+    return true;
+}
+
+fn published_diagnostics_reach_the_next_call(fir.func*@ bodies, field_summary.relation@ fields,
+    fir.statement* stopped) bool {
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(bodies, edges));
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    schedule.measurement mut measured = {};
+    proof.diagnostic_mode[1] mut modes = {proof.diagnostic_mode.field};
+    model.summary_budget initial = {.left = model.MAX_SUMMARY_WORK, .bodies = bodies,
+        .directory = edges->directory};
+    model.summary_budget mut work = initial;
+    proof.diagnostic_search scan = {.bodies = bodies, .edges = edges, .fields = fields,
+        .modes = modes[..], .work = &work, .measured = &measured, .diagnostic_scratch = scratch};
+    model.prefix diagnostic = proof.replay_case(&scan, 0, 0);
+    bool reached = report("published diagnostic prefix", diagnostic.verdict,
+        !work.exhausted && diagnostic.stopped == stopped &&
+        diagnostic.verdict.reason == model.reason.missing_summary);
+
+    work = initial;
+    model.result saved = model.missing(model.reason.unsupported, model.location(bodies[0]));
+    recursion.case_check validation = {.verdict = saved, .stopped = stopped};
+    model.refinement refined = proof.explain_failure(&scan, 0, validation);
+    bool explained = report("published diagnostic refinement", refined.verdict,
+        !refined.limited && refined.verdict.reason == model.reason.missing_summary &&
+        refined.verdict.at.line == stopped->loc.line && refined.verdict.at.col == stopped->loc.col);
+
+    work = initial;
+    summary.relation@ scalar = {};
+    model.prefix standalone = field_replay.diagnose_limited(bodies[0], fields, scalar, 0,
+        &work, scratch);
+    assert(work.exhausted && standalone.verdict.reason == model.reason.limit);
+    work = initial;
+    model.refinement standalone_refined = field_replay.refine(bodies[0], fields, scalar, 0,
+        stopped, saved, &work, scratch);
+    assert(work.exhausted && standalone_refined.limited);
+    assert(standalone_refined.verdict.at.line == saved.at.line);
+    return reached && explained;
+}
+
+struct signature_storage {
+    types.table mut* own data;
+    signature_storage mut* own prior;
+}
+
+fn drop_signature_storage(signature_storage mut* own mut saved) void {
+    while (saved != null) {
+        signature_storage mut* own prior = move(saved->prior);
+        types.table mut* own data = move(saved->data);
+        del(saved);
+        types.table_drop_made(move(data));
+        saved = move(prior);
+    }
+}
+
+fn wide_signature_index_work(bool distinct_rows, bool late) bool {
+    string[1] lines = {"fn leaf(i32* value) void {}"};
+    string[1] names = {"leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* leaf = context->closure[0];
+    diag.loc at = model.location(leaf);
+    signature_storage mut* own mut tables = null;
+    defer drop_signature_storage(move(tables));
+    ast.sym[130] mut symbols = {};
+    u64 count = distinct_rows ? symbols.len : 101;
+    fir.func mut@ own helpers = new(fir.func, count);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[130] mut bodies = {};
+    field_summary.relation[130] mut fields = {};
+    types.node*[255] mut params = {};
+    u64 first_distinct = late ? params.len - 8 : 1;
+    for (u64 mut i = 0; i < count; i += 1) {
+        types.table mut* own data = types.table_make();
+        signature_storage mut* own saved = new(signature_storage);
+        saved->data = move(data);
+        saved->prior = move(tables);
+        tables = move(saved);
+        types.table mut* local_types = tables->data;
+        types.node* elem = types.type_prim(local_types, leaf->ty->params[0]->elem->prim);
+        types.node* borrowed = types.type_ptr(local_types, elem, false, false);
+        types.node* writable = types.type_ptr(local_types, elem, false, true);
+        helpers[i] = fir.func_copy(leaf);
+        fir.func mut* body = &helpers[i];
+        for (u64 mut j = 0; j < params.len; j += 1) {
+            bool mut_parameter = distinct_rows && j >= first_distinct &&
+                j < first_distinct + 8 && (i & (cast(1, u64) << (j - first_distinct))) != 0;
+            params[j] = mut_parameter ? writable : borrowed;
+            if (j != 0) {
+                fir.local_add(body, params[j], fir.local_kind.lk_param, null, at);
+            }
+        }
+        symbols[i] = *leaf->sym;
+        symbols[i].ty = types.type_fn(local_types, types.type_void(local_types), params[..], false);
+        body->sym = &symbols[i];
+        body->ty = symbols[i].ty;
+        bodies[i] = body;
+        fields[i].body = body;
+        if (i != 0 && !distinct_rows) {
+            assert(body->ty != bodies[0]->ty && types.type_equal(body->ty, bodies[0]->ty));
+        }
+    }
+    assert(proof.verify(bodies[..count], 0, &context->lower->rt).valid);
+    types.table mut* own query_types = types.table_make();
+    defer types.table_drop_made(move(query_types));
+    types.node* writable = types.type_ptr(query_types, params[0]->elem, false, true);
+    if (late) {
+        for (u64 mut i = first_distinct; i < params.len; i += 1) {
+            params[i] = writable;
+        }
+    } else {
+        params[0] = writable;
+    }
+    types.node* missing = types.type_fn(query_types, leaf->ty->elem, params[..], false);
+    assert(!types.type_equal(missing, bodies[0]->ty));
+    signatures.index mut* own charged = new(signatures.index);
+    defer signatures.drop(move(charged));
+    charged->checked_rows = true;
+    signatures.record_published(&charged->published, bodies[0]->ty);
+    model.summary_budget mut work = {
+        .left = distinct_rows && !late ? 36800 : model.MAX_SUMMARY_WORK};
+    assert(!signatures.contains(charged, fields[..count], missing, &work, at));
+    u64 shape = signatures.arity_bit(missing);
+    if (distinct_rows) {
+        bool complete = !work.exhausted && charged->inspected == count &&
+            charged->shapes[shape]->checked.count == count &&
+            signatures.remembered(charged, missing) == signatures.decision.unchecked_absent;
+        if (!complete) {
+            eprintln("distinct wide signatures stopped after ", charged->inspected, " rows");
+        }
+        return complete;
+    }
+    assert(!work.exhausted && charged->inspected == count);
+    assert(charged->shapes[shape]->checked.count == 1);
+    assert(signatures.remembered(charged, missing) == signatures.decision.unchecked_absent);
+
+    signatures.index mut* own limited = new(signatures.index);
+    defer signatures.drop(move(limited));
+    limited->checked_rows = true;
+    limited->published = charged->published;
+    work = model.summary_budget{.left = 2};
+    assert(!signatures.contains(limited, fields[..count], missing, &work, at));
+    bool empty = work.exhausted && limited->inspected == 0 && limited->queries.count == 0 &&
+        limited->shapes[shape]->checked.count == 0;
+    if (!empty) {
+        eprintln("stopped wide query stored ", limited->shapes[shape]->checked.count, " types");
+        return false;
+    }
+    work = model.summary_budget{.left = 8};
+    assert(!signatures.contains(limited, fields[..count], missing, &work, at));
+    assert(work.exhausted && limited->inspected == 1 && limited->queries.count == 1);
+    assert(signatures.remembered(limited, bodies[1]->ty) == signatures.decision.unknown);
+    assert(signatures.remembered(limited, missing) == signatures.decision.unknown);
+    work = model.summary_budget{.left = model.MAX_SUMMARY_WORK};
+    assert(!signatures.contains(limited, fields[..count], missing, &work, at));
+    return !work.exhausted && limited->inspected == count &&
+        signatures.remembered(limited, missing) == signatures.decision.unchecked_absent;
+}
+
+fn repeated_scalar_calls_reuse_the_field_miss(u32 targets) bool {
+    string[6] lines = {
+        "fn main() i32 { return 0; }",
+        "fn leaf(i32* a, i32* b, i32* c, i32* d, i32* e, i32* f, i32* g) void {}",
+        "fn other(i32* a, i32* b, i32* c, i32* d, i32* e, i32* f, i32* g) void {}",
+        "fn third(i32* a, i32* b, i32* c, i32* d, i32* e, i32* f, i32* g) void {}",
+        "fn fourth(i32* a, i32* b, i32* c, i32* d, i32* e, i32* f, i32* g) void {}",
+        "fn unrelated() void {}",
+    };
+    string[6] names = {"main", "leaf", "other", "third", "fourth", "unrelated"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* leaf = context->closure[1];
+    diag.loc at = {.line = 102, .col = 3};
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 first = cast(entry->ops.len, u32);
+    for (u64 mut i = 0; i < leaf->ty->params.len; i += 1) {
+        fir.operand_push(entry, fir.operand_const(fir.const_null(leaf->ty->params[i])));
+    }
+    u32 arity = cast(leaf->ty->params.len, u32);
+    u32 position = fir.block_statement_count(entry, 0);
+    u32 call_count = targets == 2 ? 5600 : 7000;
+    for (u32 mut i = 0; i < call_count; i += 1) {
+        fir.func* target = context->closure[1 + i % targets];
+        fir.rvalue call = fir.rvalue_call_fn(target->sym, first, arity);
+        fir.statement stmt = fir.stmt_assign(fir.place_local(sink), call, at, 0);
+        fir.block_insert(entry, 0, position + i, stmt);
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_summary.relation[5] mut fields = {};
+    fields[0].body = context->closure[5];
+    summary.relation[4] mut scalar = {};
+    for (u32 mut i = 0; i < targets; i += 1) {
+        scalar[i].body = context->closure[1 + i];
+    }
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    model.prefix checked = field_replay.diagnose_limited(entry, fields[..], scalar[..targets],
+        0, &work, scratch);
+    if (!checked.complete || work.exhausted) {
+        eprintln("repeated field miss with ", targets, " targets");
+    }
+    return report("scalar calls with completed field misses", checked.verdict,
+        checked.complete && !work.exhausted);
+}
+
+fn final_return_after_scalar_spill(u64 budget) bool {
+    string[5] lines = {
+        "fn main() i32 { one(); two(); three(); four(); one(); return 0; }",
+        "fn one() void {}", "fn two() void {}", "fn three() void {}", "fn four() void {}",
+    };
+    string[5] names = {"main", "one", "two", "three", "four"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_summary.relation@ no_fields = {};
+    summary.relation[4] mut scalar = {};
+    for (u64 mut i = 0; i < scalar.len; i += 1) {
+        scalar[i].body = context->closure[i + 1];
+    }
+    model.summary_budget mut work = {.left = budget};
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    model.prefix checked = field_replay.diagnose_limited(context->closure[0], no_fields,
+        scalar[..], 0, &work, scratch);
+    return report("final return after a scalar spill hit", checked.verdict,
+        checked.complete && !work.exhausted);
+}
+
+fn repeated_supplied_field_hits_leave_work() bool {
+    string[6] lines = {
+        "struct box { i32* view; }",
+        "fn main() i32 { return 0; }",
+        "fn one(box* a, box* b, box* c, box* d, box* e, box* f) void {}",
+        "fn two(box* a, box* b, box* c, box* d, box* e, box* f) void {}",
+        "fn three(box* a, box* b, box* c, box* d, box* e, box* f) void {}",
+        "fn four(box* a, box* b, box* c, box* d, box* e, box* f) void {}",
+    };
+    string[5] names = {"main", "one", "two", "three", "four"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* entry = &context->bodies[0];
+    types.node* signature = context->closure[1]->ty;
+    diag.loc at = {.line = 106, .col = 3};
+    u32 sink = fir.local_add(entry, signature->elem, fir.local_kind.lk_temp, null, at);
+    u32 first = cast(entry->ops.len, u32);
+    for (u64 mut i = 0; i < signature->params.len; i += 1) {
+        fir.operand_push(entry, fir.operand_const(fir.const_null(signature->params[i])));
+    }
+    u32 position = fir.block_statement_count(entry, 0);
+    for (u32 mut i = 0; i < 4200; i += 1) {
+        fir.func* helper = context->closure[1 + i % 4];
+        fir.rvalue call = fir.rvalue_call_fn(helper->sym, first, cast(signature->params.len, u32));
+        fir.block_insert(entry, 0, position + i,
+            fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_summary.relation@ no_fields = {};
+    summary.relation@ scalar = {};
+    field_summary.relation[4] mut fields = {};
+    for (u64 mut i = 0; i < fields.len; i += 1) {
+        fir.func* helper = context->closure[i + 1];
+        field_summary.candidate plan = field_inference.suggest(helper, no_fields, scalar);
+        assert(field_summary.validate(helper, plan, no_fields, scalar).outcome ==
+            model.outcome.proved);
+        fields[i].body = helper;
+    }
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    model.prefix checked = field_replay.diagnose_limited(entry, fields[..], scalar, 0, &work,
+        scratch);
+    return report("4200 supplied field calls", checked.verdict,
+        checked.complete && !work.exhausted);
+}
+
+fn scalar_only_calls_skip_field_eligibility(u64 supplied_rows) bool {
+    bool scalar_first = supplied_rows == 255;
+    string[3] lines = {
+        "fn main() i32 { return 0; }",
+        scalar_first ? "fn leaf(i32 value) void {}" : "fn leaf(i32* value) void {}",
+        "fn checked() void {}",
+    };
+    string[3] names = {"main", "leaf", "checked"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.table mut* own signature_types = types.table_make();
+    defer types.table_drop_made(move(signature_types));
+    fir.func mut* entry = &context->bodies[0];
+    fir.func* leaf = context->closure[1];
+    types.node* first_type = leaf->ty->params[0];
+    types.node* readable = scalar_first ?
+        types.type_ptr(signature_types, first_type, false, false) : first_type;
+    types.node* writable = types.type_ptr(signature_types, readable->elem, false, true);
+    ast.sym[258] mut targets = {};
+    u64 count = supplied_rows != 0 ? 130 : targets.len;
+    strbuf.str_buf mut@ own spellings = new(strbuf.str_buf, count);
+    defer del(spellings, drop_name_buffer);
+    fir.func mut@ own helpers = new(fir.func, count);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[260] mut bodies = {};
+    bodies[0] = entry;
+    bodies[1] = context->closure[2];
+    summary.relation[258] mut scalar = {};
+    diag.loc at = {.line = 101, .col = 3};
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 mut position = fir.block_statement_count(entry, 0);
+    for (u64 mut i = 0; i < count; i += 1) {
+        helpers[i] = fir.func_copy(leaf);
+        fir.func mut* helper = &helpers[i];
+        types.node*[255] mut params = {};
+        u32 first = cast(entry->ops.len, u32);
+        for (u64 mut j = 0; j < params.len; j += 1) {
+            params[j] = j != 0 && j <= 9 && (i & (cast(1, u64) << (j - 1))) != 0
+                ? writable : readable;
+            if (j == 0) {
+                params[j] = first_type;
+            } else {
+                fir.local_add(helper, params[j], fir.local_kind.lk_param, null, at);
+            }
+            fir.constant argument = scalar_first && j == 0 ?
+                fir.const_zero(params[j]) : fir.const_null(params[j]);
+            fir.operand_push(entry, fir.operand_const(argument));
+        }
+        targets[i] = *leaf->sym;
+        strbuf.append(&spellings[i], "leaf_");
+        strbuf.append_u64(&spellings[i], i);
+        targets[i].name = strbuf.view(&spellings[i]);
+        targets[i].has_name_hash = false;
+        targets[i].ty = types.type_fn(signature_types, leaf->ty->elem, params[..], false);
+        helper->sym = &targets[i];
+        helper->ty = targets[i].ty;
+        bodies[i + 2] = helper;
+        scalar[i].body = helper;
+        fir.rvalue call = fir.rvalue_call_fn(&targets[i], first, cast(params.len, u32));
+        fir.block_insert(entry, 0, position, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+        position += 1;
+    }
+    assert(proof.verify(bodies[..count + 2], 0, &context->lower->rt).valid);
+    field_summary.relation[255] mut fields = {};
+    fields[0].body = bodies[1];
+    if (supplied_rows != 0) {
+        model.summary_budget mut work = {.left = scalar_first ? 47400 : model.MAX_SUMMARY_WORK};
+        visits.cache mut* own scratch = new(visits.cache);
+        defer visits.drop(move(scratch));
+        model.prefix checked = field_replay.diagnose_limited(entry, fields[..supplied_rows],
+            scalar[..count], 0, &work, scratch);
+        string name = scalar_first ? "255 supplied field rows with scalar first parameter" :
+            (supplied_rows == 1 ? "one supplied field row" : "four supplied field rows");
+        return report(name, checked.verdict,
+            checked.complete && !work.exhausted && (!scalar_first || work.left >= 132));
+    }
+    bool[1] mut checks = {};
+    bool[258] mut replayed = {};
+    model.result verdict = field_replay.walk_checks(entry, fields[..1], scalar[..], checks[..],
+        replayed[..]);
+    bool mut all_checked = true;
+    for (u64 mut i = 0; i < replayed.len; i += 1) {
+        all_checked = all_checked && replayed[i];
+    }
+    return report("258 scalar-only wide calls", verdict,
+        verdict.outcome == model.outcome.proved && all_checked);
+}
+
+fn entry_reuses_wide_published_field_signatures(bool fits_inspection_budget) bool {
+    string[4] lines = {
+        "struct box { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn main() i32 { box value = {}; return 0; }",
+        "fn leaf(box* value) void {}",
+    };
+    string[2] names = {"main", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.table mut* own signature_types = types.table_make();
+    defer types.table_drop_made(move(signature_types));
+    fir.func mut* entry = &context->bodies[0];
+    assert(fir.block_count(entry) == 1);
+    fir.func* leaf = context->closure[1];
+    types.node* box = leaf->ty->params[0];
+    types.node* writable = types.type_ptr(signature_types, box->elem, false, true);
+    ast.sym[16] mut targets = {};
+    fir.func mut@ own helpers = new(fir.func, targets.len);
+    defer proof_env.drop_bodies(move(helpers));
+    fir.func*[17] mut bodies = {};
+    bodies[0] = entry;
+    diag.loc at = {.line = 100, .col = 2};
+    u32 sink = fir.local_add(entry, leaf->ty->elem, fir.local_kind.lk_temp, null, at);
+    u32 mut position = fir.block_statement_count(entry, 0);
+    for (u64 mut i = 0; i < targets.len; i += 1) {
+        helpers[i] = fir.func_copy(leaf);
+        fir.func mut* helper = &helpers[i];
+        types.node*[255] mut params = {};
+        u64 width = fits_inspection_budget && i == targets.len - 1 ? 30 : params.len;
+        u32 first = cast(entry->ops.len, u32);
+        for (u64 mut j = 0; j < width; j += 1) {
+            params[j] = j != 0 && j <= 4 && (i & (cast(1, u64) << (j - 1))) != 0
+                ? writable : box;
+            fir.operand_push(entry, fir.operand_const(fir.const_null(params[j])));
+            if (j != 0) {
+                fir.local_add(helper, params[j], fir.local_kind.lk_param, null, at);
+            }
+        }
+        targets[i] = *leaf->sym;
+        targets[i].ty = types.type_fn(signature_types, leaf->ty->elem, params[..width], false);
+        helper->sym = &targets[i];
+        helper->ty = targets[i].ty;
+        bodies[i + 1] = helper;
+        fir.rvalue call = fir.rvalue_call_fn(&targets[i], first, cast(width, u32));
+        fir.block_insert(entry, 0, position, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+        position += 1;
+    }
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(bodies[..], 0, &context->lower->rt, &measured);
+    assert(measured.validations == targets.len);
+
+    field_summary.relation[17] mut supplied = {};
+    for (u64 mut i = 1; i < bodies.len; i += 1) {
+        supplied[i].body = bodies[i];
+    }
+    summary.relation@ scalar = {};
+    bool[1] mut checks = {};
+    bool[1] mut replayed = {};
+    model.result checked = field_replay.walk_checks(entry, supplied[..], scalar,
+        checks[..], replayed[..]);
+    if (fits_inspection_budget) {
+        model.field_type_cache mut* own memo = model.make_field_types(true);
+        defer model.drop_field_types(move(memo));
+        model.call_cache mut cache = {.field_types = memo};
+        types.node* signature = targets[targets.len - 1].ty;
+        model.summary_budget mut inspection = {.left = 509};
+        assert(!field_summary.cached_call_type(signature, &cache, &inspection, at));
+        assert(inspection.exhausted && memo->keys.count == 0);
+        inspection = model.summary_budget{.left = 510};
+        memo->storage_left = 0;
+        assert(field_summary.cached_call_type(signature, &cache, &inspection, at));
+        assert(!inspection.exhausted && inspection.left == 0 && memo->keys.count == 0);
+        return report("65535 supplied field signature inspections", checked,
+            checked.outcome == model.outcome.proved && verdict.outcome == model.outcome.proved);
+    }
+    assert(checked.reason == model.reason.limit && checked.at.line == at.line);
+    bool entry_ok = report("entry calls sixteen checked wide helpers", verdict,
+        verdict.outcome == model.outcome.proved);
+
+    field_summary.relation@ none = {};
+    field_summary.candidate leaf_proposal = field_inference.suggest(leaf, none, scalar);
+    assert(field_summary.validate(leaf, leaf_proposal, none, scalar).outcome ==
+        model.outcome.proved);
+    supplied[0].body = leaf;
+    bool shapes_ok = narrow_query_defers_wide_field_signatures(supplied[..], leaf,
+        signature_types, writable);
+    bool repeated_ok = repeated_checked_shape_is_indexed_once(supplied[..],
+        signature_types, writable);
+    supplied[0].body = null;
+
+    diag.loc stopped_at = {.line = 101, .col = 7};
+    u32 argument = cast(entry->ops.len, u32);
+    fir.operand_push(entry, fir.operand_const(fir.const_null(box)));
+    fir.rvalue omitted = fir.rvalue_call_fn(leaf->sym, argument, 1);
+    fir.block_insert(entry, 0, position, fir.stmt_assign(fir.place_local(sink),
+        omitted, stopped_at, 0));
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    bool diagnostics_ok = published_diagnostics_reach_the_next_call(bodies[..], supplied[..],
+        fir.block_statement(entry, 0, position));
+    return entry_ok && shapes_ok && repeated_ok && diagnostics_ok;
+}
+
+fn an_incomplete_mode_scan_supplies_no_decision(bool indirect) void {
+    string[2] lines = {indirect ? "fn main() i32 { return 0; }" :
+        "fn main() i32 { leaf(); return 0; }", "fn leaf() void {}"};
+    string[2] names = {"main", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ bodies = context->closure[..];
+    if (indirect) {
+        fir.func mut* caller = &context->bodies[0];
+        types.node* signature = bodies[1]->ty;
+        types.node* mut pointer = signature;
+        for (u32 mut i = 0; i < 64; i += 1) {
+            pointer = types.type_ptr(caller->tt, pointer, false, false);
+        }
+        diag.loc at = {.line = 100, .col = 2};
+        u32 holder = fir.local_add(caller, pointer, fir.local_kind.lk_temp, null, at);
+        u32 sink = fir.local_add(caller, signature->elem, fir.local_kind.lk_temp, null, at);
+        fir.place mut callee = fir.place_local(holder);
+        for (u32 mut i = 0; i < 64; i += 1) {
+            callee = fir.place_deref(caller, callee);
+        }
+        fir.rvalue call = fir.rvalue_call_value(fir.operand_copy(callee), 0, 0);
+        append_dead_calls(caller, fir.stmt_assign(fir.place_local(sink), call, at, 0), 1);
+    }
+    assert(proof.verify(bodies, 0, &context->lower->rt).valid);
+    field_summary.relation@ no_fields = {};
+    summary.relation@ no_scalars = {};
+    field_summary.candidate proposed = field_inference.suggest(bodies[1], no_fields, no_scalars);
+    assert(field_summary.validate(bodies[1], proposed, no_fields, no_scalars).outcome ==
+        model.outcome.proved);
+    field_summary.relation[2] fields = {{}, {.body = bodies[1]}};
+    proof.diagnostic_mode[2] mut modes = {};
+    model.summary_budget mut work = {.left = cast(fir.local_count(bodies[0]), u64)};
+    schedule.measurement mut measured = {};
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(bodies, edges));
+    assert(edges->indirect == (indirect ? 1 : 0));
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    signatures.record_published(&indexed->published, bodies[1]->ty);
+    proof.diagnostic_search scan = {.bodies = bodies, .edges = edges, .field_mode = true,
+        .fields = fields[..], .modes = modes[..], .work = &work, .measured = &measured,
+        .field_signatures = indexed};
+    assert(!proof.diagnostic_field_mode(&scan, 0));
+    assert(work.exhausted && modes[0] == proof.diagnostic_mode.unknown);
+    indexed->checked_rows = true;
+    work = model.summary_budget{.left = cast(fir.local_count(bodies[0]), u64) +
+        (indirect ? 69 : 1)};
+    assert(proof.diagnostic_field_mode(&scan, 0));
+    assert(modes[0] == proof.diagnostic_mode.field && !work.exhausted && work.left == 0);
+    assert(indexed->queries.count == (indirect ? 1 : 0));
+    if (indirect) {
+        return;
+    }
+
+    indexed->checked_rows = false;
+    modes[0] = proof.diagnostic_mode.unknown;
+    work = model.summary_budget{.left = model.MAX_SUMMARY_WORK};
+    assert(proof.diagnostic_field_mode(&scan, 0));
+    assert(modes[0] == proof.diagnostic_mode.field && !work.exhausted);
+    assert(indexed->queries.count == 1);
+    u64 remaining = work.left;
+    assert(proof.diagnostic_field_mode(&scan, 0) && work.left == remaining);
+    work.exhausted = true;
+    assert(proof.replay_case(&scan, 0, 1).verdict.reason == model.reason.limit);
+}
+
+fn wide_signature_eligibility_uses_one_check() bool {
+    string[4] lines = {
+        "struct box { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn main() i32 { return 0; }",
+        "fn leaf(box* value) void {}",
+    };
+    string[2] names = {"main", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.table mut* own signature_types = types.table_make();
+    defer types.table_drop_made(move(signature_types));
+    types.node* box = context->bodies[1].ty->params[0];
+    types.node*[255] mut params = {};
+    fir.func mut* entry = &context->bodies[0];
+    u32 first = cast(entry->ops.len, u32);
+    for (u64 mut i = 0; i < params.len; i += 1) {
+        params[i] = box;
+        fir.operand_push(entry, fir.operand_const(fir.const_null(box)));
+    }
+    ast.sym mut target = *context->bodies[1].sym;
+    target.ty = types.type_fn(signature_types, types.type_void(signature_types), params[..],
+        false);
+    diag.loc at = {.line = 100, .col = 2};
+    u32 sink = fir.local_add(entry, target.ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.place result = fir.place_local(sink);
+    u32 block = fir.block_new(entry);
+    fir.rvalue direct = fir.rvalue_call_fn(&target, first, cast(params.len, u32));
+    fir.block_append(entry, block, fir.stmt_assign(result, direct, at, 0));
+    fir.operand callee = fir.operand_const(fir.const_fn(&target));
+    fir.rvalue indirect = fir.rvalue_call_value(callee, first, cast(params.len, u32));
+    for (u32 mut i = 0; i < 999; i += 1) {
+        fir.block_append(entry, block, fir.stmt_assign(result, indirect, at, 0));
+    }
+    fir.block_set_terminator(entry, block, fir.term_unreachable(at, 0));
+    assert(proof.verify(context->closure[..1], 0, &context->lower->rt).valid);
+
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    model.summary_budget mut work = {.left = 4334};
+    assert(!signatures.supports(indexed, target.ty, &work, at));
+    assert(work.exhausted && work.at.line == at.line && indexed->queries.count == 0);
+    work = model.summary_budget{.left = cast(fir.local_count(entry), u64)};
+    proof.diagnostic_search scan = {.bodies = context->closure[..1], .field_mode = true,
+        .field_signatures = indexed, .work = &work};
+    assert(!proof.uses_field_replay(&scan, 0));
+    assert(!work.exhausted && work.left == 0 && indexed->queries.count == 0);
+
+    work = model.summary_budget{.left = 4336};
+    assert(signatures.supports(indexed, target.ty, &work, at));
+    bool charged_once = !work.exhausted && work.left == 0;
+    for (u32 mut i = 0; i < 1000; i += 1) {
+        assert(signatures.supports(indexed, target.ty, &work, at));
+    }
+    assert(!work.exhausted && indexed->queries.count == 1);
+    params[254] = fir.struct_field_type(box->elem, 0)->elem;
+    types.node* invalid = types.type_fn(signature_types, types.type_void(signature_types),
+        params[..], false);
+    work = model.summary_budget{.left = 4321};
+    assert(!signatures.supports(indexed, invalid, &work, at));
+    assert(!work.exhausted && work.left == 0 && indexed->queries.count == 2);
+    assert(!signatures.supports(indexed, invalid, &work, at) && !work.exhausted);
+    return charged_once;
+}
+
+fn wide_field_calls_check_eligibility_once_per_walk() bool {
+    string[4] lines = {
+        "struct box { i32* a; i32* b; i32* c; i32* d; i32* e; i32* f; i32* g; i32* h;",
+        "    i32* i; i32* j; i32* k; i32* l; i32* m; i32* n; i32* o; i32* p; }",
+        "fn wrapper() void {}",
+        "fn leaf(box* value) void {}",
+    };
+    string[2] names = {"wrapper", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    types.table mut* own signature_types = types.table_make();
+    defer types.table_drop_made(move(signature_types));
+    fir.func mut* caller = &context->bodies[0];
+    fir.func mut* callee = &context->bodies[1];
+    diag.loc at = {.line = 100, .col = 2};
+    types.node* box = callee->ty->params[0];
+    types.node*[255] mut params = {};
+    u32 first = cast(caller->ops.len, u32);
+    for (u64 mut i = 0; i < params.len; i += 1) {
+        params[i] = box;
+        fir.operand_push(caller, fir.operand_const(fir.const_null(box)));
+        if (i != 0) {
+            fir.local_add(callee, box, fir.local_kind.lk_param, null, at);
+        }
+    }
+    ast.sym mut target = *callee->sym;
+    target.ty = types.type_fn(signature_types, callee->ty->elem, params[..], false);
+    callee->sym = &target;
+    callee->ty = target.ty;
+    u32 sink = fir.local_add(caller, callee->ty->elem, fir.local_kind.lk_temp, null, at);
+    fir.rvalue call = fir.rvalue_call_fn(&target, first, cast(params.len, u32));
+    for (u32 mut i = 0; i < 128; i += 1) {
+        fir.block_insert(caller, 0, i, fir.stmt_assign(fir.place_local(sink), call, at, 0));
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_summary.relation@ empty = {};
+    summary.relation@ scalar = {};
+    field_summary.candidate leaf = field_inference.suggest(callee, empty, scalar);
+    assert(field_summary.validate(callee, leaf, empty, scalar).outcome == model.outcome.proved);
+    field_summary.relation[1] checked = {{.body = callee}};
+    signatures.index mut* own indexed = new(signatures.index);
+    defer signatures.drop(move(indexed));
+    signatures.record_published(&indexed->published, callee->ty);
+    model.summary_budget mut mode_work = {.left = 4338};
+    assert(signatures.contains(indexed, checked[..], callee->ty, &mode_work, at));
+    assert(!mode_work.exhausted && mode_work.left == 0);
+    assert(signatures.contains(indexed, checked[..], callee->ty, &mode_work, at));
+    assert(!mode_work.exhausted);
+    visits.cache mut* own frames = new(visits.cache);
+    defer visits.drop(move(frames));
+    visits.table mut* trace = visits.frame(frames, 0);
+    u64 statements = 128 * (1 + params.len);
+    u64 budget = 131072;
+    model.summary_budget mut work = {.left = budget};
+    field_summary.candidate plan =
+        field_inference.suggest_limited(caller, checked[..], scalar, &work, trace);
+    assert(plan.complete && plan.count == 128 && !work.exhausted);
+    u64 proposal = budget - work.left - statements - work.trace_entries - 2;
+
+    work = model.summary_budget{.left = budget};
+    field_summary.validation valid =
+        field_summary.validate_operations(caller, plan, checked[..], scalar, &work, trace);
+    assert(valid.verdict.outcome == model.outcome.proved && !work.exhausted);
+    u64 validation = budget - work.left - statements - cast(fir.local_count(caller), u64) - 2;
+
+    work = model.summary_budget{.left = budget};
+    model.prefix checked_prefix = field_replay.diagnose_limited(caller, checked[..], scalar, 0,
+        &work, frames);
+    assert(checked_prefix.complete && !work.exhausted);
+    u64 replayed = budget - work.left - statements - work.trace_entries - 2 -
+        128 * (1 + cast(fir.local_count(callee), u64));
+    if (proposal != 4335 || validation != 4335 || replayed != 4335) {
+        eprintln("wide field eligibility work ", proposal, " ", validation, " ", replayed);
+    }
+    return proposal == 4335 && validation == 4335 && replayed == 4335;
+}
+
+fn unreachable_calls_leave_work_for_the_stopped_call(bool followed, bool callee_fails) bool {
+    string[9] lines = {
+        "fn code() fn () void {",
+        "    i32 local = 7;",
+        "    next();",
+        "    return leaf;",
+        "}",
+        callee_fails ?
+            "fn next() fn () void { i32 local = 1; i32 product = local * 2; return leaf; }" :
+            "fn next() fn () void { i32 local = 1; return leaf; }",
+        "fn wrapper() fn () void { return code(); }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", followed ? "wrapper" : "code", followed ? "code" : "next", "next"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(followed ? 4 : 3)]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[followed ? 2 : 1];
+    for (u32 mut i = 0; i < fir.block_statement_count(body, 0); i += 1) {
+        fir.statement mut item = *fir.block_statement(body, 0, i);
+        if (item.kind == fir.stmt_kind.st_assign &&
+            item.value.kind == fir.rvalue_kind.rv_call) {
+            item.loc.line = 100;
+            append_dead_calls(body, item, 34000);
+            assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+            model.result verdict = proof_env.prove(context);
+            string fixture = callee_fails ? "recorded callee failure" :
+                (followed ? "followed target lookup" : "first target lookup");
+            model.reason expected = callee_fails ? model.reason.unsupported :
+                model.reason.missing_summary;
+            u32 line = callee_fails ? 6 : (followed ? 7 : 3);
+            bool precise = !callee_fails || (verdict.at.col == 59 &&
+                verdict.operation.body == context->closure[followed ? 3 : 2]);
+            return report(fixture, verdict, verdict.reason == expected &&
+                verdict.at.line == line && precise);
+        }
+    }
+    assert(false);
+    return false;
+}
+
+fn stopped_call_uses_its_recorded_site(fir.func*@ bodies) bool {
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(bodies, edges));
+    assert(schedule.call_sites(edges, 1).len == 34001);
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    proof.diagnostic_mode[2] mut modes = {};
+    schedule.measurement mut measured = {};
+    summary.relation[3] known = {};
+    field_summary.relation[3] fields = {};
+    proof.blocked_walk[3 * boolean.MAX_CASES] mut results = {};
+    model.summary_budget mut work = {.left = 128};
+    proof.diagnostic_search scan = {.bodies = bodies, .edges = edges, .known = known[..],
+        .fields = fields[..], .modes = modes[..], .work = &work, .measured = &measured,
+        .results = results[..], .diagnostic_scratch = scratch};
+    model.prefix mut checked = proof.replay_case(&scan, 1, 0);
+    assert(!work.exhausted && checked.call_case == 1);
+    work = model.summary_budget{.left = 16};
+    u64 target = proof.stopped_target(&scan, 1, checked);
+    if (work.exhausted || target != 2 * cast(boolean.MAX_CASES, u64)) {
+        eprintln("stopped site lookup target ", target, " with work left ", work.left);
+        return false;
+    }
+    work = model.summary_budget{};
+    assert(proof.stopped_target(&scan, 1, checked) == results.len && work.exhausted);
+    assert(work.at.line == checked.verdict.at.line);
+    work = model.summary_budget{};
+    checked.verdict.operation.body = bodies[0];
+    assert(proof.stopped_target(&scan, 1, checked) == results.len && !work.exhausted);
+    return true;
+}
+
+fn stopped_call_without_a_recorded_failure() bool {
+    string[3] lines = {
+        "fn wrapper(i32* view) i32* { return next(view); }",
+        "fn next(i32* view) i32* { return null; }",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "wrapper", "next"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    fir.statement mut call = *fir.block_statement(body, 0, 0);
+    assert(call.value.kind == fir.rvalue_kind.rv_call);
+    call.loc.line = 100;
+    append_dead_calls(body, call, 34000);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    bool site_found = stopped_call_uses_its_recorded_site(context->closure[..]);
+    model.result verdict = proof_env.prove(context);
+    bool stable = report("stopped call lookup", verdict,
+        verdict.reason == model.reason.missing_summary && verdict.at.line == 1 &&
+        verdict.operation.body == context->closure[1]);
+    return site_found && stable;
+}
+
+fn repeated_peer_case(bool base_first, bool wrong_argument) bool {
+    string[7] lines = {
+        "fn helper(bool again, i32* view) i32* {",
+        base_first ? "    if (again) { helper(false, view); return view; }" :
+            (wrong_argument ? "    if (!again) { helper(true, null); return view; }" :
+                "    if (!again) { helper(true, view); return view; }"),
+        "    return view;",
+        "}",
+        "fn main() i32 { return 0; }",
+        "",
+        "",
+    };
+    string[2] names = {"main", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[1];
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                prepend(body, block, *stmt, 8299);
+                schedule.measurement mut measured = {};
+                model.result verdict = proof.prove_measured(context->closure[..], 0,
+                    &context->lower->rt, &measured);
+                bool passed = wrong_argument
+                    ? verdict.reason == model.reason.empty_source && verdict.at.line == 2
+                    : verdict.outcome == model.outcome.proved;
+                return report(base_first ? "base case first" :
+                    (wrong_argument ? "discarded call argument" : "base case last"),
+                    verdict, passed && measured.recursive == 1);
+            }
+        }
+    }
+    assert(false);
+    return false;
+}
+
+fn pad_return(fir.func mut* body, u32 line, u32 copies) void {
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement mut stmt = *fir.block_statement(body, block, i);
+            if (stmt.loc.line == line && stmt.kind == fir.stmt_kind.st_assign &&
+                stmt.place.local == 0 && stmt.value.kind == fir.rvalue_kind.rv_use) {
+                prepend(body, block, stmt, copies);
+                return;
+            }
+        }
+    }
+    assert(false);
+}
+
+fn borrow_case_before_limit(bool recursive, bool empty) bool {
+    string[6] lines = {
+        "fn helper(bool branch, i32* view) i32* {",
+        empty ? "    if (!branch) { return null; }" :
+            (recursive ? "    if (!branch) { return helper(true, null); }" :
+                "    if (!branch) { return leaf(null); }"),
+        "    return view;",
+        "}",
+        "fn leaf(i32* view) i32* { return view; }",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "helper", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(recursive ? 2 : 3)]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[1], 3, 17000);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    bool passed = empty ? verdict.reason == model.reason.limit && verdict.at.line == 3 :
+        verdict.reason == model.reason.empty_source && verdict.at.line == 2 &&
+        verdict.operation.body == context->closure[1];
+    return report(recursive ? "recursive validation limit" :
+        (empty ? "empty return before limit" : "borrowed case validation limit"), verdict,
+        passed && measured.recursive == (recursive ? 1 : 0));
+}
+
+fn code_case_before_limit(bool earlier_body, u32 copies) bool {
+    string[7] lines = {
+        "fn selected(bool branch) fn () void {",
+        "    if (!branch) { i32 local = 7; return leaf; }",
+        "    return leaf;",
+        "}",
+        "fn earlier() fn () void { i32 local = 7; return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", earlier_body ? "earlier" : "selected", "selected"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(earlier_body ? 3 : 2)]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[earlier_body ? 2 : 1], 3, copies);
+    model.result verdict = proof_env.prove(context);
+    string name = copies == 12000 ? "code case replay limit" : "code case validation limit";
+    return report(earlier_body ? "earlier code body" : name, verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == (earlier_body ? 5 : 2));
+}
+
+enum setup_stop { proposal, graph, positions, members }
+
+// Measure the work before recursive setup with one call in the entry.
+fn setup_work_left(fir.func*@ bodies) u64 {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK + 64 * bodies.len};
+    visits.table mut scratch = {};
+    defer {
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
+    assert(visits.reserve_summary_trace(&scratch,
+        proof.largest_summary_body(bodies, 0, false, null, null), &work));
+    bool[5] mut independent = {};
+    for (u64 mut i = 1; i < bodies.len; i += 1) {
+        if (targets.count(bodies[i]) == 0) {
+            continue;
+        }
+        targets.candidate proposed = targets.suggest_limited(bodies[i], &work, &scratch);
+        targets.case_row mut recorded = {};
+        targets.validation checked =
+            targets.validate_cases(bodies[i], proposed, &recorded, &work, &scratch);
+        independent[i] = checked.verdict.outcome == model.outcome.proved;
+    }
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build_summary_graph(bodies, edges, 0, independent[..], false, &work));
+    return work.left;
+}
+
+fn setup_limit_keeps_saved_case(setup_stop stop, bool recorded, bool earlier) bool {
+    string[6] lines = {
+        "fn main() i32 { warm(); return 0; }",
+        recorded ? "fn first() fn () void { i32 local = 7; return leaf; }"
+            : "fn first() fn () void { return leaf; }",
+        "fn next() fn () void { return leaf; }",
+        "fn warm() void {}",
+        "fn recursive(i32* value) i32* { return recursive(value); }",
+        "fn leaf() void {}",
+    };
+    string[5] names = {"main", earlier ? "first" : "recursive", "next", "warm",
+        earlier ? "recursive" : "first"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    bool recursive_setup = stop == setup_stop.positions || stop == setup_stop.members;
+    if (stop == setup_stop.proposal) {
+        pad_return(&context->bodies[2], 3, 66000);
+    } else {
+        fir.func mut* entry = &context->bodies[0];
+        fir.statement call = *fir.block_statement(entry, 0, 0);
+        assert(call.value.kind == fir.rvalue_kind.rv_call);
+        u64 mut copies = 66000;
+        if (recursive_setup) {
+            u64 left = setup_work_left(context->closure[..]);
+            u64 spare = context->closure.len - (stop == setup_stop.positions ? 1 : 0);
+            assert(left > spare);
+            copies = left - spare;
+        }
+        prepend(entry, 0, call, cast(copies, u32));
+    }
+    schedule.measurement mut measured = {};
+    model.result verdict =
+        proof.prove_measured(context->closure[..], 0, &context->lower->rt, &measured);
+    bool saved = recorded && earlier;
+    u32 line = saved ? 2 : (recursive_setup ? 5 : (stop == setup_stop.proposal ? 3 : 1));
+    model.reason expected = saved ? model.reason.unsupported : model.reason.limit;
+    string name = stop == setup_stop.proposal ? "proposal limit" :
+        (stop == setup_stop.graph ? "graph limit" :
+            (stop == setup_stop.positions ? "position table limit" : "member table limit"));
+    return report(name, verdict, verdict.reason == expected && verdict.at.line == line &&
+        measured.recursive == (recursive_setup ? 1 : 0) && measured.diagnostic_prefixes == 0);
+}
+
+fn deferred_shared_limit_keeps_the_earlier_case(bool with_earlier) bool {
+    string[9] lines = {
+        "fn helper(i32 mut* value) i32* {",
+        "    *value = 7;",
+        "    return value;",
+        "}",
+        "fn earlier() fn () void { i32 local = 4; return leaf; }",
+        "fn wrapper(i32 mut* value) i32* { return helper(value); }",
+        "fn next() fn () void { i32 local = 5; return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[5] names = {"main", with_earlier ? "earlier" : "wrapper",
+        with_earlier ? "wrapper" : "next", with_earlier ? "next" : "helper", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(with_earlier ? 5 : 4)]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[with_earlier ? 4 : 3], 3, 12000);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    return report(with_earlier ? "earlier case after shared deferral" : "next case after deferral",
+        verdict, verdict.reason == model.reason.unsupported &&
+        verdict.at.line == (with_earlier ? 5 : 7) &&
+        measured.diagnostic_prefixes == (with_earlier ? 2 : 1));
+}
+
+fn shared_limit_without_a_recorded_case() bool {
+    string[2] lines = {
+        "fn helper(bool left, bool right) i32 { return 7; }",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[1], 1, 20000);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    return report("shared limit without a record", verdict, verdict.reason == model.reason.limit &&
+        verdict.at.line == 1 && measured.diagnostic_prefixes == 2);
+}
+
+enum caller_record { single, two_cases, nested, absent }
+
+fn deferred_shared_limit_keeps_caller(caller_record kind) bool {
+    string[15] lines = {
+        "fn callee() fn () void {",
+        "    i32 local = 7;",
+        "    if (true) { return leaf; }",
+        "    return leaf;",
+        "}",
+        "fn caller() fn () void { i32 local = 11; return callee(); }",
+        "fn with_cases(bool other) fn () void {",
+        "    if (!other) { i32 local = 13; return callee(); }",
+        "    i32 local = 15;",
+        "    return leaf;",
+        "}",
+        "fn outer(i32* value) i32* { caller(); return value; }",
+        "fn no_record(i32* value) i32* { callee(); return value; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    bool nested = kind == caller_record.nested;
+    string entry_helper = kind == caller_record.single ? "caller" :
+        (kind == caller_record.two_cases ? "with_cases" :
+            (nested ? "outer" : "no_record"));
+    string[4] names = {"main", entry_helper, nested ? "caller" : "callee", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(nested ? 4 : 3)]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[nested ? 3 : 2], 3, 17000);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    u32 line = kind == caller_record.two_cases ? 8 : (kind == caller_record.absent ? 2 : 6);
+    return report(entry_helper, verdict, verdict.reason == model.reason.unsupported &&
+        verdict.at.line == line && measured.diagnostic_prefixes == (nested ? 3 : 2));
+}
+
+fn deferred_shared_limit_merges_the_preferred_input(bool reached) bool {
+    string[15] lines = {
+        "fn callee() fn () void {",
+        "    i32 local = 7;",
+        "    if (true) { return leaf; }",
+        "    return leaf;",
+        "}",
+        "fn both(bool other) fn () void {",
+        "    if (!other) { i32 local = 17; return callee(); }",
+        "    omitted();",
+        "    return leaf;",
+        "}",
+        "fn first(i32* value) i32* { both(true); return value; }",
+        reached ? "fn second(i32* value) i32* { both(false); return value; }"
+            : "fn second(i32* value) i32* { callee(); return value; }",
+        "fn omitted() fn () void { return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[5] names = {"main", "first", "second", "both", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[4], 3, 17000);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    return report(reached ? "reached earlier input" : "saved earlier input", verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 7 &&
+        measured.diagnostic_prefixes == (reached ? 5 : 4));
+}
+
+fn shared_limit_after_a_completed_deferral(bool exhausted) bool {
+    string[6] lines = {
+        "fn first() fn () void { i32 local = 9; return terminal(); }",
+        "fn terminal() fn () void { omitted(); return leaf; }",
+        "fn required(bool left, bool right) i32 { return 7; }",
+        "fn omitted() fn () void { return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "first", "required", "terminal"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    pad_return(&context->bodies[2], 3, exhausted ? 20000 : 100);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    model.reason expected = exhausted ? model.reason.unsupported : model.reason.missing_summary;
+    return report("completed deferral", verdict,
+        verdict.reason == expected && verdict.at.line == (exhausted ? 1 : 2) &&
+        measured.diagnostic_prefixes == (exhausted ? 4 : 6));
+}
+
+fn shared_limit_keeps_a_completed_case(bool exhausted) bool {
+    string[15] lines = {
+        "fn first(i32* value) i32* { terminal(); return value; }",
+        exhausted ? "fn second(i32* value) i32* { callee(); return value; }"
+            : "fn second(i32* value) i32* { terminal(); return value; }",
+        "fn terminal() fn () void {",
+        "    i32 local = 9;",
+        "    omitted();",
+        "    return leaf;",
+        "}",
+        "fn callee() fn () void {",
+        "    i32 local = 7;",
+        "    if (true) { return leaf; }",
+        "    return leaf;",
+        "}",
+        "fn omitted() fn () void { return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[5] names = {"main", "first", "second", "terminal", "callee"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    if (exhausted) {
+        pad_return(&context->bodies[4], 10, 17000);
+    }
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    return report(exhausted ? "completed case after exhaustion" : "completed case with work",
+        verdict, verdict.reason == model.reason.missing_summary && verdict.at.line == 5 &&
+        measured.diagnostic_prefixes == (exhausted ? 4 : 3));
+}
+
+fn field_step_limit_keeps_the_store() bool {
+    string[6] lines = {
+        "fn helper(i32 mut* value) i32* {",
+        "",
+        "    *value = 7;",
+        "    return value;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result mut saved = proof_env.prove(context);
+    assert(saved.reason == model.reason.unsupported && saved.at.line == 3);
+    assert(saved.operation.block == 0);
+    fir.func mut* body = &context->bodies[1];
+    u32 last = fir.block_statement_count(body, 0) - 1;
+    fir.statement mut copy = *fir.block_statement(body, 0, last);
+    assert(copy.kind == fir.stmt_kind.st_assign && copy.place.local == 0 &&
+        copy.value.kind == fir.rvalue_kind.rv_use && copy.value.ops_len == 1);
+    copy.loc.line = 2;
+    prepend(body, 0, copy, field_replay.MAX_STEPS - saved.operation.position);
+    saved.operation.position = field_replay.MAX_STEPS;
+    fir.statement* stopped = fir.block_statement(body, 0, saved.operation.position);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+
+    field_summary.relation@ fields = {};
+    summary.relation@ known = {};
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.cache mut* own scratch = new(visits.cache);
+    defer visits.drop(move(scratch));
+    model.prefix required = field_replay.diagnose_limited(body, fields, known, 0, &work, scratch);
+    assert(required.verdict.reason == model.reason.limit && !work.exhausted);
+    assert(required.stopped == stopped && required.verdict.operation.position ==
+        saved.operation.position);
+
+    work.left = model.MAX_SUMMARY_WORK;
+    model.refinement refined = field_replay.refine(body, fields, known, 0, stopped, saved, &work,
+        scratch);
+    model.result checked = refined.verdict;
+    return report("field step limit", checked, refined.limited && !work.exhausted &&
+        checked.reason == saved.reason && checked.at.line == saved.at.line &&
+        checked.at.col == saved.at.col && checked.operation.body == saved.operation.body &&
+        checked.operation.block == saved.operation.block &&
+        checked.operation.position == saved.operation.position);
+}
+
+fn followed_field_limit_keeps_the_case() bool {
+    string[11] lines = {
+        "struct record { i32* item; }",
+        "fn helper() fn () void {",
+        "    record local = {};",
+        "    if (true) { return leaf; }",
+        "    return leaf;",
+        "}",
+        "fn relay() fn () void { return helper(); }",
+        "fn wrapper() fn () void { return relay(); }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+        "",
+    };
+    string[4] names = {"main", "wrapper", "relay", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[3];
+    pad_return(body, 4, field_replay.MAX_STEPS);
+    field_summary.relation@ fields = {};
+    summary.relation@ known = {};
+    model.prefix required = field_replay.diagnose_case(body, fields, known, 0);
+    assert(required.verdict.reason == model.reason.limit && required.verdict.at.line == 4);
+    model.result verdict = proof_env.prove(context);
+    return report("followed field case limit", verdict,
+        verdict.reason == model.reason.unsupported && verdict.at.line == 3);
+}
+
+enum field_case_order { repeated_limit, limited_first, limited_last }
+
+fn deferred_field_limit_keeps_body_order(field_case_order order) bool {
+    string[13] lines = {
+        "struct record { i32* item; }",
+        "fn helper(bool late) fn () void {",
+        "    record local = {};",
+        "    if (late) { return leaf; }",
+        "    omitted();",
+        "    return leaf;",
+        "}",
+        order == field_case_order.limited_last
+            ? "fn first() fn () void { return helper(false); }"
+            : "fn first() fn () void { return helper(true); }",
+        "fn earlier() fn () void { i32 local = 7; return leaf; }",
+        order == field_case_order.limited_first
+            ? "fn second() fn () void { return helper(false); }"
+            : "fn second() fn () void { return helper(true); }",
+        "fn omitted() fn () void { return leaf; }",
+        "fn leaf() void {}",
+        "fn main() i32 { return 0; }",
+    };
+    string[5] names = {"main", "first", "earlier", "second", "helper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[4];
+    pad_return(body, 4, field_replay.MAX_STEPS);
+    field_summary.relation@ fields = {};
+    summary.relation@ known = {};
+    model.prefix limited = field_replay.diagnose_case(body, fields, known, 1);
+    assert(limited.verdict.reason == model.reason.limit && limited.verdict.at.line == 4);
+    model.prefix shorter = field_replay.diagnose_case(body, fields, known, 0);
+    assert(shorter.verdict.reason == model.reason.missing_summary && shorter.verdict.at.line == 5);
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(context->closure[..], 0, &context->lower->rt,
+        &measured);
+    bool passed = order == field_case_order.limited_last
+        ? verdict.reason == model.reason.missing_summary && verdict.at.line == 5
+        : verdict.reason == model.reason.unsupported && verdict.at.line == 9;
+    string name = order == field_case_order.repeated_limit ? "cached limited case" :
+        (order == field_case_order.limited_first ? "limited input first" : "limited input last");
+    u64 prefixes = order == field_case_order.repeated_limit ? 4 : 5;
+    return report(name, verdict, passed && measured.diagnostic_prefixes == prefixes);
+}
+
+fn preferred_limit_keeps_input_order() void {
+    model.result first = model.missing(model.reason.unsupported, diag.loc{.line = 10});
+    model.result second = model.missing(model.reason.unsupported, diag.loc{.line = 20});
+    recursion.component_check backup = {.member = 2,
+        .validation = recursion.case_check{.verdict = first, .input = 1}};
+    proof.preferred_failure mut selected = {.refined = model.refinement{second, true}, .input = 2};
+    assert(proof.preferred_verdict(selected, 2, backup, false).at.line == 10);
+    selected.input = 0;
+    assert(proof.preferred_verdict(selected, 2, backup, false).at.line == 20);
+    selected = proof.preferred_failure{.refined = model.refinement{.verdict = second}, .input = 2};
+    assert(proof.preferred_verdict(selected, 2, backup, false).at.line == 20);
+    assert(proof.preferred_verdict(selected, 2, backup, true).at.line == 10);
+    selected.input = 0;
+    assert(proof.preferred_verdict(selected, 2, backup, true).at.line == 20);
+    selected.input = 1;
+    bool completed_tie = proof.preferred_verdict(selected, 2, backup, true).at.line == 20;
+    assert(proof.preferred_verdict(selected, 2, backup, false).at.line == 20);
+    assert(proof.preferred_verdict(selected, 3, backup, true).at.line == 10);
+    assert(proof.preferred_verdict(selected, 1, backup, true).at.line == 20);
+    selected.refined.limited = true;
+    bool limited_tie = proof.preferred_verdict(selected, 2, backup, true).at.line == 10;
+    assert(proof.preferred_verdict(selected, 2, backup, false).at.line == 10);
+
+    proof.blocked_walk[3 * boolean.MAX_CASES] mut results = {};
+    proof.preferred_failure[3] mut preferred = {};
+    model.summary_budget mut work = {.left = 1};
+    proof.diagnostic_search mut scan = {.results = results[..], .preferred = preferred[..],
+        .work = &work};
+    u64 earlier = 2 * cast(boolean.MAX_CASES, u64);
+    u64 later = earlier + 2;
+    proof.remember_failure(&scan, later, model.refinement{second, true});
+    proof.remember_failure(&scan, earlier, model.refinement{.verdict = first});
+    proof.followed_failure limited = proof.follows_recorded_failure(&scan, later);
+    proof.followed_failure checked = proof.follows_recorded_failure(&scan, earlier);
+    assert(limited.index == later && limited.limited);
+    assert(checked.index == earlier && !checked.limited);
+    assert(preferred[2].input == 2 && preferred[2].refined.limited);
+    assert(proof.preferred_verdict(preferred[2], 2, backup, false).at.line == 10);
+    assert(work.left == 1 && !work.exhausted);
+    assert(completed_tie && limited_tie);
+}
+
+fn peer_lookup_reuses_the_checked_call() void {
+    string[2] lines = {
+        "fn main() i32 { return 0; }",
+        "fn loop(i32* view) i32* { return loop(view); }",
+    };
+    string[2] names = {"main", "loop"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ bodies = context->closure[..];
+    u64[1] members = {1};
+    u64[2] positions = {};
+    u64[5] mut directory = {};
+    assert(schedule.index(bodies, directory[..], null));
+    summary.relation[2] mut known = {};
+    summary.relation[2] mut proposed = {};
+    recursion.case_row[2] mut recorded = {};
+    visits.table mut* own scratch = new(visits.table);
+    defer {
+        del(scratch->marks);
+        del(scratch->blocks);
+        del(scratch);
+    }
+    model.summary_budget mut work = {.left = 100, .bodies = bodies,
+        .directory = directory[..]};
+    assert(visits.reserve_summary_trace(scratch, bodies[1], &work));
+    u64 start = work.left;
+    recursion.component_check first = recursion.derive_component(bodies, members[..],
+        positions[..], known[..], proposed[..], recorded[..], &work, scratch);
+    assert(first.validation.fallback == recursion.case_fallback.missing_peer && !work.exhausted);
+    u64 charged = start - work.left;
+    work.left = charged;
+    recursion.component_check exact = recursion.derive_component(bodies, members[..],
+        positions[..], known[..], proposed[..], recorded[..], &work, scratch);
+    assert(!work.exhausted && work.left == 0 && known[1].body == null && exact.member == 1);
+    assert(exact.validation.fallback == recursion.case_fallback.missing_peer);
+    assert(exact.validation.verdict.reason == model.reason.missing_summary);
+    assert(exact.validation.stopped == first.validation.stopped);
+    assert(exact.validation.verdict.operation.body == bodies[1]);
+    work.left = charged - 1;
+    recursion.component_check limited = recursion.derive_component(bodies, members[..],
+        positions[..], known[..], proposed[..], recorded[..], &work, scratch);
+    assert(work.exhausted && known[1].body == null && limited.member == 1);
+    assert(limited.validation.verdict.reason == model.reason.limit);
+}
+
+fn repeated_field_calls() bool {
+    string[4] lines = {
+        "struct record { i32* item; }",
+        "fn main() i32 { record local = {}; return 0; }",
+        "fn leaf() void {}",
+        "fn wrapper() void { leaf(); }",
+    };
+    string[3] names = {"main", "leaf", "wrapper"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* wrapper = &context->bodies[2];
+    fir.statement* stmt = fir.block_statement(wrapper, 0, 0);
+    assert(fir.block_count(wrapper) == 1 && stmt->value.kind == fir.rvalue_kind.rv_call);
+    prepend(wrapper, 0, *stmt, 159);
+    u64 count = 128;
+    ast.sym mut@ own symbols = new(ast.sym, count);
+    fir.func mut@ own copies = new(fir.func, count);
+    fir.func* mut@ own closure = new(fir.func*, count + 2);
+    defer {
+        del(closure);
+        proof_env.drop_bodies(move(copies));
+        del(symbols);
+    }
+    closure[0] = context->closure[0];
+    closure[1] = context->closure[1];
+    for (u64 mut i = 0; i < count; i += 1) {
+        symbols[i] = *wrapper->sym;
+        symbols[i].decl.line += cast(i, u32);
+        copies[i] = fir.func_copy(wrapper);
+        copies[i].sym = &symbols[i];
+        closure[i + 2] = &copies[i];
+    }
+    schedule.measurement mut measured = {};
+    model.result verdict = proof.prove_measured(closure[..], 0, &context->lower->rt, &measured);
+    return report("20480 field calls", verdict,
+        verdict.outcome == model.outcome.proved && measured.validations == count + 1);
+}
+
+fn main() i32 {
+    bool wide_entry = entry_reuses_wide_published_field_signatures(false);
+    bool eligibility_fits = entry_reuses_wide_published_field_signatures(true);
+    bool nominal_misses = omitted_wide_signatures_leave_work_for_replay(true, true);
+    bool noncalls = noncall_sites_leave_work_for_replay();
+    assert(wide_entry && nominal_misses && noncalls);
+    bool no_fields = repeated_indirect_misses_leave_work_for_replay(false, false, 33000);
+    bool different_arity = omitted_wide_signatures_leave_work_for_replay(true, false);
+    assert(no_fields && different_arity);
+    exact_keys_have_a_fixed_path_limit();
+    bool cycling = repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.cycle_key);
+    bool four_targets = repeated_calls(10000, false, false, true);
+    bool omitted_wide = omitted_wide_signatures_leave_work_for_replay(false, false);
+    assert(cycling && four_targets && omitted_wide);
+    bool shared_names =
+        repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.same_sample);
+    bool colliding_names =
+        repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.same_key);
+    bool shared_types = repeated_signatures_differ_in_the_second_parameter();
+    bool wide_field_lookup = wide_field_calls_check_eligibility_once_per_walk();
+    assert(shared_names && colliding_names && shared_types && wide_field_lookup);
+    bool stable_lookups = directory_query_work_ignores_storage_order();
+    bool wide_signature = wide_signature_eligibility_uses_one_check();
+    assert(stable_lookups && wide_signature);
+    bool directory = module_names_use_the_middle();
+    bool component = caller_first_cases(false);
+    bool nested = caller_first_cases(true);
+    bool repeated = repeated_calls(12000, false, false, false);
+    bool bounded = repeated_calls(66000, true, true, false);
+    bool exhausted = repeated_calls(17000, false, true, false);
+    bool diagnostic = failed_selection_keeps_the_operation(false);
+    bool followed = failed_selection_keeps_the_operation(true);
+    bool refinement = exhausted_refinement_keeps_the_store(false);
+    bool order = exhausted_refinement_keeps_the_store(true);
+    bool scalar_mode = repeated_calls_leave_work_for_diagnostic_replay(false);
+    bool void_mode = repeated_calls_leave_work_for_diagnostic_replay(true);
+    bool indirect_mode = repeated_indirect_misses_leave_work_for_replay(false, false, 23000);
+    bool case_mode = repeated_indirect_misses_leave_work_for_replay(true, false, 23000);
+    bool interleaved_mode = repeated_indirect_misses_leave_work_for_replay(false, true, 23000);
+    bool middle_mode = a_missing_middle_signature_leaves_work_for_replay();
+    bool omitted = repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.single);
+    bool interleaved_omissions =
+        repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.interleaved);
+    bool uncached_omissions =
+        repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.uncached);
+    bool last_omission =
+        repeated_omitted_calls_leave_work_for_the_entry(omitted_pattern.uncached_last);
+    bool complete_miss = a_directory_miss_requires_the_complete_probe();
+    bool direct = unreachable_calls_leave_work_for_the_stopped_call(false, false);
+    bool lookup = unreachable_calls_leave_work_for_the_stopped_call(true, false);
+    bool callee = unreachable_calls_leave_work_for_the_stopped_call(false, true);
+    bool stopped = stopped_call_without_a_recorded_failure();
+    bool peer = repeated_peer_case(true, false);
+    bool base_last = repeated_peer_case(false, false);
+    bool discarded_argument = repeated_peer_case(false, true);
+    bool borrowed_limit = borrow_case_before_limit(false, false);
+    bool recursive_limit = borrow_case_before_limit(true, false);
+    bool empty_limit = borrow_case_before_limit(false, true);
+    bool code_limit = code_case_before_limit(false, 17000);
+    bool earlier = code_case_before_limit(true, 17000);
+    bool replay_limit = code_case_before_limit(false, 12000);
+    bool earlier_replay = code_case_before_limit(true, 12000);
+    bool saved_proposal = setup_limit_keeps_saved_case(setup_stop.proposal, true, true);
+    bool proposal_only = setup_limit_keeps_saved_case(setup_stop.proposal, false, true);
+    bool saved_graph = setup_limit_keeps_saved_case(setup_stop.graph, true, true);
+    bool graph_only = setup_limit_keeps_saved_case(setup_stop.graph, false, true);
+    bool saved_positions = setup_limit_keeps_saved_case(setup_stop.positions, true, true);
+    bool later_positions = setup_limit_keeps_saved_case(setup_stop.positions, true, false);
+    bool saved_members = setup_limit_keeps_saved_case(setup_stop.members, true, true);
+    bool shared_order = deferred_shared_limit_keeps_the_earlier_case(true);
+    bool shared_next = deferred_shared_limit_keeps_the_earlier_case(false);
+    bool shared_unrecorded = shared_limit_without_a_recorded_case();
+    bool recorded_caller = deferred_shared_limit_keeps_caller(caller_record.single);
+    bool recorded_cases = deferred_shared_limit_keeps_caller(caller_record.two_cases);
+    bool recorded_nested = deferred_shared_limit_keeps_caller(caller_record.nested);
+    bool unrecorded_caller = deferred_shared_limit_keeps_caller(caller_record.absent);
+    bool preferred_input = deferred_shared_limit_merges_the_preferred_input(true);
+    bool saved_input = deferred_shared_limit_merges_the_preferred_input(false);
+    bool completed_deferral_limit = shared_limit_after_a_completed_deferral(true);
+    bool completed_deferral = shared_limit_after_a_completed_deferral(false);
+    bool completed_case_limit = shared_limit_keeps_a_completed_case(true);
+    bool completed_case = shared_limit_keeps_a_completed_case(false);
+    bool field_step = field_step_limit_keeps_the_store();
+    bool followed_field = followed_field_limit_keeps_the_case();
+    bool cached_limit = deferred_field_limit_keeps_body_order(field_case_order.repeated_limit);
+    bool first_limit = deferred_field_limit_keeps_body_order(field_case_order.limited_first);
+    bool last_limit = deferred_field_limit_keeps_body_order(field_case_order.limited_last);
+    bool fields = repeated_field_calls();
+    site_construction_and_lookup_share_work();
+    peer_lookup_reuses_the_checked_call();
+    assert(directory && component && nested && repeated && bounded && exhausted);
+    assert(diagnostic && followed);
+    assert(refinement && peer && fields && order && direct && lookup && callee && stopped);
+    assert(scalar_mode && void_mode && indirect_mode && case_mode && interleaved_mode);
+    assert(middle_mode && omitted && interleaved_omissions && uncached_omissions && complete_miss);
+    assert(last_omission);
+    assert(base_last && discarded_argument && borrowed_limit && recursive_limit);
+    assert(empty_limit && code_limit && earlier);
+    assert(replay_limit && earlier_replay && field_step && followed_field);
+    assert(saved_proposal && proposal_only && saved_graph && graph_only);
+    assert(saved_positions && later_positions && saved_members);
+    assert(shared_order && shared_next && shared_unrecorded);
+    assert(recorded_caller && recorded_cases && recorded_nested && unrecorded_caller);
+    assert(preferred_input && saved_input && completed_deferral_limit && completed_deferral);
+    assert(completed_case_limit && completed_case);
+    assert(cached_limit && first_limit && last_limit);
+    bool nonvoid = irrelevant_calls_leave_work_for_replay(mode_noise.direct_nonvoid, 0);
+    bool indirect_nonvoid = irrelevant_calls_leave_work_for_replay(mode_noise.indirect_nonvoid, 0);
+    bool foreign_void = irrelevant_calls_leave_work_for_replay(mode_noise.foreign_void, 0);
+    bool missing_void = irrelevant_calls_leave_work_for_replay(mode_noise.missing_void, 0);
+    bool direct_void = irrelevant_calls_leave_work_for_replay(mode_noise.direct_void, 0);
+    bool indirect_void = irrelevant_calls_leave_work_for_replay(mode_noise.indirect_void, 0);
+    assert(nonvoid && indirect_nonvoid && foreign_void && missing_void && direct_void &&
+        indirect_void);
+    bool fixed_mode = fixed_field_mode_keeps_record_calls_out_of_selection();
+    bool scalar_only = scalar_only_calls_skip_field_eligibility(0);
+    bool independent = independently_checked_caller_skips_selectors();
+    bool projected = irrelevant_calls_leave_work_for_replay(mode_noise.projected_indirect_void, 0);
+    bool distinct =
+        irrelevant_calls_leave_work_for_replay(mode_noise.distinct_projected_indirect_void, 0);
+    bool alternating =
+        irrelevant_calls_leave_work_for_replay(mode_noise.alternating_projected_indirect_void, 0);
+    bool cyclic =
+        irrelevant_calls_leave_work_for_replay(mode_noise.cyclic_projected_indirect_void, 0);
+    bool mut recurring = true;
+    for (u32 mut keys = 5; keys <= 8; keys += 1) {
+        bool passed = irrelevant_calls_leave_work_for_replay(
+            mode_noise.recurring_projected_indirect_void, keys);
+        recurring = recurring && passed;
+    }
+    bool no_publisher = dead_projected_calls_leave_work(false, true, false);
+    bool other_arity = dead_projected_calls_leave_work(true, true, false);
+    bool ineligible_publisher = dead_projected_calls_leave_work(true, false, false);
+    bool matching_publisher = dead_projected_calls_leave_work(true, true, true);
+    bool shared_publisher = shared_wide_helpers_leave_work_for_proof();
+    bool final_return = final_return_after_scalar_spill(43);
+    bool return_before_growth = final_return_after_scalar_spill(30);
+    bool return_with_growth = final_return_after_scalar_spill(31);
+    bool live_diagnostic = live_diagnostic_ignores_dead_selectors(0, selector_gate.disconnected);
+    bool padded_diagnostic =
+        live_diagnostic_ignores_dead_selectors(256, selector_gate.disconnected);
+    bool setup_boundary = live_diagnostic_ignores_dead_selectors(254, selector_gate.disconnected);
+    bool literal_arm = live_diagnostic_ignores_dead_selectors(254, selector_gate.literal_switch);
+    bool failed_check = live_diagnostic_ignores_dead_selectors(254, selector_gate.failing_check);
+    selector_reaching_keeps_projected_copies_unknown();
+    bool directory_shared = ready_summaries_share_the_verified_directory(false);
+    bool borrowed_shared = ready_summaries_share_the_verified_directory(true);
+    bool graph_shared = tight_borrowed_summaries_reuse_graph_directory();
+    bool wide_wrappers = wide_field_wrappers_reuse_published_eligibility();
+    bool field_hits = repeated_supplied_field_hits_leave_work();
+    bool projected_nonvoid =
+        irrelevant_calls_leave_work_for_replay(mode_noise.projected_indirect_nonvoid, 0);
+    bool one_row = scalar_only_calls_skip_field_eligibility(1);
+    bool four_rows = scalar_only_calls_skip_field_eligibility(4);
+    bool wide_table = scalar_only_calls_skip_field_eligibility(255);
+    bool wide_comparisons = wide_signature_index_work(false, false);
+    bool wide_hashes = wide_signature_index_work(true, false);
+    bool late_parameters = wide_signature_index_work(true, true);
+    bool mut repeated_misses = true;
+    for (u32 mut targets = 1; targets <= 4; targets += 1) {
+        bool reused = repeated_scalar_calls_reuse_the_field_miss(targets);
+        repeated_misses = repeated_misses && reused;
+    }
+    an_incomplete_mode_scan_supplies_no_decision(false);
+    an_incomplete_mode_scan_supplies_no_decision(true);
+    assert(fixed_mode && scalar_only && independent && projected && distinct &&
+        alternating && cyclic && recurring && no_publisher && other_arity && ineligible_publisher &&
+        matching_publisher && shared_publisher && final_return && return_before_growth &&
+        return_with_growth && live_diagnostic && padded_diagnostic && setup_boundary &&
+        literal_arm && failed_check && directory_shared && borrowed_shared && graph_shared &&
+        wide_wrappers &&
+        field_hits && eligibility_fits && projected_nonvoid && one_row && four_rows &&
+        wide_table && wide_comparisons && wide_hashes && late_parameters && repeated_misses);
+    preferred_limit_keeps_input_order();
+    println("proof summary budget ok");
+    return 0;
+}

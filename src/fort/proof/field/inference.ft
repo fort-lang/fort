@@ -3,28 +3,45 @@ import fort.fir;
 import fort.proof.field.summary as field_summary;
 import fort.proof.model;
 import fort.proof.summary;
+import fort.proof.visits;
 
-fn suggest(fir.func* body, field_summary.relation@ known,
-    summary.relation@ scalar) field_summary.candidate {
+fn suggest_for_source(fir.func* body, field_summary.relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch,
+    field_summary.relation_source source) field_summary.candidate {
     field_summary.candidate mut proposed = {.body = body};
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return proposed;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        return proposed;
+    }
+    defer visits.clear_trace(&walked);
+    bool verified_fields = source == field_summary.relation_source.published_summary &&
+        work->directory.len != 0;
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, known.len != 0 || scalar.len != 0);
+    defer model.drop_relation_index(move(indexes));
+    model.field_type_cache mut* own field_types =
+        model.make_field_types(known.len != 0 && !verified_fields);
+    defer model.drop_field_types(move(field_types));
+    model.call_cache mut calls = {.fixed_tables = true, .index = indexes,
+        .field_types = field_types};
     u32 mut cursor = 0;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
-            if (proposed.count == field_summary.MAX_OPERATIONS) {
+            if (!model.charge_statement(work, stmt) ||
+                proposed.count == field_summary.MAX_OPERATIONS) {
                 return proposed;
             }
             if (stmt->kind == fir.stmt_kind.st_assign &&
                 stmt->value.kind == fir.rvalue_kind.rv_call &&
                 (stmt->value.callee != fir.callee_kind.cl_fn ||
-                 (field_summary.find(known, stmt->value.callee_sym) == null &&
-                  summary.find(scalar, stmt->value.callee_sym).body == null))) {
+                 field_summary.find_call_relation(known, scalar, stmt->value.callee_sym,
+                     &calls, work, stmt->loc, source).body == null)) {
                 return proposed;
             }
             proposed.operations[proposed.count] = stmt;
@@ -32,6 +49,9 @@ fn suggest(fir.func* body, field_summary.relation@ known,
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            return proposed;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             proposed.complete = true;
             return proposed;
@@ -42,4 +62,22 @@ fn suggest(fir.func* body, field_summary.relation@ known,
         cursor = term.target;
     }
     return proposed;
+}
+
+fn suggest_limited(fir.func* body, field_summary.relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch)
+    field_summary.candidate {
+    return suggest_for_source(body, known, scalar, work, scratch,
+        field_summary.relation_source.summary);
+}
+
+fn suggest(fir.func* body, field_summary.relation@ known,
+    summary.relation@ scalar) field_summary.candidate {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.table mut scratch = {};
+    defer {
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
+    return suggest_limited(body, known, scalar, &work, &scratch);
 }

@@ -3,10 +3,12 @@
 //! stdout:
 //| summary inference and independent validation ok
 /// Checks proposed origins, complete effect validation, and exact callee identity.
+import fort.diag;
 import fort.fir;
 import fort.proof;
 import fort.proof.infer;
 import fort.proof.model;
+import fort.proof.recursion;
 import fort.proof.summary;
 import proof_env;
 
@@ -53,6 +55,7 @@ fn origins_require_independent_validation() void {
     assert(concealed.origin == 2);
     model.result write = summary.validate(writer, concealed, known[..]);
     assert(write.outcome == model.outcome.incomplete && write.reason == model.reason.unsupported);
+    assert(write.operation.body == writer && write.at.line == 5);
     fir.func* relay = context->closure[5];
     summary.candidate relayed = infer.suggest(relay, known[..]);
     assert(relayed.origin == 2);
@@ -115,6 +118,185 @@ fn forward_and_backward_walks_follow_goto() void {
     assert(summary.validate(body, proposed, none[..]).outcome == model.outcome.proved);
 }
 
+fn extend_return_path(fir.func mut* body, u32 count) void {
+    u32 mut tail = fir.block_count(body) - 1;
+    assert(tail < count && fir.block_at(body, tail)->term.kind == fir.term_kind.tk_return);
+    fir.terminator returned = fir.block_at(body, tail)->term;
+    fir.statement_vec statements = move(fir.block_mut(body, tail)->statements);
+    defer del(statements.items);
+    while (fir.block_count(body) < count) {
+        u32 next = fir.block_new(body);
+        fir.block_mut(body, tail)->term = fir.term_goto(next, returned.loc, returned.stmt);
+        fir.block_mut(body, tail)->terminated = true;
+        tail = next;
+    }
+    for (u64 mut i = 0; i < statements.len; i += 1) {
+        fir.block_append(body, tail, statements.items[i]);
+    }
+    fir.block_set_terminator(body, tail, returned);
+}
+
+fn limit_at(model.result verdict, model.operation_site stopped, fir.func* body, u32 block,
+    u32 position) bool {
+    diag.loc at = position == fir.block_statement_count(body, block)
+        ? fir.block_at(body, block)->term.loc : fir.block_statement(body, block, position)->loc;
+    return verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit &&
+        verdict.operation.body == body && verdict.operation.block == block &&
+        verdict.operation.position == position && stopped.body == body &&
+        stopped.block == block && stopped.position == position && verdict.at.line == at.line &&
+        verdict.at.col == at.col;
+}
+
+fn reached_operations_use_the_budget() bool {
+    string[1] lines = {"fn relay(i32* value) i32* { return value; }"};
+    string[1] names = {"relay"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    assert(fir.block_count(body) == 1 && fir.block_statement_count(body, 0) == 1);
+    assert(fir.block_statement(body, 0, 0)->value.ops_len == 1);
+    u32 budget = cast(model.MAX_SUMMARY_WORK, u32);
+    summary.relation@ known = {};
+    summary.candidate proposed = {.body = body, .origin = 1};
+    extend_return_path(body, budget - 2);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(infer.suggest(body, known).origin == 1);
+    assert(summary.validate(body, proposed, known).outcome == model.outcome.proved);
+
+    extend_return_path(body, budget - 1);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.operation_site mut stopped = {};
+    model.result edge = summary.validate_with_operation(body, proposed, known, &stopped);
+    bool exact = limit_at(edge, stopped, body, budget - 2, 1) && edge.at.line == 1 &&
+        infer.suggest(body, known).origin == 0;
+
+    extend_return_path(body, 70000);
+    fir.block_mut(body, budget)->term.loc.line = 17;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result large = summary.validate_with_operation(body, proposed, known, &stopped);
+    bool bounded = limit_at(large, stopped, body, budget, 0) && large.at.line == 17 &&
+        infer.suggest(body, known).origin == 0;
+    if (!exact || !bounded) {
+        eprintln("standalone path boundary ", edge.reason, " and large helper ", large.reason);
+    }
+    return exact && bounded;
+}
+
+fn relation_probes_use_the_budget() bool {
+    string[2] lines = {
+        "fn origin(i32* value) i32* { return value; }",
+        "fn wrapper(i32* value) i32* { return origin(value); }",
+    };
+    string[2] names = {"wrapper", "origin"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    fir.func* wrapper = context->closure[0];
+    model.summary_budget mut path = {.left = model.MAX_SUMMARY_WORK};
+    u32 mut block = 0;
+    u32 mut call_block = 0;
+    u32 mut call_position = 0;
+    u64 mut lookup_capacity = 0;
+    while (true) {
+        for (u32 mut i = 0; i < fir.block_statement_count(wrapper, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(wrapper, block, i);
+            assert(model.charge_statement(&path, stmt));
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                assert(lookup_capacity == 0);
+                lookup_capacity = path.left;
+                call_block = block;
+                call_position = i;
+            }
+        }
+        fir.terminator term = fir.block_at(wrapper, block)->term;
+        assert(model.charge_terminator(&path, term));
+        if (term.kind == fir.term_kind.tk_return) {
+            break;
+        }
+        assert(term.kind == fir.term_kind.tk_goto);
+        block = term.target;
+    }
+    u64 fit = path.left;
+    assert(lookup_capacity > fit);
+    fir.func* origin = context->closure[1];
+    summary.relation@ none = {};
+    summary.candidate base = infer.suggest(origin, none);
+    assert(base.origin == 1 &&
+        summary.validate(origin, base, none).outcome == model.outcome.proved);
+    summary.relation mut@ own known = new(summary.relation, lookup_capacity + 1);
+    defer del(known);
+    summary.relation earlier = {.body = origin, .origin = base.origin};
+    summary.candidate proposed = {.body = wrapper, .origin = 1};
+    known[fit - 1] = earlier;
+    assert(infer.suggest(wrapper, known[..]).origin == 1);
+    assert(summary.validate(wrapper, proposed, known[..]).outcome == model.outcome.proved);
+
+    known[fit - 1] = summary.relation{};
+    known[fit] = earlier;
+    model.operation_site mut stopped = {};
+    model.result edge = summary.validate_with_operation(wrapper, proposed, known[..], &stopped);
+    bool terminator = limit_at(edge, stopped, wrapper, block,
+        fir.block_statement_count(wrapper, block)) &&
+        infer.suggest(wrapper, known[..]).origin == 0;
+    known[fit] = summary.relation{};
+    known[lookup_capacity] = earlier;
+    model.result call = summary.validate_with_operation(wrapper, proposed, known[..], &stopped);
+    bool lookup = limit_at(call, stopped, wrapper, call_block, call_position) &&
+        call.at.line == 2 && infer.suggest(wrapper, known[..]).origin == 0;
+    if (!terminator || !lookup) {
+        eprintln("standalone relation boundary ", edge.reason, " and lookup ", call.reason);
+    }
+    return terminator && lookup;
+}
+
+fn recursive_proposal_exhaustion_keeps_known_relations() bool {
+    string[3] lines = {
+        "fn main() i32 { return 0; }",
+        "fn relay(i32* value) i32* { return value; }",
+        "fn accepted(i32* value) i32* { return value; }",
+    };
+    string[3] names = {"main", "relay", "accepted"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* relay = &context->bodies[1];
+    fir.func* accepted = context->closure[2];
+    u32 blocks = 20000;
+    extend_return_path(relay, blocks);
+    u32 second_limit = cast(model.MAX_SUMMARY_WORK, u32) - 3 * blocks - 4;
+    fir.block_mut(relay, second_limit)->term.loc.line = 23;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    summary.relation@ none = {};
+    summary.candidate stated = infer.suggest(accepted, none);
+    assert(summary.validate(accepted, stated, none).outcome == model.outcome.proved);
+    summary.relation accepted_relation = {.body = accepted, .origin = stated.origin};
+    summary.relation[3] mut known = {};
+    known[2] = accepted_relation;
+
+    summary.relation[3] mut proposed = {};
+    proposed[1] = summary.relation{.body = relay, .cases = {1, 0, 0, 0}, .case_count = 1};
+    proposed[2] = accepted_relation;
+    assert(recursion.validate(context->closure[..], 0, known[..], proposed[..]).outcome ==
+        model.outcome.proved);
+    model.result inferred = recursion.suggest(context->closure[..], 0, known[..], proposed[..]);
+    bool reset = inferred.outcome == model.outcome.incomplete &&
+        inferred.reason == model.reason.limit && inferred.at.line == 23 &&
+        proposed[0].body == null && proposed[1].body == null &&
+        proposed[2].body == accepted && proposed[2].origin == 1;
+    assert(recursion.validate(context->closure[..], 0, known[..], proposed[..]).reason ==
+        model.reason.body_identity);
+    model.result derived = recursion.derive(context->closure[..], 0, known[..]);
+    bool limited = derived.outcome == model.outcome.incomplete &&
+        derived.reason == model.reason.limit && derived.at.line == 23;
+    bool unpublished = known[0].body == null && known[1].body == null &&
+        known[2].body == accepted && known[2].origin == 1;
+    if (!reset || !limited || !unpublished) {
+        eprintln("recursive proposal ", derived.outcome, " ", derived.reason, " at ",
+            derived.at.line, " candidate origin ", proposed[1].cases[0]);
+    }
+    return reset && limited && unpublished;
+}
+
 fn parameter_slots_must_match_the_signature() void {
     string[1] lines = {"fn choose(i32* first, i32* second) i32* { return second; }"};
     string[1] names = {"choose"};
@@ -133,11 +315,43 @@ fn parameter_slots_must_match_the_signature() void {
     assert(!proof.verify(context->closure[..], 0, &context->lower->rt).valid);
 }
 
+fn repeated_origins_reuse_the_checked_index() bool {
+    string[2] lines = {
+        "fn relay(i32* value) i32* { return leaf(leaf(value)); }",
+        "fn leaf(i32* value) i32* { return value; }",
+    };
+    string[2] names = {"relay", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    fir.func* body = context->closure[0];
+    fir.func* leaf = context->closure[1];
+    summary.relation@ none = {};
+    summary.candidate leaf_origin = infer.suggest(leaf, none);
+    assert(summary.validate(leaf, leaf_origin, none).outcome == model.outcome.proved);
+    summary.relation mut@ own known = new(summary.relation, 40001);
+    defer del(known);
+    known[40000] = summary.relation{.body = leaf, .origin = leaf_origin.origin};
+    summary.candidate proposed = infer.suggest(body, known[..]);
+    model.result checked = summary.validate(body, summary.candidate{body, 1}, known[..]);
+    if (proposed.origin != 1 || checked.outcome != model.outcome.proved) {
+        eprintln("repeated origin ", proposed.origin, " validation ", checked.reason, " at ",
+            checked.at.line, ":", checked.at.col);
+        return false;
+    }
+    return true;
+}
+
 fn main() i32 {
     origins_require_independent_validation();
     changed_body_requires_new_validation();
     forward_and_backward_walks_follow_goto();
     parameter_slots_must_match_the_signature();
+    bool path = reached_operations_use_the_budget();
+    bool probes = relation_probes_use_the_budget();
+    bool recursive = recursive_proposal_exhaustion_keeps_known_relations();
+    bool repeated = repeated_origins_reuse_the_checked_index();
+    assert(path && probes && recursive && repeated);
     println("summary inference and independent validation ok");
     return 0;
 }

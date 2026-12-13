@@ -3,6 +3,7 @@
 //! stdout:
 //| recursive case validation and boundaries ok
 /// Checks exhaustive cases, argument bindings, component publication, and normal continuation.
+import fort.ast;
 import fort.fir;
 import fort.proof;
 import fort.proof.model;
@@ -29,7 +30,8 @@ fn candidates_require_all_input_cases() void {
     defer proof_env.drop_made(move(context));
     summary.relation[3] none = {};
     summary.relation[3] mut proposed = {};
-    recursion.suggest(context->closure[..], 0, none[..], proposed[..]);
+    assert(recursion.suggest(context->closure[..], 0, none[..], proposed[..]).outcome ==
+        model.outcome.proved);
     assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
         model.outcome.proved);
     u64 mut body = 1;
@@ -65,7 +67,8 @@ fn recursive_edges_bind_actual_arguments() void {
         proof_env.env mut* own context = proof_env.make(MUTUAL[..], names[..]);
         summary.relation[3] none = {};
         summary.relation[3] mut proposed = {};
-        recursion.suggest(context->closure[..], 0, none[..], proposed[..]);
+        assert(recursion.suggest(context->closure[..], 0, none[..], proposed[..]).outcome ==
+            model.outcome.proved);
         fir.func mut* body = &context->bodies[changed];
         u32 mut block = 0;
         bool mut found = false;
@@ -190,12 +193,89 @@ fn caller_boolean_copies_keep_the_selected_case() void {
     assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
 }
 
+fn checked_rows_leave_work_for_recursive_calls(bool shared_leaf) bool {
+    string[3] lines = {
+        "fn main() i32 { return 0; }",
+        shared_leaf ? "fn relay(bool choice, i32* value) i32* { return leaf(value); }" :
+            "fn relay(i32* value) i32* { return leaf(value); }",
+        "fn leaf(i32* value) i32* { return value; }",
+    };
+    string[3] names = {"main", "relay", "leaf"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    u64 chain = shared_leaf ? 8 : 32;
+    u64 checked_rows = 4096;
+    u64 count = chain + checked_rows;
+    ast.sym mut@ own symbols = new(ast.sym, count);
+    fir.func mut@ own helpers = new(fir.func, count);
+    fir.func* mut@ own bodies = new(fir.func*, count + 1);
+    summary.relation mut@ own known = new(summary.relation, bodies.len);
+    summary.relation mut@ own proposed = new(summary.relation, bodies.len);
+    defer {
+        del(proposed);
+        del(known);
+        del(bodies);
+        proof_env.drop_bodies(move(helpers));
+        del(symbols);
+    }
+    bodies[0] = context->closure[0];
+    for (u64 mut i = 0; i < count; i += 1) {
+        fir.func* source = context->closure[i < chain ? 1 : 2];
+        symbols[i] = *source->sym;
+        helpers[i] = fir.func_copy(source);
+        helpers[i].sym = &symbols[i];
+        bodies[i + 1] = &helpers[i];
+    }
+    for (u64 mut i = 0; i < chain; i += 1) {
+        fir.statement mut* call = &helpers[i].blocks.items[0].statements.items[0];
+        assert(call->value.kind == fir.rvalue_kind.rv_call);
+        call->value.callee_sym = &symbols[shared_leaf ? count - 1 : i + 1];
+    }
+    assert(proof.verify(bodies[..], 0, &context->lower->rt).valid);
+    summary.relation@ none = {};
+    for (u64 mut i = chain + 1; i < bodies.len; i += 1) {
+        summary.candidate origin = {.body = bodies[i], .origin = 1};
+        assert(summary.validate(bodies[i], origin, none).outcome == model.outcome.proved);
+        known[i] = summary.relation{.body = bodies[i], .origin = origin.origin};
+    }
+    if (shared_leaf) {
+        for (u64 mut i = 1; i <= chain; i += 1) {
+            proposed[i] = summary.relation{.body = bodies[i], .cases = {2, 2, 0, 0},
+                .case_count = 2};
+        }
+        for (u64 mut i = chain + 1; i < bodies.len; i += 1) {
+            proposed[i] = known[i];
+        }
+    }
+    model.result expected = shared_leaf ? recursion.validate(bodies[..], 0, known[..],
+        proposed[..]) : model.result{.outcome = model.outcome.proved};
+    model.result inferred = recursion.suggest(bodies[..], 0, known[..], proposed[..]);
+    if (inferred.outcome != model.outcome.proved || expected.outcome != model.outcome.proved) {
+        eprintln("recursive lookup proposal ", inferred.reason, " at ", inferred.at.line, ":",
+            inferred.at.col, " validation ", expected.reason, " at ", expected.at.line, ":",
+            expected.at.col);
+        return false;
+    }
+    u32 parameter = shared_leaf ? 2 : 1;
+    assert(proposed[1].cases[0] == parameter && proposed[chain].cases[0] == parameter);
+    assert(!shared_leaf || (proposed[1].cases[1] == 2 && proposed[chain].cases[1] == 2));
+    if (!shared_leaf) {
+        assert(recursion.validate(bodies[..], 0, known[..], proposed[..]).outcome ==
+            model.outcome.proved);
+    }
+    assert(proposed[bodies.len - 1].body == known[bodies.len - 1].body);
+    return true;
+}
+
 fn main() i32 {
     candidates_require_all_input_cases();
     recursive_edges_bind_actual_arguments();
     a_failed_member_publishes_no_relations();
     a_hypothesis_keeps_the_normal_continuation();
     caller_boolean_copies_keep_the_selected_case();
+    bool chain = checked_rows_leave_work_for_recursive_calls(false);
+    bool leaf = checked_rows_leave_work_for_recursive_calls(true);
+    assert(chain && leaf);
     println("recursive case validation and boundaries ok");
     return 0;
 }
