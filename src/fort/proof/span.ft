@@ -12,6 +12,7 @@ import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.span.certificate;
 import fort.proof.span.induction;
+import fort.proof.span.thread_status;
 import fort.proof.span.window;
 import fort.proof.visits;
 import fort.types;
@@ -31,6 +32,7 @@ struct cell {
     bool active;
     u32 storage;
     u32 held_boolean;
+    access.fact held_status;
 }
 
 struct frame {
@@ -56,6 +58,8 @@ struct state {
     model.overwrite_facts overwrites;
     visits.cache mut* visits;
     u64 depth;
+    ast.sym* status_accessor;
+    u32 status_storage;
     u32 issued;
     u32 steps;
     u32 writes;
@@ -357,15 +361,32 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
     diag.loc at, bool write, access.fact mut* selected) bool {
     if (selected_place.base != fir.base_kind.bk_local ||
         selected_place.local >= fir.local_count(body) ||
-        selected_place.proj_len != 1 || !available(current, flow, selected_place.local)) {
+        selected_place.proj_len != 1) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     types.node* base = fir.local_at(body, selected_place.local)->ty;
     fir.projection part = fir.place_projection(body, selected_place, 0);
-    if (flow->globals != null && !write && part.kind == fir.proj_kind.pj_deref &&
+    cell* item = &current->slots[selected_place.local];
+    if (!write && item->active && flow->status_storage != 0 &&
+        item->held_status.source == flow->status_storage && part.kind == fir.proj_kind.pj_deref &&
+        thread_status.pointer(base)) {
+        // The load checks the cell and keeps the hold for the store.
+        *selected = item->held_status;
+        return checked_access(flow, *selected, base->elem, at, false);
+    }
+    if (!available(current, flow, selected_place.local)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (flow->globals != null && part.kind == fir.proj_kind.pj_deref &&
         is_reference(base) && model.scalar(base->elem)) {
         *selected = read_slot(current, flow, selected_place.local).header.reference;
-        return checked_access(flow, *selected, base->elem, at, false);
+        bool status_cell = flow->status_storage != 0 && selected->source == flow->status_storage;
+        if (status_cell && !thread_status.pointer(base)) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (!write || status_cell) {
+            return checked_access(flow, *selected, base->elem, at, write);
+        }
     }
     if (!is_span(base) || part.kind != fir.proj_kind.pj_index ||
         !available(current, flow, part.index)) {
@@ -438,6 +459,10 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
             return false;
         }
         *result = flow->sources[storage_id].value;
+        // Only a typed dereference can use the status address.
+        if (flow->status_storage != 0 && result->header.reference.source == flow->status_storage) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
         if (check_source && !use_value(flow, *result, at)) {
             return false;
         }
@@ -476,6 +501,7 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
     if (!model.scalar(ty)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
+    *result = datum{};
     return element(body, item.place, current, flow, at, false, &selected);
 }
 
@@ -656,9 +682,30 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
 }
 
+fn status_address(state mut* flow, fir.rvalue expression, types.node* target, diag.loc at,
+    datum mut* result) bool {
+    ast.sym* accessor = flow->status_accessor;
+    if (!foreign.admitted(expression) || expression.ops_len != 0 ||
+        !types.type_equal(target, accessor->ty->elem)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    u32 mut identity = flow->status_storage;
+    if (identity == 0) {
+        if (!fresh(flow, accessor->ty->elem->elem, false, accessor->decl, &identity)) {
+            return false;
+        }
+        flow->status_storage = identity;
+    }
+    result->header.reference = access.initial(flow->sources[identity].storage);
+    return true;
+}
+
 fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
     frame mut* current, state mut* flow, diag.loc at, datum mut* result) bool {
     if (expression.kind == fir.rvalue_kind.rv_call) {
+        if (flow->status_accessor != null && expression.callee_sym == flow->status_accessor) {
+            return status_address(flow, expression, target, at, result);
+        }
         return call(bodies, body, expression, current, flow, at, result);
     }
     if (expression.kind == fir.rvalue_kind.rv_addr &&
@@ -853,7 +900,21 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
     return true;
 }
 
-fn take_boolean_destination(fir.func* body, fir.place selected, frame mut* current) u32 {
+fn status_projection(fir.func* body, fir.place operand_place, frame* current,
+    state* flow) access.fact {
+    if (flow->status_storage == 0 || operand_place.base != fir.base_kind.bk_local ||
+        operand_place.local >= fir.local_count(body) || operand_place.proj_len != 1 ||
+        fir.place_projection(body, operand_place, 0).kind != fir.proj_kind.pj_deref ||
+        !thread_status.pointer(fir.local_at(body, operand_place.local)->ty) ||
+        !available(current, flow, operand_place.local)) {
+        return access.fact{};
+    }
+    access.fact selected = read_slot(current, flow, operand_place.local).header.reference;
+    return selected.source == flow->status_storage ? selected : access.fact{};
+}
+
+fn take_held_destination(fir.func* body, fir.place selected, frame mut* current,
+    access.fact mut* status) u32 {
     if (selected.base != fir.base_kind.bk_local || selected.local >= fir.local_count(body) ||
         selected.proj_len != 1 ||
         fir.place_projection(body, selected, 0).kind != fir.proj_kind.pj_deref) {
@@ -865,6 +926,8 @@ fn take_boolean_destination(fir.func* body, fir.place selected, frame mut* curre
     }
     u32 identity = item->held_boolean;
     item->held_boolean = 0;
+    *status = item->held_status;
+    item->held_status = access.fact{};
     return identity;
 }
 
@@ -925,10 +988,25 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         return global_slot(flow, right.place, stmt->loc,
             &current->slots[stmt->place.local].held_boolean);
     }
-    if (!direct && !global) {
-        slot = take_boolean_destination(body, stmt->place, current);
+    if (direct && slot != 0 && fir.local_at(body, stmt->place.local)->kind ==
+        fir.local_kind.lk_temp && right.kind == fir.rvalue_kind.rv_addr && right.is_mut &&
+        thread_status.pointer(target)) {
+        access.fact held = status_projection(body, right.place, current, flow);
+        if (held.source != 0) {
+            if (!checked_access(flow, held, target->elem, stmt->loc, true)) {
+                return false;
+            }
+            // Keep a destination fact without a readable pointer value.
+            flow->sources[slot].initialized = false;
+            flow->sources[slot].value = datum{};
+            current->slots[stmt->place.local].held_status = held;
+            return true;
+        }
     }
     access.fact mut selected = {};
+    if (!direct && !global) {
+        slot = take_held_destination(body, stmt->place, current, &selected);
+    }
     bool indirect_slot = !direct && !global &&
         (slot != 0 || is_span(target) || (flow->globals != null && target->is_own));
     if (projected) {
@@ -939,7 +1017,7 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         if (slot == 0 && !select_slot(body, stmt->place, current, flow, stmt->loc, &slot)) {
             return false;
         }
-    } else if (!direct && !global &&
+    } else if (!direct && !global && selected.source == 0 &&
         !element(body, stmt->place, current, flow, stmt->loc, true, &selected)) {
         return false;
     }
@@ -952,6 +1030,11 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
          stmt->value.kind == fir.rvalue_kind.rv_call)) {
         return true;
     }
+    if (flow->status_storage != 0 && result.header.reference.source == flow->status_storage &&
+        (!direct || stmt->place.local == 0 ||
+         fir.local_at(body, stmt->place.local)->kind != fir.local_kind.lk_temp)) {
+        return fail(flow, model.reason.unsupported, stmt->loc, false);
+    }
     if (direct && !slot_type(flow, target)) {
         return fail(flow, model.reason.unsupported, stmt->loc, false);
     }
@@ -962,6 +1045,9 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         }
         if (target->is_own && flow->sources[slot].value.header.reference.source != 0) {
             return fail(flow, model.reason.owner_obligation, stmt->loc, true);
+        }
+        if (direct) {
+            current->slots[stmt->place.local].held_status = access.fact{};
         }
         flow->sources[slot].initialized = true;
         flow->sources[slot].value = result;
@@ -1312,6 +1398,9 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     defer visits.drop(move(saved_visits));
     flow->visits = saved_visits;
     flow->globals = globals;
+    if (globals != null) {
+        flow->status_accessor = thread_status.accessor(globals->checked);
+    }
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);
     flow->layouts = move(layouts);

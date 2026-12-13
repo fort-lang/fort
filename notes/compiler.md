@@ -882,6 +882,14 @@ came here.
   A held Boolean destination keeps that identity in its temporary across a call.
   A store through one dereference consumes it. A pointer read needs ordinary storage.
   An address held for a global store keeps the identity of that slot.
+  Span replay binds the selected platform's checked `std.libc` status accessor.
+  Its result names one live `i32` object for the thread.
+  Only a typed dereference of the held result can read or write this object.
+  A load gives an unknown scalar value even after a successful store.
+  A temporary can hold the exact destination of a status store across a call.
+  Before the right side, replay checks the compound assignment's load through that hold.
+  The load gives an unknown scalar value and keeps the hold.
+  The store consumes the hold and checks the same byte window again.
   The terminating call checks its status operand before it checks the live owner slots.
   Caller frames keep their owner slots while they wait for the call.
   The replay stops before any pending result store or deferred release.

@@ -1,0 +1,225 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| thread status replay ok
+import check_env;
+import fort.fir_verify;
+import fort.proof.model;
+import fort.proof.program;
+import fort.session;
+import lower_env;
+import modules_env;
+import std.str;
+import std.strbuf;
+
+string[3] DARWIN = {
+    "extern fn __error() i32 mut*;",
+    "fn errno() i32 { return *__error(); }",
+    "fn set_errno(i32 code) void { *__error() = code; }",
+};
+string[3] LINUX = {
+    "extern fn __errno_location() i32 mut*;",
+    "fn errno() i32 { return *__errno_location(); }",
+    "fn set_errno(i32 code) void { *__errno_location() = code; }",
+};
+
+fn append_lines(strbuf.str_buf mut* out, string@ lines) void {
+    for (u64 mut i = 0; i < lines.len; i += 1) {
+        strbuf.append(out, lines[i]);
+        strbuf.push(out, '\n');
+    }
+}
+
+fn prepare_sources(check_env.env mut* context, string os, string@ libc, string@ entry) void {
+    session.config_set(&context->m.s, "target_os", os);
+    session.config_set(&context->m.s, "target_arch", os == "macos" ? "aarch64" : "x86_64");
+    session.config_set(&context->m.s, "target_abi", "");
+    strbuf.str_buf mut runtime = strbuf.create();
+    defer del(runtime.data);
+    append_lines(&runtime, lower_env.RUNTIME[..]);
+    check_env.add(context, "std/rt.ft", strbuf.view(&runtime));
+    strbuf.clear(&runtime);
+    append_lines(&runtime, libc);
+    strbuf.append(&runtime, "extern fn exit(i32 code) noreturn;\n");
+    check_env.add(context, "std/libc.ft", strbuf.view(&runtime));
+    modules_env.std_dir_without_runtime(&context->m, "std");
+    strbuf.clear(&runtime);
+    strbuf.append(&runtime, "import extern; import std.libc;\n");
+    append_lines(&runtime, entry);
+    check_env.add(context, "main.ft", strbuf.view(&runtime));
+}
+
+fn expect(string os, string@ libc, string@ entry, model.result expected, string file,
+    u32 line) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    prepare_sources(context, os, libc, entry);
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the thread status fixture does not check");
+    }
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    u64 body = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(body < program.bodies(prepared).len);
+
+    model.result actual = program.prove_executable(prepared, body);
+    if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
+        actual.termination != expected.termination || actual.at.line != line ||
+        !str.ends_with(actual.at.file, file)) {
+        eprintln("got ", actual.outcome, " ", actual.reason, " ", actual.termination,
+            " at ", actual.at.file, ":", actual.at.line, ":", actual.at.col);
+        panic("unexpected thread status replay result");
+    }
+}
+
+fn check_targets() void {
+    string[1] read = {"fn main() i32 { libc.exit(libc.errno()); }"};
+    string[1] write = {"fn main() i32 { libc.set_errno(7); libc.exit(0); }"};
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    expect("macos", DARWIN[..], read[..], exited, "/main.ft", 2);
+    expect("macos", DARWIN[..], write[..], exited, "/main.ft", 2);
+    expect("linux", LINUX[..], read[..], exited, "/main.ft", 2);
+    expect("linux", LINUX[..], write[..], exited, "/main.ft", 2);
+
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    expect("macos", LINUX[..], read[..], unsupported, "/libc.ft", 2);
+    expect("linux", DARWIN[..], read[..], unsupported, "/libc.ft", 2);
+
+    string[2] readonly = {
+        "extern fn __error() i32*;",
+        "fn errno() i32 { return *__error(); }",
+    };
+    expect("macos", readonly[..], read[..], unsupported, "/libc.ft", 2);
+    string[2] parameter = {
+        "extern fn __error(i32 input) i32 mut*;",
+        "fn errno() i32 { return *__error(0); }",
+    };
+    expect("macos", parameter[..], read[..], unsupported, "/libc.ft", 2);
+    string[2] lookalike = {
+        "extern fn __error() i32 mut*;",
+        "fn main() i32 { libc.exit(*__error()); }",
+    };
+    expect("macos", DARWIN[..], lookalike[..], unsupported, "/main.ft", 3);
+}
+
+fn check_transfers() void {
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    string[4] alias = {
+        "fn main() i32 {",
+        "    i32 mut* saved = libc.__error();",
+        "    libc.exit(*saved);",
+        "}",
+    };
+    expect("macos", DARWIN[..], alias[..], unsupported, "/main.ft", 3);
+    string[4] narrow = {
+        "fn main() i32 {",
+        "    i16 code = *cast(libc.__error(), i16*);",
+        "    libc.exit(cast(code, i32));",
+        "}",
+    };
+    expect("macos", DARWIN[..], narrow[..], unsupported, "/main.ft", 3);
+    string[2] escape = {
+        "fn get() i32 mut* { return libc.__error(); }",
+        "fn main() i32 { libc.exit(*get()); }",
+    };
+    expect("macos", DARWIN[..], escape[..], unsupported, "/main.ft", 2);
+    string[2] argument = {
+        "fn load(i32 mut* input) i32 { return *input; }",
+        "fn main() i32 { libc.exit(load(libc.__error())); }",
+    };
+    expect("macos", DARWIN[..], argument[..], unsupported, "/main.ft", 3);
+}
+
+fn check_held_store(string os, string@ libc, string store) void {
+    string[7] entry = {
+        "i32 mut* own mut held = null;",
+        "fn code() i32 { libc.set_errno(9); del(held); return 7; }",
+        "fn main() i32 {",
+        "    held = new(i32);",
+        store,
+        "    libc.exit(libc.errno());",
+        "}",
+    };
+    expect(os, libc, entry[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, "/main.ft", 7);
+}
+
+fn check_held_destination() void {
+    check_held_store("macos", DARWIN[..], "    *libc.__error() = code();");
+    check_held_store("linux", LINUX[..], "    *libc.__errno_location() = code();");
+    check_held_store("macos", DARWIN[..], "    *libc.__error() &= code();");
+    check_held_store("linux", LINUX[..], "    *libc.__errno_location() &= code();");
+
+    string[2] argument = {
+        "fn load(i32 mut* input) i32 { return *input; }",
+        "fn main() i32 { libc.exit(load(&*libc.__error())); }",
+    };
+    expect("macos", DARWIN[..], argument[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.unavailable}, "/main.ft", 3);
+
+    string[7] terminates = {
+        "i32 mut* own mut held = null;",
+        "fn code() i32 { libc.exit(7); }",
+        "fn main() i32 {",
+        "    held = new(i32);",
+        "    *libc.__errno_location() = code();",
+        "    libc.exit(0);",
+        "}",
+    };
+    expect("linux", LINUX[..], terminates[..], model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation}, "/main.ft", 3);
+}
+
+fn check_widening_cast() void {
+    string[4] widen = {
+        "fn main() i32 {",
+        "    i64 code = *cast(libc.__error(), i64*);",
+        "    libc.exit(cast(code, i32));",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    prepare_sources(context, "macos", DARWIN[..], widen[..]);
+    assert(!check_env.check_entry(context, "main.ft"));
+    assert(check_env.said(context, "a cast never makes the pointee larger"));
+}
+
+fn check_value_and_owners() void {
+    string[5] branch = {
+        "fn main() i32 {",
+        "    libc.set_errno(7);",
+        "    if (libc.errno() == 7) { libc.exit(1); }",
+        "    libc.exit(0);",
+        "}",
+    };
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    expect("macos", DARWIN[..], branch[..], unsupported, "/main.ft", 4);
+    string[6] owner = {
+        "i32 mut* own mut held = null;",
+        "fn main() i32 {",
+        "    held = new(i32);",
+        "    libc.set_errno(7);",
+        "    libc.exit(libc.errno());",
+        "}",
+    };
+    expect("linux", LINUX[..], owner[..], model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation}, "/main.ft", 6);
+}
+
+fn main() i32 {
+    check_targets();
+    check_transfers();
+    check_held_destination();
+    check_widening_cast();
+    check_value_and_owners();
+    println("thread status replay ok");
+    return 0;
+}
