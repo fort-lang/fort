@@ -106,15 +106,17 @@ fn rebinding_a_parameter_keeps_the_callers_reference() void {
 }
 
 fn unsupported_effect_stops_before_a_later_violation() void {
-    string[12] lines = {
-        "fn read_word(u16* p) u16 {",
-        "    if (true) { return *p; }",
-        "    return 0;",
+    string[14] lines = {
+        "fn read_word(u16* p, i32 choice) u16 {",
+        "    switch (choice) {",
+        "    case 1: return *p;",
+        "    default: return 0;",
+        "    }",
         "}",
         "fn main() i32 {",
         "    u32 mut* own word = new(u32);",
         "    u16* view = cast(word, u16*);",
-        "    u16 result = read_word(view);",
+        "    u16 result = read_word(view, 1);",
         "    del(word);",
         "    return cast(*view, i32);",
         "}",
@@ -123,9 +125,12 @@ fn unsupported_effect_stops_before_a_later_violation() void {
     string[2] names = {"main", "read_word"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
+    fir.terminator branch = fir.block_at(context->closure[1], 0)->term;
+    assert(branch.kind == fir.term_kind.tk_switch && branch.cond.kind == fir.operand_kind.ok_copy);
     model.result verdict = proof_env.prove(context);
     assert(verdict.outcome == model.outcome.incomplete);
-    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 2);
+    assert(verdict.reason == model.reason.unsupported);
+    assert(verdict.at.line == 2 && verdict.at.col == 5 && verdict.related.line == 0);
 }
 
 fn source_facts_reject_corrupt_candidates() void {

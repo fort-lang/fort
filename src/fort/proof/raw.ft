@@ -2,6 +2,7 @@
 import fort.consts;
 import fort.diag;
 import fort.fir;
+import fort.fir_verify;
 import fort.prim;
 import fort.proof.access;
 import fort.proof.model;
@@ -457,6 +458,15 @@ fn record_checked(state mut* flow, fir.func* body, u32 block, u32 position) void
     }
 }
 
+// Selection can inspect each arm of the switch.
+fn charge_switch_arms(state mut* flow, u32 count, diag.loc at) bool {
+    if (count > MAX_STEPS - flow->steps) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += count;
+    return true;
+}
+
 fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow,
     access.fact mut* returned) bool {
     fir.func* body = bodies[index];
@@ -560,6 +570,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             record_checked(flow, body, block, statements);
             return true;
         }
+        u32 mut next = term.target;
         if (term.kind == fir.term_kind.tk_check_overwrite) {
             if (!model.direct(body, term.place) || !available(current, term.place.local)) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
@@ -568,11 +579,17 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
             model.record_overwrite(flow->overwrites, body, block);
+        } else if (term.kind == fir.term_kind.tk_switch &&
+            term.cond.kind == fir.operand_kind.ok_const) {
+            if (!charge_switch_arms(flow, term.arms_len, term.loc)) {
+                return false;
+            }
+            next = fir_verify.selected_target(body, &term);
         } else if (term.kind != fir.term_kind.tk_goto) {
             return fail(flow, model.reason.unsupported, term.loc, false);
         }
         record_checked(flow, body, block, statements);
-        block = term.target;
+        block = next;
     }
     return fail(flow, model.reason.unsupported, fir.block_at(body, block)->term.loc, false);
 }
