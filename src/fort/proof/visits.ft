@@ -1,0 +1,154 @@
+/// Reuses block marks across calls at the same depth.
+import fort.fir;
+import fort.proof.model;
+
+struct table {
+    bool mut@ own marks;
+    u32 mut@ own blocks;
+}
+
+struct cache {
+    table mut@ own frames;
+    table induction;
+}
+
+fn frame(cache mut* saved, u64 depth) table mut* {
+    if (saved->frames.len == 0) {
+        table mut@ own prior = move(saved->frames);
+        saved->frames = new(table, model.MAX_FRAMES);
+        del(prior, drop_table);
+    }
+    return &saved->frames[depth];
+}
+
+fn table_capacity(u64 capacity, u64 count) u64 {
+    if (capacity >= count) {
+        return capacity;
+    }
+    u64 doubled = capacity <= fir.U32_LIMIT / 2 ? 2 * capacity : fir.U32_LIMIT;
+    return doubled > count ? doubled : count;
+}
+
+/// A frame acquires its table before its first mark. Longer bodies can grow an empty table.
+fn acquire_marks(table mut* slot, fir.func* body) bool mut@ {
+    u64 count = cast(fir.block_count(body), u64);
+    if (slot->marks.len < count) {
+        u64 capacity = table_capacity(slot->marks.len, count);
+        del(slot->marks);
+        slot->marks = new(bool, capacity);
+    }
+    return slot->marks[..count];
+}
+
+fn acquire(cache mut* saved, u64 depth, fir.func* body) bool mut@ {
+    return acquire_marks(frame(saved, depth), body);
+}
+
+/// Clear the marked prefix. Each block before the last took its verified continuation.
+fn clear_from(fir.func* body, bool mut@ marks, u32 first, u32 count) void {
+    u32 mut block = first;
+    u32 mut i = 0;
+    while (i < count) {
+        marks[block] = false;
+        i += 1;
+        if (i < count) {
+            block = fir.block_at(body, block)->term.target;
+        }
+    }
+}
+
+fn clear_path(fir.func* body, bool mut@ marks, u32 count) void {
+    clear_from(body, marks, 0, count);
+}
+
+struct trace {
+    bool mut@ marks;
+    u32 mut@ blocks;
+    u32 len;
+}
+
+/// A walk records the exact blocks that it marks.
+fn table_trace(table mut* slot, fir.func* body) trace {
+    bool mut@ marks = acquire_marks(slot, body);
+    if (slot->blocks.len < marks.len) {
+        del(slot->blocks);
+        slot->blocks = new(u32, slot->marks.len);
+    }
+    return trace{marks, slot->blocks[..marks.len], 0};
+}
+
+fn acquire_trace(cache mut* saved, u64 depth, fir.func* body) trace {
+    return table_trace(frame(saved, depth), body);
+}
+
+fn reserve_trace(table mut* slot, fir.func* body, u64 capacity, model.summary_budget mut* work)
+    bool {
+    u64 count = cast(fir.block_count(body), u64);
+    if (slot->marks.len >= count && slot->blocks.len >= count) {
+        return !work->exhausted;
+    }
+    if (!model.charge_summary(work, 2 * capacity, model.location(body))) {
+        return false;
+    }
+    del(slot->marks);
+    del(slot->blocks);
+    slot->marks = new(bool, capacity);
+    slot->blocks = new(u32, capacity);
+    work->trace_entries += 2 * capacity;
+    return true;
+}
+
+/// Reserve both tables before the first walk. The caller keeps the marks empty.
+fn reserve_summary_trace(table mut* slot, fir.func* body, model.summary_budget mut* work) bool {
+    return reserve_trace(slot, body, cast(fir.block_count(body), u64), work);
+}
+
+fn summary_trace(table mut* slot, fir.func* body, model.summary_budget mut* work) trace {
+    if (!reserve_summary_trace(slot, body, work)) {
+        return trace{};
+    }
+    u64 count = cast(fir.block_count(body), u64);
+    return trace{slot->marks[..count], slot->blocks[..count], 0};
+}
+
+/// Retain spare capacity for the next diagnostic body at this depth.
+fn diagnostic_trace(cache mut* saved, u64 depth, fir.func* body, model.summary_budget mut* work)
+    trace {
+    table mut* slot = frame(saved, depth);
+    u64 count = cast(fir.block_count(body), u64);
+    u64 capacity = table_capacity(slot->marks.len, count);
+    if (!reserve_trace(slot, body, capacity, work)) {
+        return trace{};
+    }
+    return trace{slot->marks[..count], slot->blocks[..count], 0};
+}
+
+fn mark(trace mut* path, u32 block) void {
+    path->marks[block] = true;
+    path->blocks[path->len] = block;
+    path->len += 1;
+}
+
+fn clear_last(trace mut* path) void {
+    path->len -= 1;
+    path->marks[path->blocks[path->len]] = false;
+}
+
+fn clear_trace(trace mut* path) void {
+    while (path->len != 0) {
+        clear_last(path);
+    }
+}
+
+fn drop_table(table kept) void {
+    del(kept.marks);
+    del(kept.blocks);
+}
+
+fn drop(cache mut* own saved) void {
+    cache kept = move(*saved);
+    del(saved);
+    del(kept.frames, drop_table);
+    del(kept.induction.marks);
+    del(kept.induction.blocks);
+}

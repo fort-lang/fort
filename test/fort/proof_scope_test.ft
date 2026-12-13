@@ -359,6 +359,32 @@ fn raw_replay_refuses_a_nonconstant_switch() void {
     assert(verdict.at.line == 5 && verdict.at.col == 5);
 }
 
+fn raw_calls_reuse_marks_after_a_selected_arm() void {
+    string[12] lines = {
+        "fn read(i32* view) i32 {",
+        "    switch (1) {",
+        "    case 1: return *view;",
+        "    default: return 0;",
+        "    }",
+        "}",
+        "fn main() i32 {",
+        "    i32 local = 23;",
+        "    i32 first = read(&local);",
+        "    i32 second = read(&local);",
+        "    return second;",
+        "}",
+    };
+    string[2] names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = raw.walk_checks(context->closure[..], 0, model.overwrite_facts{});
+    if (verdict.outcome != model.outcome.proved) {
+        eprintln("second raw call ", verdict.reason, " at ", verdict.at.line, ":", verdict.at.col);
+    }
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 8);
+}
+
 fn raw_replay_refuses_a_revisited_block() void {
     string[8] lines = {
         "fn main() i32 {",
@@ -429,6 +455,7 @@ fn main() i32 {
     constant_edges_keep_the_deferred_read_live();
     break_ends_the_source_before_the_call();
     raw_replay_refuses_a_nonconstant_switch();
+    raw_calls_reuse_marks_after_a_selected_arm();
     raw_replay_refuses_a_revisited_block();
     switch_arms_pay_the_work_limit();
     raw_replay_stops_at_a_switch_that_exceeds_the_limit();

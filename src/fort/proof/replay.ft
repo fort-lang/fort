@@ -6,6 +6,7 @@ import fort.fir;
 import fort.proof.boolean;
 import fort.proof.model;
 import fort.proof.summary;
+import fort.proof.visits;
 import fort.proof.foreign;
 import fort.types;
 
@@ -53,6 +54,9 @@ struct state {
     // Indexed by the verified body order. Only successful entry calls set these facts.
     bool mut@ replayed;
     model.result result;
+    visits.cache mut* visits;
+    model.summary_budget mut* summary_work;
+    model.call_cache calls;
 }
 
 fn refuse(state mut* flow, model.reason why, diag.loc at) bool {
@@ -247,7 +251,11 @@ fn scalar_value(fir.func* body, fir.rvalue value, state mut* flow,
 // Replay uses fresh parameter cells and keeps the caller's allocation identities.
 fn direct_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation@ known,
     diag.loc at) bool {
-    u64 index = summary.find_index(known, value.callee_sym);
+    model.summary_budget mut* work = flow->summary_work;
+    u64 index = summary.find_index(known, value.callee_sym, &flow->calls, work, at);
+    if (work != null && work->exhausted) {
+        return refuse(flow, model.reason.limit, work->at);
+    }
     if (index == known.len || known[index].body->ty != value.callee_sym->ty ||
         cast(value.ops_len, u64) != known[index].body->ty->params.len) {
         return check_call_arguments(body, value, flow, at) &&
@@ -335,10 +343,15 @@ fn run_call(summary.relation@ known, u64 index, state mut* flow,
     if (!enter(callee, flow, at)) {
         return false;
     }
+    defer leave(flow);
     if (!frame_locals(callee, flow)) {
-        leave(flow);
         return false;
     }
+    visits.trace mut path = frame_trace(flow, callee);
+    if (flow->summary_work != null && flow->summary_work->exhausted) {
+        return refuse(flow, model.reason.limit, flow->summary_work->at);
+    }
+    defer visits.clear_trace(&path);
     cell[model.MAX_LOCALS] saved = flow->slots;
     u8[model.MAX_LOCALS] saved_booleans = flow->booleans;
     null_test[model.MAX_LOCALS] saved_tests = flow->null_tests;
@@ -347,14 +360,12 @@ fn run_call(summary.relation@ known, u64 index, state mut* flow,
     flow->booleans = u8[model.MAX_LOCALS]{};
     flow->null_tests = null_test[model.MAX_LOCALS]{};
     flow->targets = ast.sym*[model.MAX_LOCALS]{};
-    bool[model.MAX_BLOCKS] visited = {};
     u32 mut splits = 0;
     model.overwrite_facts none = {};
     model.operation_site caller_operation = flow->result.operation;
     flow->result.operation = model.operation_site{};
-    model.result checked = walk_path(callee, known, flow, 0, visited, &splits, none,
+    model.result checked = walk_path(callee, known, flow, 0, &path, &splits, none,
         flow->issued + 1, model.operation_site{});
-    leave(flow);
     flow->slots = saved;
     flow->booleans = saved_booleans;
     flow->null_tests = saved_tests;
@@ -524,8 +535,8 @@ fn code_operand(fir.func* body, fir.operand item, cell@ slots, ast.sym*@ targets
     return null;
 }
 
-fn code_value(fir.func* body, fir.rvalue mut value, state* flow, summary.relation@ known)
-    ast.sym* {
+fn code_value(fir.func* body, fir.rvalue mut value, state mut* flow, summary.relation@ known,
+    diag.loc at) ast.sym* {
     if (value.kind == fir.rvalue_kind.rv_use && value.ops_len == 1) {
         return code_operand(body, fir.rvalue_operand(body, value, 0),
             flow->slots[..], flow->targets[..]);
@@ -539,7 +550,8 @@ fn code_value(fir.func* body, fir.rvalue mut value, state* flow, summary.relatio
     if (value.callee != fir.callee_kind.cl_fn) {
         return null;
     }
-    summary.relation checked = summary.find(known, value.callee_sym);
+    summary.relation checked =
+        summary.find_cached(known, value.callee_sym, &flow->calls, flow->summary_work, at);
     if (checked.body == null || checked.body->ty != value.callee_sym->ty ||
         cast(value.ops_len, u64) != checked.body->ty->params.len) {
         return null;
@@ -564,7 +576,10 @@ fn code_assignment(fir.func* body, fir.statement* stmt, state mut* flow,
         return refuse(flow, model.reason.unsupported, stmt->loc);
     }
     types.node* target = fir.place_type(body, stmt->place);
-    ast.sym* symbol = code_value(body, value, flow, known);
+    ast.sym* symbol = code_value(body, value, flow, known, stmt->loc);
+    if (flow->summary_work != null && flow->summary_work->exhausted) {
+        return refuse(flow, model.reason.limit, flow->summary_work->at);
+    }
     if (symbol == null) {
         if (!diagnostic || value.kind != fir.rvalue_kind.rv_use || value.ops_len != 1) {
             return refuse(flow, model.reason.missing_summary, stmt->loc);
@@ -723,7 +738,11 @@ fn bind_call(fir.func* body, fir.rvalue value, state mut* flow, summary.relation
         return check_call_arguments(body, call, flow, at) &&
             refuse(flow, model.reason.unsupported, at);
     }
-    summary.relation checked = summary.find(known, call.callee_sym);
+    summary.relation checked =
+        summary.find_cached(known, call.callee_sym, &flow->calls, flow->summary_work, at);
+    if (flow->summary_work != null && flow->summary_work->exhausted) {
+        return refuse(flow, model.reason.limit, flow->summary_work->at);
+    }
     if (checked.body == null) {
         return check_call_arguments(body, call, flow, at) &&
             refuse(flow, model.reason.missing_summary, at);
@@ -996,7 +1015,7 @@ fn stopped(model.result mut verdict, model.operation_site site) model.result {
 
 // Check both alternatives under the fact from this exact comparison.
 fn walk_null_paths(model.operation_site edge, summary.relation@ known, state mut* flow,
-    fir.terminator term, bool[model.MAX_BLOCKS] visited, u32 mut* splits,
+    fir.terminator term, visits.trace mut* path, u32 mut* splits,
     model.overwrite_facts facts) model.result {
     fir.func* body = edge.body;
     if (flow->depth != 1 || term.cond.kind != fir.operand_kind.ok_copy ||
@@ -1022,14 +1041,18 @@ fn walk_null_paths(model.operation_site edge, summary.relation@ known, state mut
     if (present_next == 0 || empty_next == 0) {
         return model.missing_operation(model.reason.unsupported, edge, null);
     }
+    u32 prefix = path->len;
     model.result present =
-        walk_path(body, known, flow, present_next - 1, visited, splits, facts, 1, edge);
+        walk_path(body, known, flow, present_next - 1, path, splits, facts, 1, edge);
     if (present.outcome == model.outcome.violation) {
         return present;
     }
+    while (path->len > prefix) {
+        visits.clear_last(path);
+    }
     empty->work = flow->work;
     model.result absent =
-        walk_path(body, known, empty, empty_next - 1, visited, splits, facts, 1, edge);
+        walk_path(body, known, empty, empty_next - 1, path, splits, facts, 1, edge);
     flow->work = empty->work;
     if (absent.outcome == model.outcome.violation ||
         (present.outcome == model.outcome.proved &&
@@ -1048,14 +1071,18 @@ fn check_overwrite(fir.func* body, fir.terminator term, state mut* flow) bool {
 }
 
 fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut cursor,
-    bool[model.MAX_BLOCKS] mut visited, u32 mut* splits, model.overwrite_facts facts,
+    visits.trace mut* path, u32 mut* splits, model.overwrite_facts facts,
     u32 first_allocation, model.operation_site mut edge) model.result {
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    model.summary_budget mut* work = flow->summary_work;
+    while (!path->marks[cursor]) {
+        visits.mark(path, cursor);
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
             model.operation_site site = {body, cursor, i};
+            if (work != null && !model.charge_statement(work, stmt)) {
+                return model.missing_operation(model.reason.limit, site, null);
+            }
             if (!charge(flow, stmt->loc)) {
                 return stopped(flow->result, site);
             }
@@ -1076,6 +1103,9 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
         edge = model.operation_site{body, cursor, i};
+        if (work != null && !model.charge_terminator(work, term)) {
+            return model.missing_operation(model.reason.limit, edge, null);
+        }
         if (!charge(flow, term.loc)) {
             return stopped(flow->result, edge);
         }
@@ -1108,7 +1138,7 @@ fn walk_path(fir.func* body, summary.relation@ known, state mut* flow, u32 mut c
             }
             u32 next = boolean.target(body, term, flow->booleans[..]);
             if (next == 0) {
-                return walk_null_paths(edge, known, flow, term, visited, splits, facts);
+                return walk_null_paths(edge, known, flow, term, path, splits, facts);
             }
             cursor = next - 1;
             continue;
@@ -1137,8 +1167,15 @@ fn frame_locals(fir.func* body, state mut* flow) bool {
     return true;
 }
 
+fn frame_trace(state mut* flow, fir.func* body) visits.trace {
+    u64 depth = flow->depth - 1;
+    return flow->summary_work == null
+        ? visits.acquire_trace(flow->visits, depth, body)
+        : visits.diagnostic_trace(flow->visits, depth, body, flow->summary_work);
+}
+
 fn walk_case_work(fir.func* body, summary.relation@ known, u32 input,
-    bool mut@ checks, u32 mut* work, bool mut@ replayed) model.result {
+    bool mut@ checks, u32 mut* work, bool mut@ replayed, visits.cache mut* saved) model.result {
     diag.loc at = model.location(body);
     if (checks.len < cast(fir.block_count(body), u64)) {
         return model.missing(model.reason.body_identity, at);
@@ -1147,10 +1184,11 @@ fn walk_case_work(fir.func* body, summary.relation@ known, u32 input,
         input >= boolean.count(body)) {
         return model.missing(model.reason.unsupported, at);
     }
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return model.missing(model.reason.limit, at);
     }
-    state mut flow = {.work = *work, .replayed = replayed};
+    state mut flow = {.work = *work, .replayed = replayed, .visits = saved,
+        .calls = model.call_cache{.fixed_tables = true}};
     flow.result = model.missing(model.reason.unsupported, at);
     boolean.seed(body, input, flow.booleans[..]);
     u32 mut i = 1;
@@ -1166,11 +1204,12 @@ fn walk_case_work(fir.func* body, summary.relation@ known, u32 input,
     }
     flow.active[0] = body;
     flow.depth = 1;
-    bool[model.MAX_BLOCKS] visited = {};
+    visits.trace mut path = frame_trace(&flow, body);
+    defer visits.clear_trace(&path);
     u32 mut splits = 0;
     model.overwrite_facts facts = {body, checks};
     model.result checked =
-        walk_path(body, known, &flow, 0, visited, &splits, facts, 1, model.operation_site{});
+        walk_path(body, known, &flow, 0, &path, &splits, facts, 1, model.operation_site{});
     *work = flow.work;
     return checked;
 }
@@ -1180,16 +1219,19 @@ fn walk_case_checks(fir.func* body, summary.relation@ known, u32 input,
     bool mut@ checks) model.result {
     u32 mut work = 0;
     bool mut@ replayed = {};
-    return walk_case_work(body, known, input, checks, &work, replayed);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    return walk_case_work(body, known, input, checks, &work, replayed, saved);
 }
 
 fn walk_case(fir.func* body, summary.relation@ known, u32 input) model.result {
-    bool[model.MAX_BLOCKS] mut checks = {};
+    bool mut@ own checks = new(bool, fir.block_count(body));
+    defer del(checks);
     return walk_case_checks(body, known, input, checks[..]);
 }
 
-/// An unconditioned entry checks the complete boolean input product with fresh states.
-/// Use the collected guard facts only after all cases prove.
+/// Each Boolean case has fresh storage facts. All cases use the same step budget.
+/// Use collected check facts only after all cases prove.
 fn walk_checks(fir.func* body, summary.relation@ known, bool mut@ checks) model.result {
     return walk_with_operation(body, known, checks, null);
 }
@@ -1212,10 +1254,12 @@ fn walk_entry(fir.func* body, summary.relation@ known, bool mut@ checks, bool mu
     if (cases == 0) {
         return model.missing(model.reason.unsupported, model.location(body));
     }
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
     model.result mut verdict = {};
     u32 mut work = 0;
     for (u32 mut input = 0; input < cases; input += 1) {
-        model.result checked = walk_case_work(body, known, input, checks, &work, replayed);
+        model.result checked = walk_case_work(body, known, input, checks, &work, replayed, saved);
         if (checked.outcome == model.outcome.violation) {
             return checked;
         }
@@ -1227,6 +1271,7 @@ fn walk_entry(fir.func* body, summary.relation@ known, bool mut@ checks, bool mu
 }
 
 fn walk(fir.func* body, summary.relation@ known) model.result {
-    bool[model.MAX_BLOCKS] mut checks = {};
+    bool mut@ own checks = new(bool, fir.block_count(body));
+    defer del(checks);
     return walk_checks(body, known, checks[..]);
 }

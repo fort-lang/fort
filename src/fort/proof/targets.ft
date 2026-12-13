@@ -4,6 +4,7 @@ import fort.fir;
 import fort.proof.boolean;
 import fort.proof.model;
 import fort.proof.summary;
+import fort.proof.visits;
 import fort.types;
 
 struct candidate {
@@ -62,17 +63,28 @@ fn code(fir.func* body, fir.operand item, slot@ slots) ast.sym* {
 }
 
 /// Inference follows definitions. It does not prove that the helper has no memory effects.
-fn guess(fir.func* body, u32 input) ast.sym* {
+fn guess(fir.func* body, u32 input, model.summary_budget mut* work,
+    visits.table mut* scratch) ast.sym* {
+    if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
+        return null;
+    }
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        return null;
+    }
+    defer visits.clear_trace(&walked);
     u32 mut cursor = 0;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_statement(work, stmt)) {
+                return null;
+            }
             if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
                 u32 local = stmt->place.local;
                 ast.sym* mut symbol = null;
@@ -89,6 +101,9 @@ fn guess(fir.func* body, u32 input) ast.sym* {
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            return null;
+        }
         if (term.kind == fir.term_kind.tk_return) {
             return slots[0].code;
         }
@@ -107,14 +122,31 @@ fn guess(fir.func* body, u32 input) ast.sym* {
     return null;
 }
 
-fn suggest(fir.func* body) candidate {
+fn suggest_limited(fir.func* body, model.summary_budget mut* work,
+    visits.table mut* scratch) candidate {
+    if (!model.charge_summary(work, 1 + body->ty->params.len, model.location(body))) {
+        return candidate{.body = body};
+    }
     candidate mut proposed = {.body = body, .case_count = count(body)};
     u32 mut input = 0;
     while (input < proposed.case_count) {
-        proposed.targets[input] = guess(body, input);
+        proposed.targets[input] = guess(body, input, work, scratch);
+        if (work->exhausted) {
+            return candidate{.body = body};
+        }
         input += 1;
     }
     return proposed;
+}
+
+fn suggest(fir.func* body) candidate {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.table mut scratch = {};
+    defer {
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
+    return suggest_limited(body, &work, &scratch);
 }
 
 fn available(fir.func* body, fir.operand item, slot@ slots) bool {
@@ -175,7 +207,11 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
 }
 
 /// Each case must match its return edge. No candidate can omit a reaching boolean value.
-fn check_case(fir.func* body, u32 input, ast.sym* expected) validation {
+fn check_case(fir.func* body, u32 input, ast.sym* expected,
+    model.summary_budget mut* work, visits.table mut* scratch) validation {
+    if (!model.charge_summary(work, 2 * body->ty->params.len, model.location(body))) {
+        return validation{.verdict = model.missing(model.reason.limit, work->at), .input = input};
+    }
     slot[model.MAX_LOCALS] mut slots = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
@@ -184,13 +220,21 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) validation {
         slots[i] = slot{true, true, null};
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        return validation{.verdict = model.missing(model.reason.limit, work->at), .input = input};
+    }
+    defer visits.clear_trace(&walked);
     u32 mut cursor = 0;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_statement(work, stmt)) {
+                return validation{.verdict = model.missing(model.reason.limit, work->at),
+                    .input = input, .stopped = stmt};
+            }
             if (!statement(body, stmt, slots[..], values[..])) {
                 return validation{.verdict = model.missing(model.reason.unsupported, stmt->loc),
                     .input = input, .stopped = stmt};
@@ -198,6 +242,10 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) validation {
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            return validation{.verdict = model.missing(model.reason.limit, work->at),
+                .input = input};
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (!slots[0].initialized || slots[0].code != expected) {
                 return validation{.verdict = model.missing(model.reason.invalid_candidate,
@@ -227,10 +275,14 @@ fn check_case(fir.func* body, u32 input, ast.sym* expected) validation {
         fir.block_at(body, cursor)->term.loc), .input = input};
 }
 
-fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded) validation {
+fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded,
+    model.summary_budget mut* work, visits.table mut* scratch) validation {
     if (proposed.body != body) {
         return validation{.verdict = model.missing(model.reason.body_identity,
             model.location(body))};
+    }
+    if (!model.charge_summary(work, 1 + body->ty->params.len, model.location(body))) {
+        return validation{.verdict = model.missing(model.reason.limit, work->at)};
     }
     u32 cases = count(body);
     if (cases == 0 || proposed.case_count != cases) {
@@ -241,7 +293,10 @@ fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded) va
     validation mut fallback = {.verdict = model.result{.outcome = model.outcome.proved}};
     u32 mut input = 0;
     while (input < cases) {
-        validation checked = check_case(body, input, proposed.targets[input]);
+        validation checked = check_case(body, input, proposed.targets[input], work, scratch);
+        if (work->exhausted) {
+            return first.verdict.reason == model.reason.none ? checked : first;
+        }
         if (checked.verdict.outcome == model.outcome.proved) {
             input += 1;
             continue;
@@ -261,5 +316,11 @@ fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded) va
 
 fn validate(fir.func* body, candidate proposed) model.result {
     case_row mut recorded = {};
-    return validate_cases(body, proposed, &recorded).verdict;
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.table mut scratch = {};
+    defer {
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
+    return validate_cases(body, proposed, &recorded, &work, &scratch).verdict;
 }

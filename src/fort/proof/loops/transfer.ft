@@ -6,6 +6,7 @@ import fort.proof.field.summary as field_summary;
 import fort.proof.loops.field;
 import fort.proof.loops.state;
 import fort.proof.model;
+import fort.proof.visits;
 import fort.types;
 
 fn success() model.result {
@@ -182,13 +183,14 @@ fn storage(fir.func* body, fir.statement* stmt, state.frame mut* flow, u32 block
 }
 
 fn assign(fir.func* body, fir.statement* stmt, state.frame mut* flow,
-    field_summary.relation@ known, u32 mut* work) model.result {
+    field_summary.relation@ known, u32 mut* work, visits.cache mut* saved_visits)
+    model.result {
     fir.place selected = stmt->place;
     types.node* ty = fir.place_type(body, selected);
     if (state.object_reference(ty) || stmt->value.kind == fir.rvalue_kind.rv_call ||
         (model.borrowed(ty) && field.selects(body, selected))) {
         bool mut written = false;
-        return field.apply(body, body, stmt, flow, known, work, 1, &written);
+        return field.apply(body, body, stmt, flow, known, work, saved_visits, 1, &written);
     }
     if (state.structure(ty) && model.direct(body, selected)) {
         if (!flow->slots[selected.local].active || !flow->field.active) {
@@ -209,7 +211,7 @@ fn assign(fir.func* body, fir.statement* stmt, state.frame mut* flow,
         stmt->value.ops_len == 1 &&
         field.selects(body, fir.rvalue_operand(body, stmt->value, 0).place)) {
         bool mut written = false;
-        return field.apply(body, body, stmt, flow, known, work, 1, &written);
+        return field.apply(body, body, stmt, flow, known, work, saved_visits, 1, &written);
     }
     if (!model.direct(body, selected)) {
         if (!model.scalar(ty)) {
@@ -305,7 +307,8 @@ fn release(fir.func* body, fir.statement* stmt, state.frame mut* flow, u32 block
 }
 
 fn block_with_fields(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut* work,
-    u32 mut* target, field_summary.relation@ known) model.result {
+    u32 mut* target, field_summary.relation@ known, visits.cache mut* saved_visits)
+    model.result {
     u32 mut i = 0;
     while (i < fir.block_statement_count(body, cursor)) {
         fir.statement* stmt = fir.block_statement(body, cursor, i);
@@ -316,7 +319,7 @@ fn block_with_fields(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut*
         model.result mut applied = success();
         switch (stmt->kind) {
         case fir.stmt_kind.st_assign:
-            applied = assign(body, stmt, flow, known, work);
+            applied = assign(body, stmt, flow, known, work, saved_visits);
         case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
             applied = storage(body, stmt, flow, cursor, i);
         case fir.stmt_kind.st_del:
@@ -339,7 +342,7 @@ fn block_with_fields(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut*
         if (flow->live) {
             return violation(model.reason.owner_obligation, term.loc);
         }
-        *target = model.MAX_BLOCKS;
+        *target = fir.block_count(body);
         return success();
     }
     if (term.kind == fir.term_kind.tk_switch) {
@@ -377,5 +380,7 @@ fn block_with_fields(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut*
 fn block(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut* work,
     u32 mut* target) model.result {
     field_summary.relation@ known = {};
-    return block_with_fields(body, cursor, flow, work, target, known[..]);
+    visits.cache mut* own saved_visits = new(visits.cache);
+    defer visits.drop(move(saved_visits));
+    return block_with_fields(body, cursor, flow, work, target, known[..], saved_visits);
 }

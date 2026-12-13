@@ -1,4 +1,5 @@
 /// Proposes and checks boolean cases for borrowed results in direct recursive components.
+import fort.diag;
 import fort.fir;
 import fort.fir_verify;
 import fort.proof.boolean;
@@ -6,12 +7,69 @@ import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.replay;
 import fort.proof.summary;
+import fort.proof.visits;
 import fort.types;
 
-fn copy_origin(fir.func* body, fir.operand item, u32@ origins) u32 {
+struct origin_fact {
+    u32 parameter;
+    u64 pending;
+}
+
+struct case_slot {
+    u64 readers;
+    u64 next_reader;
+    bool queued;
+}
+
+struct case_queue {
+    u64@ members;
+    u64@ positions;
+    case_slot mut@ slots;
+    u64 mut@ items;
+    u64 front;
+    u64 pending;
+}
+
+fn enqueue(case_queue mut* cases, u64 index) void {
+    if (!cases->slots[index].queued) {
+        u64 tail = (cases->front + cases->pending) % cases->items.len;
+        cases->items[tail] = index;
+        cases->slots[index].queued = true;
+        cases->pending += 1;
+    }
+}
+
+// A slot from a previous component cannot match the current member list.
+fn peer_case(case_queue* cases, u64 callee, u32 input) u64 {
+    if (callee >= cases->positions.len) {
+        return 0;
+    }
+    u64 position = cases->positions[callee];
+    if (position >= cases->members.len || cases->members[position] != callee) {
+        return 0;
+    }
+    return position * cast(boolean.MAX_CASES, u64) + cast(input, u64) + 1;
+}
+
+fn notify(case_queue mut* cases, u64 index, model.summary_budget mut* work, diag.loc at) bool {
+    u64 mut next = cases->slots[index].readers;
+    cases->slots[index].readers = 0;
+    while (next != 0) {
+        if (!model.charge_summary(work, 1, at)) {
+            return false;
+        }
+        u64 reader = next - 1;
+        next = cases->slots[reader].next_reader;
+        cases->slots[reader].next_reader = 0;
+        enqueue(cases, reader);
+    }
+    return true;
+}
+
+fn copy_origin(fir.func* body, fir.operand item, origin_fact@ origins) origin_fact {
     if (item.kind != fir.operand_kind.ok_copy || !model.direct(body, item.place) ||
         !model.borrowed(fir.operand_type(body, item))) {
-        return 0;
+        return origin_fact{};
     }
     return origins[item.place.local];
 }
@@ -29,112 +87,161 @@ fn next_block(fir.func* body, fir.terminator term, u8@ values) u32 {
     return boolean.target(body, term, values);
 }
 
-fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed) u32 {
+fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ proposed,
+    model.call_cache mut* calls, model.summary_budget mut* work, diag.loc at,
+    case_queue* cases) origin_fact {
     if (call.callee != fir.callee_kind.cl_fn || call.callee_sym == null) {
-        return 0;
+        return origin_fact{};
     }
-    summary.relation target = summary.find(proposed, call.callee_sym);
-    if (target.body == null || target.body->ty != call.callee_sym->ty ||
+    u64 callee = summary.find_index(proposed, call.callee_sym, calls, work, at);
+    if (callee == proposed.len) {
+        return origin_fact{};
+    }
+    summary.relation target = proposed[callee];
+    if (target.body->ty != call.callee_sym->ty ||
         cast(call.ops_len, u64) != target.body->ty->params.len) {
-        return 0;
+        return origin_fact{};
     }
     if (target.case_count == 0) {
-        return target.origin;
+        return origin_fact{.parameter = target.origin};
     }
     u32 selected = boolean.binding(body, call, values);
     if (selected == 0 || selected > target.case_count) {
-        return 0;
+        return origin_fact{};
     }
-    return target.cases[selected - 1];
+    u32 input = selected - 1;
+    u32 parameter = target.cases[input];
+    u64 pending = parameter == 0 && cases != null ? peer_case(cases, callee, input) : 0;
+    return origin_fact{parameter, pending};
 }
 
 /// Inference traces origins. It does not establish storage availability or an empty footprint.
-fn guess(fir.func* body, u32 input, summary.relation@ proposed) u32 {
-    u32[model.MAX_LOCALS] mut origins = {};
+fn guess(fir.func* body, u32 input, summary.relation@ proposed,
+    model.summary_budget mut* work, visits.table mut* scratch, case_queue* cases,
+    model.relation_index mut* indexes) origin_fact {
+    if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
+        return origin_fact{};
+    }
+    origin_fact[model.MAX_LOCALS] mut origins = {};
     u8[model.MAX_LOCALS] mut values = {};
     boolean.seed(body, input, values[..]);
     u32 mut i = 1;
     while (cast(i, u64) <= body->ty->params.len) {
         if (model.borrowed(fir.local_at(body, i)->ty)) {
-            origins[i] = i;
+            origins[i] = origin_fact{.parameter = i};
         }
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        return origin_fact{};
+    }
+    defer visits.clear_trace(&walked);
+    model.call_cache mut calls = {.fixed_tables = true, .index = indexes};
     u32 mut cursor = 0;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_statement(work, stmt)) {
+                return origin_fact{};
+            }
             if (stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place)) {
                 u32 target = stmt->place.local;
                 fir.rvalue item = stmt->value;
-                u32 mut origin = 0;
+                origin_fact mut origin = {};
                 if (item.kind == fir.rvalue_kind.rv_use && item.ops_len == 1) {
                     origin = copy_origin(body, fir.rvalue_operand(body, item, 0), origins[..]);
                 } else if (item.kind == fir.rvalue_kind.rv_call) {
-                    u32 parameter = called_origin(body, item, values[..], proposed);
-                    if (parameter != 0 && parameter <= item.ops_len) {
-                        origin = copy_origin(body, fir.rvalue_operand(body, item, parameter - 1),
-                            origins[..]);
+                    origin = called_origin(body, item, values[..], proposed,
+                        &calls, work, stmt->loc, cases);
+                    if (work->exhausted) {
+                        return origin_fact{};
+                    }
+                    u32 parameter = origin.parameter;
+                    if (parameter != 0) {
+                        origin = parameter <= item.ops_len
+                            ? copy_origin(body, fir.rvalue_operand(body, item, parameter - 1),
+                                origins[..])
+                            : origin_fact{};
                     }
                 }
                 origins[target] = origin;
                 values[target] = boolean.value(body, item, values[..]);
             } else if (stmt->kind == fir.stmt_kind.st_live ||
                 stmt->kind == fir.stmt_kind.st_dead) {
-                origins[stmt->local] = 0;
+                origins[stmt->local] = origin_fact{};
                 values[stmt->local] = 0;
             }
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            return origin_fact{};
+        }
         if (term.kind == fir.term_kind.tk_return) {
             return origins[0];
         }
         u32 next = next_block(body, term, values[..]);
         if (next == 0) {
-            return 0;
+            return origin_fact{};
         }
         cursor = next - 1;
     }
-    return 0;
+    return origin_fact{};
 }
 
 /// Candidate generation uses finite propagation. The checker does not trust this iteration.
 fn suggest(fir.func*@ bodies, u64 entry, summary.relation@ known,
-    summary.relation mut@ proposed) void {
-    u64 mut i = 0;
-    while (i < bodies.len) {
+    summary.relation mut@ proposed) model.result {
+    u64 mut@ own eligible = new(u64, bodies.len);
+    defer del(eligible);
+    u64 mut count = 0;
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
         proposed[i] = known[i];
         if (i != entry && known[i].body == null) {
             proposed[i].body = bodies[i];
             proposed[i].case_count = boolean.count(bodies[i]);
+            if (proposed[i].case_count != 0) {
+                eligible[count] = i;
+                count += 1;
+            }
         }
-        i += 1;
+    }
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    model.relation_index mut* own indexes =
+        model.make_relation_index(&work, proposed.len != 0);
+    visits.table mut scratch = {};
+    defer {
+        model.drop_relation_index(move(indexes));
+        del(scratch.marks);
+        del(scratch.blocks);
     }
     u64 mut round = 0;
     bool mut changed = true;
     while (changed && round < bodies.len * cast(boolean.MAX_CASES, u64)) {
         changed = false;
-        i = 0;
-        while (i < bodies.len) {
-            if (i != entry && known[i].body == null) {
-                u32 mut input = 0;
-                while (input < proposed[i].case_count) {
-                    u32 origin = guess(bodies[i], input, proposed[..]);
-                    if (origin != proposed[i].cases[input]) {
-                        proposed[i].cases[input] = origin;
-                        changed = true;
+        for (u64 mut member = 0; member < count; member += 1) {
+            u64 i = eligible[member];
+            for (u32 mut input = 0; input < proposed[i].case_count; input += 1) {
+                u32 origin = guess(bodies[i], input, proposed[..], &work, &scratch, null, indexes)
+                    .parameter;
+                if (work.exhausted) {
+                    for (u64 mut id = 0; id < bodies.len; id += 1) {
+                        proposed[id] = known[id];
                     }
-                    input += 1;
+                    return model.missing(model.reason.limit, work.at);
+                }
+                if (origin != proposed[i].cases[input]) {
+                    proposed[i].cases[input] = origin;
+                    changed = true;
                 }
             }
-            i += 1;
         }
         round += 1;
     }
+    return model.result{.outcome = model.outcome.proved};
 }
 
 struct borrow_fact {
@@ -170,8 +277,13 @@ fn borrow_result(fir.func* body, fir.statement* stmt, replay.state mut* flow,
         bool checked = replay.bind_call(body, item, flow, proposed, stmt->loc, &binding);
         return borrow_fact{checked, binding};
     }
-    summary.relation checked = item.callee == fir.callee_kind.cl_fn ?
-        summary.find(proposed, item.callee_sym) : summary.relation{};
+    summary.relation checked = item.callee == fir.callee_kind.cl_fn
+        ? summary.find_cached(proposed, item.callee_sym, &flow->calls, flow->summary_work,
+            stmt->loc)
+        : summary.relation{};
+    if (flow->summary_work->exhausted) {
+        return borrow_fact{};
+    }
     if (checked.body == null || checked.body->ty != item.callee_sym->ty ||
         cast(item.ops_len, u64) != checked.body->ty->params.len) {
         replay.check_call_arguments(body, item, flow, stmt->loc);
@@ -282,24 +394,25 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
 }
 
 fn statement_failure(fir.func* body, fir.statement* stmt, u8@ values,
-    summary.relation@ proposed) model.reason {
+    summary.relation@ proposed, model.call_cache mut* calls,
+    model.summary_budget mut* work) model.reason {
     if (stmt->kind != fir.stmt_kind.st_assign || !model.direct(body, stmt->place)) {
         return model.reason.unsupported;
     }
     if (fir.place_type(body, stmt->place)->kind == types.type_kind.k_fn) {
         return model.reason.missing_summary;
     }
-    if (stmt->value.kind != fir.rvalue_kind.rv_call ||
-        stmt->value.callee == fir.callee_kind.cl_extern) {
+    fir.rvalue call = stmt->value;
+    if (call.kind != fir.rvalue_kind.rv_call || call.callee == fir.callee_kind.cl_extern) {
         return model.reason.unsupported;
     }
-    if (stmt->value.callee != fir.callee_kind.cl_fn ||
-        summary.find(proposed, stmt->value.callee_sym).body == null) {
+    if (call.callee != fir.callee_kind.cl_fn ||
+        summary.find_cached(proposed, call.callee_sym, calls, work, stmt->loc).body == null) {
         return model.reason.missing_summary;
     }
     if (model.borrowed(fir.place_type(body, stmt->place)) &&
-        boolean.binding(body, stmt->value, values) != 0 &&
-        called_origin(body, stmt->value, values, proposed) == 0) {
+        boolean.binding(body, call, values) != 0 &&
+        called_origin(body, call, values, proposed, calls, work, stmt->loc, null).parameter == 0) {
         return model.reason.missing_summary;
     }
     return model.reason.unsupported;
@@ -360,10 +473,14 @@ struct path {
 
 // Check the operations before comparing the result origin at a return.
 fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagnostic,
-    fir.statement* mut stop) path {
-    replay.state mut flow = {};
+    fir.statement* mut stop, model.summary_budget mut* work, visits.table mut* scratch,
+    visits.cache mut* saved, model.relation_index mut* indexes) path {
+    if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
+        return path{.prefix = model.prefix{.verdict = model.missing(model.reason.limit, work->at)}};
+    }
+    replay.state mut flow = {.summary_work = work, .visits = saved, .depth = 1,
+        .calls = model.call_cache{.fixed_tables = true, .index = indexes}};
     flow.active[0] = body;
-    flow.depth = 1;
     if (input < boolean.MAX_CASES) {
         boolean.seed(body, input, flow.booleans[..]);
     }
@@ -376,13 +493,23 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             model.borrowed(ty) ? symbolic : 0};
         i += 1;
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = diagnostic ? replay.frame_trace(&flow, body) :
+        visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        model.prefix limited = {.verdict = model.missing(model.reason.limit, work->at)};
+        return path{.prefix = limited};
+    }
+    defer visits.clear_trace(&walked);
     u32 mut cursor = 0;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_statement(work, stmt)) {
+                model.prefix limited = {.verdict = model.missing(model.reason.limit, work->at)};
+                return path{.prefix = limited, .reached = stop == null};
+            }
             if (stmt == stop) {
                 stop = null;
             }
@@ -392,10 +519,16 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
                     replay.apply(body, stmt, &flow, proposed, true) :
                     statement(body, stmt, &flow, proposed, diagnostic);
             }
-            if (!checked) {
-                if (flow.result.reason == model.reason.none) {
-                    model.reason why = statement_failure(body, stmt, flow.booleans[..], proposed);
+            if (!checked || work->exhausted) {
+                if (flow.result.reason == model.reason.none && !work->exhausted) {
+                    model.reason why = statement_failure(body, stmt, flow.booleans[..],
+                        proposed, &flow.calls, work);
                     flow.result = model.missing(why, stmt->loc);
+                }
+                if (work->exhausted) {
+                    model.prefix limited = {.verdict = model.missing(model.reason.limit, work->at),
+                        .stopped = stmt};
+                    return path{.prefix = limited, .reached = stop == null};
                 }
                 bool exact = flow.result.outcome == model.outcome.violation;
                 flow.result.outcome = model.outcome.incomplete;
@@ -409,6 +542,10 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            model.prefix limited = {.verdict = model.missing(model.reason.limit, work->at)};
+            return path{.prefix = limited, .reached = stop == null};
+        }
         if (diagnostic && !replay.charge(&flow, term.loc)) {
             return path{.prefix = model.prefix{.verdict = model.missing_operation(
                 model.reason.limit, model.operation_site{body, cursor, i}, null)},
@@ -478,8 +615,10 @@ struct case_row {
     case_check[boolean.MAX_CASES] cases;
 }
 
-fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed) case_check {
-    path checked = check_path(body, input, proposed, false, null);
+fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ proposed,
+    model.summary_budget mut* work, visits.table mut* scratch,
+    model.relation_index mut* indexes) case_check {
+    path checked = check_path(body, input, proposed, false, null, work, scratch, null, indexes);
     if (!checked.prefix.complete) {
         return case_check{.verdict = checked.prefix.verdict, .input = input,
             .stopped = checked.prefix.stopped};
@@ -500,18 +639,37 @@ fn check_case(fir.func* body, u32 input, u32 expected, summary.relation@ propose
 }
 
 /// Checks one input case without a candidate relation.
-fn diagnose_case(fir.func* body, summary.relation@ known, u32 input) model.prefix {
+fn diagnose_limited(fir.func* body, summary.relation@ known, u32 input,
+    model.summary_budget mut* work, visits.cache mut* saved) model.prefix {
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, known.len != 0);
+    defer model.drop_relation_index(move(indexes));
     u32 selected = input < boolean.count(body) ? input : boolean.MAX_CASES;
-    return check_path(body, selected, known, true, null).prefix;
+    return check_path(body, selected, known, true, null, work, null, saved, indexes).prefix;
+}
+
+fn diagnose_case(fir.func* body, summary.relation@ known, u32 input) model.prefix {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    return diagnose_limited(body, known, input, &work, saved);
 }
 
 /// Refine the failed case after checking its prefix or finding a precise earlier failure.
-fn refine(fir.func* body, summary.relation@ known, case_check validation) model.result {
-    path checked = check_path(body, validation.input, known, true, validation.stopped);
-    if (!checked.prefix.complete && (checked.reached || checked.exact)) {
-        return checked.prefix.verdict;
+fn refine(fir.func* body, summary.relation@ known, case_check validation,
+    model.summary_budget mut* work, visits.cache mut* saved) model.refinement {
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, known.len != 0);
+    defer model.drop_relation_index(move(indexes));
+    path checked = check_path(body, validation.input, known, true, validation.stopped, work,
+        null, saved, indexes);
+    if (work->exhausted || checked.prefix.verdict.reason == model.reason.limit) {
+        return model.refinement{validation.verdict, true};
     }
-    return validation.verdict;
+    if (!checked.prefix.complete && (checked.reached || checked.exact)) {
+        return model.refinement{.verdict = checked.prefix.verdict};
+    }
+    return model.refinement{.verdict = validation.verdict};
 }
 
 fn same_relation(summary.relation left, summary.relation right) bool {
@@ -552,13 +710,17 @@ fn check_shape(fir.func* body, summary.relation candidate) model.result {
     return model.result{.outcome = model.outcome.proved};
 }
 
-fn check_member(summary.relation candidate, summary.relation@ proposed, case_row mut* recorded)
-    case_check {
+fn check_member(summary.relation candidate, summary.relation@ proposed, case_row mut* recorded,
+    model.summary_budget mut* work, visits.table mut* scratch,
+    model.relation_index mut* indexes) case_check {
     case_check mut first = {};
     case_check mut absent = {.verdict = model.result{.outcome = model.outcome.proved}};
     for (u32 mut input = 0; input < candidate.case_count; input += 1) {
         case_check checked = check_case(candidate.body, input, candidate.cases[input],
-            proposed);
+            proposed, work, scratch, indexes);
+        if (work->exhausted) {
+            return first.verdict.reason == model.reason.none ? checked : first;
+        }
         if (checked.verdict.outcome == model.outcome.proved) {
             continue;
         }
@@ -576,17 +738,31 @@ fn check_member(summary.relation candidate, summary.relation@ proposed, case_row
 
 /// Checks one callee with published relations only. An absent origin cannot skip a statement.
 fn derive_ready(fir.func* body, summary.relation@ known, summary.relation mut* out,
-    case_row mut* recorded) case_check {
+    case_row mut* recorded, model.summary_budget mut* work, visits.table mut* scratch)
+    case_check {
     u32 count = ready_cases(body);
     summary.relation mut candidate = {.body = body, .case_count = count};
-    for (u32 mut input = 0; input < count; input += 1) {
-        candidate.cases[input] = guess(body, input, known);
+    {
+        model.relation_index mut* own indexes = model.make_relation_index(work, known.len != 0);
+        defer model.drop_relation_index(move(indexes));
+        for (u32 mut input = 0; input < count; input += 1) {
+            candidate.cases[input] = guess(body, input, known, work, scratch, null, indexes)
+                .parameter;
+            if (work->exhausted) {
+                return case_check{.verdict = model.missing(model.reason.limit, work->at),
+                    .input = input};
+            }
+        }
     }
     model.result shape = check_shape(body, candidate);
     if (shape.outcome != model.outcome.proved) {
         return case_check{.verdict = shape};
     }
-    case_check checked = check_member(candidate, known, recorded);
+    model.relation_index mut* own validation_indexes =
+        model.make_relation_index(work, known.len != 0);
+    defer model.drop_relation_index(move(validation_indexes));
+    case_check checked = check_member(candidate, known, recorded, work, scratch,
+        validation_indexes);
     if (checked.verdict.outcome == model.outcome.proved) {
         if (count == 1) {
             candidate.origin = candidate.cases[0];
@@ -602,9 +778,74 @@ struct component_check {
     u64 member;
 }
 
+fn component_limit(u64 id, u32 input, diag.loc at) component_check {
+    model.result limited = model.missing(model.reason.limit, at);
+    return component_check{case_check{.verdict = limited, .input = input}, id};
+}
+
+fn propose_component(fir.func*@ bodies, u64@ members, u64@ positions,
+    summary.relation mut@ proposed, model.summary_budget mut* work, visits.table mut* scratch)
+    component_check {
+    u64 width = cast(boolean.MAX_CASES, u64);
+    u64 first = members[0];
+    diag.loc start = model.location(bodies[first]);
+    if (members.len > types.U64_MAX / width / sizeof(case_slot)) {
+        return component_limit(first, 0, start);
+    }
+    u64 count = members.len * width;
+    if (!model.charge_summary(work, 2 * count, start)) {
+        return component_limit(first, 0, work->at);
+    }
+    case_slot mut@ own slots = new(case_slot, count);
+    defer del(slots);
+    u64 mut@ own queue = new(u64, count);
+    defer del(queue);
+    case_queue mut cases = {.members = members, .positions = positions,
+        .slots = slots[..], .items = queue[..]};
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, proposed.len != 0);
+    defer model.drop_relation_index(move(indexes));
+    for (u64 mut i = 0; i < members.len; i += 1) {
+        for (u32 mut input = 0; input < proposed[members[i]].case_count; input += 1) {
+            enqueue(&cases, i * width + cast(input, u64));
+        }
+    }
+    while (cases.pending != 0) {
+        u64 index = cases.items[cases.front];
+        cases.front = (cases.front + 1) % count;
+        cases.pending -= 1;
+        cases.slots[index].queued = false;
+        u64 id = members[index / width];
+        u32 input = cast(index % width, u32);
+        diag.loc at = model.location(bodies[id]);
+        if (!model.charge_summary(work, 1, at)) {
+            return component_limit(id, input, work->at);
+        }
+        origin_fact found = guess(bodies[id], input, proposed[..], work, scratch, &cases, indexes);
+        if (work->exhausted) {
+            return component_limit(id, input, work->at);
+        }
+        if (found.parameter != 0) {
+            proposed[id].cases[input] = found.parameter;
+            if (!notify(&cases, index, work, at)) {
+                return component_limit(id, input, work->at);
+            }
+        } else if (found.pending != 0) {
+            // Only the returned value can make this case wait.
+            if (!model.charge_summary(work, 1, at)) {
+                return component_limit(id, input, work->at);
+            }
+            u64 peer = found.pending - 1;
+            cases.slots[index].next_reader = cases.slots[peer].readers;
+            cases.slots[peer].readers = index + 1;
+        }
+    }
+    return component_check{};
+}
+
 // The proposal table has published relations and the current component's candidates.
-fn missing_peer_origin(case_check checked, summary.relation@ known, summary.relation@ proposed)
-    bool {
+fn missing_peer_origin(case_check checked, summary.relation@ known, summary.relation@ proposed,
+    model.call_cache mut* calls, model.summary_budget mut* work) bool {
     fir.statement* stopped = checked.stopped;
     if (checked.verdict.reason != model.reason.missing_summary || stopped == null ||
         stopped->kind != fir.stmt_kind.st_assign ||
@@ -612,13 +853,17 @@ fn missing_peer_origin(case_check checked, summary.relation@ known, summary.rela
         stopped->value.callee != fir.callee_kind.cl_fn) {
         return false;
     }
-    return summary.find(known, stopped->value.callee_sym).body == null &&
-        summary.find(proposed, stopped->value.callee_sym).body != null;
+    summary.relation published =
+        summary.find_cached(known, stopped->value.callee_sym, calls, work, stopped->loc);
+    return published.body == null &&
+        summary.find_cached(proposed, stopped->value.callee_sym, calls, work, stopped->loc).body !=
+            null;
 }
 
 /// Restricts inference and checking to one component. Only checked callers can use its result.
-fn derive_component(fir.func*@ bodies, u64@ members, summary.relation mut@ known,
-    summary.relation mut@ proposed, case_row mut@ recorded) component_check {
+fn derive_component(fir.func*@ bodies, u64@ members, u64@ positions, summary.relation mut@ known,
+    summary.relation mut@ proposed, case_row mut@ recorded,
+    model.summary_budget mut* work, visits.table mut* scratch) component_check {
     for (u64 mut i = 0; i < members.len; i += 1) {
         u64 id = members[i];
         fir.func* body = bodies[id];
@@ -629,20 +874,10 @@ fn derive_component(fir.func*@ bodies, u64@ members, summary.relation mut@ known
         }
         proposed[id] = summary.relation{.body = body, .case_count = count};
     }
-    bool mut changed = true;
-    for (u64 mut round = 0; changed && round < members.len * cast(boolean.MAX_CASES, u64);
-        round += 1) {
-        changed = false;
-        for (u64 mut i = 0; i < members.len; i += 1) {
-            u64 id = members[i];
-            for (u32 mut input = 0; input < proposed[id].case_count; input += 1) {
-                u32 origin = guess(bodies[id], input, proposed[..]);
-                if (origin != proposed[id].cases[input]) {
-                    proposed[id].cases[input] = origin;
-                    changed = true;
-                }
-            }
-        }
+    component_check inferred = propose_component(bodies, members, positions, proposed, work,
+        scratch);
+    if (inferred.validation.verdict.reason != model.reason.none) {
+        return inferred;
     }
     for (u64 mut i = 0; i < members.len; i += 1) {
         u64 id = members[i];
@@ -653,19 +888,32 @@ fn derive_component(fir.func*@ bodies, u64@ members, summary.relation mut@ known
     }
     component_check mut first = {};
     component_check mut absent = {};
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, proposed.len != 0);
+    defer model.drop_relation_index(move(indexes));
+    model.call_cache mut calls = {.fixed_tables = true, .index = indexes};
+    model.call_cache mut* peer_calls = indexes == null ? null : &calls;
     for (u64 mut i = 0; i < members.len; i += 1) {
         u64 id = members[i];
         summary.relation candidate = proposed[id];
         for (u32 mut input = 0; input < candidate.case_count; input += 1) {
             case_check mut checked = check_case(candidate.body, input, candidate.cases[input],
-                proposed[..]);
+                proposed[..], work, scratch, indexes);
+            if (work->exhausted) {
+                return first.validation.verdict.reason == model.reason.none
+                    ? component_check{checked, id} : first;
+            }
             if (checked.verdict.outcome == model.outcome.proved) {
                 continue;
             }
-            if (missing_peer_origin(checked, known[..], proposed[..])) {
+            if (missing_peer_origin(checked, known[..], proposed[..], peer_calls, work)) {
                 checked.fallback = case_fallback.missing_peer;
             }
             recorded[id].cases[input] = checked;
+            if (work->exhausted) {
+                return first.validation.verdict.reason == model.reason.none
+                    ? component_check{checked, id} : first;
+            }
             if (checked.fallback == case_fallback.none) {
                 if (first.validation.verdict.reason == model.reason.none) {
                     first = component_check{checked, id};
@@ -713,10 +961,20 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
         i += 1;
     }
     i = 0;
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    model.relation_index mut* own indexes =
+        model.make_relation_index(&work, proposed.len != 0);
+    visits.table mut scratch = {};
+    defer {
+        model.drop_relation_index(move(indexes));
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
     while (i < bodies.len) {
         if (i != entry && known[i].body == null) {
             case_row mut recorded = {};
-            model.result checked = check_member(proposed[i], proposed, &recorded).verdict;
+            model.result checked =
+                check_member(proposed[i], proposed, &recorded, &work, &scratch, indexes).verdict;
             if (checked.outcome != model.outcome.proved) {
                 return checked;
             }
@@ -729,7 +987,10 @@ fn validate(fir.func*@ bodies, u64 entry, summary.relation@ known,
 fn derive(fir.func*@ bodies, u64 entry, summary.relation mut@ known) model.result {
     summary.relation mut@ own proposed = new(summary.relation, bodies.len);
     defer del(proposed);
-    suggest(bodies, entry, known[..], proposed[..]);
+    model.result inferred = suggest(bodies, entry, known[..], proposed[..]);
+    if (inferred.outcome != model.outcome.proved) {
+        return inferred;
+    }
     model.result checked = validate(bodies, entry, known[..], proposed[..]);
     if (checked.outcome == model.outcome.proved) {
         u64 mut i = 0;

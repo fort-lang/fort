@@ -1,14 +1,682 @@
 /// Defines the bounded call proof subset of spec/ownership-proof.md.
+import fort.ast;
 import fort.diag;
 import fort.fir;
 import fort.prim;
 import fort.types;
+import std.str;
 
 u32 MAX_LOCALS = 256;
 u64 MAX_FRAMES = 64;
 u32 MAX_ALLOCATIONS = 256;
 u32 MAX_FOREIGN_SOURCES = 256;
-u32 MAX_BLOCKS = 256;
+u64 MAX_SUMMARY_WORK = 65536;
+
+enum replay_mode { unclassified, scalar, field, selectors }
+
+fn has_field_storage(fir.func* body) bool {
+    for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
+        types.node* ty = fir.local_at(body, local)->ty;
+        if (ty->kind == types.type_kind.k_struct ||
+            (ty->kind == types.type_kind.k_ptr && ty->elem->kind == types.type_kind.k_struct)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn replay_mode_before_calls(fir.func* body, bool field_mode) replay_mode {
+    if ((field_mode && body->ty->elem->kind == types.type_kind.k_void) ||
+        has_field_storage(body)) {
+        return replay_mode.field;
+    }
+    return field_mode ? replay_mode.selectors : replay_mode.scalar;
+}
+
+struct summary_budget {
+    u64 left;
+    u64 trace_entries;
+    bool exhausted;
+    diag.loc at;
+    fir.func*@ bodies;
+    u64@ directory;
+    directory_index mut* body_index;
+}
+
+fn charge_summary(summary_budget mut* work, u64 count, diag.loc at) bool {
+    if (work->exhausted) {
+        return false;
+    }
+    if (count > work->left) {
+        work->exhausted = true;
+        work->at = at;
+        return false;
+    }
+    work->left -= count;
+    return true;
+}
+
+fn charge_statement(summary_budget mut* work, fir.statement* stmt) bool {
+    u64 operands = stmt->kind == fir.stmt_kind.st_assign ? cast(stmt->value.ops_len, u64) : 0;
+    return charge_summary(work, 1 + operands, stmt->loc);
+}
+
+fn charge_terminator(summary_budget mut* work, fir.terminator term) bool {
+    u64 arms = term.kind == fir.term_kind.tk_switch ? cast(term.arms_len, u64) : 0;
+    return charge_summary(work, 1 + arms, term.loc);
+}
+
+// The checker hashes each full name once. Synthetic FIR can supply uncached names.
+fn name_key(ast.sym* symbol) u64 {
+    return symbol->has_name_hash ? symbol->name_hash : str.hash(symbol->name);
+}
+
+fn mix_key(u64 mut key) u64 {
+    key = (key ^ (key >> 30)) *% 0xbf58476d1ce4e5b9;
+    key = (key ^ (key >> 27)) *% 0x94d049bb133111eb;
+    return key ^ (key >> 31);
+}
+
+fn body_hash(ast.sym* symbol) u64 {
+    u64 position = (cast(symbol->decl.line, u64) << 32) | cast(symbol->decl.col, u64);
+    u64 mut mixed = position ^ name_key(symbol);
+    if (symbol->owner != null) {
+        u64 owner = name_key(symbol->owner);
+        mixed ^= (owner << 1) | (owner >> 63);
+    }
+    return mix_key(mixed);
+}
+
+// The declaration selects a bucket. The symbol pointer selects a body.
+fn body_bucket(ast.sym* symbol, u64 capacity) u64 {
+    return body_hash(symbol) % capacity;
+}
+
+fn charge_name_hash(ast.sym* symbol, summary_budget mut* work, diag.loc at) bool {
+    if (work != null) {
+        if (!symbol->has_name_hash && !charge_summary(work, symbol->name.len, at)) {
+            return false;
+        }
+        ast.sym* owner = symbol->owner;
+        if (owner != null && !owner->has_name_hash &&
+            !charge_summary(work, owner->name.len, at)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn limited_body_bucket(ast.sym* symbol, u64 capacity, summary_budget mut* work, diag.loc at)
+    u64 {
+    return charge_name_hash(symbol, work, at) ? body_bucket(symbol, capacity) : capacity;
+}
+
+fn probe_body(fir.func*@ bodies, u64@ table, ast.sym* symbol, u64 hash,
+    summary_budget mut* work, diag.loc at) u64 {
+    u64 mut slot = hash % table.len;
+    for (u64 mut i = 0; i < table.len; i += 1) {
+        if (work != null && !charge_summary(work, 1, at)) {
+            return bodies.len;
+        }
+        u64 item = table[slot];
+        if (item == 0) {
+            return bodies.len;
+        }
+        if (item <= bodies.len && bodies[item - 1]->sym == symbol) {
+            return item - 1;
+        }
+        slot = (slot + 1) % table.len;
+    }
+    return bodies.len;
+}
+
+fn indexed_body(fir.func*@ bodies, u64@ table, ast.sym* symbol, summary_budget mut* work,
+    diag.loc at) u64 {
+    if (symbol == null || table.len == 0 || !charge_name_hash(symbol, work, at)) {
+        return bodies.len;
+    }
+    return probe_body(bodies, table, symbol, body_hash(symbol), work, at);
+}
+
+u32 CALL_SLOTS = 3;
+
+// A leaf holds the exact key, value, and optional witness in right.
+// A branch holds its bit and two nonzero child indexes.
+struct key_node {
+    u64 key;
+    u64 value;
+    u64 left;
+    u64 right;
+}
+
+struct key_index {
+    key_node[5] first;
+    key_node mut@ own extra;
+    u64 root;
+    u64 used;
+    u64 count;
+}
+
+fn drop_keys(key_index mut* own saved) void {
+    if (saved != null) {
+        del(saved->extra);
+        del(saved);
+    }
+}
+
+fn key_at(key_index mut* saved, u64 id) key_node mut* {
+    return id <= saved->first.len ? &saved->first[id - 1] :
+        &saved->extra[id - 1 - saved->first.len];
+}
+
+fn key_child(key_node* branch, u64 key) u64 {
+    return (key & branch->key) == 0 ? branch->left : branch->right;
+}
+
+// Each branch tests a lower bit. A lookup takes at most 64 branch tests.
+fn key_leaf(key_index mut* saved, u64 key) u64 {
+    u64 mut id = saved->root;
+    for (u32 mut depth = 0; depth < 64 && id != 0; depth += 1) {
+        key_node* branch = key_at(saved, id);
+        if (branch->left == 0) {
+            return id;
+        }
+        id = key_child(branch, key);
+    }
+    return id;
+}
+
+fn completed_key(key_index mut* saved, u64 key) key_node mut* {
+    u64 id = key_leaf(saved, key);
+    if (id == 0) {
+        return null;
+    }
+    key_node mut* leaf = key_at(saved, id);
+    return leaf->left == 0 && leaf->key == key ? leaf : null;
+}
+
+fn highest_bit(u64 mut bits) u64 {
+    bits |= bits >> 1;
+    bits |= bits >> 2;
+    bits |= bits >> 4;
+    bits |= bits >> 8;
+    bits |= bits >> 16;
+    bits |= bits >> 32;
+    return bits ^ (bits >> 1);
+}
+
+fn reserve_keys(key_index mut* saved, u64 added, bool inline_covered,
+    summary_budget mut* work, diag.loc at) bool {
+    if (inline_covered && saved->used + added <= saved->first.len) {
+        return true;
+    }
+    if (!charge_summary(work, added, at)) {
+        return false;
+    }
+    u64 old = saved->extra.len;
+    if (saved->used + added <= saved->first.len + old) {
+        return true;
+    }
+    if (old > types.U64_MAX / (2 * sizeof(key_node))) {
+        work->exhausted = true;
+        work->at = at;
+        return false;
+    }
+    u64 capacity = old == 0 ? 8 : 2 * old;
+    if (!charge_summary(work, capacity + old, at)) {
+        return false;
+    }
+    key_node mut@ own grown = new(key_node, capacity);
+    for (u64 mut i = 0; i < old; i += 1) {
+        grown[i] = saved->extra[i];
+    }
+    del(saved->extra);
+    saved->extra = move(grown);
+    return true;
+}
+
+// A new key adds exactly one leaf and, for a nonempty index, one branch.
+fn remember_leaf_with_inline(key_index mut* saved, key_node item, bool inline_covered,
+    summary_budget mut* work, diag.loc at) bool {
+    u64 key = item.key;
+    u64 nearby = key_leaf(saved, key);
+    u64 other = nearby == 0 ? 0 : key_at(saved, nearby)->key;
+    if (nearby != 0 && other == key) {
+        *key_at(saved, nearby) = item;
+        return true;
+    }
+    u64 added = nearby == 0 ? 1 : 2;
+    if (!reserve_keys(saved, added, inline_covered, work, at)) {
+        return false;
+    }
+    u64 leaf = saved->used + 1;
+    *key_at(saved, leaf) = item;
+    if (nearby == 0) {
+        saved->root = leaf;
+    } else {
+        u64 bit = highest_bit(other ^ key);
+        u64 mut* mut link = &saved->root;
+        for (u32 mut depth = 0; depth < 64; depth += 1) {
+            key_node mut* node = key_at(saved, *link);
+            if (node->left == 0 || node->key < bit) {
+                break;
+            }
+            link = (key & node->key) == 0 ? &node->left : &node->right;
+        }
+        bool right = (key & bit) != 0;
+        *key_at(saved, leaf + 1) = key_node{.key = bit,
+            .left = right ? *link : leaf, .right = right ? leaf : *link};
+        *link = leaf + 1;
+    }
+    saved->used += added;
+    saved->count += 1;
+    return true;
+}
+
+fn remember_leaf(key_index mut* saved, key_node item, summary_budget mut* work,
+    diag.loc at) bool {
+    return remember_leaf_with_inline(saved, item, false, work, at);
+}
+
+fn remember_key(key_index mut* saved, u64 key, u64 value, summary_budget mut* work,
+    diag.loc at) bool {
+    return remember_leaf(saved, key_node{.key = key, .value = value}, work, at);
+}
+
+struct call_slot {
+    ast.sym* symbol;
+    void* table;
+    u64 length;
+    fir.func* body;
+    u64 index;
+}
+
+struct relation_miss {
+    ast.sym* symbol;
+    void* table;
+    u64 length;
+}
+
+struct table_keys {
+    void* table;
+    u64 length;
+    key_index keys;
+}
+
+fn table_scope(table_keys mut* saved, void* table, u64 length) table_keys mut* {
+    if (saved->table == null || (saved->table == table && saved->length == length)) {
+        return saved;
+    }
+    return null;
+}
+
+fn saved_table_key(table_keys mut* saved, void* table, u64 length, ast.sym* symbol)
+    key_node* {
+    if (saved->table != table || saved->length != length) {
+        return null;
+    }
+    return completed_key(&saved->keys, cast(symbol, u64));
+}
+
+fn keep_table_key(table_keys mut* saved, void* table, u64 length, key_node item,
+    bool inline_covered, summary_budget mut* work, diag.loc at) bool {
+    if (saved->table != table || saved->length != length) {
+        del(saved->keys.extra);
+        saved->keys = key_index{};
+        saved->table = table;
+        saved->length = length;
+    }
+    return remember_leaf_with_inline(&saved->keys, item, inline_covered, work, at);
+}
+
+// A verified directory cache stores body identity only.
+struct directory_index {
+    fir.func*@ bodies;
+    u64@ table;
+    key_index results;
+}
+
+fn clear_directory_index(directory_index mut* saved) void {
+    key_node mut@ own extra = move(saved->results.extra);
+    del(extra);
+    *saved = directory_index{};
+}
+
+fn drop_directory_index(directory_index mut* own saved) void {
+    if (saved != null) {
+        key_node mut@ own extra = move(saved->results.extra);
+        del(extra);
+        del(saved);
+    }
+}
+
+// A phase retains each resolved query until the phase ends.
+struct relation_index {
+    call_slot[CALL_SLOTS] first;
+    call_slot mut@ own slots;
+    u64 count;
+    key_index names;
+    directory_index body_directory;
+    table_keys field_results;
+    table_keys scalar_results;
+    u64 storage_left;
+}
+
+fn make_relation_index(summary_budget* work, bool has_relations) relation_index mut* own {
+    if (work == null || !has_relations ||
+        (work->body_index != null && work->directory.len != 0)) {
+        return null;
+    }
+    relation_index mut* own saved = new(relation_index);
+    saved->storage_left = work->left < MAX_SUMMARY_WORK ? work->left : MAX_SUMMARY_WORK;
+    return move(saved);
+}
+
+fn drop_relation_index(relation_index mut* own saved) void {
+    if (saved != null) {
+        del(saved->slots);
+        del(saved->names.extra);
+        key_node mut@ own directory = move(saved->body_directory.results.extra);
+        del(directory);
+        del(saved->field_results.keys.extra);
+        del(saved->scalar_results.keys.extra);
+        del(saved);
+    }
+}
+
+// The fixed row lookup already pays for its inline keys.
+fn keep_optional_relation(relation_index mut* index, table_keys mut* results, call_slot saved,
+    diag.loc at) void {
+    key_node item = {.key = cast(saved.symbol, u64), .value = saved.index,
+        .right = cast(saved.body, u64)};
+    summary_budget mut storage = {.left = index->storage_left};
+    if (keep_table_key(results, saved.table, saved.length, item, true, &storage, at)) {
+        index->storage_left = storage.left;
+    }
+}
+
+struct field_type_cache {
+    key_index keys;
+    u64 storage_left;
+}
+
+fn make_field_types(bool needed) field_type_cache mut* own {
+    if (!needed) {
+        return null;
+    }
+    field_type_cache mut* own cache = new(field_type_cache);
+    cache->storage_left = MAX_SUMMARY_WORK;
+    return move(cache);
+}
+
+fn drop_field_types(field_type_cache mut* own saved) void {
+    if (saved != null) {
+        key_node mut@ own extra = move(saved->keys.extra);
+        del(extra);
+        del(saved);
+    }
+}
+
+// A completed type check remains valid if the memo cannot store it.
+fn keep_field_type(field_type_cache mut* saved, u64 key, bool eligible, diag.loc at) void {
+    if (saved->storage_left != 0) {
+        summary_budget mut storage = {.left = saved->storage_left};
+        bool kept = remember_key(&saved->keys, key, eligible ? 1 : 0, &storage, at);
+        saved->storage_left = kept ? storage.left : 0;
+    }
+}
+
+struct call_cache {
+    call_slot[CALL_SLOTS] slots;
+    u32 next;
+    relation_miss[2] field_misses;
+    u64 next_field_miss;
+    fir.func*@ directory_bodies;
+    u64@ directory;
+    // A walk that keeps its tables fixed can save a completed miss.
+    bool fixed_tables;
+    relation_index mut* index;
+    field_type_cache mut* field_types;
+    summary_budget mut* field_work;
+}
+
+fn same_call_key(call_slot a, call_slot b) bool {
+    return a.symbol == b.symbol && a.table == b.table && a.length == b.length;
+}
+
+fn call_slot_index(call_cache* saved, ast.sym* symbol, void* table, u64 length) u32 {
+    if (saved != null && symbol != null) {
+        for (u32 mut i = 0; i < CALL_SLOTS; i += 1) {
+            call_slot item = saved->slots[i];
+            if (item.symbol == symbol && item.table == table && item.length == length) {
+                return i;
+            }
+        }
+    }
+    return CALL_SLOTS;
+}
+
+fn saved_call(call_cache* saved, ast.sym* symbol, void* table, u64 length) call_slot {
+    u32 i = call_slot_index(saved, symbol, table, length);
+    return i < CALL_SLOTS ? saved->slots[i] : call_slot{};
+}
+
+fn remember_call(call_cache mut* saved, call_slot item) void {
+    if (saved == null) {
+        return;
+    }
+    u32 mut i = call_slot_index(saved, item.symbol, item.table, item.length);
+    if (i == CALL_SLOTS) {
+        i = saved->next;
+        saved->next = (i + 1) % CALL_SLOTS;
+    }
+    saved->slots[i] = item;
+}
+
+fn saved_body_hash(key_index mut* names, ast.sym* symbol, summary_budget mut* work,
+    diag.loc at) u64 {
+    if (symbol->has_name_hash && (symbol->owner == null || symbol->owner->has_name_hash)) {
+        return body_hash(symbol);
+    }
+    u64 key = cast(symbol, u64);
+    key_node* prior = completed_key(names, key);
+    if (prior != null) {
+        return prior->value;
+    }
+    if (!charge_name_hash(symbol, work, at)) {
+        return 0;
+    }
+    u64 hash = body_hash(symbol);
+    return remember_key(names, key, hash, work, at) ? hash : 0;
+}
+
+fn probe_relation(key_index mut* names, call_slot@ slots, call_slot key,
+    summary_budget mut* work, diag.loc at) u64 {
+    u64 hash = saved_body_hash(names, key.symbol, work, at);
+    if (work->exhausted) {
+        return slots.len;
+    }
+    u64 mut slot = mix_key(types.hash_word(hash, key.length)) % slots.len;
+    for (u64 mut i = 0; i < slots.len; i += 1) {
+        if (!charge_summary(work, 1, at)) {
+            return slots.len;
+        }
+        call_slot item = slots[slot];
+        if (item.symbol == null || same_call_key(item, key)) {
+            return slot;
+        }
+        slot = (slot + 1) % slots.len;
+    }
+    return slots.len;
+}
+
+fn grow_relation_index(relation_index mut* saved, summary_budget mut* work, diag.loc at)
+    bool {
+    u64 old = saved->slots.len;
+    if (old > types.U64_MAX / (2 * sizeof(call_slot))) {
+        work->exhausted = true;
+        work->at = at;
+        return false;
+    }
+    u64 capacity = old == 0 ? 8 : 2 * old;
+    u64 copied = old == 0 ? saved->count : old;
+    if (!charge_summary(work, capacity + copied, at)) {
+        return false;
+    }
+    call_slot mut@ own grown = new(call_slot, capacity);
+    defer del(grown);
+    for (u64 mut i = 0; i < copied; i += 1) {
+        call_slot item = old == 0 ? saved->first[i] : saved->slots[i];
+        if (item.symbol != null) {
+            u64 slot = probe_relation(&saved->names, grown[..], item, work, at);
+            if (slot == capacity) {
+                return false;
+            }
+            grown[slot] = item;
+        }
+    }
+    del(saved->slots);
+    saved->slots = move(grown);
+    return true;
+}
+
+fn inline_relation(relation_index* saved, call_slot key) u64 {
+    for (u64 mut i = 0; i < saved->count; i += 1) {
+        if (same_call_key(saved->first[i], key)) {
+            return i;
+        }
+    }
+    return saved->count;
+}
+
+fn indexed_relation(call_cache mut* calls, call_slot key, summary_budget mut* work,
+    diag.loc at) call_slot {
+    relation_index mut* saved = calls->index;
+    if (saved->slots.len == 0) {
+        u64 i = inline_relation(saved, key);
+        return i < saved->count ? saved->first[i] : call_slot{};
+    }
+    u64 i = probe_relation(&saved->names, saved->slots[..], key, work, at);
+    call_slot item = i < saved->slots.len ? saved->slots[i] : call_slot{};
+    if (item.symbol != null) {
+        remember_call(calls, item);
+    }
+    return item;
+}
+
+fn saved_relation(call_cache mut* calls, ast.sym* symbol, void* table, u64 length,
+    summary_budget mut* work, diag.loc at) call_slot {
+    call_slot front = saved_call(calls, symbol, table, length);
+    if (front.symbol != null || calls == null || calls->index == null || work == null) {
+        return front;
+    }
+    return indexed_relation(calls, call_slot{.symbol = symbol, .table = table, .length = length},
+        work, at);
+}
+
+fn remember_relation(call_cache mut* calls, call_slot item, summary_budget mut* work,
+    diag.loc at) bool {
+    if (calls == null || calls->index == null || work == null) {
+        remember_call(calls, item);
+        return true;
+    }
+    relation_index mut* saved = calls->index;
+    if (saved->slots.len == 0) {
+        u64 i = inline_relation(saved, item);
+        if (i < cast(CALL_SLOTS, u64)) {
+            saved->first[i] = item;
+            if (i == saved->count) {
+                saved->count += 1;
+            }
+            remember_call(calls, item);
+            return true;
+        }
+    }
+    if ((saved->slots.len == 0 || saved->count == saved->slots.len / 2) &&
+        !grow_relation_index(saved, work, at)) {
+        return false;
+    }
+    u64 i = probe_relation(&saved->names, saved->slots[..], item, work, at);
+    if (i == saved->slots.len) {
+        return false;
+    }
+    if (saved->slots[i].symbol == null) {
+        saved->count += 1;
+    }
+    saved->slots[i] = item;
+    remember_call(calls, item);
+    return true;
+}
+
+fn same_directory(fir.func*@ bodies, u64@ table, fir.func*@ saved_bodies, u64@ saved_table) bool {
+    return saved_table.len == table.len && &saved_table[0] == &table[0] &&
+        saved_bodies.len == bodies.len && (bodies.len == 0 || &saved_bodies[0] == &bodies[0]);
+}
+
+fn indexed_result(fir.func*@ bodies, u64@ table, ast.sym* symbol, directory_index mut* saved,
+    summary_budget mut* work, diag.loc at) u64 {
+    if (!same_directory(bodies, table, saved->bodies, saved->table)) {
+        clear_directory_index(saved);
+        saved->table = table;
+        saved->bodies = bodies;
+    }
+    key_index mut* results = &saved->results;
+    u64 key = cast(symbol, u64);
+    key_node* prior = completed_key(results, key);
+    if (prior != null) {
+        u64 id = prior->value;
+        if (id == bodies.len || (id < bodies.len && bodies[id] != null &&
+            cast(bodies[id], u64) == prior->right && bodies[id]->sym == symbol)) {
+            return id;
+        }
+    }
+    u64 id = indexed_body(bodies, table, symbol, work, at);
+    if (work->exhausted) {
+        return bodies.len;
+    }
+    u64 witness = id < bodies.len ? cast(bodies[id], u64) : 0;
+    key_node item = {.key = key, .value = id, .right = witness};
+    return remember_leaf(results, item, work, at) ? id : bodies.len;
+}
+
+// Bind each result to this verified directory and body span.
+// A new query pays for directory probes. A completed query uses the fixed exact lookup.
+fn cached_body(fir.func*@ bodies, u64@ table, ast.sym* symbol, call_cache mut* saved,
+    summary_budget mut* work, diag.loc at) u64 {
+    if (symbol == null || table.len == 0 || (work != null && work->exhausted)) {
+        return bodies.len;
+    }
+    if (work != null && work->body_index != null &&
+        same_directory(bodies, table, work->bodies, work->directory)) {
+        return indexed_result(bodies, table, symbol, work->body_index, work, at);
+    }
+    if (saved == null) {
+        return indexed_body(bodies, table, symbol, work, at);
+    }
+    if (work != null && saved->index != null) {
+        return indexed_result(bodies, table, symbol, &saved->index->body_directory, work, at);
+    }
+    if (!same_directory(bodies, table, saved->directory_bodies, saved->directory)) {
+        saved->slots = call_slot[CALL_SLOTS]{};
+        saved->next = 0;
+        saved->directory = table;
+        saved->directory_bodies = bodies;
+    }
+    call_slot item = saved_call(saved, symbol, null, bodies.len);
+    if (item.symbol == symbol && item.index == bodies.len) {
+        return bodies.len;
+    }
+    if (item.index < bodies.len && item.body != null && bodies[item.index] == item.body &&
+        item.body->sym == symbol) {
+        return item.index;
+    }
+    u64 id = indexed_body(bodies, table, symbol, work, at);
+    if (work == null || !work->exhausted) {
+        fir.func* body = id < bodies.len ? bodies[id] : null;
+        remember_call(saved, call_slot{symbol, null, bodies.len, body, id});
+    }
+    return id;
+}
 
 enum outcome { incomplete, proved, violation }
 enum termination { none, process_exit, abort }
@@ -66,6 +734,11 @@ struct prefix {
     fir.statement* stopped;
     // The stopped direct call's Boolean case plus one. Zero gives no case.
     u32 call_case;
+}
+
+struct refinement {
+    result verdict;
+    bool limited;
 }
 
 fn missing(reason why, diag.loc at) result {

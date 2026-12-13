@@ -4,10 +4,12 @@ import fort.diag;
 import fort.fir;
 import fort.proof.model;
 import fort.proof.summary;
+import fort.proof.visits;
 import fort.types;
 
 u32 MAX_FIELDS = 16;
 u32 MAX_OPERATIONS = 256;
+u64 SHORT_FIELD_TABLE = 4;
 
 struct candidate {
     fir.func* body;
@@ -27,21 +29,251 @@ struct validation {
     bool needs_scalar_replay;
 }
 
-fn find_index(relation@ known, ast.sym* target) u64 {
-    for (u64 mut i = 0; i < known.len; i += 1) {
-        if (known[i].body != null && known[i].body->sym == target) {
-            return i;
+fn recent_field_miss(model.call_cache* calls, ast.sym* target, void* table, u64 length) bool {
+    for (u64 mut i = 0; i < calls->field_misses.len; i += 1) {
+        model.relation_miss prior = calls->field_misses[i];
+        if (prior.symbol == target && prior.table == table && prior.length == length) {
+            return true;
         }
+    }
+    return false;
+}
+
+fn keep_recent_field_miss(model.call_cache mut* calls, ast.sym* target, void* table,
+    u64 length) void {
+    calls->field_misses[calls->next_field_miss] = model.relation_miss{target, table, length};
+    calls->next_field_miss = (calls->next_field_miss + 1) % calls->field_misses.len;
+}
+
+fn find_index_with_prefix(relation@ known, ast.sym* target, model.call_cache mut* calls,
+    model.summary_budget mut* work, diag.loc at, bool check_prefix) u64 {
+    if (known.len == 0 || target == null || (work != null && work->exhausted)) {
+        return known.len;
+    }
+    if (work != null && work->directory.len != 0) {
+        u64 id = model.cached_body(work->bodies, work->directory, target, calls, work, at);
+        if (id < work->bodies.len && id < known.len && known[id].body == work->bodies[id]) {
+            return id;
+        }
+        return known.len;
+    }
+    bool mut inspect_prefix = check_prefix;
+    if (check_prefix && calls != null && calls->field_types != null) {
+        model.key_node* signature = model.completed_key(&calls->field_types->keys,
+            cast(target->ty, u64));
+        if (signature != null) {
+            if (signature->value == 0) {
+                return known.len;
+            }
+            inspect_prefix = false;
+        }
+    }
+    void* table = cast(&known[0], void*);
+    bool fixed = calls != null && calls->fixed_tables;
+    model.relation_index mut* index = fixed && work != null ? calls->index : null;
+    model.table_keys mut* results = index == null ? null :
+        model.table_scope(&index->field_results, table, known.len);
+    // Check the fixed field table before reading a parameter or probing the shared spill.
+    if (results != null) {
+        model.key_node* saved = model.saved_table_key(results, table, known.len, target);
+        if (saved != null) {
+            u64 row = saved->value;
+            if (row == known.len) {
+                return row;
+            }
+            if (row < known.len && known[row].body != null &&
+                cast(known[row].body, u64) == saved->right && known[row].body->sym == target) {
+                return row;
+            }
+        }
+    } else if (fixed && recent_field_miss(calls, target, table, known.len)) {
+        return known.len;
+    }
+    if (inspect_prefix) {
+        if (results == null && fixed) {
+            model.call_slot recent = model.saved_call(calls, target, table, known.len);
+            if (recent.symbol == target && recent.index == known.len) {
+                keep_recent_field_miss(calls, target, table, known.len);
+                return known.len;
+            }
+        }
+        if (!prefix_could_match_field(target->ty, calls, work, at)) {
+            return known.len;
+        }
+    }
+    if (results == null) {
+        model.call_slot saved = model.saved_relation(calls, target, table, known.len, work, at);
+        if (saved.index < known.len && saved.body != null &&
+            known[saved.index].body == saved.body && saved.body->sym == target) {
+            return saved.index;
+        }
+        if (fixed && saved.symbol == target && saved.index == known.len) {
+            keep_recent_field_miss(calls, target, table, known.len);
+            return known.len;
+        }
+    }
+    for (u64 mut i = 0; i < known.len; i += 1) {
+        if (work != null && !model.charge_summary(work, 1, at)) {
+            return known.len;
+        }
+        fir.func* body = known[i].body;
+        if (body != null && body->sym == target) {
+            model.call_slot found = {target, table, known.len, body, i};
+            if (results != null) {
+                model.keep_optional_relation(index, results, found, at);
+                return i;
+            }
+            return model.remember_relation(calls, found, work, at) ? i : known.len;
+        }
+    }
+    model.call_slot missing = {target, table, known.len, null, known.len};
+    if (results != null) {
+        model.keep_optional_relation(index, results, missing, at);
+    } else if (fixed && model.remember_relation(calls, missing, work, at)) {
+        keep_recent_field_miss(calls, target, table, known.len);
     }
     return known.len;
 }
 
-fn find(relation@ known, ast.sym* target) fir.func* {
-    u64 index = find_index(known, target);
-    return index < known.len ? known[index].body : null;
+fn find_index(relation@ known, ast.sym* target, model.call_cache mut* calls,
+    model.summary_budget mut* work, diag.loc at) u64 {
+    return find_index_with_prefix(known, target, calls, work, at, false);
 }
 
-fn is_structure(types.node* ty) bool {
+fn find_limited(relation@ known, ast.sym* target, model.summary_budget mut* work,
+    diag.loc at) fir.func* {
+    u64 id = find_index(known, target, null, work, at);
+    return id < known.len ? known[id].body : null;
+}
+
+fn find(relation@ known, ast.sym* target) fir.func* {
+    return find_limited(known, target, null, diag.loc{});
+}
+
+struct call_relation {
+    fir.func* body;
+    u64 index;
+    bool from_scalar;
+    bool needs_scalar_replay;
+}
+
+fn cached_call_type(types.node* signature, model.call_cache mut* calls,
+    model.summary_budget mut* work, diag.loc at) bool {
+    if (calls == null || calls->field_types == null || work == null || signature == null) {
+        return check_call_type(signature, work, at);
+    }
+    if (work->exhausted) {
+        return false;
+    }
+    u64 key = cast(signature, u64);
+    model.key_node* prior = model.completed_key(&calls->field_types->keys, key);
+    if (prior != null) {
+        return prior->value != 0;
+    }
+    bool eligible = check_call_type(signature, work, at);
+    if (work->exhausted) {
+        return false;
+    }
+    model.keep_field_type(calls->field_types, key, eligible, at);
+    return eligible;
+}
+
+// The caller has a nonempty parameter list. A possible first parameter needs a full check.
+fn prefix_could_match_field(types.node* signature, model.call_cache mut* calls,
+    model.summary_budget mut* work, diag.loc at) bool {
+    if (!model.charge_summary(work, 1, at)) {
+        return false;
+    }
+    types.node* first = signature->params[0];
+    if (first->kind == types.type_kind.k_void ||
+        (first->kind == types.type_kind.k_ptr && !first->is_own)) {
+        return true;
+    }
+    if (calls != null && calls->field_types != null) {
+        model.keep_field_type(calls->field_types, cast(signature, u64), false, at);
+    }
+    return false;
+}
+
+enum relation_source { summary, published_summary, supplied_replay, published_replay }
+
+fn find_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target,
+    model.call_cache mut* calls, model.summary_budget mut* work, diag.loc at,
+    relation_source source) call_relation {
+    if (target == null || (known.len == 0 && scalar.len == 0)) {
+        return call_relation{};
+    }
+    bool field_result = known.len != 0 && target->ty != null &&
+        target->ty->kind == types.type_kind.k_fn &&
+        target->ty->elem->kind == types.type_kind.k_void &&
+        target->ty->params.len < cast(model.MAX_LOCALS, u64);
+    bool published_fields = source == relation_source.published_replay;
+    model.summary_budget mut* type_work = work == null && calls != null ? calls->field_work : work;
+    if (work != null && work->directory.len != 0) {
+        u64 id = model.cached_body(work->bodies, work->directory, target, calls, work, at);
+        if (id < work->bodies.len && work->bodies[id]->ty == target->ty) {
+            fir.func* body = work->bodies[id];
+            if (field_result && body->sym == target && id < known.len && known[id].body == body &&
+                (published_fields || source == relation_source.published_summary ||
+                 cached_call_type(target->ty, calls, type_work, at))) {
+                return call_relation{.body = body, .index = id,
+                    .needs_scalar_replay = known[id].needs_scalar_replay};
+            }
+            if (!work->exhausted && id < scalar.len && scalar[id].body == body) {
+                return call_relation{.body = body, .index = id, .from_scalar = true};
+            }
+        }
+        return call_relation{};
+    }
+    bool budgeted_supplied = source == relation_source.supplied_replay && work != null;
+    bool check_before_find = source == relation_source.summary ||
+        source == relation_source.published_summary ||
+        (budgeted_supplied && field_result && known.len > target->ty->params.len);
+    if (field_result &&
+        (!check_before_find || cached_call_type(target->ty, calls, type_work, at))) {
+        bool check_prefix = budgeted_supplied && !check_before_find &&
+            known.len > SHORT_FIELD_TABLE;
+        u64 field = find_index_with_prefix(known, target, calls, work, at, check_prefix);
+        if (field < known.len && known[field].body->ty == target->ty &&
+            (check_before_find || published_fields ||
+             cached_call_type(target->ty, calls, type_work, at))) {
+            return call_relation{.body = known[field].body, .index = field,
+                .needs_scalar_replay = known[field].needs_scalar_replay};
+        }
+    }
+    if (type_work != null && type_work->exhausted) {
+        return call_relation{};
+    }
+    u64 id = summary.find_index(scalar, target, calls, work, at);
+    return id < scalar.len && scalar[id].body->ty == target->ty ?
+        call_relation{.body = scalar[id].body, .index = id,
+        .from_scalar = true} : call_relation{};
+}
+
+fn select_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target,
+    model.call_cache mut* calls, model.summary_budget mut* work, diag.loc at,
+    bool published_fields) call_relation {
+    relation_source source = published_fields ?
+        relation_source.published_replay : relation_source.supplied_replay;
+    return find_call_relation(known, scalar, target, calls, work, at, source);
+}
+
+fn cached_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target,
+    model.call_cache mut* calls, model.summary_budget mut* work, diag.loc at) call_relation {
+    return find_call_relation(known, scalar, target, calls, work, at, relation_source.summary);
+}
+
+fn cached_call_body(relation@ known, summary.relation@ scalar, ast.sym* target,
+    model.call_cache mut* calls, model.summary_budget mut* work, diag.loc at) fir.func* {
+    return cached_call_relation(known, scalar, target, calls, work, at).body;
+}
+
+fn call_body(relation@ known, summary.relation@ scalar, ast.sym* target,
+    model.summary_budget mut* work, diag.loc at) fir.func* {
+    return cached_call_body(known, scalar, target, null, work, at);
+}
+
+fn check_structure(types.node* ty, model.summary_budget mut* work, diag.loc at) bool {
     if (ty == null || ty->kind != types.type_kind.k_struct ||
         types.type_layout_state(ty) != types.layout_state.l_resolved ||
         fir.struct_field_count(ty) == 0 || fir.struct_field_count(ty) > MAX_FIELDS) {
@@ -49,7 +281,8 @@ fn is_structure(types.node* ty) bool {
     }
     u32 mut i = 0;
     while (i < fir.struct_field_count(ty)) {
-        if (!model.borrowed(fir.struct_field_type(ty, i))) {
+        if ((work != null && !model.charge_summary(work, 1, at)) ||
+            !model.borrowed(fir.struct_field_type(ty, i))) {
             return false;
         }
         i += 1;
@@ -57,28 +290,50 @@ fn is_structure(types.node* ty) bool {
     return true;
 }
 
-fn is_reference(types.node* ty) bool {
+fn is_structure(types.node* ty) bool {
+    return check_structure(ty, null, diag.loc{});
+}
+
+fn check_reference(types.node* ty, model.summary_budget mut* work, diag.loc at) bool {
     return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own &&
-        is_structure(ty->elem);
+        check_structure(ty->elem, work, at);
+}
+
+fn is_reference(types.node* ty) bool {
+    return check_reference(ty, null, diag.loc{});
 }
 
 fn is_borrowed(types.node* ty) bool {
     return model.borrowed(ty) || is_reference(ty);
 }
 
-fn supports_signature(fir.func* body) bool {
-    if (body->ty->elem->kind != types.type_kind.k_void) {
+fn check_call_type(types.node* signature, model.summary_budget mut* work, diag.loc at) bool {
+    if (signature == null || signature->kind != types.type_kind.k_fn ||
+        signature->elem->kind != types.type_kind.k_void ||
+        signature->params.len >= cast(model.MAX_LOCALS, u64)) {
         return false;
     }
     u64 mut i = 0;
-    while (i < body->ty->params.len) {
-        types.node* ty = body->ty->params[i];
-        if (!is_borrowed(ty) && ty->kind != types.type_kind.k_void) {
+    while (i < signature->params.len) {
+        if (work != null && !model.charge_summary(work, 1, at)) {
+            return false;
+        }
+        types.node* ty = signature->params[i];
+        if (ty->kind != types.type_kind.k_void && !model.borrowed(ty) &&
+            !check_reference(ty, work, at)) {
             return false;
         }
         i += 1;
     }
     return true;
+}
+
+fn supports_call_type(types.node* signature) bool {
+    return check_call_type(signature, null, diag.loc{});
+}
+
+fn supports_signature(fir.func* body) bool {
+    return supports_call_type(body->ty);
 }
 
 fn is_projected(fir.func* body, fir.place at) bool {
@@ -112,7 +367,8 @@ fn is_scalar_input(fir.func* body, fir.operand value, types.node* ty) bool {
 enum operation_support { unsupported, checked, needs_scalar_replay }
 
 fn support(fir.func* body, fir.statement* stmt, relation@ known,
-    summary.relation@ scalar) operation_support {
+    summary.relation@ scalar, model.call_cache mut* calls, model.summary_budget mut* work,
+    relation_source source) operation_support {
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
         return stmt->local != 0 && is_borrowed(fir.local_at(body, stmt->local)->ty) ?
             operation_support.checked : operation_support.unsupported;
@@ -131,15 +387,14 @@ fn support(fir.func* body, fir.statement* stmt, relation@ known,
         value.callee != fir.callee_kind.cl_fn) {
         return operation_support.unsupported;
     }
-    summary.relation checked = summary.find(scalar, value.callee_sym);
-    u64 index = find_index(known, value.callee_sym);
-    relation field = index < known.len ? known[index] : relation{};
-    fir.func* called = field.body != null ? field.body : checked.body;
+    call_relation selected = find_call_relation(known, scalar, value.callee_sym,
+        calls, work, stmt->loc, source);
+    fir.func* called = selected.body;
     if (called == null || cast(value.ops_len, u64) != called->ty->params.len ||
         called->ty != value.callee_sym->ty) {
         return operation_support.unsupported;
     }
-    bool scalar_call = checked.body != null && model.call_result(called->ty->elem);
+    bool scalar_call = selected.from_scalar && model.call_result(called->ty->elem);
     u32 mut i = 0;
     while (i < value.ops_len) {
         fir.operand item = fir.rvalue_operand(body, value, i);
@@ -149,7 +404,7 @@ fn support(fir.func* body, fir.statement* stmt, relation@ known,
         }
         i += 1;
     }
-    return field.needs_scalar_replay || (field.body == null && scalar_call) ?
+    return selected.needs_scalar_replay || scalar_call ?
         operation_support.needs_scalar_replay : operation_support.checked;
 }
 
@@ -166,13 +421,14 @@ fn unsupported_local(fir.func* body) fir.local* {
 }
 
 /// Checks the complete footprint. An empty candidate cannot hide a body write.
-fn validate_operations(fir.func* body, candidate proposed, relation@ known,
-    summary.relation@ scalar) validation {
+fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch,
+    relation_source source) validation {
     diag.loc at = model.location(body);
     if (proposed.body != body) {
         return validation{.verdict = model.missing(model.reason.body_identity, at)};
     }
-    if (fir.local_count(body) > model.MAX_LOCALS || fir.block_count(body) > model.MAX_BLOCKS) {
+    if (fir.local_count(body) > model.MAX_LOCALS) {
         return validation{.verdict = model.missing(model.reason.limit, at)};
     }
     if (!proposed.complete || proposed.count > MAX_OPERATIONS) {
@@ -181,24 +437,49 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
     if (body->ty->elem->kind != types.type_kind.k_void) {
         return validation{.verdict = model.missing(model.reason.unsupported, at)};
     }
+    if (!model.charge_summary(work, cast(fir.local_count(body), u64), at)) {
+        return validation{.verdict = model.missing(model.reason.limit, work->at)};
+    }
     fir.local* unsupported = unsupported_local(body);
     if (unsupported != null) {
         return validation{.verdict = model.missing(model.reason.unsupported, unsupported->loc)};
     }
-    bool[model.MAX_BLOCKS] mut visited = {};
+    visits.trace mut walked = visits.summary_trace(scratch, body, work);
+    if (work->exhausted) {
+        return validation{.verdict = model.missing(model.reason.limit, work->at)};
+    }
+    defer visits.clear_trace(&walked);
+    bool verified_fields = source == relation_source.published_summary &&
+        work->directory.len != 0;
+    model.relation_index mut* own indexes =
+        model.make_relation_index(work, known.len != 0 || scalar.len != 0);
+    defer model.drop_relation_index(move(indexes));
+    model.field_type_cache mut* own field_types =
+        model.make_field_types(known.len != 0 && !verified_fields);
+    defer model.drop_field_types(move(field_types));
+    model.call_cache mut calls = {.fixed_tables = true, .index = indexes,
+        .field_types = field_types};
     u32 mut cursor = 0;
     u32 mut count = 0;
     bool mut needs_scalar_replay = false;
-    while (!visited[cursor]) {
-        visited[cursor] = true;
+    while (!walked.marks[cursor]) {
+        visits.mark(&walked, cursor);
         u32 mut i = 0;
         while (i < fir.block_statement_count(body, cursor)) {
             fir.statement* stmt = fir.block_statement(body, cursor, i);
+            if (!model.charge_statement(work, stmt)) {
+                return validation{.verdict = model.missing(model.reason.limit, work->at),
+                    .stopped = stmt};
+            }
             if (count >= proposed.count || proposed.operations[count] != stmt) {
                 return validation{.verdict = model.missing(model.reason.invalid_candidate,
                     stmt->loc)};
             }
-            operation_support checked = support(body, stmt, known, scalar);
+            operation_support checked = support(body, stmt, known, scalar, &calls, work, source);
+            if (work->exhausted) {
+                return validation{.verdict = model.missing(model.reason.limit, work->at),
+                    .stopped = stmt};
+            }
             if (checked == operation_support.unsupported) {
                 return validation{.verdict = model.missing(model.reason.unsupported, stmt->loc),
                     .stopped = stmt};
@@ -209,6 +490,9 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
             i += 1;
         }
         fir.terminator term = fir.block_at(body, cursor)->term;
+        if (!model.charge_terminator(work, term)) {
+            return validation{.verdict = model.missing(model.reason.limit, work->at)};
+        }
         if (term.kind == fir.term_kind.tk_return) {
             if (count != proposed.count) {
                 return validation{.verdict = model.missing(model.reason.invalid_candidate,
@@ -226,7 +510,20 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
         fir.block_at(body, cursor)->term.loc)};
 }
 
+fn validate_operations(fir.func* body, candidate proposed, relation@ known,
+    summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch)
+    validation {
+    return validate_operations_for_source(body, proposed, known, scalar, work, scratch,
+        relation_source.summary);
+}
+
 fn validate(fir.func* body, candidate proposed, relation@ known,
     summary.relation@ scalar) model.result {
-    return validate_operations(body, proposed, known, scalar).verdict;
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    visits.table mut scratch = {};
+    defer {
+        del(scratch.marks);
+        del(scratch.blocks);
+    }
+    return validate_operations(body, proposed, known, scalar, &work, &scratch).verdict;
 }

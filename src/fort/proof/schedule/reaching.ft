@@ -26,6 +26,9 @@ fn make(u64 blocks, u64 cells) workspace mut* own {
 }
 
 fn drop(workspace mut* own scratch) void {
+    if (scratch == null) {
+        return;
+    }
     del(scratch->reached);
     del(scratch->queued);
     del(scratch->queue);
@@ -101,14 +104,62 @@ fn join(workspace mut* scratch, u32 target, u8@ values, u32 mut* used) bool {
     return true;
 }
 
-/// A false result leaves no usable reachability facts for this body.
-fn blocks(fir.func* body, workspace mut* scratch) bool {
+fn structural_edge(workspace mut* scratch, u32 target, u32 count, u32 mut* used) bool {
+    if (target >= count || !charge(scratch, 1)) {
+        return false;
+    }
+    if (!scratch->reached[target]) {
+        scratch->reached[target] = true;
+        scratch->queue[*used] = target;
+        *used += 1;
+    }
+    return true;
+}
+
+// Follow structural edges and select the verified successor of a literal switch.
+fn structural_blocks(fir.func* body, workspace mut* scratch, u32 count) bool {
     scratch->left = MAX_WORK;
-    u32 count = fir.block_count(body);
+    if (!charge(scratch, cast(count, u64))) {
+        return false;
+    }
+    for (u32 mut block = 0; block < count; block += 1) {
+        scratch->reached[block] = false;
+    }
+    scratch->reached[0] = true;
+    scratch->queue[0] = 0;
+    u32 mut used = 1;
+    while (used != 0) {
+        used -= 1;
+        u32 block = scratch->queue[used];
+        if (!charge(scratch, 1)) {
+            return false;
+        }
+        fir.terminator* term = &fir.block_at(body, block)->term;
+        if (stops(body, term)) {
+            continue;
+        }
+        if (term->kind == fir.term_kind.tk_switch && term->cond.kind == fir.operand_kind.ok_const) {
+            if (!charge(scratch, cast(term->arms_len, u64)) ||
+                !structural_edge(scratch, fir_verify.selected_target(body, term), count, &used)) {
+                return false;
+            }
+            continue;
+        }
+        u32 mut target = 0;
+        for (u32 mut edge = 0; fir.term_targets(body, term, edge, &target); edge += 1) {
+            if (!structural_edge(scratch, target, count, &used)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn boolean_blocks(fir.func* body, workspace mut* scratch, u32 count) bool {
+    scratch->left = MAX_WORK;
     u64 size = cast(count, u64);
     u64 slots = cast(fir.local_count(body), u64);
-    if (count == 0 || size > scratch->reached.len ||
-        size * slots > scratch->inputs.len || !charge(scratch, size * (slots + 2))) {
+    if (size * slots > scratch->inputs.len || !charge(scratch, size * (slots + 2))) {
         return false;
     }
     // The value row fits in the checked input table.
@@ -173,4 +224,13 @@ fn blocks(fir.func* body, workspace mut* scratch) bool {
         }
     }
     return true;
+}
+
+/// A false result leaves no usable reachability facts for this body.
+fn blocks(fir.func* body, workspace mut* scratch) bool {
+    u32 count = fir.block_count(body);
+    if (count == 0 || cast(count, u64) > scratch->reached.len) {
+        return false;
+    }
+    return boolean_blocks(body, scratch, count) || structural_blocks(body, scratch, count);
 }
