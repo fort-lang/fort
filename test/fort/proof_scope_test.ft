@@ -10,6 +10,7 @@ import fort.fir;
 import fort.proof;
 import fort.proof.infer;
 import fort.proof.model;
+import fort.proof.raw;
 import fort.proof.summary;
 import proof_env;
 
@@ -281,7 +282,156 @@ fn a_restarted_slot_cannot_revive_its_old_source() void {
     assert(verdict.source.line == 9);
 }
 
+fn constant_edges_keep_the_deferred_read_live() void {
+    string[18] lines = {
+        "fn read(i32* view) i32 { return *view; }",
+        "fn main() i32 {",
+        "    i32 mut value = 0;",
+        "    {",
+        "        i32 local = 23;",
+        "        i32* mut view = null;",
+        "        switch (1) {",
+        "        case 1: view = &local;",
+        "        default: view = null;",
+        "        }",
+        "        switch (0) {",
+        "        case 1: view = null;",
+        "        default: defer { value = read(view); }",
+        "        }",
+        "    }",
+        "    return value;",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 5);
+}
+
+fn break_ends_the_source_before_the_call() void {
+    string[14] lines = {
+        "fn read(i32* view) i32 {",
+        "    return *view;",
+        "}",
+        "",
+        "fn main() i32 {",
+        "    i32* mut held = null;",
+        "    while (true) {",
+        "        i32 current = 23;",
+        "        held = &current;",
+        "        break;",
+        "    }",
+        "    return read(held);",
+        "}",
+        "",
+    };
+    string[2] names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.ended_source);
+    assert(verdict.at.line == 12 && verdict.at.col == 17);
+    assert(verdict.related.line == 10 && verdict.related.col == 9);
+}
+
+fn raw_replay_refuses_a_nonconstant_switch() void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    i32 local = 23;",
+        "    i32* view = &local;",
+        "    i32 choice = 1;",
+        "    switch (choice) {",
+        "    case 1: return *view;",
+        "    default: return 0;",
+        "    }",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete &&
+        verdict.reason == model.reason.unsupported);
+    assert(verdict.at.line == 5 && verdict.at.col == 5);
+}
+
+fn raw_replay_refuses_a_revisited_block() void {
+    string[8] lines = {
+        "fn main() i32 {",
+        "    i32 local = 23;",
+        "    i32* view = &local;",
+        "    while (true) {",
+        "        i32 value = *view;",
+        "    }",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete &&
+        verdict.reason == model.reason.unsupported);
+    assert(verdict.at.line == 4 && verdict.at.col == 5 && verdict.source.line == 2);
+}
+
+fn switch_arms_pay_the_work_limit() void {
+    raw.state mut* own flow = new(raw.state);
+    defer del(flow);
+    flow->steps = raw.MAX_STEPS - 2;
+    diag.loc at = {.line = 7, .col = 5};
+    assert(raw.charge_switch_arms(flow, 2, at));
+    assert(flow->steps == raw.MAX_STEPS);
+    assert(raw.charge_switch_arms(flow, 0, at));
+    assert(!raw.charge_switch_arms(flow, 1, at));
+    assert(flow->steps == raw.MAX_STEPS);
+    assert(flow->result.outcome == model.outcome.incomplete &&
+        flow->result.reason == model.reason.limit);
+    assert(flow->result.at.line == 7 && flow->result.at.col == 5);
+}
+
+fn raw_replay_stops_at_a_switch_that_exceeds_the_limit() void {
+    string[11] lines = {
+        "fn main() i32 {",
+        "    i32 mut local = 23;",
+        "    i32* view = &local;",
+        "    local = 29;",
+        "    switch (0) {",
+        "    case 1: return *view;",
+        "    case 2: return *view;",
+        "    default: return *view;",
+        "    }",
+        "}",
+        "",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.terminator term = fir.block_at(body, 0)->term;
+    assert(term.kind == fir.term_kind.tk_switch && term.arms_len == 2);
+    u32 first = fir.block_statement_count(body, 0);
+    fir.statement assignment = *fir.block_statement(body, 0, first - 1);
+    for (u32 mut i = first; i < raw.MAX_STEPS - 1; i += 1) {
+        fir.block_insert(body, 0, i, assignment);
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    assert(verdict.at.line == 5 && verdict.at.col == 5);
+}
+
 fn main() i32 {
+    constant_edges_keep_the_deferred_read_live();
+    break_ends_the_source_before_the_call();
+    raw_replay_refuses_a_nonconstant_switch();
+    raw_replay_refuses_a_revisited_block();
+    switch_arms_pay_the_work_limit();
+    raw_replay_stops_at_a_switch_that_exceeds_the_limit();
     assignments_preserve_the_storage_identity();
     replacement_does_not_read_the_retired_source();
     copying_a_retired_borrow_fails();
