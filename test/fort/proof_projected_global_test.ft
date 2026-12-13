@@ -1,0 +1,142 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| projected global replay ok
+import check_env;
+import fort.fir_verify;
+import fort.proof.model;
+import fort.proof.program;
+import lower_env;
+import modules_env;
+import std.strbuf;
+
+fn setup(check_env.env mut* context, string@ lines) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (u64 mut i = 0; i < lower_env.RUNTIME.len; i += 1) {
+        strbuf.append(&text, lower_env.RUNTIME[i]);
+        strbuf.push(&text, '\n');
+    }
+    check_env.add(context, "std/rt.ft", strbuf.view(&text));
+    check_env.add(context, "std/libc.ft", "extern fn exit(i32 code) noreturn;\n");
+    modules_env.std_dir_without_runtime(&context->m, "std");
+    strbuf.clear(&text);
+    strbuf.append(&text, "import extern; import std.libc;\n");
+    for (u64 mut i = 0; i < lines.len; i += 1) {
+        strbuf.append(&text, lines[i]);
+        strbuf.push(&text, '\n');
+    }
+    check_env.add(context, "main.ft", strbuf.view(&text));
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the projected global fixture does not check");
+    }
+}
+
+fn expect(string@ lines, model.result expected, u32 line) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    setup(context, lines);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry < program.bodies(prepared).len);
+
+    model.result actual = program.prove_executable(prepared, entry);
+    if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
+        actual.termination != expected.termination || actual.at.line != line) {
+        eprintln("got ", actual.outcome, " ", actual.reason, " ", actual.termination,
+            " at ", actual.at.file, ":", actual.at.line, ":", actual.at.col);
+        panic("unexpected projected global replay result");
+    }
+}
+
+fn check_writes() void {
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    string[9] structure = {
+        "i32 BASE = 7;",
+        "struct record { i32 tag; i32 word; i32* view; i32* own owner; }",
+        "record mut config = {.view = &BASE};",
+        "fn set() void { config.word = -1; }",
+        "fn main() i32 {",
+        "    set();",
+        "    config.tag = 4;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(structure[..], exited, 9);
+
+    string[7] array = {
+        "struct record { i32 word; i32* own owner; }",
+        "record[2] mut cells = {};",
+        "fn main() i32 {",
+        "    u64 mut index = 1;",
+        "    cells[index].word = 19;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(array[..], exited, 7);
+
+    string[8] live_owner = {
+        "struct record { i32 word; i32* own owner; }",
+        "record mut config = {};",
+        "i32 mut* own mut held = null;",
+        "fn main() i32 {",
+        "    held = new(i32);",
+        "    config.word = 4;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(live_owner[..], model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation}, 8);
+}
+
+fn check_unproved_uses() void {
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    string[8] index = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "fn main() i32 {",
+        "    i64 mut original = -1;",
+        "    u64 index = cast(original, u64) & 1;",
+        "    cells[index].word = 19;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(index[..], unsupported, 7);
+
+    string[7] reference = {
+        "i32 BASE = 7;",
+        "struct record { i32 word; i32* view; }",
+        "record mut config = {.view = &BASE};",
+        "fn main() i32 {",
+        "    config.view = null;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(reference[..], unsupported, 6);
+
+    string[8] branch = {
+        "struct record { bool ready; }",
+        "record mut config = {.ready = true};",
+        "fn main() i32 {",
+        "    i32 mut negative = -1;",
+        "    config.ready = negative < 0;",
+        "    if (config.ready) { libc.exit(7); }",
+        "    libc.exit(3);",
+        "}",
+    };
+    expect(branch[..], unsupported, 7);
+}
+
+fn main() i32 {
+    check_writes();
+    check_unproved_uses();
+    println("projected global replay ok");
+    return 0;
+}
