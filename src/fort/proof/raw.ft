@@ -14,6 +14,7 @@ struct cell {
     bool active;
     bool initialized;
     u32 storage;
+    diag.loc created;
     access.fact value;
 }
 
@@ -130,6 +131,13 @@ fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut*
     *identity = flow->issued;
     flow->sources[*identity] = source{access.object{*identity, ty, true}, allocation, at, {}};
     return true;
+}
+
+fn retire_local(state mut* flow, u32 identity, diag.loc at) void {
+    if (identity != 0) {
+        flow->sources[identity].storage.live = false;
+        flow->sources[identity].retired = at;
+    }
 }
 
 fn available(frame* current, u32 slot) bool {
@@ -303,11 +311,18 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     }
     if (expression.kind == fir.rvalue_kind.rv_addr && reference(target) && !target->is_own &&
         model.direct(body, expression.place) && scalar(fir.place_type(body, expression.place))) {
-        cell selected = current->slots[expression.place.local];
-        if (!selected.active || selected.storage == 0) {
+        cell mut* selected = &current->slots[expression.place.local];
+        if (!selected->active) {
             return fail(flow, model.reason.unavailable, at, false);
         }
-        *result = access.initial(flow->sources[selected.storage].storage);
+        if (selected->storage == 0) {
+            if (!fresh(flow, fir.place_type(body, expression.place), false, at,
+                &selected->storage)) {
+                return false;
+            }
+            flow->sources[selected->storage].created = selected->created;
+        }
+        *result = access.initial(flow->sources[selected->storage].storage);
         return true;
     }
     if (expression.kind == fir.rvalue_kind.rv_alloc && reference(target) && target->is_own &&
@@ -365,16 +380,12 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
         return fail(flow, model.reason.owner_obligation, stmt->loc, true);
     }
     if (!starts) {
-        flow->sources[old.storage].storage.live = false;
-        flow->sources[old.storage].retired = stmt->loc;
+        retire_local(flow, old.storage, stmt->loc);
         current->slots[stmt->local] = cell{};
         return true;
     }
-    u32 mut identity = 0;
-    if (!fresh(flow, fir.local_at(body, stmt->local)->ty, false, stmt->loc, &identity)) {
-        return false;
-    }
-    current->slots[stmt->local] = cell{true, old.initialized, identity, {}};
+    current->slots[stmt->local] = cell{.active = true, .initialized = old.initialized,
+        .created = stmt->loc};
     return true;
 }
 
@@ -477,19 +488,15 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
         types.node* ty = local_at->ty;
-        bool supported = slot_type(ty);
-        if (!supported && local_at->kind != fir.local_kind.lk_temp) {
+        // Replay checks a temporary type when it reaches its assignment.
+        if (!slot_type(ty) && local_at->kind != fir.local_kind.lk_temp) {
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
         if (local_at->kind != fir.local_kind.lk_named) {
             current->slots[i].active = true;
-            diag.loc created = local_at->kind == fir.local_kind.lk_param && local_at->sym != null
-                ? local_at->sym->decl : local_at->loc;
-            // An unsupported temporary needs a model only when replay reaches its assignment.
-            if (supported && ty->kind != types.type_kind.k_void &&
-                !fresh(flow, ty, false, created, &current->slots[i].storage)) {
-                return false;
-            }
+            current->slots[i].created =
+                local_at->kind == fir.local_kind.lk_param && local_at->sym != null
+                    ? local_at->sym->decl : local_at->loc;
         }
         if (cast(i, u64) > 0 && cast(i, u64) <= arguments.len) {
             current->slots[i].initialized = true;
@@ -532,11 +539,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
                 if (fir.local_at(body, i)->ty->is_own && current->slots[i].value.source != 0) {
                     return fail(flow, model.reason.owner_obligation, term.loc, true);
                 }
-                u32 identity = current->slots[i].storage;
-                if (identity != 0) {
-                    flow->sources[identity].storage.live = false;
-                    flow->sources[identity].retired = term.loc;
-                }
+                retire_local(flow, current->slots[i].storage, term.loc);
                 i += 1;
             }
             // Check the held result after the deferred operations and the end of the frame.
