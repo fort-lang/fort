@@ -62,7 +62,7 @@ fn compare(fir.rvalue_kind op, interval left, interval right) interval {
 struct candidate {
     bool valid;
     u32 index;
-    u32 bound;
+    fir.operand bound;
     u32 enters;
     u32 exits;
 }
@@ -74,6 +74,26 @@ struct checked_path {
 
 fn direct_copy(fir.func* body, fir.operand input) bool {
     return input.kind == fir.operand_kind.ok_copy && model.direct(body, input.place);
+}
+
+fn loop_bound(fir.func* body, fir.operand bound, u32 index) bool {
+    bool local = direct_copy(body, bound) && bound.place.local != index;
+    bool literal = bound.kind == fir.operand_kind.ok_const &&
+        bound.value.kind == fir.const_kind.ck_int &&
+        consts.cv_is_int(bound.value.value) && !bound.value.value.neg;
+    return (local || literal) &&
+        types.is_prim(fir.operand_type(body, bound), prim.prim_kind.prim_u64);
+}
+
+fn same_bound(fir.func* body, fir.operand actual, fir.operand proposed) bool {
+    if (actual.kind != proposed.kind) {
+        return false;
+    }
+    if (actual.kind == fir.operand_kind.ok_copy) {
+        return direct_copy(body, proposed) && actual.place.local == proposed.place.local;
+    }
+    return actual.value.kind == proposed.value.kind && actual.value.ty == proposed.value.ty &&
+        consts.cv_eq(actual.value.value, proposed.value.value);
 }
 
 // The caller has verified the body. This proposal supplies no storage or range facts.
@@ -95,10 +115,9 @@ fn suggest(fir.func* body, u32 head) candidate {
     }
     fir.operand index = fir.rvalue_operand(body, test->value, 0);
     fir.operand bound = fir.rvalue_operand(body, test->value, 1);
-    if (!direct_copy(body, index) || !direct_copy(body, bound) ||
-        index.place.local == bound.place.local ||
+    if (!direct_copy(body, index) ||
         !types.is_prim(fir.operand_type(body, index), prim.prim_kind.prim_u64) ||
-        !types.is_prim(fir.operand_type(body, bound), prim.prim_kind.prim_u64)) {
+        !loop_bound(body, bound, index.place.local)) {
         return candidate{};
     }
     fir.arm arm_at = fir.term_arm(body, term, 0);
@@ -106,7 +125,7 @@ fn suggest(fir.func* body, u32 head) candidate {
     if (!on_true && !consts.cv_eq(arm_at.value, consts.cv_from_bool(false))) {
         return candidate{};
     }
-    return candidate{true, index.place.local, bound.place.local,
+    return candidate{true, index.place.local, bound,
         on_true ? arm_at.target : term->otherwise, on_true ? term->otherwise : arm_at.target};
 }
 
@@ -171,7 +190,8 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
         return checked_path{};
     }
     candidate actual = suggest(body, head);
-    if (!plan.valid || !actual.valid || plan.index != actual.index || plan.bound != actual.bound ||
+    if (!plan.valid || !actual.valid || plan.index != actual.index ||
+        !same_bound(body, actual.bound, plan.bound) ||
         plan.enters != actual.enters || plan.exits != actual.exits ||
         plan.enters == head || plan.exits == head || plan.enters == plan.exits) {
         return checked_path{};
@@ -205,7 +225,9 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
             }
             if (direct) {
                 u32 slot = stmt->place.local;
-                if (slot == plan.bound || (slot == plan.index &&
+                bool writes_bound = plan.bound.kind == fir.operand_kind.ok_copy &&
+                    slot == plan.bound.place.local;
+                if (writes_bound || (slot == plan.index &&
                     (term->kind != fir.term_kind.tk_goto || term->target != head ||
                      i != count - 1 || !successor(body, stmt->value)))) {
                     return checked_path{};
