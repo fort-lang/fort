@@ -5,6 +5,7 @@
 /// Checks borrowed arguments at the call boundary and at later uses.
 import fort.proof.model;
 import proof_env;
+import std.str;
 
 fn aborting_call(bool pointer, bool returns_void, bool stale) void {
     string[12] mut lines = {
@@ -153,6 +154,39 @@ fn an_unsupported_temporary_can_follow_a_proved_abort(bool aborts) void {
     }
 }
 
+fn span_result(bool supported, bool stale) void {
+    string[9] lines = {
+        supported ? "fn describe(i32@ input) i32@ { return input; }" :
+            "fn describe(i32@ input) string@ { string@ empty = {}; return empty; }",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 1);",
+        "    i32@ view = owner;",
+        stale ? "    del(owner);" : "",
+        "    u64 length = describe(view).len;",
+        stale ? "" : "    del(owner);",
+        "    return cast(length, i32);",
+        "}",
+    };
+    string[2] names = {"main", "describe"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (supported) {
+        assert(verdict.outcome == model.outcome.proved && verdict.reason == model.reason.none);
+        return;
+    }
+    assert(str.ends_with(verdict.at.file, "main.ft") && verdict.at.line == 6);
+    if (stale) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source && verdict.related.line == 5);
+        assert(verdict.at.col == 27);
+    } else {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.unsupported);
+        assert(verdict.at.col == 26);
+    }
+}
+
 fn main() i32 {
     aborting_call(false, false, true);
     aborting_call(false, true, true);
@@ -169,6 +203,9 @@ fn main() i32 {
     remaining_arguments_precede_held_transfers(false);
     an_unsupported_temporary_can_follow_a_proved_abort(true);
     an_unsupported_temporary_can_follow_a_proved_abort(false);
+    span_result(true, false);
+    span_result(false, true);
+    span_result(false, false);
     println("span call argument checks ok");
     return 0;
 }
