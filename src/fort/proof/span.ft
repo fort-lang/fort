@@ -30,6 +30,7 @@ struct datum {
 struct cell {
     bool active;
     u32 storage;
+    u32 held_boolean;
 }
 
 struct frame {
@@ -132,12 +133,24 @@ fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut*
     return true;
 }
 
-// Derive a global slot from the checked empty owner at executable start.
+fn initial_boolean(check.checker* ck, ast.node* init) datum {
+    consts.cval folded = check.check_node_value(ck, init);
+    if (folded.kind == consts.cval_kind.cv_bool && folded.mag <= 1) {
+        return datum{.known = true, .integer = folded.mag};
+    }
+    return datum{};
+}
+
+// Derive a global slot from the checked initial data at executable start.
 fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identity) bool {
     ast.sym* symbol = place_at.global;
     if (flow->globals == null || place_at.base != fir.base_kind.bk_global ||
         place_at.proj_len != 0 || symbol == null || symbol->kind != ast.sym_kind.s_global ||
-        !symbol->mut0 || !symbol->ty->is_own || !is_supported(symbol->ty)) {
+        !symbol->mut0) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    bool boolean_slot = types.is_prim(symbol->ty, prim.prim_kind.prim_bool);
+    if (!boolean_slot && (!symbol->ty->is_own || !is_supported(symbol->ty))) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
@@ -150,16 +163,27 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
     while (row_index < flow->globals->rows.len) {
         data.storage row = flow->globals->rows[row_index];
         row_index += 1;
-        if (row.symbol == symbol && row.ty == symbol->ty && row.count == 1) {
-            data.leaf initial = flow->globals->leaves[row.first];
-            if (initial.ty != row.ty || initial.offset != 0 || initial.kind != data.origin.empty) {
-                return fail(flow, model.reason.invalid_candidate, at, false);
+        if (row.symbol == symbol && row.ty == symbol->ty &&
+            row.count == (boolean_slot ? 0 : 1)) {
+            datum mut value = {};
+            if (boolean_slot) {
+                if (row.unit->interface || row.init == null) {
+                    return fail(flow, model.reason.invalid_candidate, at, false);
+                }
+                value = initial_boolean(flow->globals->checked, row.init);
+            } else {
+                data.leaf initial = flow->globals->leaves[row.first];
+                if (initial.ty != row.ty || initial.offset != 0 ||
+                    initial.kind != data.origin.empty) {
+                    return fail(flow, model.reason.invalid_candidate, at, false);
+                }
             }
             if (!fresh(flow, row.ty, false, symbol->decl, identity)) {
                 return false;
             }
             flow->sources[*identity].global = symbol;
             flow->sources[*identity].initialized = true;
+            flow->sources[*identity].value = value;
             return true;
         }
     }
@@ -167,8 +191,8 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
 }
 
 fn available(frame* current, state* flow, u32 slot) bool {
-    return current->slots[slot].active &&
-        flow->sources[current->slots[slot].storage].initialized;
+    cell item = current->slots[slot];
+    return item.active && item.storage != 0 && flow->sources[item.storage].initialized;
 }
 
 fn read_slot(frame* current, state* flow, u32 slot) datum {
@@ -697,11 +721,26 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
     if (!fresh(flow, fir.local_at(body, stmt->local)->ty, false, stmt->loc, &identity)) {
         return false;
     }
-    current->slots[stmt->local] = cell{true, identity};
+    current->slots[stmt->local] = cell{.active = true, .storage = identity};
     if (fir.local_at(body, stmt->local)->ty->is_own) {
         flow->sources[identity].initialized = true;
     }
     return true;
+}
+
+fn take_boolean_destination(fir.func* body, fir.place selected, frame mut* current) u32 {
+    if (selected.base != fir.base_kind.bk_local || selected.local >= fir.local_count(body) ||
+        selected.proj_len != 1 ||
+        fir.place_projection(body, selected, 0).kind != fir.proj_kind.pj_deref) {
+        return 0;
+    }
+    cell mut* item = &current->slots[selected.local];
+    if (!item->active) {
+        return 0;
+    }
+    u32 identity = item->held_boolean;
+    item->held_boolean = 0;
+    return identity;
 }
 
 fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* current,
@@ -748,11 +787,25 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         }
         return fail(flow, model.reason.unavailable, stmt->loc, false);
     }
+    fir.rvalue right = stmt->value;
+    if (direct && slot == 0 && fir.local_at(body, stmt->place.local)->kind ==
+        fir.local_kind.lk_temp && right.kind == fir.rvalue_kind.rv_addr && right.is_mut &&
+        right.place.base == fir.base_kind.bk_global && target->kind == types.type_kind.k_ptr &&
+        target->is_mut && !target->is_own &&
+        types.is_prim(target->elem, prim.prim_kind.prim_bool) &&
+        types.type_equal(target->elem, fir.place_type(body, right.place))) {
+        // Record a store destination with no readable pointer value.
+        return global_slot(flow, right.place, stmt->loc,
+            &current->slots[stmt->place.local].held_boolean);
+    }
+    if (!direct && !global) {
+        slot = take_boolean_destination(body, stmt->place, current);
+    }
     access.fact mut selected = {};
     bool indirect_slot = !direct && !global &&
-        (is_span(target) || (flow->globals != null && target->is_own));
+        (slot != 0 || is_span(target) || (flow->globals != null && target->is_own));
     if (indirect_slot) {
-        if (!select_slot(body, stmt->place, current, flow, stmt->loc, &slot)) {
+        if (slot == 0 && !select_slot(body, stmt->place, current, flow, stmt->loc, &slot)) {
             return false;
         }
     } else if (!direct && !global &&

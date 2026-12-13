@@ -873,6 +873,10 @@ came here.
 - **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).
   `proof.program.prove_executable` starts from checked initial module data.
   It tracks supported own pointer and span globals in the same storage table as frame slots.
+  A direct Boolean global uses its checked initializer and keeps writes at the same identity.
+  A write by a checked callee persists after return. An unknown value cannot select a switch arm.
+  A held Boolean destination keeps that identity in its temporary across a call.
+  A store through one dereference consumes it. A pointer read needs ordinary storage.
   An address held for a global store keeps the identity of that slot.
   The terminating call checks its status operand before it checks the live owner slots.
   Caller frames keep their owner slots while they wait for the call.
