@@ -1916,7 +1916,9 @@ came here.
   A temporary after a proved abort requires no model on that path.
 - **Replay distinguishes local storage end from allocation release** (D17.22).
   Raw replay keeps the source identity across a direct call and its return.
-  It reports how the original storage ended. A later use of the local slot creates a new source.
+  The first address of a local instance reserves its source record with the storage start location.
+  Later addresses of that instance use the same record. Storage end retires an issued record.
+  A later instance of the local uses a new record. Unaddressed locals use no source record.
   When summaries give incomplete proof for a direct scalar borrow result, raw replay can check the
   same verified closure. Replay starts with a fresh overwrite table.
   If both attempts give incomplete proof, replay uses its diagnostic after it checks the
