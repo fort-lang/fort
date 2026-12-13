@@ -2005,6 +2005,7 @@ came here.
   Raw and span replay check each argument read before they advance to the next argument.
   The frame limit applies after these checks and before replay checks callee locals.
   A diagnostic uses the actual's source location when the lowerer records it.
+  Span replay checks the result slot type at the call after it checks the frame limit.
   Replay checks support for a temporary type when it reaches the operation that needs the type.
   A temporary after a proved abort requires no model on that path.
   Each block table uses the block count of its verified FIR body. A nullness split keeps the
