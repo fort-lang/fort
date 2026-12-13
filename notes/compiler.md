@@ -858,7 +858,9 @@ came here.
   This path supports integer spans, exact nonnegative bounds, and acyclic direct calls.
   An owning span argument moves into a distinct parameter slot. Normal return requires an empty slot.
   `proof.span.induction` checks the FIR path from the true edge of `i < count` to its back edge.
-  The path preserves the count, span headers, and identities. Its last write to the index adds one.
+  The bound is a direct `u64` local or a checked `u64` integer constant.
+  The checker matches the proposed bound to the exact comparison operand.
+  The path preserves a local bound, span headers, and identities. Its last write to the index adds one.
   Replay checks the first iteration with its actual index. It checks the remaining accesses over the index interval.
   Span calls reuse block marks by call depth. They record the actual blocks on each path.
   After counted replay succeeds, clear the head mark before checking the exit.

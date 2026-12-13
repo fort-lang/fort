@@ -2,11 +2,15 @@
 //! flags: -I ../../src -I support
 //! stdout:
 //| counted span proof ok
+import fort.consts;
 import fort.diag;
 import fort.fir;
+import fort.fir_verify;
+import fort.prim;
 import fort.proof.model;
 import fort.proof.span.induction;
 import fort.proof.visits;
+import fort.types;
 import proof_env;
 
 fn find_head(fir.func* body) u32 {
@@ -23,13 +27,13 @@ fn check_candidate(fir.func mut* body) void {
     u32 head = find_head(body);
     induction.candidate plan = induction.suggest(body, head);
     induction.candidate mut wrong = plan;
-    wrong.bound = plan.index;
+    wrong.bound.place.local = plan.index;
     assert(!induction.validate(body, head, wrong).valid);
     wrong = plan;
     wrong.enters = plan.exits;
     assert(!induction.validate(body, head, wrong).valid);
     wrong = plan;
-    wrong.index = plan.bound;
+    wrong.index = plan.bound.place.local;
     assert(!induction.validate(body, head, wrong).valid);
     wrong = plan;
     wrong.exits = head;
@@ -192,6 +196,57 @@ fn checked_bounds(string call_line, model.outcome expected) void {
     assert(verdict.outcome == expected);
 }
 
+fn check_constant_candidate(proof_env.env mut* context) void {
+    fir.func mut* body = &context->bodies[1];
+    u32 head = find_head(body);
+    induction.candidate plan = induction.suggest(body, head);
+    assert(plan.bound.kind == fir.operand_kind.ok_const);
+    assert(consts.cv_eq(plan.bound.value.value, consts.cv_from_u64(9)));
+    induction.candidate mut wrong = plan;
+    wrong.bound = fir.operand_copy(fir.place_local(plan.index));
+    assert(!induction.validate(body, head, wrong).valid);
+    wrong = plan;
+    wrong.bound.value.ty = types.type_prim(body->tt, prim.prim_kind.prim_u32);
+    assert(!induction.validate(body, head, wrong).valid);
+
+    u32 right = fir.block_statement(body, head, 0)->value.ops_first + 1;
+    fir.operand original = fir.operand_at(body, right);
+    body->ops.items[right].value.value = consts.cv_from_u64(10);
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &context->lower->rt, &problem));
+    assert(!induction.validate(body, head, plan).valid);
+    assert(induction.validate(body, head, induction.suggest(body, head)).valid);
+    body->ops.items[right] = original;
+    assert(induction.validate(body, head, plan).valid);
+}
+
+fn constant_bound(string header, string store, model.outcome expected, bool check_plan) void {
+    string[12] mut lines = {
+        "fn fill(u8 mut@ bytes) void {",
+        "",
+        "",
+        "    }",
+        "}",
+        "fn main() i32 {",
+        "    u8 mut@ own bytes = new(u8, 9);",
+        "    fill(bytes);",
+        "    del(bytes);",
+        "    return 0;",
+        "}",
+        "",
+    };
+    lines[1] = header;
+    lines[2] = store;
+    string[2] names = {"main", "fill"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == expected && verdict.termination == model.termination.none);
+    if (check_plan) {
+        check_constant_candidate(context);
+    }
+}
+
 fn main() i32 {
     copy_prefix("    i32 answer = copy_prefix(source, destination, 0);", false);
     copy_prefix("    i32 answer = copy_prefix(source, destination, 1);", true);
@@ -207,6 +262,20 @@ fn main() i32 {
     checked_bounds("    u64 i = copy(source, destination, 7, 4096);", model.outcome.proved);
     checked_bounds("    u64 i = copy(source, destination, 4096, 4097);", model.outcome.proved);
     checked_bounds("    u64 i = copy(source, destination, 4095, 4097);", model.outcome.incomplete);
+    string store = "        bytes[index] = 7;";
+    constant_bound("    for (u64 mut index = 0; index < 0; index++) {",
+        store, model.outcome.proved, false);
+    constant_bound("    for (u64 mut index = 0; index < 1; index++) {",
+        store, model.outcome.proved, false);
+    constant_bound("    for (u64 mut index = 0; index < 9; index++) {",
+        store, model.outcome.proved, true);
+    constant_bound("    for (u64 mut index = 0; index < 10; index++) {",
+        store, model.outcome.incomplete, false);
+    constant_bound("    for (i32 mut index = 0; index < 9; index++) {",
+        store, model.outcome.incomplete, false);
+    constant_bound(
+        "    for (u64 mut index = 18446744073709551613; index < 18446744073709551615; index++) {",
+        "        bytes[0] = 7;", model.outcome.proved, false);
     println("counted span proof ok");
     return 0;
 }
