@@ -60,6 +60,7 @@ struct state {
     u32 steps;
     u32 writes;
     data.table* globals;
+    ast.sym* last_scalar_extern;
     model.result result;
 }
 
@@ -481,10 +482,66 @@ fn terminal_call(fir.func* body, fir.rvalue value, frame mut* current, state mut
     return true;
 }
 
+fn checked_scalar_symbol(state mut* flow, ast.sym* symbol, diag.loc at) bool {
+    if (flow->last_scalar_extern == symbol) {
+        return true;
+    }
+    check.checker* checked = flow->globals->checked;
+    u64 count = checked == null ? 0 : check.check_sym_count(checked);
+    for (u64 mut i = 0; i < count; i += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        if (check.check_sym_at(checked, i) == symbol) {
+            flow->last_scalar_extern = symbol;
+            return true;
+        }
+    }
+    return fail(flow, model.reason.unsupported, at, false);
+}
+
+fn scalar_foreign_call(fir.func* body, fir.rvalue value, frame mut* current, state mut* flow,
+    diag.loc at, datum mut* returned) bool {
+    if (value.ops_len > MAX_STEPS - flow->steps) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    if (!foreign.returning(value) || !foreign.scalar(value.callee_sym->ty->elem)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    flow->steps += value.ops_len;
+    for (u32 mut i = 0; i < value.ops_len; i += 1) {
+        if (!foreign.scalar(value.callee_sym->ty->params[i])) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+    }
+    if (!checked_scalar_symbol(flow, value.callee_sym, at)) {
+        return false;
+    }
+    for (u32 mut i = 0; i < value.ops_len; i += 1) {
+        fir.operand item = fir.rvalue_operand(body, value, i);
+        diag.loc read_at = fir.operand_location(item, at);
+        if (!foreign.scalar(fir.operand_type(body, item)) ||
+            item.kind == fir.operand_kind.ok_move) {
+            return fail(flow, model.reason.unsupported, read_at, false);
+        }
+        datum mut argument = {};
+        if (!operand(body, item, current, flow, read_at, &argument)) {
+            return false;
+        }
+    }
+    // The foreign premise preserves caller facts. The result has unknown bits.
+    *returned = datum{};
+    return true;
+}
+
 fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     state mut* flow, diag.loc at, datum mut* returned) bool {
     if (value.callee == fir.callee_kind.cl_extern && flow->globals != null) {
-        return terminal_call(body, value, current, flow, at);
+        ast.sym* target = value.callee_sym;
+        if (target != null && target->ty != null && target->ty->is_noreturn) {
+            return terminal_call(body, value, current, flow, at);
+        }
+        return scalar_foreign_call(body, value, current, flow, at, returned);
     }
     if (value.callee != fir.callee_kind.cl_fn) {
         return fail(flow, model.reason.missing_summary, at, false);
