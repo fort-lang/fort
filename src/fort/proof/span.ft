@@ -141,16 +141,21 @@ fn initial_boolean(check.checker* ck, ast.node* init) datum {
     return datum{};
 }
 
-// Derive a global slot from the checked initial data at executable start.
-fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identity) bool {
+// Bind the global to its original checked layout.
+fn bind_global(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identity) bool {
     ast.sym* symbol = place_at.global;
     if (flow->globals == null || place_at.base != fir.base_kind.bk_global ||
-        place_at.proj_len != 0 || symbol == null || symbol->kind != ast.sym_kind.s_global ||
-        !symbol->mut0) {
+        symbol == null || symbol->kind != ast.sym_kind.s_global || !symbol->mut0) {
         return fail(flow, model.reason.unsupported, at, false);
     }
+    bool projected = place_at.proj_len != 0;
     bool boolean_slot = types.is_prim(symbol->ty, prim.prim_kind.prim_bool);
-    if (!boolean_slot && (!symbol->ty->is_own || !is_supported(symbol->ty))) {
+    if (projected) {
+        if (symbol->ty->kind != types.type_kind.k_struct &&
+            symbol->ty->kind != types.type_kind.k_array) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+    } else if (!boolean_slot && (!symbol->ty->is_own || !is_supported(symbol->ty))) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
@@ -163,13 +168,18 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
     while (row_index < flow->globals->rows.len) {
         data.storage row = flow->globals->rows[row_index];
         row_index += 1;
-        if (row.symbol == symbol && row.ty == symbol->ty &&
-            row.count == (boolean_slot ? 0 : 1)) {
-            datum mut value = {};
+        if (row.symbol != symbol || row.ty != symbol->ty) {
+            continue;
+        }
+        datum mut value = {};
+        if (row.unit->interface || row.init == null) {
+            return fail(flow, model.reason.invalid_candidate, at, false);
+        }
+        if (!projected) {
+            if (row.count != (boolean_slot ? 0 : 1)) {
+                return fail(flow, model.reason.body_identity, at, false);
+            }
             if (boolean_slot) {
-                if (row.unit->interface || row.init == null) {
-                    return fail(flow, model.reason.invalid_candidate, at, false);
-                }
                 value = initial_boolean(flow->globals->checked, row.init);
             } else {
                 data.leaf initial = flow->globals->leaves[row.first];
@@ -178,16 +188,23 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
                     return fail(flow, model.reason.invalid_candidate, at, false);
                 }
             }
-            if (!fresh(flow, row.ty, false, symbol->decl, identity)) {
-                return false;
-            }
-            flow->sources[*identity].global = symbol;
-            flow->sources[*identity].initialized = true;
-            flow->sources[*identity].value = value;
-            return true;
         }
+        if (!fresh(flow, row.ty, false, symbol->decl, identity)) {
+            return false;
+        }
+        flow->sources[*identity].global = symbol;
+        flow->sources[*identity].initialized = !projected;
+        flow->sources[*identity].value = value;
+        return true;
     }
     return fail(flow, model.reason.body_identity, at, false);
+}
+
+fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identity) bool {
+    if (place_at.proj_len != 0) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    return bind_global(flow, place_at, at, identity);
 }
 
 fn available(frame* current, state* flow, u32 slot) bool {
@@ -252,6 +269,57 @@ fn checked_access(state mut* flow, access.fact selected, types.node* ty, diag.lo
         flow->result.source = flow->sources[selected.source].created;
     }
     return true;
+}
+
+// Select one inline scalar slot without reading the value that it contains.
+fn global_projection(fir.func* body, fir.place place_at, types.node* target, frame* current,
+    state mut* flow, diag.loc at, access.fact mut* selected) bool {
+    if (!is_scalar(target)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    u32 mut identity = 0;
+    if (!bind_global(flow, place_at, at, &identity)) {
+        return false;
+    }
+    *selected = access.initial(flow->sources[identity].storage);
+    types.node* mut parent = selected->layout;
+    if (parent == null) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    for (u32 mut i = 0; i < place_at.proj_len; i += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        fir.projection part = fir.place_projection(body, place_at, i);
+        types.node* mut child = null;
+        u64 mut delta = 0;
+        if (part.kind == fir.proj_kind.pj_field && parent->kind == types.type_kind.k_struct) {
+            types.field member = types.field_at(parent, cast(part.field, u64));
+            child = member.ty;
+            delta = member.at;
+        } else if (part.kind == fir.proj_kind.pj_index && parent->kind == types.type_kind.k_array &&
+            available(current, flow, part.index)) {
+            induction.interval index = scalar_range(read_slot(current, flow, part.index));
+            if (!induction.is_exact(index) || index.first >= parent->len) {
+                return fail(flow, model.reason.unsupported, at, false);
+            }
+            child = parent->elem;
+            // The complete array size fits, and this index is less than its length.
+            delta = index.first * types.type_sizeof(child);
+        } else {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        u64 extent = selected->end - selected->offset;
+        if (!access.sized(child) || delta > extent || types.type_sizeof(child) > extent - delta) {
+            return fail(flow, model.reason.invalid_candidate, at, false);
+        }
+        selected->offset += delta;
+        selected->begin = selected->offset;
+        selected->end = selected->offset + types.type_sizeof(child);
+        parent = child;
+    }
+    selected->alignment = types.type_alignof(target);
+    return checked_access(flow, *selected, target, at, true);
 }
 
 /// Select an exact slot without reading the reference that it contains.
@@ -751,12 +819,14 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     types.node* target = fir.place_type(body, stmt->place);
     bool direct = model.direct(body, stmt->place);
     bool global = stmt->place.base == fir.base_kind.bk_global;
+    bool projected = global && stmt->place.proj_len != 0;
+    bool whole_global = global && !projected;
     u32 mut slot = direct ? current->slots[stmt->place.local].storage : 0;
-    if (global && !global_slot(flow, stmt->place, stmt->loc, &slot)) {
+    if (whole_global && !global_slot(flow, stmt->place, stmt->loc, &slot)) {
         return false;
     }
     if (stmt->kind == fir.stmt_kind.st_del) {
-        if ((!direct && !global) || !target->is_own || !flow->sources[slot].initialized) {
+        if ((!direct && !whole_global) || !target->is_own || !flow->sources[slot].initialized) {
             return fail(flow, model.reason.unsupported, stmt->loc, false);
         }
         datum old = flow->sources[slot].value;
@@ -804,7 +874,11 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     access.fact mut selected = {};
     bool indirect_slot = !direct && !global &&
         (slot != 0 || is_span(target) || (flow->globals != null && target->is_own));
-    if (indirect_slot) {
+    if (projected) {
+        if (!global_projection(body, stmt->place, target, current, flow, stmt->loc, &selected)) {
+            return false;
+        }
+    } else if (indirect_slot) {
         if (slot == 0 && !select_slot(body, stmt->place, current, flow, stmt->loc, &slot)) {
             return false;
         }
@@ -824,7 +898,7 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     if (direct && !slot_type(flow, target)) {
         return fail(flow, model.reason.unsupported, stmt->loc, false);
     }
-    if (direct || global || indirect_slot) {
+    if (direct || whole_global || indirect_slot) {
         access.fact held = access.initial(flow->sources[slot].storage);
         if (!live(flow, held, stmt->loc)) {
             return false;

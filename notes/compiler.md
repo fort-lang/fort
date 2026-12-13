@@ -1816,6 +1816,10 @@ came here.
   Later calls use their checked incoming state. Incoming code origins name canonical checked
   symbols. Unknown origin tags supply no incoming facts. Static provenance support does not
   establish general global effects or allocation-bearing library state.
+  For a direct projected scalar store, span replay selects inline struct fields and
+  exact array elements in the original global layout before it reads the right side.
+  It checks the same byte interval again at the store. The interval excludes reference slots.
+  Later reads of that interval require a scalar value proof.
 
 - **Finite code results keep boolean cases** (D17.22). `proof.targets` proposes a code symbol
   for each boolean input case. Its checker validates the complete return path for each case.
