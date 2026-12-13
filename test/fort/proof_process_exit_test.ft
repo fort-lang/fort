@@ -3,8 +3,11 @@
 //! stdout:
 //| process exit proof ok
 import check_env;
+import fort.ast;
 import fort.diag;
+import fort.fir;
 import fort.fir_verify;
+import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.program;
 import lower_env;
@@ -56,24 +59,28 @@ fn prepare_sources(check_env.env mut* context, string@ helpers, string entry,
     del(text.data);
 }
 
-fn expect(string@ helpers, string entry, string shutdown, model.outcome expected,
-    model.termination ending, u32 owner_line, string owner_file) void {
-    check_env.env mut* own context = check_env.make();
-    defer check_env.drop_made(move(context));
+fn prepare_execution(check_env.env mut* context, program.input mut* prepared,
+    string@ helpers, string entry, string shutdown) u64 {
     prepare_sources(context, helpers, entry, shutdown);
     if (!check_env.check_entry(context, "main.ft")) {
         eprintln(check_env.report_text(context, 0));
         panic("process exit source does not check");
     }
-    program.input mut* own prepared = program.make();
-    defer program.drop_made(move(prepared));
     fir_verify.runtime rt = fir_verify.runtime_of(&context->ck);
     program.failure mut why = {};
     assert(program.collect(&context->ck, &context->m.set, rt, prepared, &why));
-    u64 mut entry_index = 0;
-    while (program.bodies(prepared)[entry_index]->sym->name != "main") {
-        entry_index += 1;
-    }
+    u64 entry_index = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry_index < program.bodies(prepared).len);
+    return entry_index;
+}
+
+fn expect(string@ helpers, string entry, string shutdown, model.outcome expected,
+    model.termination ending, u32 owner_line, string owner_file) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry_index = prepare_execution(context, prepared, helpers, entry, shutdown);
     model.result verdict = program.prove_executable(prepared, entry_index);
     if (verdict.outcome != expected || verdict.termination != ending) {
         eprintln("proof outcome ", verdict.outcome, ", reason ", verdict.reason, ", termination ",
@@ -202,7 +209,132 @@ fn checks_counted_overflow_before_exit() void {
     expect(helpers[..], twice, SHUTDOWN, model.outcome.incomplete, model.termination.none, 0, "");
 }
 
+fn expect_foreign(string@ helpers, string entry, model.result expected) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry_index = prepare_execution(context, prepared, helpers, entry, SHUTDOWN);
+    model.result checked = program.prove_executable(prepared, entry_index);
+    bool matches = checked.outcome == expected.outcome && checked.reason == expected.reason &&
+        checked.termination == expected.termination && str.ends_with(checked.at.file, "main.ft") &&
+        (expected.at.line == 0 || checked.at.line == expected.at.line) &&
+        (expected.at.col == 0 || checked.at.col == expected.at.col) &&
+        (expected.related.line == 0 || (checked.related.line == expected.related.line &&
+            checked.related.col == expected.related.col &&
+            str.ends_with(checked.related.file, "main.ft")));
+    if (!matches) {
+        eprintln("foreign call proof gave ", checked.outcome, " ", checked.reason, " ",
+            checked.termination, " at ", checked.at.file, ":", checked.at.line, ":", checked.at.col,
+            " related ", checked.related.line, ":", checked.related.col);
+    }
+    assert(matches);
+}
+
+fn foreign_returns_preserve_owners_and_supply_unknown_scalars() void {
+    string[2] calls = {"extern fn scalar(i32 first, i32 second) i32;",
+        "extern fn scalar_zero() i32;"};
+    expect_foreign(calls[..],
+        "fn main() i32 { i32 status = scalar(1, scalar_zero()); libc.exit(status); }",
+        model.result{.outcome = model.outcome.proved, .termination = model.termination.process_exit,
+            .at = diag.loc{.line = 4, .col = 65}});
+    string[4] release_lines = {calls[0], "fn main() i32 {",
+        "    i32 mut* own item = new(i32);", "    scalar(1, 2);"};
+    expect_foreign(release_lines[..], "    del(item); libc.exit(0); }",
+        model.result{.outcome = model.outcome.proved,
+            .termination = model.termination.process_exit});
+    expect_foreign(calls[..],
+        "fn main() i32 { i32 mut* own item = new(i32); scalar(1, 2); libc.exit(7); }",
+        model.result{.outcome = model.outcome.violation, .reason = model.reason.owner_obligation,
+            .at = diag.loc{.line = 4, .col = 70}, .related = diag.loc{.line = 4, .col = 30}});
+    expect_foreign(calls[..],
+        "fn main() i32 { if (scalar(1, 2) == 0) { libc.exit(0); } libc.exit(1); }",
+        model.result{.outcome = model.outcome.incomplete, .reason = model.reason.unsupported,
+            .at = diag.loc{.line = 4, .col = 17}});
+}
+
+fn the_first_bad_scalar_read_stops_the_call() void {
+    string[6] lines = {"extern fn scalar(i32 first, i32 second) i32;",
+        "fn main() i32 {", "    i32 mut* own owner = new(i32);", "    i32* stale = owner;",
+        "    i32* empty = null;", "    del(owner);"};
+    expect_foreign(lines[..], "    libc.exit(scalar(*stale, *empty));\n}",
+        model.result{.outcome = model.outcome.violation, .reason = model.reason.released_source,
+            .at = diag.loc{.line = 8, .col = 22}, .related = diag.loc{.line = 7, .col = 5}});
+}
+
+fn other_foreign_signatures_stay_incomplete() void {
+    string[4] declarations = {"extern fn scalar(i32* input) i32;",
+        "extern fn scalar(i32 input) i32*;", "extern fn scalar(i32 input, ...) i32;",
+        "extern fn scalar(u64 input) i32;"};
+    string[4] entries = {"fn main() i32 { i32 item = 7; scalar(&item); libc.exit(0); }",
+        "fn main() i32 { scalar(7); libc.exit(0); }",
+        "fn main() i32 { scalar(7, 8); libc.exit(0); }",
+        "fn main() i32 { scalar(7); libc.exit(0); }"};
+    u32[4] columns = {37, 23, 23, 23};
+    for (u64 mut i = 0; i < declarations.len; i += 1) {
+        expect_foreign(declarations[i..i + 1], entries[i],
+            model.result{.outcome = model.outcome.incomplete, .reason = model.reason.unsupported,
+                .at = diag.loc{.line = 3, .col = columns[i]}});
+    }
+}
+
+fn a_defined_call_checks_its_body() void {
+    string[4] lines = {"fn scalar(i32 input) i32 {",
+        "    i32 mut* own owner = new(i32); i32* view = owner;",
+        "    del(owner);",
+        "    return *view; }"};
+    expect_foreign(lines[..], "fn main() i32 { libc.exit(scalar(0)); }",
+        model.result{.outcome = model.outcome.violation, .reason = model.reason.released_source,
+            .at = diag.loc{.line = 5, .col = 12}, .related = diag.loc{.line = 4, .col = 5}});
+}
+
+fn a_matching_declaration_needs_a_checked_identity() void {
+    string[6] lines = {"extern fn scalar(i32 input) i32;", "fn main() i32 {",
+        "    scalar(1);", "    scalar(2);", "    libc.exit(0);", "}"};
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 index = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
+    assert(program.prove_executable(prepared, index).termination == model.termination.process_exit);
+    fir.func mut* body = &prepared->code.funcs.items[index];
+    fir.statement mut* mut second = null;
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement mut* stmt = &body->blocks.items[block].statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call &&
+                stmt->value.callee_sym->name == "scalar" && stmt->loc.line == 5) {
+                second = stmt;
+            }
+        }
+    }
+    assert(second != null);
+    ast.sym* original = second->value.callee_sym;
+    ast.sym mut copy = *original;
+    ast.arena mut* own nodes = ast.arena_make();
+    defer ast.arena_drop_made(move(nodes));
+    ast.node mut* declaration = ast.ast_new(nodes, ast.ast_kind.k_fn_decl, copy.decl);
+    declaration->flags = copy.node->flags;
+    declaration->name = copy.name;
+    declaration->ty = copy.ty;
+    declaration->sym = &copy;
+    copy.node = declaration;
+    second->value.callee_sym = &copy;
+    assert(foreign.returning(second->value));
+    model.result checked = program.prove_executable(prepared, index);
+    second->value.callee_sym = original;
+    assert(checked.outcome == model.outcome.incomplete &&
+        checked.reason == model.reason.unsupported && checked.at.line == 5 &&
+        checked.at.col == 11);
+}
+
 fn main() i32 {
+    a_matching_declaration_needs_a_checked_identity();
+    foreign_returns_preserve_owners_and_supply_unknown_scalars();
+    the_first_bad_scalar_read_stops_the_call();
+    other_foreign_signatures_stay_incomplete();
+    a_defined_call_checks_its_body();
     checks_active_owners_at_exit();
     applies_only_completed_defers();
     stops_before_a_pending_result();

@@ -872,6 +872,10 @@ came here.
   Each body certificate permits 1,024 statements and terminators together.
 - **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).
   `proof.program.prove_executable` starts from checked initial module data.
+  A returning extern needs an admitted declaration with fixed `i32` inputs and an `i32` result.
+  Replay charges each entry of the checked symbol search. It saves one exact hit.
+  It charges and checks arguments in FIR order. The foreign premise preserves caller facts.
+  The destination receives an initialized scalar with unknown value.
   It tracks supported own pointer and span globals in the same storage table as frame slots.
   A direct Boolean global uses its checked initializer and keeps writes at the same identity.
   A write by a checked callee persists after return. An unknown value cannot select a switch arm.
