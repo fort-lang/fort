@@ -1812,6 +1812,12 @@ came here.
   `std.libc.mmap` declaration from the same checked program. It verifies the size guard,
   the call operands, the failure test, and each return. A non-null result reserves at least
   the checked extent. The relation supplies no page access or owner.
+  `proof.program.c_string_view` binds the selected `std.str.from_cstr` body and `std.libc.strlen`.
+  It checks both returns and the exact pointer and bounds of the slice.
+  A proved null argument gives the empty string.
+  The concrete transfer needs a caller-proved first NUL and live access through that byte.
+  The result keeps the source identity and ends before the NUL.
+  Startup replay still needs to establish the argument vector and C-string premises.
   The input also retains selected module data with checked symbols, types, folded values,
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row

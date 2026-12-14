@@ -1,0 +1,230 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| C-string prepared bindings ok
+import check_env;
+import fort.ast;
+import fort.fir;
+import fort.fir_verify;
+import fort.modules;
+import fort.proof.c_string;
+import fort.proof.data;
+import fort.proof.foreign;
+import fort.proof.model;
+import fort.proof.program;
+import fort.scope;
+import modules_env;
+
+enum conversion_kind { standard, absent, empty }
+
+fn load(check_env.env mut* context, conversion_kind conversion, string libc) void {
+    modules_env.std_dir(&context->m, "std");
+    modules_env.add(&context->m, "std/libc.ft", libc);
+    switch (conversion) {
+    case conversion_kind.standard:
+        modules_env.add3(&context->m, "std/str.ft",
+            "import std.libc;\nfn from_cstr(char* p) string {\n",
+            "    if (p == null) { string zero = {}; return zero; }\n",
+            "    return cast(p[0..libc.strlen(p)], string);\n}\n");
+    case conversion_kind.absent:
+        modules_env.add(&context->m, "std/str.ft",
+            "fn decoy() string { string zero = {}; return zero; }\n");
+    case conversion_kind.empty:
+        modules_env.add(&context->m, "std/str.ft",
+            "fn from_cstr(char* p) string { string zero = {}; return zero; }\n");
+    }
+    modules_env.add(&context->m, "std/other.ft",
+        "fn from_cstr(char* p) string { string zero = {}; return zero; }\n");
+    check_env.add(context, "main.ft",
+        "import std.str;\nimport std.libc;\nimport std.other;\nfn main() i32 { return 0; }\n");
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the binding fixture does not check");
+    }
+}
+
+fn collect(check_env.env mut* context, program.input mut* prepared) void {
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+}
+
+fn rejected(c_string.relation actual, model.reason expected) void {
+    assert(actual.verdict.outcome == model.outcome.incomplete);
+    assert(actual.verdict.reason == expected);
+    assert(actual.body == null && actual.strlen == null);
+    assert(actual.origin.file.len == 0 && actual.origin.line == 0);
+}
+
+fn missing_standard_names() void {
+    check_env.env mut* own no_conversion = check_env.make();
+    defer check_env.drop_made(move(no_conversion));
+    load(no_conversion, conversion_kind.absent,
+        "extern fn strlen(char* p) u64;\n");
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    collect(no_conversion, prepared);
+    assert(modules.find(&no_conversion->m.set, "std.str") != null);
+    rejected(program.c_string_view(prepared, &no_conversion->ck), model.reason.missing_summary);
+
+    check_env.env mut* own no_strlen = check_env.make();
+    defer check_env.drop_made(move(no_strlen));
+    load(no_strlen, conversion_kind.empty,
+        "extern fn alternate_length(char* p) u64;\n");
+    collect(no_strlen, prepared);
+    modules.module* strings = modules.find(&no_strlen->m.set, "std.str");
+    ast.sym* wrapper = scope.find(&strings->names, "from_cstr")->node->sym;
+    assert(program.find(prepared, wrapper) < program.bodies(prepared).len);
+    rejected(program.c_string_view(prepared, &no_strlen->ck), model.reason.missing_summary);
+}
+
+fn refuse_module(program.input* prepared, check_env.env* context) void {
+    rejected(program.c_string_view(prepared, &context->ck), model.reason.missing_summary);
+}
+
+fn reject_unavailable_module(program.input* prepared, check_env.env mut* context,
+    string name) void {
+    modules.module* selected = modules.find(&context->m.set, name);
+    assert(selected != null);
+    modules.module mut* unit = context->m.set.modules.items[selected->index];
+    assert(unit->selected && !unit->interface && !unit->outside && modules.trusted(unit));
+
+    unit->selected = false;
+    refuse_module(prepared, context);
+    unit->selected = true;
+    unit->interface = true;
+    refuse_module(prepared, context);
+    unit->interface = false;
+    unit->outside = true;
+    refuse_module(prepared, context);
+    unit->outside = false;
+    u32 flags = unit->ast->flags;
+    unit->ast->flags = flags & ~ast.FLAG_TRUSTED;
+    assert(!modules.trusted(unit));
+    refuse_module(prepared, context);
+    unit->ast->flags = flags;
+    assert(program.c_string_view(prepared, &context->ck).verdict.outcome == model.outcome.proved);
+}
+
+fn reject_replaced_declaration(program.input mut* prepared, check_env.env* context,
+    c_string.relation checked) void {
+    u64 id = program.find(prepared, checked.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 non_null = fir.block_at(body, 0)->term.otherwise;
+    fir.statement mut* call = &fir.block_mut(body, non_null)->statements.items[1];
+    ast.node mut* selected = checked.strlen->node;
+    ast.sym mut* original = selected->sym;
+    ast.sym mut* own alternate = new(ast.sym);
+    defer del(alternate);
+    *alternate = *original;
+
+    selected->sym = alternate;
+    call->value.callee_sym = alternate;
+    assert(foreign.admitted(call->value));
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &prepared->rt, &problem));
+    rejected(program.c_string_view(prepared, &context->ck), model.reason.missing_summary);
+
+    selected->sym = original;
+    call->value.callee_sym = original;
+    assert(program.c_string_view(prepared, &context->ck).strlen == cast(original, ast.sym*));
+}
+
+fn reject_replaced_body(program.input mut* prepared, check_env.env* context,
+    c_string.relation checked) void {
+    u64 id = program.find(prepared, checked.body->sym);
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(id != entry && id < prepared->refs.len && entry < prepared->refs.len);
+    assert(prepared->refs[id] == checked.body);
+
+    prepared->refs[id] = prepared->refs[entry];
+    c_string.relation replaced = program.c_string_view(prepared, &context->ck);
+    rejected(replaced, model.reason.body_identity);
+    assert(replaced.verdict.at.line == checked.body->sym->decl.line);
+    prepared->refs[id] = checked.body;
+
+    prepared->ready = false;
+    rejected(program.c_string_view(prepared, &context->ck), model.reason.body_identity);
+    prepared->ready = true;
+    assert(program.c_string_view(prepared, &context->ck).body == checked.body);
+}
+
+fn reject_missing_body(check_env.env mut* context, ast.sym* wrapper) void {
+    fir.module mut* own code = fir.module_make();
+    defer fir.module_drop_made(move(code));
+    data.collect(&context->ck, &context->m.set, code);
+    fir_verify.runtime premises = fir_verify.runtime_of(&context->ck);
+    program.failure mut why = {};
+    ast.sym* entry = check_env.sym_main(context, "main");
+    assert(program.append(&context->ck, entry->node, &premises, code, &why));
+    program.input mut* own partial = program.make();
+    defer program.drop_made(move(partial));
+    assert(program.prepare_checked(&context->ck, move(*code), premises, partial, &why));
+    assert(program.bodies(partial).len == 1 && program.find(partial, wrapper) == 1);
+    c_string.relation missing = program.c_string_view(partial, &context->ck);
+    rejected(missing, model.reason.body_identity);
+    assert(missing.verdict.at.file == wrapper->decl.file);
+    assert(missing.verdict.at.line == wrapper->decl.line);
+}
+
+fn reject_matching_body_symbols(program.input mut* prepared, check_env.env* context,
+    c_string.relation checked) void {
+    u64 id = program.find(prepared, checked.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    ast.sym* original = body->sym;
+    modules.module* other = modules.find(&context->m.set, "std.other");
+    ast.sym* decoy = scope.find(&other->names, "from_cstr")->node->sym;
+    assert(decoy != original && decoy->ty == original->ty);
+    assert(program.find(prepared, decoy) < program.bodies(prepared).len);
+    body->sym = decoy;
+    fir_verify.violation mut problem = {};
+    assert(!fir_verify.find_violation(body, &prepared->rt, &problem));
+    rejected(program.c_string_view(prepared, &context->ck), model.reason.body_identity);
+    body->sym = original;
+
+    ast.node mut* selected = original->node;
+    ast.sym mut* saved = selected->sym;
+    ast.sym mut* own clone = new(ast.sym);
+    defer del(clone);
+    *clone = *original;
+    selected->sym = clone;
+    body->sym = clone;
+    assert(!fir_verify.find_violation(body, &prepared->rt, &problem));
+    rejected(program.c_string_view(prepared, &context->ck), model.reason.missing_summary);
+    body->sym = original;
+    selected->sym = saved;
+
+    c_string.relation restored = program.c_string_view(prepared, &context->ck);
+    assert(restored.verdict.outcome == model.outcome.proved && restored.body == checked.body);
+}
+
+fn checked_binding() void {
+    string libc = "extern fn strlen(char* p) u64;\n";
+    check_env.env mut* own first = check_env.make();
+    defer check_env.drop_made(move(first));
+    load(first, conversion_kind.standard, libc);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    collect(first, prepared);
+    c_string.relation checked = program.c_string_view(prepared, &first->ck);
+    assert(checked.verdict.outcome == model.outcome.proved);
+    assert(checked.body != null && checked.strlen != null);
+
+    check_env.env mut* own second = check_env.make();
+    defer check_env.drop_made(move(second));
+    load(second, conversion_kind.standard, libc);
+    rejected(program.c_string_view(prepared, &second->ck), model.reason.body_identity);
+    reject_unavailable_module(prepared, first, "std.str");
+    reject_unavailable_module(prepared, first, "std.libc");
+    reject_replaced_declaration(prepared, first, checked);
+    reject_replaced_body(prepared, first, checked);
+    reject_matching_body_symbols(prepared, first, checked);
+    reject_missing_body(first, checked.body->sym);
+}
+
+fn main() i32 {
+    missing_standard_names();
+    checked_binding();
+    println("C-string prepared bindings ok");
+    return 0;
+}

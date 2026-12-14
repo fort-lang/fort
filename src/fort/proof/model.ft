@@ -1,5 +1,6 @@
 /// Defines the bounded call proof subset of spec/ownership-proof.md.
 import fort.ast;
+import fort.consts;
 import fort.diag;
 import fort.fir;
 import fort.prim;
@@ -793,6 +794,29 @@ fn borrowed(types.node* ty) bool {
 fn direct(fir.func* body, fir.place at) bool {
     return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
         at.proj_len == 0;
+}
+
+fn local_assignment(fir.func* body, fir.statement* stmt, fir.rvalue_kind kind, u32 count) bool {
+    return stmt->kind == fir.stmt_kind.st_assign && direct(body, stmt->place) &&
+        stmt->value.kind == kind && stmt->value.ops_len == count;
+}
+
+fn copies_local(fir.func* body, fir.operand item, u32 local) bool {
+    return item.kind == fir.operand_kind.ok_copy && direct(body, item.place) &&
+        item.place.local == local;
+}
+
+fn true_switch_edge(fir.func* body, fir.terminator term, u32 condition, u32 mut* yes) bool {
+    if (term.kind != fir.term_kind.tk_switch || term.arms_len != 1 ||
+        !copies_local(body, term.cond, condition)) {
+        return false;
+    }
+    fir.arm arm_at = fir.term_arm(body, &term, 0);
+    if (!consts.cv_eq(arm_at.value, consts.cv_from_bool(true))) {
+        return false;
+    }
+    *yes = arm_at.target;
+    return true;
 }
 
 fn location(fir.func* body) diag.loc {

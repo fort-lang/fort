@@ -380,6 +380,11 @@ bullet at a time and without a rewrite.
 
 ## 4. fort module tests
 
+- `run_tests.py` passes `FORT_TEST_SOURCE_ROOT` and `FORT_TEST_STD_DIR` to test executables.
+  These paths name the checkout and the configured standard root.
+  The C-string fixtures assemble Darwin and Linux source roots in their scratch directories.
+  The source module corpus runs the debug and release fixtures.
+  The archive corpus uses debug artifacts and runs the debug fixture.
 - **A `test/fort` suite that checks two sources must reopen its environment between them.** A
   module set answers a path it has already loaded from the tree that load left, so a second
   `check_env.check_src` over one environment silently re-checks the first source and its

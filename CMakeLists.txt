@@ -707,12 +707,14 @@ set_tests_properties(library-compiler PROPERTIES
 # test with a `link:` file builds its entry with `-c` and links the object with the C file. With
 # `--use` that object holds the entry unit alone, and the link of the C file finds no code of the
 # libraries, so this run leaves the test out. The shards of fort-modules run it.
+# The release C-string suite uses source builds. These archives use debug mode.
 add_test(NAME fort-modules-libraries
     COMMAND ${FORT_MODULE_TEST_COMMAND}
             --use "std=${FORT_LIBRARY_WORK}/std.flib"
             --use "fort=${FORT_LIBRARY_WORK}/fort.flib"
             --cache-dir "${FORT_LIBRARY_WORK}/cache"
-            --exclude-exact heap_layout_test.ft)
+            --exclude-exact heap_layout_test.ft
+            --exclude-exact proof/c_string_release_test.ft)
 set_tests_properties(fort-modules-libraries PROPERTIES
     LABELS "fort;libraries"
     FIXTURES_REQUIRED fort_libraries

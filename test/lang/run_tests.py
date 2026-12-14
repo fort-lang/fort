@@ -1613,6 +1613,8 @@ def execute(config, test):
         run_proc = None
         if compile_proc.returncode == 0 and linked:
             argv = config.runner + [prog] + test.args
+            env["FORT_TEST_SOURCE_ROOT"] = str(ROOT.parent.parent)
+            env["FORT_TEST_STD_DIR"] = config.std_dir
             run_proc = run_process(argv, workdir, env, config.timeout, test.stdin)
             procs.append(run_proc)
         verdict, reason = judge_run(test, compile_proc, link_proc, run_proc)

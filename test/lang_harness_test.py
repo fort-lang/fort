@@ -100,6 +100,25 @@ class CheckCommandTest(unittest.TestCase):
                          ["--fir-after=lower", "--release", "t.ft"])
 
 
+class RuntimeRootsTest(unittest.TestCase):
+    def test_run_gets_the_checkout_and_configured_standard_root(self):
+        with tempfile.TemporaryDirectory(prefix="fort-harness-roots-") as scratch:
+            root = Path(scratch)
+            std_dir = str(root / "selected std")
+            fort = root / "fort"
+            program = ("#!/usr/bin/env python3\nimport os\n"
+                       "print(os.environ['FORT_TEST_SOURCE_ROOT'])\n"
+                       "print(os.environ['FORT_TEST_STD_DIR'])\n")
+            fort.write_text("#!/usr/bin/env python3\nfrom pathlib import Path\nimport sys\n"
+                            "out = Path(sys.argv[sys.argv.index('-o') + 1])\n"
+                            f"out.write_text({program!r})\nout.chmod(0o755)\n",
+                            encoding="utf-8")
+            fort.chmod(0o755)
+            configured = run_tests.Config(root=root, fort=str(fort), std_dir=std_dir)
+            test = run_tests.Test("roots.ft", "roots.ft", "run", kind="run",
+                                  stdout=f"{REPOSITORY}\n{std_dir}\n".encode())
+            self.assertEqual(run_tests.execute(configured, test).verdict, "PASS")
+
 MEMMOVE_CALL = ("  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t1, ptr align 8 %t0, "
                 "i64 16, i1 false)")
 MEMCPY_CALL = ("  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %t1, ptr align 8 %t0, "
