@@ -2025,6 +2025,9 @@ came here.
   Standalone scalar proposals and validation charge reached operations and relation probes.
   They share the same budget size. Validation reports exhaustion at the first uncharged operation.
   A counted span path check uses a work limit before it supplies a widened index.
+  A counted path with global scalar stores replays each iteration with its exact index.
+  It checks the successor and the unchanged bound on each back edge.
+  It charges each body operation and each repeated comparison and branch.
   Loop selection uses an explicit stack. Scalar, raw, and span replay charge each statement and
   terminator to a step budget. Scalar alternatives share the same budget. Scalar, raw, and span
   calls share the budget with their callers. Step, frame, state, and split limits apply independently
