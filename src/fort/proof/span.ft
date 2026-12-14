@@ -1136,6 +1136,48 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
     return true;
 }
 
+fn repeat_exact(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
+    frame mut* current, state mut* flow, u64 start, u64 count) bool {
+    fir.statement* compare = fir.block_statement(body, head, 0);
+    fir.terminator* branch = &fir.block_at(body, head)->term;
+    fir.operand counter = fir.rvalue_operand(body, compare->value, 0);
+    fir.operand bound = fir.rvalue_operand(body, compare->value, 1);
+    for (u64 mut index = start; index < count; index += 1) {
+        if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
+            return false;
+        }
+        if (flow->result.termination != model.termination.none) {
+            return true;
+        }
+        datum mut step = {};
+        datum mut limit = {};
+        if (!operand(body, counter, current, flow, branch->loc, &step) ||
+            !operand(body, bound, current, flow, branch->loc, &limit)) {
+            return false;
+        }
+        // The current index is below count, so its expected successor fits.
+        if (!step.known || step.integer != index + 1 || !limit.known || limit.integer != count) {
+            return fail(flow, model.reason.unsupported, branch->loc, false);
+        }
+        if (step.integer == count) {
+            return true;
+        }
+        if (!charge(flow, compare->loc) || !apply(bodies, body, compare, current, flow) ||
+            !charge(flow, branch->loc)) {
+            return false;
+        }
+        datum mut condition = {};
+        if (!operand(body, branch->cond, current, flow, branch->loc, &condition)) {
+            return false;
+        }
+        if (!condition.known ||
+            boolean_target(body, branch, condition.integer != 0) != plan.enters) {
+            return fail(flow, model.reason.unsupported, branch->loc, false);
+        }
+    }
+    return true;
+}
+
 fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
     induction.checked_path* path, frame mut* current, state mut* flow) bool {
     diag.loc at = fir.block_at(body, head)->term.loc;
@@ -1147,6 +1189,9 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
     }
     if (!start.known || !count.known || start.integer >= count.integer) {
         return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (path->exact) {
+        return repeat_exact(bodies, body, head, plan, current, flow, start.integer, count.integer);
     }
     if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
         return false;

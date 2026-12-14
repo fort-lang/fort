@@ -69,6 +69,7 @@ struct candidate {
 
 struct checked_path {
     bool valid;
+    bool exact;
     bool[model.MAX_LOCALS] assigned;
 }
 
@@ -136,7 +137,7 @@ fn check_edge(fir.terminator* term) bool {
 
 fn scalar_store(fir.func* body, fir.place destination, bool direct) bool {
     types.node* ty = fir.place_type(body, destination);
-    if (direct) {
+    if (direct || (destination.base == fir.base_kind.bk_global && destination.proj_len != 0)) {
         return model.scalar(ty) || types.is_prim(ty, prim.prim_kind.prim_bool);
     }
     if (destination.base != fir.base_kind.bk_local || destination.proj_len != 1 ||
@@ -197,6 +198,7 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
         return checked_path{};
     }
     checked_path mut path = {};
+    bool mut span_write = false;
     bool mut@ visited = visits.acquire_marks(scratch, body);
     model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
     u32 mut marked = 0;
@@ -233,10 +235,14 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
                     return checked_path{};
                 }
                 path.assigned[slot] = true;
+            } else if (stmt->place.base == fir.base_kind.bk_global) {
+                path.exact = true;
+            } else {
+                span_write = true;
             }
         }
         block = term->target;
     }
-    path.valid = path.assigned[plan.index];
+    path.valid = path.assigned[plan.index] && !(path.exact && span_write);
     return path;
 }
