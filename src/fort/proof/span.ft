@@ -32,6 +32,8 @@ struct datum {
 
 struct cell {
     bool active;
+    access.fact held_projection;
+    fir.statement* projected_store;
     u32 storage;
     u32 held_boolean;
     access.fact held_status;
@@ -39,7 +41,18 @@ struct cell {
     u32 array_statement;
 }
 
+struct projected_use {
+    fir.statement* address;
+    fir.statement* store;
+    bool repeated;
+}
+
+struct projected_body {
+    projected_use mut@ own uses;
+}
+
 struct frame {
+    u64 body_index;
     u32 statement;
     cell[model.MAX_LOCALS] slots;
 }
@@ -62,6 +75,7 @@ struct state {
     bool mut@ checked;
     model.overwrite_facts overwrites;
     visits.cache mut* visits;
+    projected_body mut@ projected;
     u64 depth;
     ast.sym* status_accessor;
     u32 status_storage;
@@ -534,6 +548,229 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
     return true;
 }
 
+fn local_dereference(fir.func* body, fir.place place_at) bool {
+    return place_at.base == fir.base_kind.bk_local && place_at.local < fir.local_count(body) &&
+        place_at.proj_len == 1 &&
+        fir.place_projection(body, place_at, 0).kind == fir.proj_kind.pj_deref;
+}
+
+fn position(diag.loc at) u64 {
+    return at.line == 0 || at.col == 0 ? 0 : (cast(at.line, u64) << 32) | cast(at.col, u64);
+}
+
+fn inline_global(ast.node* mut n, model.summary_budget mut* work) ast.sym* {
+    while (n != null && model.charge_summary(work, 1, n->loc)) {
+        if (n->sym != null && n->sym->kind == ast.sym_kind.s_global &&
+            (n->kind == ast.ast_kind.k_ident || n->kind == ast.ast_kind.k_field)) {
+            return n->sym;
+        }
+        if (n->kind != ast.ast_kind.k_field && n->kind != ast.ast_kind.k_index) {
+            break;
+        }
+        n = n->a;
+    }
+    return null;
+}
+
+fn remember_assignment(ast.node* n, string file, model.key_index mut* targets,
+    model.summary_budget mut* work) bool {
+    if (n->kind != ast.ast_kind.k_assign || n->loc.file != file || position(n->loc) == 0) {
+        return true;
+    }
+    u64 key = position(n->loc);
+    model.key_node mut* prior = model.completed_key(targets, key);
+    if (prior != null) {
+        prior->value = 0;
+        return true;
+    }
+    ast.sym* root = inline_global(n->a, work);
+    ast.sym* lhs_symbol = n->a == null ? null : n->a->sym;
+    u64 lhs = root != null && lhs_symbol != root && n->a->loc.file == file ?
+        position(n->a->loc) : 0;
+    model.key_node origin = {.key = key, .value = lhs, .right = cast(root, u64)};
+    return model.remember_leaf(targets, origin, work, n->loc);
+}
+
+struct assignment_cursor {
+    ast.node* node_at;
+    u64 child;
+}
+
+fn assignment_child(ast.node* n, u64 index) ast.node* {
+    u64 listed = ast.ast_len(n);
+    if (index < listed) {
+        return ast.ast_child(n, index);
+    }
+    switch (index - listed) {
+    case 0:
+        return n->a;
+    case 1:
+        return n->b;
+    case 2:
+        return n->c;
+    default:
+        return n->d;
+    }
+}
+
+fn assignment_positions(ast.node* mut n, string file, model.key_index mut* targets,
+    model.summary_budget mut* work) bool {
+    u64 limit = work->left;
+    assignment_cursor mut@ own mut pending = new(assignment_cursor, limit < 16 ? limit : 16);
+    defer del(pending);
+    u64 mut depth = 0;
+    while (n != null || depth != 0) {
+        if (n == null) {
+            assignment_cursor mut* parent = &pending[depth - 1];
+            if (parent->child == ast.ast_len(parent->node_at) + 4) {
+                depth -= 1;
+            } else {
+                n = assignment_child(parent->node_at, parent->child);
+                parent->child += 1;
+            }
+            continue;
+        }
+        if (!model.charge_summary(work, 1, n->loc)) {
+            return false;
+        }
+        if (n->kind == ast.ast_kind.k_compile_if) {
+            bool take_then = (n->flags & ast.FLAG_SELECT_THEN) != 0;
+            if ((n->flags & ast.FLAG_SELECT_DONE) == 0 || (take_then && n->b == null)) {
+                work->at = n->loc;
+                return false;
+            }
+            n = take_then ? n->b : n->c;
+            continue;
+        }
+        if (!remember_assignment(n, file, targets, work)) {
+            return false;
+        }
+        // Each pending cursor belongs to a charged source node.
+        if (depth == pending.len) {
+            u64 capacity = pending.len > limit / 2 ? limit : 2 * pending.len;
+            assignment_cursor mut@ own grown = new(assignment_cursor, capacity);
+            for (u64 mut i = 0; i < depth; i += 1) {
+                grown[i] = pending[i];
+            }
+            del(pending);
+            pending = move(grown);
+        }
+        pending[depth] = assignment_cursor{.node_at = n};
+        depth += 1;
+        n = null;
+    }
+    return true;
+}
+
+fn index_projected(fir.func* body, projected_use mut@ uses, model.summary_budget mut* work,
+    diag.loc at) bool {
+    if (body->sym == null || body->sym->node == null) {
+        return true;
+    }
+    // Program collection keeps the checked declaration that produced this body.
+    ast.node* decl = body->sym->node;
+    string file = decl->loc.file;
+    if (file == "" || decl->kind != ast.ast_kind.k_fn_decl ||
+        cast(decl->sym, ast.sym*) != body->sym) {
+        return true;
+    }
+    model.key_index mut* own targets = new(model.key_index);
+    defer model.drop_keys(move(targets));
+    if (!assignment_positions(decl->b, file, targets, work)) {
+        return false;
+    }
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        if (!model.charge_summary(work, 1, at)) {
+            return false;
+        }
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (!model.charge_summary(work, 1, stmt->loc)) {
+                return false;
+            }
+            if (stmt->kind != fir.stmt_kind.st_assign ||
+                stmt->place.base != fir.base_kind.bk_local) {
+                continue;
+            }
+            projected_use mut* use_at = &uses[stmt->place.local];
+            if (stmt->place.proj_len == 0 && stmt->value.kind == fir.rvalue_kind.rv_addr) {
+                use_at->repeated = use_at->repeated || use_at->address != null;
+                use_at->address = stmt;
+            } else if (local_dereference(body, stmt->place)) {
+                use_at->repeated = use_at->repeated || use_at->store != null;
+                use_at->store = stmt;
+            }
+        }
+    }
+    for (u64 mut i = 0; i < uses.len; i += 1) {
+        projected_use mut* use_at = &uses[i];
+        fir.statement* address = use_at->address;
+        fir.statement* store = use_at->store;
+        if (use_at->repeated || address == null || store == null || address->stmt == 0 ||
+            address->stmt != store->stmt || address->loc.file != file || store->loc.file != file ||
+            address->value.place.base != fir.base_kind.bk_global) {
+            use_at->store = null;
+            continue;
+        }
+        model.key_node* target = model.completed_key(targets, position(store->loc));
+        diag.loc created = fir.local_at(body, cast(i, u32))->loc;
+        if (target == null || target->value == 0 || target->value != position(address->loc) ||
+            created.file != file || target->value != position(created) ||
+            target->right != cast(address->value.place.global, u64)) {
+            use_at->store = null;
+        }
+    }
+    return true;
+}
+
+fn drop_projected(projected_body row) void {
+    del(row.uses);
+}
+
+fn projected_consumer(fir.func* body, fir.statement* address, frame* current,
+    state mut* flow, fir.statement* mut* store) bool {
+    if (current->body_index >= flow->projected.len) {
+        return fail(flow, model.reason.unsupported, address->loc, false);
+    }
+    projected_body mut* row = &flow->projected[current->body_index];
+    if (row->uses.len == 0) {
+        model.summary_budget mut work = {.left = cast(MAX_STEPS - flow->steps, u64)};
+        u32 count = fir.local_count(body);
+        if (!model.charge_summary(&work, 2 * cast(count, u64), address->loc)) {
+            return fail(flow, model.reason.limit, work.at, false);
+        }
+        projected_use mut@ own uses = new(projected_use, count);
+        defer del(uses);
+        if (!index_projected(body, uses[..], &work, address->loc)) {
+            return fail(flow, work.exhausted ? model.reason.limit : model.reason.unsupported,
+                work.at, false);
+        }
+        flow->steps = MAX_STEPS - cast(work.left, u32);
+        del(row->uses);
+        row->uses = move(uses);
+    }
+    projected_use saved = row->uses[address->place.local];
+    if (saved.address != address || saved.store == null) {
+        return fail(flow, model.reason.unsupported, address->loc, false);
+    }
+    *store = saved.store;
+    return true;
+}
+
+fn projected_hold(fir.func* body, fir.place place_at, frame* current,
+    fir.statement* store) access.fact {
+    if (!local_dereference(body, place_at)) {
+        return access.fact{};
+    }
+    cell* item = &current->slots[place_at.local];
+    if (!item->active || item->projected_store == null ||
+        item->projected_store->stmt != current->statement ||
+        (store != null && item->projected_store != store)) {
+        return access.fact{};
+    }
+    return item->held_projection;
+}
+
 fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
     diag.loc at, bool check_source, datum mut* result) bool {
     types.node* ty = fir.operand_type(body, item);
@@ -626,6 +863,11 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         }
         *result = flow->sources[identity].value;
         return use_value(flow, *result, at);
+    }
+    access.fact held = projected_hold(body, item.place, current, null);
+    if (held.source != 0 && is_scalar(ty)) {
+        *result = datum{};
+        return checked_access(flow, held, ty, at, false);
     }
     access.fact mut selected = {};
     if (!model.scalar(ty)) {
@@ -777,7 +1019,11 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (index == bodies.len || cast(value.ops_len, u64) != bodies[index]->ty->params.len) {
         return fail(flow, model.reason.missing_summary, at, false);
     }
-    datum[model.MAX_LOCALS] mut arguments = {};
+    if (value.ops_len > model.MAX_LOCALS) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    datum mut@ own arguments = new(datum, value.ops_len);
+    defer del(arguments);
     u32 mut i = 0;
     while (i < value.ops_len) {
         types.node* target = bodies[index]->ty->params[i];
@@ -845,6 +1091,12 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         }
         return call(bodies, body, expression, current, flow, at, result);
     }
+    return non_call_value(body, expression, target, current, flow, at, result);
+}
+
+// Keep expression scratch off the recursive call path.
+fn non_call_value(fir.func* body, fir.rvalue expression, types.node* target,
+    frame mut* current, state mut* flow, diag.loc at, datum mut* result) bool {
     if (expression.kind == fir.rvalue_kind.rv_addr && flow->globals != null &&
         expression.place.base == fir.base_kind.bk_global && record_borrow(target)) {
         return global_window(body, expression.place, target->elem, current, flow, at,
@@ -1085,7 +1337,7 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     types.node* target = fir.place_type(body, stmt->place);
     bool direct = model.direct(body, stmt->place);
     bool global = stmt->place.base == fir.base_kind.bk_global;
-    bool projected = global && stmt->place.proj_len != 0;
+    bool mut projected = global && stmt->place.proj_len != 0;
     bool whole_global = global && !projected;
     u32 mut slot = direct ? current->slots[stmt->place.local].storage : 0;
     if (whole_global && !global_slot(flow, stmt->place, stmt->loc, &slot)) {
@@ -1123,6 +1375,10 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         }
         return fail(flow, model.reason.unavailable, stmt->loc, false);
     }
+    if (direct) {
+        current->slots[stmt->place.local].held_projection = access.fact{};
+        current->slots[stmt->place.local].projected_store = null;
+    }
     fir.rvalue right = stmt->value;
     if (direct && array_address(target)) {
         cell mut* item = &current->slots[stmt->place.local];
@@ -1153,6 +1409,28 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         // The hold supplies an indexed access within this statement.
         item->held_array = selected;
         item->array_statement = stmt->stmt;
+        return true;
+    }
+    if (direct && right.kind == fir.rvalue_kind.rv_addr && right.is_mut &&
+        right.place.base == fir.base_kind.bk_global && right.place.proj_len != 0 &&
+        fir.local_at(body, stmt->place.local)->kind == fir.local_kind.lk_temp &&
+        target->kind == types.type_kind.k_ptr && target->is_mut && !target->is_own &&
+        is_scalar(target->elem) &&
+        types.type_equal(target->elem, fir.place_type(body, right.place))) {
+        fir.statement* mut store = null;
+        access.fact mut held = {};
+        if (!projected_consumer(body, stmt, current, flow, &store) ||
+            !global_projection(body, right.place, target->elem, current, flow, stmt->loc, &held)) {
+            return false;
+        }
+        if (slot != 0) {
+            flow->sources[slot].initialized = false;
+            flow->sources[slot].value = datum{};
+        }
+        // The temporary holds a place without a readable pointer value.
+        current->slots[stmt->place.local] =
+            cell{.active = true, .storage = slot, .held_projection = held,
+                .projected_store = store};
         return true;
     }
     if (direct && slot == 0 && fir.local_at(body, stmt->place.local)->kind ==
@@ -1186,8 +1464,18 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     }
     bool indirect_slot = !direct && !global &&
         (slot != 0 || is_span(target) || (flow->globals != null && target->is_own));
+    if (!direct && !global && selected.source == 0) {
+        selected = projected_hold(body, stmt->place, current, stmt);
+        if (selected.source != 0) {
+            cell mut* item = &current->slots[stmt->place.local];
+            projected = true;
+            item->held_projection = access.fact{};
+            item->projected_store = null;
+        }
+    }
     if (projected) {
-        if (!global_projection(body, stmt->place, target, current, flow, stmt->loc, &selected)) {
+        if (selected.source == 0 &&
+            !global_projection(body, stmt->place, target, current, flow, stmt->loc, &selected)) {
             return false;
         }
     } else if (indirect_slot) {
@@ -1430,6 +1718,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     u32 writes = flow->writes;
     frame mut* own current = new(frame);
     defer del(current);
+    current->body_index = index;
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
@@ -1631,6 +1920,9 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     visits.cache mut* own saved_visits = new(visits.cache);
     defer visits.drop(move(saved_visits));
     flow->visits = saved_visits;
+    projected_body mut@ own projected = new(projected_body, globals != null ? bodies.len : 0);
+    defer del(projected, drop_projected);
+    flow->projected = projected[..];
     flow->globals = globals;
     if (globals != null) {
         flow->status_accessor = thread_status.accessor(globals->checked);
