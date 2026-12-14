@@ -13,6 +13,7 @@ import fort.modules;
 import fort.owner.prover;
 import fort.prim;
 import fort.proof;
+import fort.proof.c_string;
 import fort.proof.data;
 import fort.proof.mapping;
 import fort.proof.model;
@@ -324,7 +325,7 @@ fn checked_target(input* prepared, ast.sym* symbol, types.node* expected) u64 {
     return count;
 }
 
-fn mapping_symbol(modules.module* unit, string name, ast.sym_kind kind) ast.sym* {
+fn standard_symbol(modules.module* unit, string name, ast.sym_kind kind) ast.sym* {
     if (unit == null || !unit->selected || unit->interface || unit->outside ||
         !modules.trusted(unit)) {
         return null;
@@ -364,7 +365,7 @@ fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
     if (!prepared->ready || ck == null || ck != prepared->initial.checked || ck->set == null) {
         return mapping.relation{.verdict = model.missing(model.reason.body_identity, diag.loc{})};
     }
-    ast.sym* wrapper = mapping_symbol(modules.find(ck->set, "std.heap"), "map_bytes",
+    ast.sym* wrapper = standard_symbol(modules.find(ck->set, "std.heap"), "map_bytes",
         ast.sym_kind.s_fn);
     if (wrapper == null) {
         return mapping.relation{.verdict = model.missing(model.reason.missing_summary, diag.loc{})};
@@ -374,9 +375,31 @@ fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
         return mapping.relation{.verdict = model.missing(model.reason.body_identity,
             wrapper->decl)};
     }
-    ast.sym* mapper = mapping_symbol(modules.find(ck->set, "std.libc"), "mmap",
+    ast.sym* mapper = standard_symbol(modules.find(ck->set, "std.libc"), "mmap",
         ast.sym_kind.s_extern_fn);
     return mapping.validate(body_at(prepared, id), mapper, mapping_flags(ck->sess));
+}
+
+/// Checks the C-string view relation. Its caller must prove the argument conditions.
+fn c_string_view(input* prepared, check.checker* ck) c_string.relation {
+    if (prepared == null || !prepared->ready ||
+        ck == null || ck != prepared->initial.checked || ck->set == null) {
+        return c_string.relation{.verdict = model.missing(model.reason.body_identity, diag.loc{})};
+    }
+    ast.sym* wrapper = standard_symbol(modules.find(ck->set, "std.str"), "from_cstr",
+        ast.sym_kind.s_fn);
+    ast.sym* strlen = standard_symbol(modules.find(ck->set, "std.libc"), "strlen",
+        ast.sym_kind.s_extern_fn);
+    if (!data.has_symbol(ck, wrapper) || !data.has_symbol(ck, strlen)) {
+        return c_string.relation{
+            .verdict = model.missing(model.reason.missing_summary, diag.loc{})};
+    }
+    u64 id = checked_target(prepared, wrapper, wrapper->ty);
+    if (id == bodies(prepared).len) {
+        return c_string.relation{.verdict = model.missing(model.reason.body_identity,
+            wrapper->decl)};
+    }
+    return c_string.validate(body_at(prepared, id), strlen);
 }
 
 /// Resolves the emitted wrapper from a checked executable set. A library has no entry module.
