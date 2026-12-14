@@ -1840,6 +1840,19 @@ came here.
   exact array elements in the original global layout before it reads the right side.
   It checks the same byte interval again at the store. The interval excludes reference slots.
   Later reads of that interval require a scalar value proof.
+  A held projected destination keeps its exact byte window across the right side.
+  Program preparation lowers checked declarations and retains their verified FIR and source AST.
+  Replay indexes each reached body when it first needs a projected destination hold.
+  The index pairs one FIR address definition with one dereference store in the same statement.
+  Their positions and global symbol must match an inline assignment target in the checked AST.
+  The source walk keeps pending children in a stack bounded by charged source nodes.
+  The source index follows the checked D21.2 choice and charges only the reached selectors and
+  selected statements. A consecutive selector chain uses one scan frame.
+  A missing choice gives incomplete proof at the selector.
+  Replay charges the index work and checks the identity of the store before it consumes the hold.
+  A compound assignment can load an unknown scalar through that window before a call.
+  The final store consumes the hold and checks the original layout again.
+  Each nested call allocates its argument row by verified arity and releases it on return.
 
 - **Finite code results keep boolean cases** (D17.22). `proof.targets` proposes a code symbol
   for each boolean input case. Its checker validates the complete return path for each case.

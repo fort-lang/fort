@@ -3,9 +3,16 @@
 //! stdout:
 //| projected global replay ok
 import check_env;
+import fort.ast;
+import fort.diag;
+import fort.fir;
 import fort.fir_verify;
+import fort.proof.access;
 import fort.proof.model;
 import fort.proof.program;
+import fort.proof.span;
+import fort.proof.visits;
+import fort.types;
 import lower_env;
 import modules_env;
 import std.strbuf;
@@ -47,7 +54,8 @@ fn expect(string@ lines, model.result expected, u32 line) void {
 
     model.result actual = program.prove_executable(prepared, entry);
     if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
-        actual.termination != expected.termination || actual.at.line != line) {
+        actual.termination != expected.termination || actual.at.line != line ||
+        (expected.at.col != 0 && actual.at.col != expected.at.col)) {
         eprintln("got ", actual.outcome, " ", actual.reason, " ", actual.termination,
             " at ", actual.at.file, ":", actual.at.line, ":", actual.at.col);
         panic("unexpected projected global replay result");
@@ -95,6 +103,933 @@ fn check_writes() void {
         .reason = model.reason.owner_obligation}, 8);
 }
 
+fn check_held_index(string store) void {
+    string[13] indexed = {
+        "struct record { i32 word; i32* own owner; }",
+        "record[2] mut cells = {};",
+        "bool mut first = true;",
+        "i32 mut* own mut held = null;",
+        "fn index() u64 { return first ? 1 : 2; }",
+        "fn next() i32 { first = false; del(held); return 7; }",
+        "fn main() i32 {",
+        "    del(held);",
+        "    held = new(i32);",
+        store,
+        "    if (index() == 1) { libc.exit(1); }",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(indexed[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 13);
+}
+
+fn check_held_writes() void {
+    check_held_index("    cells[index()].word = next();");
+    check_held_index("    cells[index()].word &= next();");
+    check_held_index("    cells[index()].word = first ? next() : 9;");
+
+    string[7] boolean_field = {
+        "struct record { bool ready; i32* own owner; }",
+        "record[2] mut cells = {};",
+        "fn next() bool { return true; }",
+        "fn main() i32 {",
+        "    cells[1].ready = next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(boolean_field[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 7);
+
+    string[9] live_owner = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "i32 mut* own mut held = null;",
+        "fn next() i32 { libc.exit(7); }",
+        "fn main() i32 {",
+        "    held = new(i32);",
+        "    cells[1].word = next();",
+        "    libc.exit(0);",
+        "}",
+    };
+    expect(live_owner[..], model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation}, 5);
+}
+
+// The store holds a scalar. The call borrows a separate record.
+fn check_record_argument() void {
+    string[10] mut lines = {
+        "struct buffer { i32 fd; i32[3] data; }",
+        "buffer[2] mut table = {};",
+        "fn pick() u64 { return 1; }",
+        "fn read(buffer* input) i32 {",
+        "    return input->data[pick()];",
+        "}",
+        "fn main() i32 {",
+        "    table[1].fd = read(&table[0]);",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit, .at = {.col = 14}};
+    expect(lines[..], exited, 10);
+    lines[3] = "fn read(buffer mut* input) i32 {";
+    expect(lines[..], exited, 10);
+    lines[2] = "fn pick() u64 { return 3; }";
+    expect(lines[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.missing_summary, .at = {.col = 23}}, 6);
+}
+
+fn check_omitted_assignments() void {
+    strbuf.str_buf mut omitted = strbuf.create();
+    defer del(omitted.data);
+    u32 count = 1200;
+    strbuf.append(&omitted, "        $if (false) {}\n");
+    for (u32 mut i = 0; i < count; i += 1) {
+        strbuf.append(&omitted, "        cells[0] = 1;\n");
+    }
+    string[10] mut lines = {
+        "i32[2] mut cells = {};",
+        "fn next() i32 { return 7; }",
+        "fn main() i32 {",
+        "    $if (false) {",
+        strbuf.view(&omitted),
+        "    } else $if (true) {",
+        "        cells[0] = next();",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    expect(lines[..], exited, count + 11);
+
+    lines[5] = "    }";
+    lines[6] = "    cells[0] = next();";
+    lines[7] = "";
+    expect(lines[..], exited, count + 11);
+}
+
+fn check_selected_store(bool take_then) void {
+    string[13] lines = {
+        take_then ? "bool FIRST = true;" : "bool FIRST = false;",
+        "i32[2] mut cells = {};",
+        "fn next() i32 { return 7; }",
+        "fn main() i32 {",
+        "    $if (FIRST) {",
+        "        cells[0] = next();",
+        "    } else $if (false) {",
+        "        cells[0] = 1;",
+        "    } else {",
+        "        cells[1] = next();",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    setup(context, lines[..]);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    ast.sym* selected = check_env.sym_main(context, "main");
+    u64 entry = program.find(prepared, selected);
+    model.result verdict = program.prove_executable(prepared, entry);
+    assert(verdict.outcome == model.outcome.proved);
+    assert(verdict.termination == model.termination.process_exit && verdict.at.line == 13);
+
+    ast.node mut* first = ast.ast_child_mut(selected->node->b, 0);
+    ast.node mut* choice = take_then ? first : first->c;
+    assert(choice->kind == ast.ast_kind.k_compile_if);
+    assert((choice->flags & ast.FLAG_SELECT_DONE) != 0);
+    assert(((choice->flags & ast.FLAG_SELECT_THEN) != 0) == take_then);
+    u32 flags = choice->flags;
+    choice->flags &= ~ast.FLAG_SELECT_DONE;
+    model.result missing = program.prove_executable(prepared, entry);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.unsupported);
+    assert(missing.at.file == choice->loc.file && missing.at.line == (take_then ? 6 : 8));
+    assert(missing.at.col == choice->loc.col);
+    choice->flags = flags;
+    assert(program.prove_executable(prepared, entry).outcome == model.outcome.proved);
+}
+
+fn check_nested_selector_chains() void {
+    u32 depth = 16;
+    u32 selectors = 256;
+    strbuf.str_buf mut tree = strbuf.create();
+    defer del(tree.data);
+    for (u32 mut level = 0; level < depth; level += 1) {
+        strbuf.append(&tree, "$if (false) {}\n");
+        for (u32 mut branch = 2; branch < selectors; branch += 1) {
+            strbuf.append(&tree, "else $if (false) {}\n");
+        }
+        strbuf.append(&tree, "else $if (true) {\n");
+    }
+    strbuf.append(&tree, "    cells[0] = next();\n");
+    for (u32 mut level = 0; level < depth; level += 1) {
+        strbuf.append(&tree, "}\n");
+    }
+    string[6] source = {
+        "i32[2] mut cells = {};",
+        "fn next() i32 { return 7; }",
+        "fn main() i32 {",
+        strbuf.view(&tree),
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    expect(source[..], exited, depth * selectors + depth + 7);
+}
+
+fn check_long_expression() void {
+    u64 const_terms = 600;
+    u64 callers = 19;
+    strbuf.str_buf mut leaf = strbuf.create();
+    defer del(leaf.data);
+    strbuf.append(&leaf, "fn leaf() void { cells[1] = next(); i32 sum = 1");
+    for (u64 mut i = 1; i < const_terms; i += 1) {
+        strbuf.append(&leaf, " + 1");
+    }
+    strbuf.append(&leaf, "; }");
+    strbuf.str_buf mut calls = strbuf.create();
+    defer del(calls.data);
+    for (u64 mut i = 0; i < callers; i += 1) {
+        if (i != 0) {
+            strbuf.push(&calls, '\n');
+        }
+        strbuf.append(&calls, "fn relay");
+        strbuf.append_u64(&calls, i);
+        strbuf.append(&calls, "() void { ");
+        if (i == 0) {
+            strbuf.append(&calls, "leaf");
+        } else {
+            strbuf.append(&calls, "relay");
+            strbuf.append_u64(&calls, i - 1);
+        }
+        strbuf.append(&calls, "(); }");
+    }
+    string[5] source = {
+        "i32[2] mut cells = {};",
+        "fn next() i32 { return 7; }",
+        strbuf.view(&leaf),
+        strbuf.view(&calls),
+        "fn main() i32 { relay18(); libc.exit(7); }",
+    };
+    expect(source[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 24);
+}
+
+fn check_nested_store_calls() void {
+    strbuf.str_buf mut calls = strbuf.create();
+    defer del(calls.data);
+    for (u64 mut i = 1; i <= 63; i += 1) {
+        strbuf.append(&calls, "fn relay");
+        strbuf.append_u64(&calls, i);
+        strbuf.append(&calls, "() i32 { cells[1] = relay");
+        strbuf.append_u64(&calls, i - 1);
+        strbuf.append(&calls, "(); return 7; }");
+        if (i < 63) {
+            strbuf.push(&calls, '\n');
+        }
+    }
+    string[4] mut source = {
+        "i32[2] mut cells = {};",
+        "fn relay0() i32 { return 7; }",
+        strbuf.view(&calls),
+        "fn main() i32 { libc.exit(relay62()); }",
+    };
+    // The entry and relay0 also consume one frame each.
+    assert(model.MAX_FRAMES == 64);
+    expect(source[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 67);
+    source[3] = "fn main() i32 { libc.exit(relay63()); }";
+    expect(source[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.limit}, 4);
+}
+
+fn check_flat_stores() void {
+    string[54] flat = {
+        "struct record { i32 word; }",
+        "record[48] mut cells = {};",
+        "fn next() i32 { return 7; }",
+        "fn main() i32 {",
+        "    cells[0].word = next();",
+        "    cells[1].word = next();",
+        "    cells[2].word = next();",
+        "    cells[3].word = next();",
+        "    cells[4].word = next();",
+        "    cells[5].word = next();",
+        "    cells[6].word = next();",
+        "    cells[7].word = next();",
+        "    cells[8].word = next();",
+        "    cells[9].word = next();",
+        "    cells[10].word = next();",
+        "    cells[11].word = next();",
+        "    cells[12].word = next();",
+        "    cells[13].word = next();",
+        "    cells[14].word = next();",
+        "    cells[15].word = next();",
+        "    cells[16].word = next();",
+        "    cells[17].word = next();",
+        "    cells[18].word = next();",
+        "    cells[19].word = next();",
+        "    cells[20].word = next();",
+        "    cells[21].word = next();",
+        "    cells[22].word = next();",
+        "    cells[23].word = next();",
+        "    cells[24].word = next();",
+        "    cells[25].word = next();",
+        "    cells[26].word = next();",
+        "    cells[27].word = next();",
+        "    cells[28].word = next();",
+        "    cells[29].word = next();",
+        "    cells[30].word = next();",
+        "    cells[31].word = next();",
+        "    cells[32].word = next();",
+        "    cells[33].word = next();",
+        "    cells[34].word = next();",
+        "    cells[35].word = next();",
+        "    cells[36].word = next();",
+        "    cells[37].word = next();",
+        "    cells[38].word = next();",
+        "    cells[39].word = next();",
+        "    cells[40].word = next();",
+        "    cells[41].word = next();",
+        "    cells[42].word = next();",
+        "    cells[43].word = next();",
+        "    cells[44].word = next();",
+        "    cells[45].word = next();",
+        "    cells[46].word = next();",
+        "    cells[47].word = next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(flat[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 54);
+}
+
+fn check_store_paths() void {
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    string[16] repeated = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "bool mut first = true;",
+        "fn next() i32 { first = false; return 7; }",
+        "fn write() void {",
+        "    if (first) {",
+        "        cells[0].word = next();",
+        "    } else {",
+        "        cells[1].word &= next();",
+        "    }",
+        "}",
+        "fn main() i32 {",
+        "    write();",
+        "    write();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(repeated[..], exited, 16);
+
+    string[8] same_line = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn next() i32 { return 9; }",
+        "fn main() i32 {",
+        "    numbers[0] = next(); numbers[1] &= next();",
+        "    numbers[1] = next();",
+        "    numbers[0] &= next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(same_line[..], exited, 8);
+
+    string[14] deferred = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "fn next() i32 { return 9; }",
+        "fn write(bool early) void {",
+        "    defer {",
+        "        cells[1].word &= next();",
+        "    }",
+        "    if (early) { return; }",
+        "}",
+        "fn main() i32 {",
+        "    write(true);",
+        "    write(false);",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(deferred[..], exited, 14);
+}
+
+fn check_source_pointer_paths() void {
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    string[9] mut branch = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn next() i32 { return 9; }",
+        "fn main() i32 {",
+        "    numbers[1] &= next();",
+        "    if (false) {",
+        "        *(&numbers[1]) &= 9;",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(branch[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 9);
+    branch[4] = "    if (true) {";
+    expect(branch[..], unsupported, 7);
+
+    string[7] compound_call = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn next() i32 { return 9; }",
+        "fn main() i32 {",
+        "    numbers[1] &= next();",
+        "    *(&numbers[0]) &= next();",
+        "    libc.exit(0);",
+        "}",
+    };
+    expect(compound_call[..], unsupported, 6);
+
+    string[6] record_pointer = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "fn main() i32 {",
+        "    (*(&cells[1])).word &= 9;",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(record_pointer[..], unsupported, 5);
+}
+
+fn check_unproved_holds() void {
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    string[9] index = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "fn next() i32 { libc.exit(1); }",
+        "fn main() i32 {",
+        "    i64 mut original = -1;",
+        "    u64 index = cast(original, u64) & 1;",
+        "    cells[index].word = next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(index[..], unsupported, 8);
+
+    string[7] call = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "extern fn unmodeled() i64;",
+        "fn main() i32 {",
+        "    cells[1].word = cast(unmodeled(), i32);",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result mut call_failure = unsupported;
+    call_failure.at.col = 35;
+    expect(call[..], call_failure, 6);
+
+    string[8] reference = {
+        "i32 BASE = 7;",
+        "struct record { i32 word; i32* view; }",
+        "record mut config = {.view = &BASE};",
+        "fn next() i32* { return null; }",
+        "fn main() i32 {",
+        "    config.view = next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(reference[..], unsupported, 7);
+
+    string[6] argument = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "fn load(i32 mut* input) i32 { return *input; }",
+        "fn main() i32 {",
+        "    libc.exit(load(&cells[1].word));",
+        "}",
+    };
+    expect(argument[..], unsupported, 6);
+}
+
+fn check_explicit_addresses() void {
+    model.result unsupported = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported};
+    string[4] read = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn main() i32 {",
+        "    libc.exit(*(&numbers[1]));",
+        "}",
+    };
+    expect(read[..], unsupported, 4);
+
+    string[5] compound = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn main() i32 {",
+        "    *(&numbers[1]) &= 9;",
+        "    libc.exit(0);",
+        "}",
+    };
+    model.result mut compound_failure = unsupported;
+    compound_failure.at.col = 7;
+    expect(compound[..], compound_failure, 4);
+
+    string[5] other_destination = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn main() i32 {",
+        "    numbers[1] = *(&numbers[0]);",
+        "    libc.exit(0);",
+        "}",
+    };
+    expect(other_destination[..], unsupported, 4);
+
+    string[6] later_store = {
+        "i32[2] mut numbers = {3, 7};",
+        "fn main() i32 {",
+        "    i32 mut* saved = &numbers[1];",
+        "    *saved = 9;",
+        "    libc.exit(0);",
+        "}",
+    };
+    expect(later_store[..], unsupported, 4);
+}
+
+struct store_pair {
+    fir.statement mut* address;
+    fir.statement mut* store;
+}
+
+fn pair_at(fir.func mut* body, u32 line) store_pair {
+    store_pair mut pair = {};
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        fir.block mut* block_at = fir.block_mut(body, b);
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement mut* stmt = &block_at->statements.items[i];
+            if (stmt->loc.line == line && stmt->kind == fir.stmt_kind.st_assign) {
+                if (stmt->value.kind == fir.rvalue_kind.rv_addr) {
+                    assert(pair.address == null);
+                    pair.address = stmt;
+                } else if (span.local_dereference(body, stmt->place)) {
+                    assert(pair.store == null);
+                    pair.store = stmt;
+                }
+            }
+        }
+    }
+    assert(pair.address != null && pair.store != null);
+    assert(pair.address->stmt != 0 && pair.address->stmt == pair.store->stmt);
+    assert(pair.address->place.local == pair.store->place.local);
+    return pair;
+}
+
+fn index_body(fir.func* body, span.projected_use mut@ uses) void {
+    for (u64 mut i = 0; i < uses.len; i += 1) {
+        uses[i] = span.projected_use{};
+    }
+    model.summary_budget mut work = {.left = 4096};
+    assert(span.index_projected(body, uses, &work, body->sym->decl));
+    assert(!work.exhausted && work.left < 4096);
+}
+
+fn drop_fixture_row(span.projected_body row) void {
+    del(row.uses);
+}
+
+fn check_cached_consumer(fir.func* body, store_pair pair) void {
+    span.state mut* own flow = new(span.state);
+    span.frame mut* own current = new(span.frame);
+    defer del(current);
+    span.projected_body mut@ own cache = new(span.projected_body, 2);
+    defer del(cache, drop_fixture_row);
+    flow->projected = cache[..];
+    current->body_index = 1;
+    fir.statement* mut store = null;
+
+    flow->steps = span.MAX_STEPS;
+    assert(!span.projected_consumer(body, pair.address, current, flow, &store));
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.limit);
+    assert(flow->result.at.line == pair.address->loc.line);
+    assert(cache[1].uses.len == 0 && store == null);
+    flow->result = model.result{};
+    flow->steps = span.MAX_STEPS - 2 * fir.local_count(body);
+    assert(!span.projected_consumer(body, pair.address, current, flow, &store));
+    assert(flow->result.reason == model.reason.limit && cache[1].uses.len == 0);
+    assert(store == null);
+    flow->result = model.result{};
+    flow->steps = 0;
+
+    assert(span.projected_consumer(body, pair.address, current, flow, &store));
+    fir.statement* wanted = pair.store;
+    assert(store == wanted);
+    u32 spent = flow->steps;
+    assert(spent > fir.local_count(body));
+    assert(cache[0].uses.len == 0 && cache[1].uses.len == cast(fir.local_count(body), u64));
+
+    store = null;
+    assert(span.projected_consumer(body, pair.address, current, flow, &store));
+    assert(store == wanted && flow->steps == spent);
+
+    fir.statement same_place = *pair.address;
+    store = null;
+    assert(!span.projected_consumer(body, &same_place, current, flow, &store));
+    assert(flow->result.reason == model.reason.unsupported && store == null);
+    assert(flow->steps == spent);
+    types.table mut* own layouts = move(flow->layouts);
+    del(flow);
+    if (layouts != null) {
+        types.table_drop_made(move(layouts));
+    }
+}
+
+fn check_consumer_pairs(fir.func mut* body, store_pair lowered, store_pair explicit) void {
+    span.projected_use mut@ own uses = new(span.projected_use, fir.local_count(body));
+    defer del(uses);
+    u32 lowered_local = lowered.address->place.local;
+    u32 explicit_local = explicit.address->place.local;
+    assert(lowered_local != explicit_local);
+
+    index_body(body, uses[..]);
+    fir.statement* expected = lowered.store;
+    assert(uses[lowered_local].store == expected);
+    assert(uses[explicit_local].store == null);
+
+    // Each test changes one fact in a copy of the checked body.
+    diag.loc explicit_at = explicit.address->loc;
+    explicit.address->loc = lowered.address->loc;
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].store == expected);
+    assert(uses[explicit_local].store == null);
+    explicit.address->loc = explicit_at;
+
+    diag.loc lowered_at = lowered.address->loc;
+    lowered.address->loc = diag.loc{};
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].store == null);
+    lowered.address->loc = lowered_at;
+
+    u32 stamp = lowered.store->stmt;
+    lowered.store->stmt = explicit.store->stmt;
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].store == null);
+    lowered.store->stmt = stamp;
+
+    // Give the first temporary a second consuming store in the same statement.
+    fir.place explicit_place = explicit.store->place;
+    u32 explicit_stamp = explicit.store->stmt;
+    explicit.store->place = lowered.store->place;
+    explicit.store->stmt = stamp;
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].repeated);
+    assert(uses[lowered_local].store == null);
+    explicit.store->place = explicit_place;
+    explicit.store->stmt = explicit_stamp;
+
+    // The source evidence on the real pair also names its original global.
+    ast.sym* global = lowered.address->value.place.global;
+    lowered.address->value.place.global = explicit.address->value.place.global;
+    assert(lowered.address->value.place.global != global);
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].store == null);
+    lowered.address->value.place.global = global;
+
+    index_body(body, uses[..]);
+    assert(uses[lowered_local].store == expected);
+    assert(uses[explicit_local].store == null);
+}
+
+fn check_index() void {
+    string[8] lines = {
+        "i32[2] mut numbers = {3, 7};",
+        "i32[2] mut other = {5, 9};",
+        "fn next() i32 { return 3; }",
+        "fn main() i32 {",
+        "    numbers[0] &= next();",
+        "    *(&other[1]) &= 9;",
+        "    libc.exit(7);",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    setup(context, lines[..]);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry < program.bodies(prepared).len);
+
+    fir.func mut* own body = new(fir.func);
+    defer fir.func_drop_made(move(body));
+    *body = fir.func_copy(program.bodies(prepared)[entry]);
+    store_pair lowered = pair_at(body, 6);
+    store_pair explicit = pair_at(body, 7);
+    check_cached_consumer(body, lowered);
+    check_consumer_pairs(body, lowered, explicit);
+}
+
+fn check_assignment_positions() void {
+    string file = "test.ft";
+    diag.loc operator_at = diag.loc_make(file, 1, 10);
+    diag.loc target_at = diag.loc_make(file, 1, 1);
+    ast.arena mut* own nodes = ast.arena_make();
+    defer ast.arena_drop_made(move(nodes));
+    ast.sym mut global = {.kind = ast.sym_kind.s_global};
+    ast.node mut* root = ast.ast_new(nodes, ast.ast_kind.k_ident, target_at);
+    root->sym = &global;
+    ast.node mut* lhs = ast.ast_new(nodes, ast.ast_kind.k_index, target_at);
+    lhs->a = root;
+    ast.node mut* first = ast.ast_new(nodes, ast.ast_kind.k_assign, operator_at);
+    first->a = lhs;
+    model.key_index mut* own targets = new(model.key_index);
+    defer model.drop_keys(move(targets));
+
+    model.summary_budget mut work = {.left = 512};
+    assert(span.assignment_positions(first, file, targets, &work));
+    model.key_node* found = model.completed_key(targets, span.position(operator_at));
+    assert(found != null && found->value == span.position(target_at));
+
+    ast.node mut* second = ast.ast_new(nodes, ast.ast_kind.k_assign, operator_at);
+    second->a = lhs;
+    assert(span.assignment_positions(second, file, targets, &work));
+    model.key_node* ambiguous = model.completed_key(targets, span.position(operator_at));
+    assert(ambiguous != null && ambiguous->value == 0);
+
+    // An assignment without a source file cannot identify a destination.
+    diag.loc missing = diag.loc_make("", 2, 10);
+    ast.node mut* no_file = ast.ast_new(nodes, ast.ast_kind.k_assign, missing);
+    no_file->a = lhs;
+    assert(span.assignment_positions(no_file, file, targets, &work));
+    assert(model.completed_key(targets, span.position(missing)) == null);
+
+    // The scan consumes its budget before it looks for more source evidence.
+    model.summary_budget mut empty = {};
+    assert(!span.assignment_positions(first, file, targets, &empty));
+    assert(empty.exhausted && empty.at.line == 1 && empty.at.col == 10);
+
+    diag.loc head_at = diag.loc_make(file, 3, 2);
+    diag.loc tail_at = diag.loc_make(file, 4, 7);
+    ast.node mut* head = ast.ast_new(nodes, ast.ast_kind.k_compile_if, head_at);
+    ast.node mut* tail = ast.ast_new(nodes, ast.ast_kind.k_compile_if, tail_at);
+    head->flags = ast.FLAG_SELECT_DONE;
+    tail->flags = ast.FLAG_SELECT_DONE;
+    head->c = tail;
+    model.summary_budget mut first_only = {.left = 1};
+    assert(!span.assignment_positions(head, file, targets, &first_only));
+    assert(first_only.exhausted && first_only.at.line == tail_at.line);
+    assert(first_only.at.col == tail_at.col);
+    model.summary_budget mut both = {.left = 2};
+    assert(span.assignment_positions(head, file, targets, &both));
+    assert(!both.exhausted && both.left == 0);
+}
+
+fn check_source_walk_order() void {
+    string file = "test.ft";
+    ast.arena mut* own nodes = ast.arena_make();
+    defer ast.arena_drop_made(move(nodes));
+    ast.node mut* root = ast.ast_new(nodes, ast.ast_kind.k_block, diag.loc_make(file, 1, 10));
+    ast.ast_push(root, ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 2, 10)));
+    ast.ast_push(root, ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 3, 10)));
+    root->a = ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 4, 10));
+    root->b = ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 5, 10));
+    root->c = ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 6, 10));
+    root->d = ast.ast_new(nodes, ast.ast_kind.k_int, diag.loc_make(file, 7, 10));
+    model.key_index mut* own positions = new(model.key_index);
+    defer model.drop_keys(move(positions));
+    for (u32 mut used = 0; used < 7; used += 1) {
+        model.summary_budget mut work = {.left = cast(used, u64)};
+        assert(!span.assignment_positions(root, file, positions, &work));
+        assert(work.exhausted && work.left == 0);
+        assert(work.at.file == file && work.at.line == used + 1 && work.at.col == 10);
+    }
+    model.summary_budget mut exact = {.left = 7};
+    assert(span.assignment_positions(root, file, positions, &exact));
+    assert(exact.left == 0 && !exact.exhausted);
+}
+
+fn source_of(span.state* flow, ast.sym* symbol) u32 {
+    for (u32 mut i = 1; i <= flow->issued; i += 1) {
+        if (flow->sources[i].global == symbol) {
+            return i;
+        }
+    }
+    panic("missing checked global source");
+}
+
+fn check_window(fir.func* body, fir.statement* stmt, span.frame mut* current,
+    span.state* flow, ast.sym* cells, ast.sym* other, ast.sym* first, access.fact saved) void {
+    assert(stmt->value.kind == fir.rvalue_kind.rv_and);
+    assert(stmt->loc.line == 8);
+    u32 other_source = source_of(flow, other);
+    assert(flow->sources[other_source].storage.layout == cells->ty);
+    assert(other_source != saved.source);
+    span.datum flag = flow->sources[source_of(flow, first)].value;
+    assert(flag.known && flag.integer == 0);
+
+    current->statement = stmt->stmt;
+    access.fact selected = span.projected_hold(body, stmt->place, current, stmt);
+    assert(selected.source == source_of(flow, cells));
+    assert(selected.source == saved.source && selected.layout == saved.layout);
+    assert(selected.offset == 16 && selected.begin == 16 && selected.end == 20);
+    assert(selected.offset == saved.offset && selected.begin == saved.begin);
+    assert(selected.end == saved.end && selected.alignment == saved.alignment);
+
+    fir.statement other_store = *stmt;
+    assert(span.projected_hold(body, stmt->place, current, &other_store).source == 0);
+    current->statement += 1;
+    assert(span.projected_hold(body, stmt->place, current, null).source == 0);
+    current->statement = 0;
+}
+
+fn replay_to_store(fir.func*@ bodies, u64 entry, span.state mut* flow, ast.sym* cells,
+    ast.sym* other, ast.sym* first) void {
+    fir.func* body = bodies[entry];
+    span.frame mut* own current = new(span.frame);
+    defer del(current);
+    current->body_index = entry;
+    for (u32 mut i = 0; i < fir.local_count(body); i += 1) {
+        fir.local* item = fir.local_at(body, i);
+        assert(item->kind == fir.local_kind.lk_return || item->kind == fir.local_kind.lk_temp);
+        current->slots[i].active = true;
+        if (item->ty->kind != types.type_kind.k_void) {
+            assert(span.fresh(flow, item->ty, false, item->loc, &current->slots[i].storage));
+        }
+    }
+
+    fir.statement* mut store = null;
+    access.fact mut saved = {};
+    u32 mut block = 0;
+    for (u32 mut step = 0; step < fir.block_count(body); step += 1) {
+        for (u32 mut pos = 0; pos < fir.block_statement_count(body, block); pos += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, pos);
+            if (stmt == store) {
+                check_window(body, stmt, current, flow, cells, other, first, saved);
+                check_invalid_final_window(bodies, body, stmt, current, flow);
+                assert(span.apply(bodies, body, stmt, current, flow));
+                assert(current->slots[stmt->place.local].projected_store == null);
+                assert(current->slots[stmt->place.local].held_projection.source == 0);
+                return;
+            }
+            assert(span.apply(bodies, body, stmt, current, flow));
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_addr &&
+                stmt->value.place.base == fir.base_kind.bk_global &&
+                stmt->value.place.global == cells) {
+                cell_after_hold(current, stmt, flow, cells, first, &store, &saved);
+            }
+        }
+        fir.terminator term = fir.block_at(body, block)->term;
+        if (term.kind == fir.term_kind.tk_check) {
+            span.datum mut condition = {};
+            assert(span.check_operands(body, &term, current, flow, &condition));
+            assert(condition.known && condition.integer == 0);
+        } else {
+            assert(term.kind == fir.term_kind.tk_goto);
+        }
+        block = term.target;
+    }
+    panic("the replay did not reach the projected store");
+}
+
+fn check_invalid_final_window(fir.func*@ bodies, fir.func* body, fir.statement* stmt,
+    span.frame mut* current, span.state mut* flow) void {
+    u32 local = stmt->place.local;
+    span.cell saved = current->slots[local];
+    assert(saved.held_projection.end - saved.held_projection.begin == 4);
+    current->slots[local].held_projection.end -= 1;
+    assert(!span.apply(bodies, body, stmt, current, flow));
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.unsupported);
+    assert(flow->result.at.line == stmt->loc.line && flow->result.at.col == stmt->loc.col);
+    flow->result = model.result{};
+    current->slots[local] = saved;
+
+    // The adjacent owner has room for a word. A scalar write cannot overlap it.
+    access.fact mut adjacent = saved.held_projection;
+    adjacent.offset = 24;
+    adjacent.begin = 24;
+    adjacent.end = 28;
+    assert(access.check(flow->sources[adjacent.source].storage, adjacent, 4, 4, false) ==
+        access.status.accepted);
+    current->slots[local].held_projection = adjacent;
+    assert(!span.apply(bodies, body, stmt, current, flow));
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.unsupported);
+    assert(flow->result.at.line == stmt->loc.line && flow->result.at.col == stmt->loc.col);
+    flow->result = model.result{};
+    current->slots[local] = saved;
+}
+
+fn cell_after_hold(span.frame* current, fir.statement* stmt, span.state* flow,
+    ast.sym* cells, ast.sym* first, fir.statement* mut* store, access.fact mut* saved) void {
+    assert(*store == null);
+    span.cell* item = &current->slots[stmt->place.local];
+    *store = item->projected_store;
+    *saved = item->held_projection;
+    assert(*store != null);
+    assert(saved->source == source_of(flow, cells) && saved->layout == cells->ty);
+    assert(saved->offset == 16 && saved->begin == 16 && saved->end == 20 && saved->alignment == 4);
+    span.datum flag = flow->sources[source_of(flow, first)].value;
+    assert(flag.known && flag.integer == 1);
+}
+
+fn check_final_store_window() void {
+    string[9] lines = {
+        "struct record { i32 word; i32* own owner; }",
+        "record[2] mut cells = {}; record[2] mut other = {};",
+        "bool mut first = true;",
+        "fn index() u64 { return first ? 1 : 2; }",
+        "fn next() i32 { first = false; other[0].word = 13; return 7; }",
+        "fn main() i32 {",
+        "    cells[index()].word &= next();",
+        "    libc.exit(7);",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    setup(context, lines[..]);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    fir.func*@ bodies = program.bodies(prepared);
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry < bodies.len);
+    assert(program.prove_executable(prepared, entry).outcome == model.outcome.proved);
+
+    span.state mut* own flow = new(span.state);
+    bool mut@ own visiting = new(bool, bodies.len);
+    defer del(visiting);
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    visits.cache mut* own saved_visits = new(visits.cache);
+    defer visits.drop(move(saved_visits));
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
+    flow->visits = saved_visits;
+    span.projected_body mut@ own projected = new(span.projected_body, bodies.len);
+    defer del(projected, drop_fixture_row);
+    flow->projected = projected[..];
+    flow->globals = &prepared->initial;
+    flow->depth = 1;
+    flow->visiting[entry] = true;
+    replay_to_store(bodies, entry, flow, check_env.sym_main(context, "cells"),
+        check_env.sym_main(context, "other"), check_env.sym_main(context, "first"));
+    types.table mut* own layouts = move(flow->layouts);
+    del(flow);
+    if (layouts != null) {
+        types.table_drop_made(move(layouts));
+    }
+}
+
 fn check_unproved_uses() void {
     model.result unsupported = {.outcome = model.outcome.incomplete,
         .reason = model.reason.unsupported};
@@ -136,6 +1071,23 @@ fn check_unproved_uses() void {
 
 fn main() i32 {
     check_writes();
+    check_held_writes();
+    check_record_argument();
+    check_omitted_assignments();
+    check_selected_store(true);
+    check_selected_store(false);
+    check_nested_selector_chains();
+    check_long_expression();
+    check_nested_store_calls();
+    check_flat_stores();
+    check_store_paths();
+    check_source_pointer_paths();
+    check_assignment_positions();
+    check_source_walk_order();
+    check_index();
+    check_unproved_holds();
+    check_explicit_addresses();
+    check_final_store_window();
     check_unproved_uses();
     println("projected global replay ok");
     return 0;
