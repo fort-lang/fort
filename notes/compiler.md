@@ -2031,6 +2031,9 @@ came here.
   Raw replay allocates one visiting flag and one checked flag per verified body.
   The closure size and the limit of 64 live frames are independent.
   Raw and span replay check each argument read before they advance to the next argument.
+  An executable record borrow names one inline record in a checked global.
+  The callee's parameter slot keeps the source and byte window of that record.
+  Replay checks the scalar field inside the record and gives the load an unknown value.
   The frame limit applies after these checks and before replay checks callee locals.
   A diagnostic uses the actual's source location when the lowerer records it.
   Span replay checks the result slot type at the call after it checks the frame limit.
@@ -2131,6 +2134,11 @@ came here.
   Scalar entry replay keeps the verdict and failed operation of the selected path together.
   Replay applies deferred operations and ends the callee's cells before it checks the held
   result. A successful transfer preserves an empty result or the original live source.
+  A temporary can hold the checked array window before the index expression calls Fort code.
+  The later indexed scalar load checks the same source, exact array window, and element.
+  Successive holds check and narrow the parent window within the same FIR statement.
+  A switch or check uses its statement index while it reads the held window.
+  Only an address operation creates a hold. A call checks its arguments before its result.
 
 - **Scalar call replay keeps caller allocation identities and separate callee cells**
   (`src/fort/proof/replay.ft`, `test/fort/proof_calls_test.ft`). An origin-zero body relation
