@@ -26,6 +26,8 @@ struct datum {
     bool known;
     u64 integer;
     induction.interval range;
+    // Zero means that replay has no exact negative value.
+    i64 negative;
 }
 
 struct cell {
@@ -247,6 +249,41 @@ fn numeric(induction.interval input) datum {
     return datum{.range = input};
 }
 
+fn compare(fir.rvalue_kind kind, types.node* operand_type, datum left, datum right) datum {
+    if (left.negative == 0 && right.negative == 0) {
+        return numeric(induction.compare(kind, scalar_range(left), scalar_range(right)));
+    }
+    if ((!left.known && left.negative == 0) || (!right.known && right.negative == 0)) {
+        return datum{};
+    }
+    consts.cval a = left.known ? consts.cv_from_u64(left.integer) :
+        consts.cv_from_i64(left.negative);
+    consts.cval b = right.known ? consts.cv_from_u64(right.integer) :
+        consts.cv_from_i64(right.negative);
+    if (!model.scalar(operand_type) || !consts.cv_fits(a, operand_type->prim) ||
+        !consts.cv_fits(b, operand_type->prim)) {
+        return datum{};
+    }
+    consts.cv_rel mut relation = consts.cv_rel.cv_rel_eq;
+    switch (kind) {
+    case fir.rvalue_kind.rv_eq:
+        break;
+    case fir.rvalue_kind.rv_ne:
+        relation = consts.cv_rel.cv_rel_ne;
+    case fir.rvalue_kind.rv_lt:
+        relation = consts.cv_rel.cv_rel_lt;
+    case fir.rvalue_kind.rv_le:
+        relation = consts.cv_rel.cv_rel_le;
+    case fir.rvalue_kind.rv_gt:
+        relation = consts.cv_rel.cv_rel_gt;
+    case fir.rvalue_kind.rv_ge:
+        relation = consts.cv_rel.cv_rel_ge;
+    default:
+        return datum{};
+    }
+    return numeric(induction.exact(consts.cv_compare(relation, a, b).mag));
+}
+
 fn addition_fits(prim.prim_kind kind, induction.interval left, induction.interval right) bool {
     if (!prim.prim_is_integer(kind) || !left.valid || !right.valid) {
         return false;
@@ -440,6 +477,10 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         }
         if (item.value.kind == fir.const_kind.ck_int && is_scalar(ty)) {
             result->known = consts.cv_to_u64(item.value.value, &result->integer);
+            if (!result->known && item.value.value.mag != 0 &&
+                consts.cv_fits(item.value.value, ty->prim)) {
+                consts.cv_to_i64(item.value.value, &result->negative);
+            }
             return true;
         }
         return fail(flow, model.reason.unsupported, at, false);
@@ -806,6 +847,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
             return false;
         }
         if (expression.kind == fir.rvalue_kind.rv_cast) {
+            result->negative = 0;
             if (!model.scalar(target)) {
                 return fail(flow, model.reason.unsupported, at, false);
             }
@@ -839,8 +881,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         switch (expression.kind) {
         case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne, fir.rvalue_kind.rv_lt,
             fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt, fir.rvalue_kind.rv_ge:
-            *result = numeric(induction.compare(expression.kind, scalar_range(left),
-                scalar_range(right)));
+            *result = compare(expression.kind, fir.operand_type(body, first), left, right);
             return true;
         case fir.rvalue_kind.rv_or:
             if (types.is_prim(target, prim.prim_kind.prim_bool) && left.known && right.known) {

@@ -74,8 +74,13 @@ fn prepare_execution(check_env.env mut* context, program.input mut* prepared,
     return entry_index;
 }
 
-fn expect(string@ helpers, string entry, string shutdown, model.outcome expected,
-    model.termination ending, u32 owner_line, string owner_file) void {
+fn expect_site(diag.loc actual, diag.loc expected) void {
+    assert(str.ends_with(actual.file, expected.file) && actual.line == expected.line);
+    assert(expected.col == 0 || actual.col == expected.col);
+}
+
+fn expect_at(string@ helpers, string entry, string shutdown, model.outcome expected,
+    model.termination ending, diag.loc exit_at, diag.loc owner_at) void {
     check_env.env mut* own context = check_env.make();
     defer check_env.drop_made(move(context));
     program.input mut* own prepared = program.make();
@@ -87,18 +92,29 @@ fn expect(string@ helpers, string entry, string shutdown, model.outcome expected
             verdict.termination, ", source ", verdict.at.file, " ", verdict.at.line);
     }
     assert(verdict.outcome == expected && verdict.termination == ending);
+    if (exit_at.line != 0) {
+        expect_site(verdict.at, exit_at);
+    }
     if (expected == model.outcome.violation) {
         assert(verdict.reason == model.reason.owner_obligation);
-        assert(str.ends_with(verdict.at.file, "std/rt.ft") && verdict.at.line == 5);
-        assert(verdict.related.line == owner_line);
-        assert(str.ends_with(verdict.related.file, owner_file));
+        expect_site(verdict.related, owner_at);
         diag.sink mut* own output = diag.make();
         defer diag.drop_made(move(output));
         model.report(verdict, output);
         assert(diag.record_count(output) == 2);
         assert(diag.record_at(output, 0).msg == "ownership proof found an outstanding owner");
+        expect_site(diag.record_at(output, 0).loc, exit_at);
         assert(diag.record_at(output, 1).msg == "the outstanding owner is here");
+        expect_site(diag.record_at(output, 1).loc, owner_at);
     }
+}
+
+fn expect(string@ helpers, string entry, string shutdown, model.outcome expected,
+    model.termination ending, u32 owner_line, string owner_file) void {
+    diag.loc exit_at = expected == model.outcome.violation
+        ? diag.loc{.file = "std/rt.ft", .line = 5} : diag.loc{};
+    expect_at(helpers, entry, shutdown, expected, ending, exit_at,
+        diag.loc{.file = owner_file, .line = owner_line});
 }
 
 fn checks_active_owners_at_exit() void {
@@ -329,6 +345,86 @@ fn a_matching_declaration_needs_a_checked_identity() void {
         checked.at.col == 11);
 }
 
+string COPY_SIGNED = "fn copy_signed(i64 input) i64 { return input; }";
+
+fn checks_exact_signed_comparisons() void {
+    string[16] helpers = {
+        COPY_SIGNED,
+        "fn check_values(i64 minimum) void {",
+        "    i64 copied = copy_signed(minimum);",
+        "    i64 zero = copy_signed(0);",
+        "    i64 maximum = copy_signed(9223372036854775807);",
+        "    if (copied == zero) { libc.unknown_stop(); }",
+        "    if (copied != -9223372036854775808) { libc.unknown_stop(); }",
+        "    if (-1 < copied) { libc.unknown_stop(); }",
+        "    if (zero <= copied) { libc.unknown_stop(); }",
+        "    if (copied > maximum) { libc.unknown_stop(); }",
+        "    if (copied >= -1) { libc.unknown_stop(); }",
+        "    if (copied < minimum) { libc.unknown_stop(); }",
+        "    if (copied > minimum) { libc.unknown_stop(); }",
+        "    if (copied < zero && copied <= minimum && copied >= minimum) { return; }",
+        "    libc.unknown_stop();",
+        "}",
+    };
+    expect(helpers[..],
+        "fn main() i32 { check_values(-9223372036854775808); libc.exit(7); }",
+        SHUTDOWN, model.outcome.proved, model.termination.process_exit, 0, "");
+}
+
+fn checks_signed_descriptors() void {
+    string[8] mut lines = {
+        "fn main() i32 {",
+        "    i32 mut descriptor = -1;",
+        "    if (descriptor >= 0) {",
+        "        i32 mut* own outstanding = new(i32);",
+        "        libc.exit(1);",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    string@ helpers = {};
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    append_lines(&entry, lines[..]);
+    expect_at(helpers, strbuf.view(&entry), SHUTDOWN, model.outcome.proved,
+        model.termination.process_exit, diag.loc{.file = "main.ft", .line = 8, .col = 14},
+        diag.loc{});
+
+    lines[1] = "    i32 mut descriptor = 0;";
+    strbuf.clear(&entry);
+    append_lines(&entry, lines[..]);
+    expect_at(helpers, strbuf.view(&entry), SHUTDOWN, model.outcome.violation,
+        model.termination.none, diag.loc{.file = "main.ft", .line = 6, .col = 18},
+        diag.loc{.file = "main.ft", .line = 5, .col = 22});
+}
+
+fn checks_negative_values_give_no_range() void {
+    string[10] helpers = {
+        COPY_SIGNED,
+        "fn unknown(i64@ values) void { i64 mut current = -1;",
+        "    current = copy_signed(values[0]);",
+        "    if (current < -1) { libc.exit(1); } }",
+        "fn converts(i64 value) void { if (cast(value, u64) == 0) { libc.exit(1); } }",
+        "fn narrows(i32 value) void { if (cast(cast(value, u8), i32) < 0) { libc.exit(1); } }",
+        "fn index(i64 value, i64@ values) i64 { return values[cast(value, u64)]; }",
+        "fn allocates(i64 value) void { i64 mut@ own span = new(i64, cast(value, u64));",
+        "    del(span); }",
+        "fn adds(i64 value) i64 { return value + 1; }",
+    };
+    string[6] entries = {
+        "fn main() i32 { i64 mut@ own a = new(i64, 1); unknown(a); del(a); libc.exit(7); }",
+        "fn main() i32 { converts(copy_signed(-1)); libc.exit(7); }",
+        "fn main() i32 { narrows(-1); libc.exit(7); }",
+        "fn main() i32 { i64 mut@ own a = new(i64, 1); index(-1, a); del(a); libc.exit(7); }",
+        "fn main() i32 { allocates(copy_signed(-1)); libc.exit(7); }",
+        "fn main() i32 { adds(copy_signed(-1)); libc.exit(7); }",
+    };
+    for (string entry : entries) {
+        expect(helpers[..], entry, SHUTDOWN, model.outcome.incomplete, model.termination.none,
+            0, "");
+    }
+}
+
 fn main() i32 {
     a_matching_declaration_needs_a_checked_identity();
     foreign_returns_preserve_owners_and_supply_unknown_scalars();
@@ -342,6 +438,9 @@ fn main() i32 {
     identifies_only_bound_terminal_calls();
     checks_counted_span_before_exit();
     checks_counted_overflow_before_exit();
+    checks_exact_signed_comparisons();
+    checks_signed_descriptors();
+    checks_negative_values_give_no_range();
     println("process exit proof ok");
     return 0;
 }
