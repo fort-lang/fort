@@ -33,9 +33,12 @@ struct cell {
     u32 storage;
     u32 held_boolean;
     access.fact held_status;
+    access.fact held_array;
+    u32 array_statement;
 }
 
 struct frame {
+    u32 statement;
     cell[model.MAX_LOCALS] slots;
 }
 
@@ -81,6 +84,16 @@ fn is_reference(types.node* ty) bool {
         (model.scalar(ty->elem) || (is_span(ty->elem) && !ty->is_own && !ty->elem->is_own));
 }
 
+fn record_borrow(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own &&
+        ty->elem->kind == types.type_kind.k_struct;
+}
+
+fn record_copy(types.node* target, types.node* input, fir.operand_kind kind) bool {
+    return kind == fir.operand_kind.ok_copy && record_borrow(input) &&
+        types.type_equal(target->elem, input->elem) && (!target->is_mut || input->is_mut);
+}
+
 fn global_address_type(types.node* ty) bool {
     return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own && ty->is_mut &&
         ty->elem->is_own && (is_span(ty->elem) || is_reference(ty->elem));
@@ -92,7 +105,8 @@ fn is_supported(types.node* ty) bool {
 }
 
 fn slot_type(state* flow, types.node* ty) bool {
-    return is_supported(ty) || (flow->globals != null && global_address_type(ty));
+    return is_supported(ty) ||
+        (flow->globals != null && (global_address_type(ty) || record_borrow(ty)));
 }
 
 fn required(fir.func*@ bodies) bool {
@@ -147,15 +161,17 @@ fn initial_boolean(check.checker* ck, ast.node* init) datum {
 }
 
 // Bind the global to its original checked layout.
-fn bind_global(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identity) bool {
+fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool writable,
+    diag.loc at, u32 mut* identity) bool {
     ast.sym* symbol = place_at.global;
     if (flow->globals == null || place_at.base != fir.base_kind.bk_global ||
-        symbol == null || symbol->kind != ast.sym_kind.s_global || !symbol->mut0) {
+        symbol == null || (writable && !symbol->mut0) ||
+        (symbol->kind != ast.sym_kind.s_global &&
+         !(aggregate_slot && !writable && symbol->kind == ast.sym_kind.s_const))) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    bool projected = place_at.proj_len != 0;
     bool boolean_slot = types.is_prim(symbol->ty, prim.prim_kind.prim_bool);
-    if (projected) {
+    if (aggregate_slot) {
         if (symbol->ty->kind != types.type_kind.k_struct &&
             symbol->ty->kind != types.type_kind.k_array) {
             return fail(flow, model.reason.unsupported, at, false);
@@ -180,7 +196,7 @@ fn bind_global(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
         if (row.unit->interface || row.init == null) {
             return fail(flow, model.reason.invalid_candidate, at, false);
         }
-        if (!projected) {
+        if (!aggregate_slot) {
             if (row.count != (boolean_slot ? 0 : 1)) {
                 return fail(flow, model.reason.body_identity, at, false);
             }
@@ -198,7 +214,7 @@ fn bind_global(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
             return false;
         }
         flow->sources[*identity].global = symbol;
-        flow->sources[*identity].initialized = !projected;
+        flow->sources[*identity].initialized = !aggregate_slot;
         flow->sources[*identity].value = value;
         return true;
     }
@@ -209,7 +225,7 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
     if (place_at.proj_len != 0) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    return bind_global(flow, place_at, at, identity);
+    return bind_global(flow, place_at, false, true, at, identity);
 }
 
 fn available(frame* current, state* flow, u32 slot) bool {
@@ -276,22 +292,15 @@ fn checked_access(state mut* flow, access.fact selected, types.node* ty, diag.lo
     return true;
 }
 
-// Select one inline scalar slot without reading the value that it contains.
-fn global_projection(fir.func* body, fir.place place_at, types.node* target, frame* current,
-    state mut* flow, diag.loc at, access.fact mut* selected) bool {
-    if (!is_scalar(target)) {
-        return fail(flow, model.reason.unsupported, at, false);
-    }
-    u32 mut identity = 0;
-    if (!bind_global(flow, place_at, at, &identity)) {
-        return false;
-    }
-    *selected = access.initial(flow->sources[identity].storage);
-    types.node* mut parent = selected->layout;
+// Narrow the window along the inline projections of the verified place.
+fn inline_window(fir.func* body, fir.place place_at, u32 first, types.node* base,
+    types.node* target, frame* current, state mut* flow, diag.loc at,
+    access.fact mut* selected) bool {
+    types.node* mut parent = base;
     if (parent == null) {
         return fail(flow, model.reason.invalid_candidate, at, false);
     }
-    for (u32 mut i = 0; i < place_at.proj_len; i += 1) {
+    for (u32 mut i = first; i < place_at.proj_len; i += 1) {
         if (!charge(flow, at)) {
             return false;
         }
@@ -323,8 +332,72 @@ fn global_projection(fir.func* body, fir.place place_at, types.node* target, fra
         selected->end = selected->offset + types.type_sizeof(child);
         parent = child;
     }
+    if (!types.type_equal(parent, target)) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
     selected->alignment = types.type_alignof(target);
-    return checked_access(flow, *selected, target, at, true);
+    return true;
+}
+
+fn global_window(fir.func* body, fir.place place_at, types.node* target, frame* current,
+    state mut* flow, diag.loc at, bool writable, access.fact mut* selected) bool {
+    u32 mut identity = 0;
+    if (!bind_global(flow, place_at, true, writable, at, &identity)) {
+        return false;
+    }
+    *selected = access.initial(flow->sources[identity].storage);
+    return inline_window(body, place_at, 0, selected->layout, target, current, flow, at, selected);
+}
+
+fn global_projection(fir.func* body, fir.place place_at, types.node* target, frame* current,
+    state mut* flow, diag.loc at, access.fact mut* selected) bool {
+    if (!is_scalar(target)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    return global_window(body, place_at, target, current, flow, at, true, selected) &&
+        checked_access(flow, *selected, target, at, true);
+}
+
+fn record_window(state mut* flow, access.fact selected, types.node* ty, diag.loc at) bool {
+    if (!charge(flow, at) || !checked_access(flow, selected, ty, at, false)) {
+        return false;
+    }
+    if (flow->sources[selected.source].global == null || selected.begin != selected.offset ||
+        selected.end - selected.offset != types.type_sizeof(ty)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    return true;
+}
+
+fn record_projection(fir.func* body, fir.place place_at, types.node* base, types.node* target,
+    frame* current, state mut* flow, diag.loc at, access.fact mut* selected) bool {
+    if (fir.place_projection(body, place_at, 0).kind != fir.proj_kind.pj_deref ||
+        !available(current, flow, place_at.local)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    *selected = read_slot(current, flow, place_at.local).header.reference;
+    return record_window(flow, *selected, base->elem, at) &&
+        inline_window(body, place_at, 1, base->elem, target, current, flow, at, selected);
+}
+
+fn array_address(types.node* ty) bool {
+    return ty->kind == types.type_kind.k_ptr && !ty->is_own &&
+        ty->elem->kind == types.type_kind.k_array;
+}
+
+fn held_array_projection(fir.func* body, fir.place place_at, types.node* array,
+    types.node* target, frame* current, state mut* flow, diag.loc at,
+    access.fact mut* selected) bool {
+    cell* item = &current->slots[place_at.local];
+    if (!item->active || item->held_array.source == 0 || item->array_statement == 0 ||
+        item->array_statement != current->statement ||
+        fir.place_projection(body, place_at, 0).kind != fir.proj_kind.pj_deref ||
+        fir.place_projection(body, place_at, 1).kind != fir.proj_kind.pj_index) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    *selected = item->held_array;
+    return record_window(flow, *selected, array, at) &&
+        inline_window(body, place_at, 1, array, target, current, flow, at, selected);
 }
 
 /// Select an exact slot without reading the reference that it contains.
@@ -473,6 +546,22 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
             flow->sources[storage_id].value = datum{};
         }
         return true;
+    }
+    if (flow->globals != null && item.kind == fir.operand_kind.ok_copy &&
+        item.place.base == fir.base_kind.bk_local && item.place.proj_len > 1 && is_scalar(ty)) {
+        types.node* base = fir.local_at(body, item.place.local)->ty;
+        if (record_borrow(base)) {
+            access.fact mut selected = {};
+            *result = datum{};
+            return record_projection(body, item.place, base, ty, current, flow, at, &selected) &&
+                checked_access(flow, selected, ty, at, false);
+        }
+        if (array_address(base)) {
+            access.fact mut selected = {};
+            *result = datum{};
+            return held_array_projection(body, item.place, base->elem, ty, current, flow, at,
+                &selected) && checked_access(flow, selected, ty, at, false);
+        }
     }
     if (item.kind != fir.operand_kind.ok_copy || item.place.proj_len != 1 ||
         item.place.base != fir.base_kind.bk_local) {
@@ -654,7 +743,9 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         fir.operand actual = fir.rvalue_operand(body, value, i);
         diag.loc argument_at = fir.operand_location(actual, at);
         types.node* supplied = fir.operand_type(body, actual);
-        if (!is_supported(target) ||
+        bool record = flow->globals != null && record_borrow(target);
+        if ((!is_supported(target) && !record) ||
+            (record && !record_copy(target, supplied, actual.kind)) ||
             (target->is_own && (!is_span(target) || !supplied->is_own ||
                                actual.kind != fir.operand_kind.ok_move))) {
             return fail(flow, model.reason.unsupported, argument_at, false);
@@ -663,6 +754,10 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         bool held = actual.kind != fir.operand_kind.ok_const && model.direct(body, actual.place) &&
             fir.local_at(body, actual.place.local)->kind == fir.local_kind.lk_temp;
         if (!read_operand(body, actual, current, flow, argument_at, !held, &arguments[i])) {
+            return false;
+        }
+        if (record && !record_window(flow, arguments[i].header.reference, target->elem,
+            argument_at)) {
             return false;
         }
         i += 1;
@@ -676,7 +771,8 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
     }
-    if (!slot_type(flow, bodies[index]->ty->elem)) {
+    types.node* returned_type = bodies[index]->ty->elem;
+    if (!slot_type(flow, returned_type) || record_borrow(returned_type)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
@@ -707,6 +803,12 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
             return status_address(flow, expression, target, at, result);
         }
         return call(bodies, body, expression, current, flow, at, result);
+    }
+    if (expression.kind == fir.rvalue_kind.rv_addr && flow->globals != null &&
+        expression.place.base == fir.base_kind.bk_global && record_borrow(target)) {
+        return global_window(body, expression.place, target->elem, current, flow, at,
+            target->is_mut || expression.is_mut, &result->header.reference) &&
+            record_window(flow, result->header.reference, target->elem, at);
     }
     if (expression.kind == fir.rvalue_kind.rv_addr &&
         expression.place.base == fir.base_kind.bk_global && global_address_type(target) &&
@@ -796,6 +898,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
         if ((is_scalar(target) && !is_scalar(original)) ||
             (is_span(target) && !is_span(original)) ||
             (is_reference(target) && !is_reference(original)) ||
+            (record_borrow(target) && !record_copy(target, original, item.kind)) ||
             (target->is_own && (item.kind != fir.operand_kind.ok_move || !original->is_own) &&
              item.kind != fir.operand_kind.ok_const) ||
             (original->is_own && item.kind == fir.operand_kind.ok_move && !target->is_own) ||
@@ -933,6 +1036,8 @@ fn take_held_destination(fir.func* body, fir.place selected, frame mut* current,
 
 fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* current,
     state mut* flow) bool {
+    current->statement = stmt->stmt;
+    defer { current->statement = 0; }
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
         return storage(body, stmt, current, flow);
     }
@@ -978,6 +1083,37 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         return fail(flow, model.reason.unavailable, stmt->loc, false);
     }
     fir.rvalue right = stmt->value;
+    if (direct && array_address(target)) {
+        cell mut* item = &current->slots[stmt->place.local];
+        item->held_array = access.fact{};
+        item->array_statement = 0;
+    }
+    if (direct && right.kind == fir.rvalue_kind.rv_addr && array_address(target)) {
+        cell mut* item = &current->slots[stmt->place.local];
+        if (flow->globals == null || slot != 0 || stmt->stmt == 0 ||
+            fir.local_at(body, stmt->place.local)->kind != fir.local_kind.lk_temp ||
+            right.place.base != fir.base_kind.bk_local || right.place.proj_len < 2) {
+            return fail(flow, model.reason.unsupported, stmt->loc, false);
+        }
+        types.node* base = fir.local_at(body, right.place.local)->ty;
+        bool record = record_borrow(base);
+        if (!record && !array_address(base)) {
+            return fail(flow, model.reason.unsupported, stmt->loc, false);
+        }
+        access.fact mut selected = {};
+        bool narrowed = record ?
+            record_projection(body, right.place, base, target->elem, current, flow,
+                stmt->loc, &selected) :
+            held_array_projection(body, right.place, base->elem, target->elem, current, flow,
+                stmt->loc, &selected);
+        if (!narrowed || !record_window(flow, selected, target->elem, stmt->loc)) {
+            return false;
+        }
+        // The hold supplies an indexed access within this statement.
+        item->held_array = selected;
+        item->array_statement = stmt->stmt;
+        return true;
+    }
     if (direct && slot == 0 && fir.local_at(body, stmt->place.local)->kind ==
         fir.local_kind.lk_temp && right.kind == fir.rvalue_kind.rv_addr && right.is_mut &&
         right.place.base == fir.base_kind.bk_global && target->kind == types.type_kind.k_ptr &&
@@ -1070,6 +1206,8 @@ fn failed_check(state mut* flow, diag.loc at) bool {
 // The emitter reads every reported operand before it branches.
 fn check_operands(fir.func* body, fir.terminator* term, frame mut* current,
     state mut* flow, datum mut* condition) bool {
+    current->statement = term->stmt;
+    defer { current->statement = 0; }
     if (!read_operand(body, term->cond, current, flow, term->loc, false, condition)) {
         return false;
     }
@@ -1332,9 +1470,16 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         }
         if (term.kind == fir.term_kind.tk_switch) {
             datum mut condition = {};
-            if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool) ||
-                !operand(body, term.cond, current, flow, term.loc, &condition) ||
-                !condition.known) {
+            if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool)) {
+                return fail(flow, model.reason.unsupported, term.loc, false);
+            }
+            current->statement = term.stmt;
+            bool loaded = operand(body, term.cond, current, flow, term.loc, &condition);
+            current->statement = 0;
+            if (!loaded) {
+                return false;
+            }
+            if (!condition.known) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
             u32 next = boolean_target(body, &term, condition.integer != 0);
