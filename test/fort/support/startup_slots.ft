@@ -1,0 +1,701 @@
+/// Check the conditional startup load against the actual runtime.
+import check_env;
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.modules;
+import fort.proof.access;
+import fort.proof.c_string;
+import fort.proof.model;
+import fort.proof.program;
+import fort.proof.startup_slot;
+import fort.types;
+
+fn check_window(startup_slot.relation slot, types.table mut* tt, i32 count) void {
+    u64 n = cast(count, u64);
+    // The C sentinel has a storage slot outside the borrowed window.
+    types.node* vector_type = types.type_array(tt, slot.item, n + 1);
+    types.node* byte_type = types.type_array(tt, slot.item->elem, 6);
+    access.object mut vector = {7, vector_type, true};
+    access.object mut bytes = {8, byte_type, true};
+    access.fact mut window = access.initial(vector);
+    assert(window.end == (n + 1) * 8);
+    window.end = n * 8;
+    c_string.argument mut text = {c_string.argument_kind.address, access.initial(bytes)};
+    text.reference.offset = 2;
+    c_string.first_nul mut nul = {8, 2, 4};
+    startup_slot.host_slot mut input = {7, 0, text};
+    c_string.view first = startup_slot.load(slot, count, 0, vector, window, input, bytes, nul);
+    assert(first.valid && first.value.length == 2);
+    assert(first.value.reference.source == bytes.identity);
+    assert(first.value.reference.begin == 2 && first.value.reference.end == 4);
+
+    // Two slots may contain the same pointer.
+    input.index = n - 1;
+    c_string.view last = startup_slot.load(slot, count, n - 1, vector, window, input, bytes, nul);
+    assert(last.valid && last.value.reference.source == first.value.reference.source);
+    assert(last.value.reference.begin == first.value.reference.begin);
+    assert(last.value.length == first.value.length);
+    nul.offset = 2;
+    c_string.view empty = startup_slot.load(slot, count, n - 1, vector, window, input, bytes, nul);
+    assert(empty.valid && empty.value.length == 0);
+    assert(empty.value.reference.source == bytes.identity);
+    nul.offset = 4;
+    input.index = n;
+    assert(!startup_slot.load(slot, count, n, vector, window, input, bytes, nul).valid);
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    input.index = 0;
+    input.vector = 9;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    input.vector = 7;
+    assert(!startup_slot.load(slot, 0, 0, vector, window, input, bytes, nul).valid);
+    assert(!startup_slot.load(slot, -1, 0, vector, window, input, bytes, nul).valid);
+    assert(!startup_slot.load(slot, count, 0, access.object{}, window, input, bytes, nul).valid);
+    vector.live = false;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    vector.live = true;
+    window.end -= 1;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    window.end = (n + 1) * 8;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    window.end = n * 8;
+    window.offset = 8;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    window.offset = 0;
+    window.alignment = 4;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    window.alignment = 8;
+    bytes.live = false;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    bytes.live = true;
+    nul.offset = 6;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    nul.offset = 4;
+    nul.source = vector.identity;
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    nul.source = 8;
+    input.item = c_string.argument{.kind = c_string.argument_kind.null_pointer};
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+    input.item = c_string.argument{};
+    assert(!startup_slot.load(slot, count, 0, vector, window, input, bytes, nul).valid);
+}
+
+fn check_reference(c_string.argument result, access.fact item) void {
+    assert(result.kind == c_string.argument_kind.address);
+    assert(result.reference.source == item.source);
+    assert(result.reference.layout == item.layout);
+    assert(result.reference.begin == item.begin);
+    assert(result.reference.end == item.end);
+    assert(result.reference.offset == item.offset);
+    assert(result.reference.alignment == item.alignment);
+}
+
+// The input load preserves the whole pointer fact. Only conversion narrows it to a string.
+fn check_bytes(startup_slot.relation slot, types.table mut* tt) void {
+    access.object vector = {17, types.type_array(tt, slot.item, 5), true};
+    access.fact mut window = access.initial(vector);
+    window.end = 32;
+    access.object bytes = {23, types.type_array(tt, slot.item->elem, 7), true};
+    for (u64 mut start = 1; start < 7; start++) {
+        for (u64 mut end = start; end <= 7; end++) {
+            c_string.argument mut item = {c_string.argument_kind.address, access.initial(bytes)};
+            item.reference.begin = start - 1;
+            item.reference.offset = start;
+            item.reference.end = end;
+            startup_slot.host_slot input = {vector.identity, 2, item};
+            c_string.argument saved = startup_slot.select(slot, 4, 2, vector, window, input, bytes);
+            if (start == end) {
+                assert(saved.kind == c_string.argument_kind.unknown);
+                continue;
+            }
+            check_reference(saved, item.reference);
+            for (u64 mut at = start - 1; at <= end; at++) {
+                c_string.first_nul nul = {bytes.identity, start, at};
+                c_string.view text = startup_slot.load(slot, 4, 2, vector, window,
+                    input, bytes, nul);
+                assert(text.valid == (at >= start && at < end));
+                if (!text.valid) {
+                    assert(text.value.reference.source == 0 && text.value.length == 0);
+                    continue;
+                }
+                assert(text.value.reference.source == bytes.identity);
+                assert(text.value.reference.layout == bytes.layout);
+                assert(text.value.reference.offset == start);
+                assert(text.value.reference.begin == start);
+                assert(text.value.reference.end == at);
+                assert(text.value.length == at - start);
+                assert(access.check(bytes, text.value.reference, text.value.length + 1, 1, false)
+                    != access.status.accepted);
+            }
+        }
+    }
+}
+
+fn check_sources(startup_slot.relation slot, types.table mut* tt) void {
+    access.object vector = {12, types.type_array(tt, slot.item, 4), true};
+    access.fact mut window = access.initial(vector);
+    window.end = 24;
+    access.object bytes = {13, types.type_array(tt, slot.item->elem, 4), true};
+    c_string.argument item = {c_string.argument_kind.address, access.initial(bytes)};
+    startup_slot.host_slot mut input = {vector.identity, 1, item};
+    c_string.first_nul nul = {bytes.identity, 0, 3};
+    assert(startup_slot.load(slot, 3, 1, vector, window, input, bytes, nul).valid);
+
+    // The host can supply equal bytes at two different addresses.
+    access.object other = {14, bytes.layout, true};
+    assert(!startup_slot.load(slot, 3, 1, vector, window, input, other, nul).valid);
+    input.item.reference = access.initial(other);
+    assert(!startup_slot.load(slot, 3, 1, vector, window, input, other, nul).valid);
+    c_string.first_nul same_offset = {other.identity, 0, 3};
+    c_string.view text = startup_slot.load(slot, 3, 1, vector, window, input, other, same_offset);
+    assert(text.valid && text.value.reference.source == other.identity);
+    assert(text.value.length == 3);
+    access.object duplicate = {vector.identity, bytes.layout, true};
+    input.item.reference = access.initial(duplicate);
+    c_string.first_nul alias = {duplicate.identity, 0, 3};
+    assert(!startup_slot.load(slot, 3, 1, vector, window, input, duplicate, alias).valid);
+    input.item = item;
+
+    // Check the original vector independently of the source of the loaded pointer.
+    access.object second = {15, vector.layout, true};
+    input.vector = second.identity;
+    assert(!startup_slot.load(slot, 3, 1, second, window, input, bytes, nul).valid);
+    input.vector = vector.identity;
+    access.fact mut changed = window;
+    changed.layout = bytes.layout;
+    assert(!startup_slot.load(slot, 3, 1, vector, changed, input, bytes, nul).valid);
+    changed = window;
+    changed.begin = 8;
+    changed.offset = 8;
+    assert(!startup_slot.load(slot, 3, 1, vector, changed, input, bytes, nul).valid);
+    changed = window;
+    changed.alignment = 16;
+    assert(!startup_slot.load(slot, 3, 1, vector, changed, input, bytes, nul).valid);
+    access.object short = {vector.identity, types.type_array(tt, slot.item, 2), true};
+    changed = access.initial(short);
+    changed.end = window.end;
+    assert(!startup_slot.load(slot, 3, 1, short, changed, input, bytes, nul).valid);
+
+    // Each alternative has enough bytes. None describes the input pointer array.
+    types.node* mut_item = types.type_ptr(tt, slot.item->elem, false, true);
+    types.node*[3] alternatives = {types.type_array(tt, mut_item, 4),
+        types.type_array(tt, slot.item->elem, 32), types.type_array(tt, vector.layout, 1)};
+    for (types.node* layout : alternatives) {
+        access.object different = {vector.identity, layout, true};
+        changed = access.initial(different);
+        assert(changed.end == 32);
+        changed.end = window.end;
+        assert(!startup_slot.load(slot, 3, 1, different, changed, input, bytes, nul).valid);
+    }
+}
+
+fn check_large_indices(startup_slot.relation slot, types.table mut* tt) void {
+    access.object vector = {1, types.type_array(tt, slot.item, 2147483648), true};
+    access.fact mut window = access.initial(vector);
+    assert(window.end == 17179869184);
+    window.end = 17179869176;
+    access.object bytes = {2, slot.item->elem, true};
+    c_string.argument item = {c_string.argument_kind.address, access.initial(bytes)};
+    startup_slot.host_slot mut input = {vector.identity, 0, item};
+    u64[7] indices = {0, 1073741824, 2147483646, 2147483647, 2147483648,
+        2305843009213693952, 18446744073709551615};
+    for (u64 index : indices) {
+        input.index = index;
+        c_string.argument actual = startup_slot.select(slot, 2147483647, index, vector,
+            window, input, bytes);
+        if (index < 2147483647) {
+            check_reference(actual, item.reference);
+        } else {
+            assert(actual.kind == c_string.argument_kind.unknown);
+        }
+    }
+    input.index = 0;
+    i32[3] counts = {-2147483648, -1, 0};
+    for (i32 count : counts) {
+        c_string.argument actual = startup_slot.select(slot, count, 0, vector, window,
+            input, bytes);
+        assert(actual.kind == c_string.argument_kind.unknown);
+    }
+}
+
+fn refuse(check_env.env mut* context, program.input* prepared, fir.func* body, diag.loc at) void {
+    fir_verify.violation mut issue = {};
+    assert(!fir_verify.find_violation(body, &prepared->rt, &issue));
+    startup_slot.relation changed = program.startup_argument_slot(prepared, &context->ck);
+    assert(changed.verdict.outcome == model.outcome.incomplete);
+    assert(changed.verdict.reason == model.reason.unsupported);
+    assert(changed.verdict.at.file == at.file && changed.verdict.at.line == at.line);
+    assert(changed.verdict.at.col == at.col);
+    assert(changed.item == null && changed.load.body == null);
+}
+
+fn check_missing(startup_slot.relation attempt, model.reason expected) void {
+    assert(attempt.verdict.outcome == model.outcome.incomplete);
+    assert(attempt.verdict.reason == expected);
+    assert(attempt.item == null && attempt.load.body == null);
+    assert(attempt.counts.allocator == null && attempt.conversion.body == null);
+}
+
+// Both guards keep their failure call. A mode excuse cannot supply its target.
+fn check_runtime(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 bounds = cast(fir.check_kind.chk_bounds, u64);
+    fir_verify.runtime saved = prepared->rt;
+    u64 failure = program.find(prepared, saved.entry[bounds]);
+    fir.func* original = prepared->refs[failure];
+    assert(original->sym->name == "fail_bounds" && original->ty->is_noreturn);
+    fir.func* body = slot.load.body;
+    u32 start = fir.block_at(body, slot.counts.request_site.block)->term.target;
+    u32 head = fir.block_at(body, start)->term.target;
+    u32 dest = fir.term_arm(body, &fir.block_at(body, head)->term, 0).target;
+    diag.loc at = fir.block_at(body, dest)->term.loc;
+    prepared->rt.entry[bounds] = null;
+    prepared->rt.excused[bounds] = true;
+    fir_verify.verify(body, &prepared->rt);
+    startup_slot.relation missing = program.startup_argument_slot(prepared, &context->ck);
+    check_missing(missing, model.reason.invalid_fir);
+    assert(missing.verdict.at.file == at.file && missing.verdict.at.line == at.line);
+    assert(missing.verdict.at.col == at.col);
+    prepared->rt.entry[bounds] = saved.entry[cast(fir.check_kind.chk_span, u64)];
+    fir_verify.verify(body, &prepared->rt);
+    check_missing(program.startup_argument_slot(prepared, &context->ck), model.reason.invalid_fir);
+    prepared->rt = saved;
+    prepared->refs[failure] = slot.conversion.body;
+    check_missing(program.startup_argument_slot(prepared, &context->ck), model.reason.invalid_fir);
+    prepared->refs[failure] = original;
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+// The load path starts no named lifetime for these nine results.
+fn check_temporaries(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.load.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 positive = slot.counts.request_site.block;
+    u32 start = fir.block_at(body, positive)->term.target;
+    u32 head = fir.block_at(body, start)->term.target;
+    u32 dest = fir.term_arm(body, &fir.block_at(body, head)->term, 0).target;
+    u32 input = fir.block_at(body, dest)->term.target;
+    u32[4] blocks = {positive, head, dest, input};
+    u32 mut changed = 0;
+    for (u32 block : blocks) {
+        u32 first = block == positive ? 7 : 0;
+        for (u32 mut i = first; i < fir.block_statement_count(body, block); i++) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            assert(stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place));
+            fir.local mut* item = fir.local_mut(body, stmt->place.local);
+            assert(item->kind == fir.local_kind.lk_temp);
+            item->kind = fir.local_kind.lk_named;
+            refuse(context, prepared, body, stmt->loc);
+            item->kind = fir.local_kind.lk_temp;
+            changed += 1;
+        }
+    }
+    assert(changed == 9);
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+// An unavailable strlen declaration has no source position in the conversion proof.
+fn check_missing_strlen(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    modules.module* selected = modules.find(&context->m.set, "std.libc");
+    assert(selected != null && selected->selected);
+    modules.module mut* libc = context->m.set.modules.items[selected->index];
+    fir.statement* call = fir.block_statement(slot.load.body, slot.load.block, slot.load.position);
+    diag.loc at = call->loc;
+    assert(at.file.len > 0 && at.line > 0 && at.col > 0);
+    libc->selected = false;
+    c_string.relation unbound = program.c_string_view(prepared, &context->ck);
+    assert(unbound.verdict.reason == model.reason.missing_summary);
+    assert(unbound.verdict.at.file.len == 0 && unbound.verdict.at.line == 0);
+    startup_slot.relation rejected = program.startup_argument_slot(prepared, &context->ck);
+    check_missing(rejected, model.reason.missing_summary);
+    assert(rejected.verdict.at.file == at.file && rejected.verdict.at.line == at.line);
+    assert(rejected.verdict.at.col == at.col && rejected.verdict.at.end_line == at.end_line);
+    assert(rejected.verdict.at.end_col == at.end_col);
+    libc->selected = true;
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+// Only the empty string on the null path has a named lifetime in the conversion.
+fn check_conversion_temporaries(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.conversion.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 non_null = fir.block_at(body, 0)->term.otherwise;
+    fir.statement*[4] results = {
+        fir.block_statement(body, non_null, 0),
+        fir.block_statement(body, non_null, 1),
+        fir.block_statement(body, non_null, 2),
+        fir.block_statement(body, 0, 0),
+    };
+    for (fir.statement* stmt : results) {
+        assert(stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place));
+        fir.local mut* item = fir.local_mut(body, stmt->place.local);
+        assert(item->kind == fir.local_kind.lk_temp);
+        item->kind = fir.local_kind.lk_named;
+        refuse(context, prepared, body, stmt->loc);
+        c_string.relation rejected = program.c_string_view(prepared, &context->ck);
+        assert(rejected.verdict.outcome == model.outcome.incomplete);
+        assert(rejected.verdict.reason == model.reason.unsupported);
+        assert(rejected.body == null && rejected.strlen == null);
+        item->kind = fir.local_kind.lk_temp;
+        startup_slot.relation restored = program.startup_argument_slot(prepared, &context->ck);
+        assert(restored.verdict.outcome == model.outcome.proved);
+        assert(restored.conversion.body == slot.conversion.body);
+    }
+}
+
+// The caller checks its slice and loads the argument before the conversion runs.
+fn check_order(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 caller_id = program.find(prepared, slot.load.body->sym);
+    u64 callee_id = program.find(prepared, slot.conversion.body->sym);
+    fir.func mut* caller = &prepared->code.funcs.items[caller_id];
+    fir.func mut* callee = &prepared->code.funcs.items[callee_id];
+    u32 start = fir.block_at(caller, slot.counts.request_site.block)->term.target;
+    fir.statement* slice = fir.block_statement(caller, start, 2);
+    fir.operand mut* upper = &caller->ops.items[slice->value.ops_first + 2];
+    fir.operand saved_count = *upper;
+    fir.statement* convert = fir.block_statement(caller, slot.load.block, slot.load.position);
+    fir.operand mut* argument = &caller->ops.items[convert->value.ops_first];
+    fir.operand original = *argument;
+    assert(original.loc.line != 0 && original.loc.col != convert->loc.col);
+    u32 non_null = fir.block_at(callee, 0)->term.otherwise;
+    fir.statement* strlen = fir.block_statement(callee, non_null, 1);
+    fir.operand mut* chars = &callee->ops.items[strlen->value.ops_first];
+    fir.operand saved = *chars;
+    *chars = fir.operand_const(fir.const_null(slot.item));
+    fir_verify.verify(callee, &prepared->rt);
+    refuse(context, prepared, callee, strlen->loc);
+
+    *upper = fir.operand_const(fir.const_int(fir.operand_type(caller, saved_count),
+        consts.cv_from_u64(1)));
+    refuse(context, prepared, caller, slice->loc);
+    *argument = fir.operand_const(fir.const_null(slot.item));
+    argument->loc = original.loc;
+    refuse(context, prepared, caller, slice->loc);
+    *upper = saved_count;
+    refuse(context, prepared, caller, original.loc);
+    *argument = original;
+    refuse(context, prepared, callee, strlen->loc);
+    *chars = saved;
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+fn check_binding(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    check_missing(program.startup_argument_slot(null, &context->ck), model.reason.body_identity);
+    check_missing(program.startup_argument_slot(prepared, null), model.reason.body_identity);
+    prepared->ready = false;
+    check_missing(program.startup_argument_slot(prepared, &context->ck),
+        model.reason.body_identity);
+    prepared->ready = true;
+
+    u64 startup = program.find(prepared, slot.load.body->sym);
+    u64 conversion = program.find(prepared, slot.conversion.body->sym);
+    u64 alternate = program.find(prepared, check_env.sym_main(context, "other"));
+    fir.func* other = prepared->refs[alternate];
+    assert(other->ty == slot.conversion.body->ty);
+    prepared->refs[startup] = other;
+    check_missing(program.startup_argument_slot(prepared, &context->ck),
+        model.reason.body_identity);
+    prepared->refs[startup] = slot.load.body;
+    prepared->refs[conversion] = other;
+    check_missing(program.startup_argument_slot(prepared, &context->ck),
+        model.reason.body_identity);
+    prepared->refs[conversion] = slot.conversion.body;
+
+    // A valid symbol cannot repair the wrong parameter local in either body.
+    fir.func mut* init = &prepared->code.funcs.items[startup];
+    fir.func mut* target = &prepared->code.funcs.items[conversion];
+    fir.local mut* vector = fir.local_mut(init, 2);
+    types.node* original = vector->ty;
+    vector->ty = slot.item;
+    check_missing(program.startup_argument_slot(prepared, &context->ck), model.reason.invalid_fir);
+    vector->ty = original;
+    fir.local mut* item = fir.local_mut(target, 1);
+    types.node* character_pointer = item->ty;
+    item->ty = original;
+    check_missing(program.startup_argument_slot(prepared, &context->ck), model.reason.invalid_fir);
+    item->ty = character_pointer;
+
+    // The resolved conversion must still prove its own non-null case.
+    u32 non_null = fir.block_at(target, 0)->term.otherwise;
+    fir.statement* call = fir.block_statement(target, non_null, 1);
+    fir.operand mut* actual = &target->ops.items[call->value.ops_first];
+    fir.operand saved = *actual;
+    *actual = fir.operand_const(fir.const_null(character_pointer));
+    refuse(context, prepared, target, call->loc);
+    *actual = saved;
+    assert(program.startup_argument_slot(prepared, &context->ck).conversion.body ==
+        slot.conversion.body);
+}
+
+fn check_edges(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.load.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 positive = slot.counts.request_site.block;
+    u32 start = fir.block_at(body, positive)->term.target;
+    u32 head = fir.block_at(body, start)->term.target;
+    fir.terminator mut* branch = &fir.block_mut(body, head)->term;
+    fir.arm mut* yes = &body->arms.items[branch->arms_first];
+    u32 dest = yes->target;
+    u32 input = fir.block_at(body, dest)->term.target;
+    u32 done = branch->otherwise;
+    u32 step = fir.block_at(body, slot.load.block)->term.target;
+    u32 back = fir.block_at(body, step)->term.target;
+    fir.terminator mut* advance = &fir.block_mut(body, back)->term;
+    assert(advance->target == head);
+    assert(fir.block_at(body, input)->term.target == slot.load.block);
+
+    // Both switch continuations require the edge that establishes their condition.
+    advance->target = dest;
+    refuse(context, prepared, body, advance->loc);
+    // The first call precedes the increment. Its target and body take priority.
+    fir.statement mut* convert = &fir.block_mut(body, slot.load.block)->statements.items[0];
+    fir.rvalue original_call = convert->value;
+    convert->value.callee_sym = check_env.sym_main(context, "other");
+    refuse(context, prepared, body, convert->loc);
+    convert->value = original_call;
+    u64 callee_id = program.find(prepared, slot.conversion.body->sym);
+    fir.func mut* callee = &prepared->code.funcs.items[callee_id];
+    u32 non_null = fir.block_at(callee, 0)->term.otherwise;
+    fir.statement* strlen = fir.block_statement(callee, non_null, 1);
+    fir.operand mut* chars = &callee->ops.items[strlen->value.ops_first];
+    fir.operand saved = *chars;
+    *chars = fir.operand_const(fir.const_null(slot.item));
+    refuse(context, prepared, callee, strlen->loc);
+    *chars = saved;
+    refuse(context, prepared, body, advance->loc);
+    advance->target = positive;
+    refuse(context, prepared, body, advance->loc);
+    advance->target = head;
+    branch->otherwise = positive;
+    refuse(context, prepared, body, branch->loc);
+    branch->otherwise = dest;
+    refuse(context, prepared, body, branch->loc);
+    branch->otherwise = done;
+    yes->value = consts.cv_from_bool(false);
+    refuse(context, prepared, body, branch->loc);
+    yes->value = consts.cv_from_bool(true);
+    yes->target = done;
+    branch->otherwise = dest;
+    refuse(context, prepared, body, fir.block_statement(body, done, 0)->loc);
+    yes->target = dest;
+    branch->otherwise = done;
+
+    // The verifier rejects an extra edge to the continuation of any of these three checks.
+    u32[3] guarded = {start, input, slot.load.block};
+    for (u32 target : guarded) {
+        advance->target = target;
+        fir_verify.violation mut issue = {};
+        assert(fir_verify.find_violation(body, &prepared->rt, &issue));
+        assert(issue.rule == fir_verify.RULE_V11);
+        check_missing(program.startup_argument_slot(prepared, &context->ck),
+            model.reason.invalid_fir);
+    }
+    advance->target = head;
+
+    // A goto still reaches the same operation. It loses the required check.
+    u32[3] guards = {positive, dest, input};
+    for (u32 block : guards) {
+        fir.terminator mut* term = &fir.block_mut(body, block)->term;
+        fir.terminator original = *term;
+        *term = fir.term_goto(original.target, original.loc, original.stmt);
+        refuse(context, prepared, body, original.loc);
+        *term = original;
+    }
+    assert(program.startup_argument_slot(prepared, &context->ck).load.body == slot.load.body);
+}
+
+fn check_bounds(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.load.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 start = fir.block_at(body, slot.counts.request_site.block)->term.target;
+    u32 head = fir.block_at(body, start)->term.target;
+    u32 dest = fir.term_arm(body, &fir.block_at(body, head)->term, 0).target;
+    u32 input = fir.block_at(body, dest)->term.target;
+    u32[2] guards = {dest, input};
+    fir.operand count = fir.rvalue_operand(body, fir.block_statement(body, start, 2)->value, 2);
+    for (u32 block : guards) {
+        u32 first = block == dest ? 0 : 1;
+        fir.terminator mut* term = &fir.block_mut(body, block)->term;
+        fir.operand condition = term->cond;
+        term->cond = fir.operand_const(fir.const_bool(false));
+        refuse(context, prepared, body, term->loc);
+        term->cond = condition;
+
+        // Substitute the count for the index at each stage, including the diagnostic.
+        fir.statement* cast_index = fir.block_statement(body, block, first);
+        fir.statement* compare = fir.block_statement(body, block, first + 1);
+        fir.statement* diagnostic = fir.block_statement(body, block, first + 2);
+        u32[3] indices = {cast_index->value.ops_first, compare->value.ops_first,
+            diagnostic->value.ops_first};
+        for (u32 position : indices) {
+            fir.operand saved = body->ops.items[position];
+            body->ops.items[position] = count;
+            refuse(context, prepared, body, term->loc);
+            body->ops.items[position] = saved;
+        }
+
+        // The two lengths have equal values at entry. They designate different windows.
+        u32 other = block == dest ? input : dest;
+        fir.terminator checked = fir.block_at(body, other)->term;
+        fir.operand wrong = body->ops.items[checked.args_first + 1];
+        u32[2] lengths = {compare->value.ops_first + 1, term->args_first + 1};
+        for (u32 position : lengths) {
+            fir.operand saved = body->ops.items[position];
+            assert(saved.place.local != wrong.place.local);
+            body->ops.items[position] = wrong;
+            refuse(context, prepared, body, term->loc);
+            body->ops.items[position] = saved;
+        }
+        fir.operand reported = body->ops.items[term->args_first];
+        types.node* ty = fir.operand_type(body, reported);
+        body->ops.items[term->args_first] =
+            fir.operand_const(fir.const_int(ty, consts.cv_from_i64(0)));
+        refuse(context, prepared, body, term->loc);
+        body->ops.items[term->args_first] = reported;
+    }
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+// A new assignment can replace a checked input even when all the original reads remain.
+fn check_writes(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.load.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 positive = slot.counts.request_site.block;
+    u32 start = fir.block_at(body, positive)->term.target;
+    u32 head = fir.block_at(body, start)->term.target;
+    u32 dest = fir.term_arm(body, &fir.block_at(body, head)->term, 0).target;
+    u32 input = fir.block_at(body, dest)->term.target;
+    u32 count = fir.block_statement(body, positive, 2)->place.local;
+    u32[6] blocks = {positive, start, head, dest, input, slot.load.block};
+    u32[6] locals = {2, count, slot.view, slot.index, slot.index, slot.view};
+    u32 mut tried = 0;
+    for (u64 mut i = 0; i < blocks.len; i++) {
+        u32 block = blocks[i];
+        u32 first = block == positive ? slot.counts.request_site.position + 1 : 0;
+        u32 last = fir.block_statement_count(body, block);
+        u32 local = locals[i];
+        types.node* ty = fir.local_at(body, local)->ty;
+        fir.operand zero = fir.operand_const(fir.const_zero(ty));
+        fir.rvalue value = fir.rvalue_use(body, zero);
+        for (u32 mut position = first; position <= last; position++) {
+            diag.loc at = diag.loc_make(body->sym->decl.file, 2000 + block, position + 1);
+            fir.statement store = fir.stmt_assign(fir.place_local(local), value, at, 0);
+            fir.block_insert(body, block, position, store);
+            refuse(context, prepared, body, at);
+            fir.statement_vec mut* list = &fir.block_mut(body, block)->statements;
+            for (u64 mut j = cast(position, u64); j + 1 < list->len; j++) {
+                list->items[j] = list->items[j + 1];
+            }
+            list->len -= 1;
+            tried += 1;
+        }
+    }
+    assert(tried == 21);
+    fir.statement* header = fir.block_statement(body, positive, 7);
+    fir.operand mut* width = &body->ops.items[header->value.ops_first + 1];
+    fir.operand saved = *width;
+    *width = fir.operand_const(fir.const_int(fir.operand_type(body, saved),
+        consts.cv_from_u64(1)));
+    refuse(context, prepared, body, header->loc);
+    *width = saved;
+    assert(program.startup_argument_slot(prepared, &context->ck).load.body == slot.load.body);
+}
+
+fn check_changes(check_env.env mut* context, program.input mut* prepared,
+    startup_slot.relation slot) void {
+    u64 id = program.find(prepared, slot.load.body->sym);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 start = fir.block_at(body, slot.counts.request_site.block)->term.target;
+    fir.statement* slice = fir.block_statement(body, start, 2);
+    fir.operand mut* base = &body->ops.items[slice->value.ops_first];
+    fir.operand original = *base;
+    *base = fir.operand_const(fir.const_null(fir.operand_type(body, original)));
+    refuse(context, prepared, body, slice->loc);
+    *base = original;
+    fir.operand mut* lower = &body->ops.items[slice->value.ops_first + 1];
+    fir.operand low = *lower;
+    *lower = fir.operand_const(fir.const_int(low.value.ty, consts.cv_from_i64(1)));
+    refuse(context, prepared, body, slice->loc);
+    *lower = low;
+    fir.operand mut* upper = &body->ops.items[slice->value.ops_first + 2];
+    fir.operand high = *upper;
+    *upper = fir.operand_const(fir.const_int(fir.operand_type(body, high), consts.cv_from_u64(1)));
+    refuse(context, prepared, body, slice->loc);
+    *upper = high;
+
+    fir.statement* reset = fir.block_statement(body, start, 4);
+    fir.operand mut* initial = &body->ops.items[reset->value.ops_first];
+    fir.operand was_zero = *initial;
+    *initial = high;
+    refuse(context, prepared, body, reset->loc);
+    *initial = was_zero;
+    u32 head = fir.block_at(body, start)->term.target;
+    fir.statement mut* test = &fir.block_mut(body, head)->statements.items[0];
+    test->value.kind = fir.rvalue_kind.rv_le;
+    refuse(context, prepared, body, test->loc);
+    test->value.kind = fir.rvalue_kind.rv_lt;
+    u32 dest = fir.term_arm(body, &fir.block_at(body, head)->term, 0).target;
+    u32 input = fir.block_at(body, dest)->term.target;
+    fir.statement* held = fir.block_statement(body, input, 0);
+    fir.projection mut* output = &body->projs.items[held->value.place.proj_first];
+    u32 destination = output->index;
+    output->index = high.place.local;
+    refuse(context, prepared, body, held->loc);
+    output->index = destination;
+    fir.statement mut* guard = &fir.block_mut(body, input)->statements.items[2];
+    guard->value.kind = fir.rvalue_kind.rv_gt;
+    refuse(context, prepared, body, fir.block_at(body, input)->term.loc);
+    guard->value.kind = fir.rvalue_kind.rv_ge;
+    fir.statement mut* call = &fir.block_mut(body, slot.load.block)->statements.items[0];
+    fir.operand mut* argument = &body->ops.items[call->value.ops_first];
+    fir.operand actual = *argument;
+    *argument = fir.operand_const(fir.const_null(slot.item));
+    refuse(context, prepared, body, call->loc);
+    *argument = actual;
+    fir.projection mut* selected = &body->projs.items[actual.place.proj_first];
+    u32 saved_index = selected->index;
+    selected->index = high.place.local;
+    assert(actual.loc.line != 0 && actual.loc.col != call->loc.col);
+    refuse(context, prepared, body, actual.loc);
+    argument->loc = diag.loc{};
+    refuse(context, prepared, body, call->loc);
+    argument->loc = actual.loc;
+    selected->index = saved_index;
+    fir.rvalue original_call = call->value;
+    call->value.callee_sym = check_env.sym_main(context, "other");
+    refuse(context, prepared, body, call->loc);
+    selected->index = high.place.local;
+    refuse(context, prepared, body, actual.loc);
+    selected->index = saved_index;
+    call->value = original_call;
+    assert(program.startup_argument_slot(prepared, &context->ck).item == slot.item);
+}
+
+fn check(check_env.env mut* context, program.input mut* prepared, startup_slot.relation slot)
+    void {
+    check_window(slot, &context->ck.types, 1);
+    check_window(slot, &context->ck.types, 2);
+    check_window(slot, &context->ck.types, 2147483647);
+    check_bytes(slot, &context->ck.types);
+    check_sources(slot, &context->ck.types);
+    check_large_indices(slot, &context->ck.types);
+    check_runtime(context, prepared, slot);
+    check_temporaries(context, prepared, slot);
+    check_binding(context, prepared, slot);
+    check_edges(context, prepared, slot);
+    check_missing_strlen(context, prepared, slot);
+    check_conversion_temporaries(context, prepared, slot);
+    check_bounds(context, prepared, slot);
+    check_writes(context, prepared, slot);
+    check_changes(context, prepared, slot);
+    check_order(context, prepared, slot);
+}

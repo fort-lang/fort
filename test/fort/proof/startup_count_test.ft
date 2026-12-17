@@ -20,6 +20,7 @@ import fort.proof.data;
 import fort.proof.model;
 import fort.proof.program;
 import fort.proof.startup_count;
+import fort.proof.startup_slot;
 import fort.session;
 import fort.types;
 import gen_env;
@@ -919,8 +920,211 @@ fn check_request_location(string ir, string arguments, string input, diag.loc at
     assert(arguments[last..] == strbuf.view(&location));
 }
 
+fn check_pair(string pair, string left, string separator, string right) void {
+    u64 end = find_after(pair, separator, 0);
+    assert(pair[..end] == left);
+    assert(pair[end + separator.len..] == right);
+}
+
+fn check_store(string line, string opcode, string value, string address) void {
+    string pair = operand_between(line, opcode, ", align 8");
+    check_pair(pair, value, ", ptr ", address);
+}
+
+fn header_field(string line, string header, bool length) string {
+    instruction field = assignment(line, "getelementptr inbounds %fort.span, ptr ");
+    string index = length ? ", i32 0, i32 1" : ", i32 0, i32 0";
+    assert(operand_between(field.operands, "", index) == header);
+    return field.result;
+}
+
+fn check_header(string body, u64 mut* next, string header, string pointer, string count) void {
+    string base = header_field(next_line(body, next), header, false);
+    check_store(next_line(body, next), "  store ptr ", pointer, base);
+    string length = header_field(next_line(body, next), header, true);
+    check_store(next_line(body, next), "  store i64 ", count, length);
+}
+
+fn check_view(string body, u64 mut* next, string slots, string argv, string count_slot,
+    string owner) string {
+    string view = clear_slot(next_line(body, next));
+    assert(view != owner);
+    check_stack_slot(slots, view, "%fort.span, align 8");
+    string vector = load_result(next_line(body, next), "load ptr, ptr ", argv, ", align 8");
+    instruction lower = assignment(next_line(body, next), "sext i32 ");
+    assert(lower.operands == "0 to i64");
+    string upper = load_result(next_line(body, next), "load i64, ptr ", count_slot, ", align 8");
+    instruction base = assignment(next_line(body, next), "getelementptr inbounds ptr, ptr ");
+    check_pair(base.operands, vector, ", i64 ", lower.result);
+    instruction length = assignment(next_line(body, next), "sub i64 ");
+    check_pair(length.operands, upper, ", ", lower.result);
+    check_header(body, next, view, base.result, length.result);
+    return view;
+}
+
+fn next_block(string body, u64 mut* next, u32 number) void {
+    assert(next_line(body, next) == "");
+    check_block_label(next_line(body, next), number);
+}
+
+fn check_loop_head(string body, u64 mut* next, string slots, string count_slot) string {
+    string index = operand_between(next_line(body, next), "  store i64 0, ptr ", ", align 8");
+    assert(index != count_slot);
+    check_stack_slot(slots, index, "i64, align 8");
+    check_store(next_line(body, next), "  store i64 ", "0", index);
+    assert(next_line(body, next) == "  br label %L3");
+    next_block(body, next, 3);
+    string current = load_result(next_line(body, next), "load i64, ptr ", index, ", align 8");
+    string count = load_result(next_line(body, next), "load i64, ptr ", count_slot, ", align 8");
+    instruction compare = assignment(next_line(body, next), "icmp ult i64 ");
+    check_pair(compare.operands, current, ", ", count);
+    check_branch(next_line(body, next), compare.result, 4, 6);
+    next_block(body, next, 4);
+    return index;
+}
+
+struct bound {
+    string index;
+    string length;
+    u32 failure;
+}
+
+fn check_guard(string body, u64 mut* next, string index, string header, u32 failure, u32 pass)
+    bound {
+    string current = load_result(next_line(body, next), "load i64, ptr ", index, ", align 8");
+    string size = header_field(next_line(body, next), header, true);
+    string limit = load_result(next_line(body, next), "load i64, ptr ", size, ", align 8");
+    instruction compare = assignment(next_line(body, next), "icmp uge i64 ");
+    check_pair(compare.operands, current, ", ", limit);
+    string repeated = header_field(next_line(body, next), header, true);
+    string argument = load_result(next_line(body, next), "load i64, ptr ", repeated, ", align 8");
+    check_branch(next_line(body, next), compare.result, failure, pass);
+    return bound{current, argument, failure};
+}
+
+fn check_element(string body, u64 mut* next, string header, string index, string opcode) string {
+    string base = header_field(next_line(body, next), header, false);
+    string pointer = load_result(next_line(body, next), "load ptr, ptr ", base, ", align 8");
+    instruction element = assignment(next_line(body, next), opcode);
+    check_pair(element.operands, pointer, ", i64 ", index);
+    return element.result;
+}
+
+fn check_failure(string ir, string body, u64 mut* next, bound guard, diag.loc at) void {
+    next_block(body, next, guard.failure);
+    string call = next_line(body, next);
+    string prefix = "  call void @\"std.rt.fail_bounds\"(i64 ";
+    assert(str.starts_with(call, prefix));
+    u64 end = find_after(call, ", i64 ", prefix.len);
+    assert(call[prefix.len..end] == guard.index);
+    check_request_location(ir, call[end + ", i64 ".len..], guard.length, at);
+    assert(next_line(body, next) == "  unreachable");
+}
+
+fn check_increment(string body, u64 mut* next, string index, bool release) string {
+    next_block(body, next, 5);
+    string current = load_result(next_line(body, next), "load i64, ptr ", index, ", align 8");
+    if (release) {
+        instruction addition = assignment(next_line(body, next), "add i64 ");
+        check_pair(addition.operands, current, ", ", "1");
+        check_store(next_line(body, next), "  store i64 ", addition.result, index);
+        assert(next_line(body, next) == "  br label %L3");
+        return "";
+    }
+    instruction sum = assignment(next_line(body, next),
+        "call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 ");
+    assert(operand_between(sum.operands, "", ", i64 1)") == current);
+    string extract = "extractvalue { i64, i1 } ";
+    instruction value = assignment(next_line(body, next), extract);
+    instruction overflow = assignment(next_line(body, next), extract);
+    check_pair(value.operands, sum.result, ", ", "0");
+    check_pair(overflow.operands, sum.result, ", ", "1");
+    check_branch(next_line(body, next), overflow.result, 11, 9);
+    return value.result;
+}
+
+// Skip the header publication instructions. Require the loop exit itself to return.
+fn exit_returns(string body, u64 mut* next) bool {
+    while (*next < body.len) {
+        string line = next_line(body, next);
+        if (line == "  ret void") {
+            return str.starts_with(body[*next..], "\nL7:\n");
+        }
+        if (!str.starts_with(line, "  %") && !str.starts_with(line, "  call void ")) {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn check_exit(string body, u64 mut* next) void {
+    u64 start = *next;
+    assert(exit_returns(body, next));
+    string publication = body[start..*next - "  ret void\n".len];
+    string[4] changes = {
+        "  br label %L4\n\nL7:\n",
+        "  br label %L3\n\nL7:\n",
+        "  br label %L4\n\nL13:\n  ret void\n\nL7:\n",
+        "  ret void\n\nL13:\n  br label %L4\n\nL7:\n",
+    };
+    for (string change : changes) {
+        strbuf.str_buf mut changed = strbuf.create();
+        defer del(changed.data);
+        strbuf.append(&changed, publication);
+        strbuf.append(&changed, change);
+        u64 mut cursor = 0;
+        assert(!exit_returns(strbuf.view(&changed), &cursor));
+    }
+}
+
+fn check_loop_ir(string ir, string body, u64 mut* next, string slots, string argv,
+    string count_slot, string owner, string allocation, string count, bool release,
+    startup_slot.relation* slot) void {
+    check_header(body, next, owner, allocation, count);
+    string view = check_view(body, next, slots, argv, count_slot, owner);
+    string index = check_loop_head(body, next, slots, count_slot);
+    bound output = check_guard(body, next, index, owner, release ? 9 : 10, 7);
+    string increment = check_increment(body, next, index, release);
+    next_block(body, next, 6);
+    check_exit(body, next);
+    next_block(body, next, 7);
+    string held = check_element(body, next, owner, output.index,
+        "getelementptr inbounds %fort.span, ptr ");
+    bound input = check_guard(body, next, index, view, release ? 10 : 12, 8);
+    next_block(body, next, 8);
+    string selected = check_element(body, next, view, input.index,
+        "getelementptr inbounds ptr, ptr ");
+    string pointer = load_result(next_line(body, next), "load ptr, ptr ", selected, ", align 8");
+    string prefix = "  call void @\"std.str.from_cstr\"(ptr sret(%fort.span) ";
+    string arguments = operand_between(next_line(body, next), prefix, ")");
+    check_pair(arguments, held, ", ptr ", pointer);
+    assert(next_line(body, next) == "  br label %L5");
+    if (!release) {
+        next_block(body, next, 9);
+        check_store(next_line(body, next), "  store i64 ", increment, index);
+        assert(next_line(body, next) == "  br label %L3");
+    }
+
+    fir.func* init = slot->load.body;
+    u32 start = fir.block_at(init, slot->counts.request_site.block)->term.target;
+    u32 head = fir.block_at(init, start)->term.target;
+    u32 dest = fir.term_arm(init, &fir.block_at(init, head)->term, 0).target;
+    u32 source = fir.block_at(init, dest)->term.target;
+    assert(fir.block_at(init, source)->term.target == slot->load.block);
+    check_failure(ir, body, next, output, fir.block_at(init, dest)->term.loc);
+    if (!release) {
+        next_block(body, next, 11);
+        string trap = next_line(body, next);
+        assert(str.starts_with(trap, "  call void @\"std.rt.fail_overflow\"(ptr @.file."));
+        assert(next_line(body, next) == "  unreachable");
+    }
+    check_failure(ir, body, next, input, fir.block_at(init, source)->term.loc);
+    assert(next_line(body, next) == "}" && *next == body.len);
+}
+
 // Read each instruction in order. A label or terminator cannot replace a required operation.
-fn check_request_ir(string ir, startup_count.relation checked) void {
+fn check_request_ir(string ir, startup_count.relation checked, bool release_mode,
+    startup_slot.relation* slot) void {
     string init = definition(ir, "define dso_local void @\"std.rt.args_init\"(");
     string signature = "define dso_local void @\"std.rt.args_init\"(i32 %argc.in, ptr %argv.in)";
     assert(str.starts_with(init, signature));
@@ -977,10 +1181,15 @@ fn check_request_ir(string ir, startup_count.relation checked) void {
     u32 positive = checked.request_site.block;
     diag.loc request_at = fir.block_statement(body, positive, checked.request_site.position)->loc;
     check_request_location(ir, allocate.operands, count, request_at);
+    if (slot != null) {
+        assert(slot->load.body == body);
+        check_loop_ir(ir, init, &next, slots, argv, count_slot, owner_slot, allocate.result,
+            count, release_mode, slot);
+    }
 }
 
 fn check_emitted(check_env.env mut* context, startup_count.relation checked, bool takes_args,
-    string target, bool release) void {
+    string target, bool release, startup_slot.relation* slot) void {
     gen_env.env mut* own output = gen_env.make_with(gen.gen_options{release, target});
     defer gen_env.drop_made(move(output));
     output->g.sess = &context->m.s;
@@ -990,7 +1199,7 @@ fn check_emitted(check_env.env mut* context, startup_count.relation checked, boo
     check_initial_ir(ir, target);
     check_wrapper_ir(ir, takes_args);
     check_release_ir(ir);
-    check_request_ir(ir, checked);
+    check_request_ir(ir, checked, release, slot);
 }
 
 fn check_execution(bool takes_args, string target) void {
@@ -1001,8 +1210,8 @@ fn check_execution(bool takes_args, string target) void {
     prepare(context, prepared, standard_startup(), takes_args);
     startup_count.relation checked = check_bound_request(context, prepared, takes_args);
     check_interpreter(context, prepared, checked);
-    check_emitted(context, checked, takes_args, target, false);
-    check_emitted(context, checked, takes_args, target, true);
+    check_emitted(context, checked, takes_args, target, false, null);
+    check_emitted(context, checked, takes_args, target, true, null);
 }
 
 fn check_runtime(string os, string arch, string std_root, bool report_result) void {
@@ -1020,8 +1229,10 @@ fn check_runtime(string os, string arch, string std_root, bool report_result) vo
     check_widened_local(context, prepared, checked);
     check_interpreter(context, prepared, checked);
     string target = os == "macos" ? "arm64-apple-macosx11.0.0" : "x86_64-linux-gnu";
-    check_emitted(context, checked, true, target, false);
-    check_emitted(context, checked, true, target, true);
+    startup_slot.relation slot = program.startup_argument_slot(prepared, &context->ck);
+    assert(slot.verdict.outcome == model.outcome.proved);
+    check_emitted(context, checked, true, target, false, &slot);
+    check_emitted(context, checked, true, target, true, &slot);
     if (report_result) {
         println(os, " ", arch, " request ", checked.request_site.block, ":",
             checked.request_site.position, " width ", checked.element_bytes);

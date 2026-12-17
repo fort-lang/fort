@@ -1,0 +1,275 @@
+/// Checks a single guarded input load on the successful startup allocation path.
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.prim;
+import fort.proof.access;
+import fort.proof.c_string;
+import fort.proof.data;
+import fort.proof.model;
+import fort.proof.startup_count;
+import fort.types;
+
+struct relation {
+    model.result verdict;
+    startup_count.relation counts;
+    c_string.relation conversion;
+    model.operation_site load;
+    types.node* item;
+    u32 index;
+    u32 view;
+}
+
+fn refuse(diag.loc at) model.result {
+    return model.missing(model.reason.unsupported, at);
+}
+
+fn copy(fir.func* body, fir.statement* stmt, u32 position, u32 local) bool {
+    return model.copies_local(body, fir.rvalue_operand(body, stmt->value, position), local);
+}
+
+fn zero(fir.operand actual) bool {
+    return actual.kind == fir.operand_kind.ok_const &&
+        actual.value.kind == fir.const_kind.ck_int &&
+        data.same_value(actual.value.value, consts.cv_from_u64(0));
+}
+
+fn part(fir.func* body, fir.place base, u32 local, fir.proj_kind kind, u32 index) bool {
+    if (base.base != fir.base_kind.bk_local || base.local != local || base.proj_len != 1) {
+        return false;
+    }
+    fir.projection step = fir.place_projection(body, base, 0);
+    return step.kind == kind && (kind == fir.proj_kind.pj_index ? step.index == index :
+        kind == fir.proj_kind.pj_field ? step.field == index : true);
+}
+
+fn length(fir.func* body, fir.operand arg, u32 view) bool {
+    return arg.kind == fir.operand_kind.ok_copy &&
+        part(body, arg.place, view, fir.proj_kind.pj_field, 1);
+}
+
+// A missing statement leaves the terminator as the next operation.
+fn step(fir.func* body, u32 block, u32 position, diag.loc mut* at) fir.statement* {
+    fir.statement* stmt = startup_count.request_step(body, block, position);
+    *at = stmt == null ? fir.block_at(body, block)->term.loc : stmt->loc;
+    return stmt;
+}
+
+fn bounds(fir.func* body, u32 block, u32 start, u32 index, u32 view, u32 mut* saved,
+    diag.loc mut* at) bool {
+    fir.statement* cast_index = step(body, block, start, at);
+    if (cast_index == null ||
+        !startup_count.cast_from(body, cast_index, index, prim.prim_kind.prim_u64)) {
+        return false;
+    }
+    *saved = cast_index->place.local;
+    fir.statement* comparison = step(body, block, start + 1, at);
+    if (comparison == null ||
+        !model.assign_temp(body, comparison, fir.rvalue_kind.rv_ge, 2) ||
+        !copy(body, comparison, 0, *saved) ||
+        !length(body, fir.rvalue_operand(body, comparison->value, 1), view)) {
+        return false;
+    }
+    fir.statement* diagnostic = step(body, block, start + 2, at);
+    fir.terminator term = fir.block_at(body, block)->term;
+    return diagnostic != null &&
+        startup_count.cast_from(body, diagnostic, *saved, prim.prim_kind.prim_i64) &&
+        step(body, block, start + 3, at) == null &&
+        term.kind == fir.term_kind.tk_check && term.check == fir.check_kind.chk_bounds &&
+        model.copies_local(body, term.cond, comparison->place.local) && term.args_len == 2 &&
+        model.copies_local(body, body->ops.items[term.args_first], diagnostic->place.local) &&
+        length(body, body->ops.items[term.args_first + 1], view);
+}
+
+// The verifier requires one predecessor for a check continuation. The two switches
+// also need this property on the path from the positive count to the guarded load.
+fn bypass(fir.func* body, u32 positive, u32 head, u32 output) fir.terminator* {
+    for (u32 mut b = 0; b < fir.block_count(body); b++) {
+        fir.terminator* term = &fir.block_at(body, b)->term;
+        u32 mut target = 0;
+        for (u32 mut i = 0; fir.term_targets(body, term, i, &target); i++) {
+            if ((target == positive && b != 0) || (target == output && b != head)) {
+                return term;
+            }
+        }
+    }
+    return null;
+}
+
+// Check the load first. The caller must bind the conversion before it publishes the relation.
+fn validate_load(startup_count.relation counts, bool retained, relation mut* out,
+    fir.terminator* mut* alternate) model.result {
+    *out = relation{};
+    *alternate = null;
+    fir.func* body = counts.request_site.body;
+    if (counts.verdict.outcome != model.outcome.proved || counts.allocator == null ||
+        counts.owner == null || body == null ||
+        counts.request_site.block >= fir.block_count(body)) {
+        return refuse(diag.loc{});
+    }
+    u32 positive = counts.request_site.block;
+    fir.terminator allocated = fir.block_at(body, positive)->term;
+    if (counts.request_site.position != 6 || fir.block_statement_count(body, positive) <= 6) {
+        return refuse(allocated.loc);
+    }
+    u32 count = fir.block_statement(body, positive, 2)->place.local;
+    u32 owner = fir.block_statement(body, positive, 3)->local;
+    fir.statement* alloc = fir.block_statement(body, positive, 6);
+    diag.loc mut at = {};
+    fir.statement* header = step(body, positive, 7, &at);
+    if (header == null ||
+        !model.assign_temp(body, header, fir.rvalue_kind.rv_aggregate, 2) ||
+        header->value.ty != counts.owner->ty ||
+        fir.place_type(body, header->place) != counts.owner->ty ||
+        !copy(body, header, 1, fir.rvalue_operand(body, alloc->value, 0).place.local)) {
+        return refuse(at);
+    }
+    fir.operand pointer = fir.rvalue_operand(body, header->value, 0);
+    if (pointer.kind != fir.operand_kind.ok_move || !model.direct(body, pointer.place) ||
+        pointer.place.local != alloc->place.local || header->place.local == owner) {
+        return refuse(header->loc);
+    }
+    if (step(body, positive, 8, &at) != null ||
+        allocated.kind != fir.term_kind.tk_check_overwrite ||
+        !model.direct(body, allocated.place) || allocated.place.local != owner) {
+        return refuse(at);
+    }
+    u32 init = allocated.target;
+    fir.statement* store = step(body, init, 0, &at);
+    if (store == null || !model.local_assignment(body, store, fir.rvalue_kind.rv_use, 1) ||
+        store->place.local != owner) {
+        return refuse(at);
+    }
+    fir.operand moved = fir.rvalue_operand(body, store->value, 0);
+    if (moved.kind != fir.operand_kind.ok_move || !model.direct(body, moved.place) ||
+        moved.place.local != header->place.local) {
+        return refuse(store->loc);
+    }
+    fir.statement* live = step(body, init, 1, &at);
+    if (live == null || live->kind != fir.stmt_kind.st_live) {
+        return refuse(at);
+    }
+    fir.statement* slice = step(body, init, 2, &at);
+    if (slice == null ||
+        !model.local_assignment(body, slice, fir.rvalue_kind.rv_slice_ptr, 3) ||
+        live->local != slice->place.local || !copy(body, slice, 0, 2) ||
+        !zero(fir.rvalue_operand(body, slice->value, 1)) || !copy(body, slice, 2, count)) {
+        return refuse(at);
+    }
+    types.node* ty = fir.place_type(body, slice->place);
+    if (ty->kind != types.type_kind.k_span || ty->is_own || !ty->is_mut ||
+        ty->elem != body->ty->params[1]->elem ||
+        types.type_sizeof(ty->elem) != 8 || types.type_alignof(ty->elem) != 8) {
+        return refuse(slice->loc);
+    }
+    u32 view = live->local;
+    fir.statement* begin = step(body, init, 3, &at);
+    if (begin == null || begin->kind != fir.stmt_kind.st_live || begin->local == count) {
+        return refuse(at);
+    }
+    fir.statement* set = step(body, init, 4, &at);
+    if (set == null || !model.local_assignment(body, set, fir.rvalue_kind.rv_use, 1) ||
+        set->place.local != begin->local ||
+        !zero(fir.rvalue_operand(body, set->value, 0))) {
+        return refuse(at);
+    }
+    fir.terminator ready = fir.block_at(body, init)->term;
+    if (step(body, init, 5, &at) != null || ready.kind != fir.term_kind.tk_goto) {
+        return refuse(at);
+    }
+    u32 index = begin->local;
+    u32 head = ready.target;
+    fir.terminator branch = fir.block_at(body, head)->term;
+    fir.statement* test = step(body, head, 0, &at);
+    if (test == null || !model.assign_temp(body, test, fir.rvalue_kind.rv_lt, 2) ||
+        !copy(body, test, 0, index) || !copy(body, test, 1, count)) {
+        return refuse(at);
+    }
+    u32 mut output = 0;
+    if (step(body, head, 1, &at) != null ||
+        !model.true_switch_edge(body, branch, test->place.local, &output) ||
+        output == branch.otherwise) {
+        return refuse(at);
+    }
+    fir.terminator dest = fir.block_at(body, output)->term;
+    u32 mut saved = 0;
+    if (!bounds(body, output, 0, index, owner, &saved, &at)) {
+        return refuse(at);
+    }
+    if (!retained) {
+        return model.missing(model.reason.invalid_fir, dest.loc);
+    }
+    u32 input = dest.target;
+    fir.terminator guard = fir.block_at(body, input)->term;
+    fir.statement* hold = step(body, input, 0, &at);
+    if (hold == null || !model.assign_temp(body, hold, fir.rvalue_kind.rv_addr, 0) ||
+        !hold->value.is_mut ||
+        !part(body, hold->value.place, owner, fir.proj_kind.pj_index, saved) ||
+        !types.type_equal(fir.place_type(body, hold->place), fir.rvalue_type(body, hold->value))) {
+        return refuse(at);
+    }
+    u32 mut source = 0;
+    if (!bounds(body, input, 1, index, view, &source, &at)) {
+        return refuse(at);
+    }
+    u32 call = guard.target;
+    fir.statement* convert = step(body, call, 0, &at);
+    if (convert == null || convert->kind != fir.stmt_kind.st_assign ||
+        !part(body, convert->place, hold->place.local, fir.proj_kind.pj_deref, 0) ||
+        convert->value.kind != fir.rvalue_kind.rv_call ||
+        convert->value.callee != fir.callee_kind.cl_fn || convert->value.ops_len != 1) {
+        return refuse(at);
+    }
+    fir.operand actual = fir.rvalue_operand(body, convert->value, 0);
+    if (actual.kind != fir.operand_kind.ok_copy ||
+        !part(body, actual.place, view, fir.proj_kind.pj_index, source)) {
+        return refuse(fir.operand_location(actual, convert->loc));
+    }
+    // The caller checks the first conversion before it reports a later back edge.
+    *alternate = bypass(body, positive, head, output);
+    *out = relation{.counts = counts, .load = model.operation_site{body, call, 0},
+        .item = ty->elem, .index = index, .view = view};
+    return model.result{.outcome = model.outcome.proved};
+}
+
+struct host_slot {
+    u32 vector;
+    u64 index;
+    c_string.argument item;
+}
+
+// The host supplies the original vector and the pointer at this index.
+// Two items can share one byte source. The slot gives no string length.
+fn select(relation checked, i32 count, u64 index, access.object vector, access.fact window,
+    host_slot input, access.object bytes) c_string.argument {
+    startup_count.request requested = startup_count.apply(checked.counts, count);
+    if (checked.verdict.outcome != model.outcome.proved || checked.item == null ||
+        requested.path != startup_count.path.request || index >= requested.count ||
+        vector.identity == 0 || vector.identity == bytes.identity || vector.layout == null ||
+        vector.layout->kind != types.type_kind.k_array || vector.layout->elem != checked.item ||
+        vector.layout->len < requested.count || window.begin != 0 || window.offset != 0 ||
+        input.vector != vector.identity || input.index != index ||
+        input.item.kind != c_string.argument_kind.address) {
+        return c_string.argument{};
+    }
+    u64 width = types.type_sizeof(checked.item);
+    u64 align = types.type_alignof(checked.item);
+    if (width != 8 || align != 8 || window.end != requested.count * width ||
+        !access.transfer(vector, access.initial(vector), window)) {
+        return c_string.argument{};
+    }
+    access.fact mut slot = window;
+    slot.offset = index * width;
+    if (access.check(vector, slot, width, align, false) != access.status.accepted ||
+        access.check(bytes, input.item.reference, 1, 1, false) != access.status.accepted) {
+        return c_string.argument{};
+    }
+    return input.item;
+}
+
+// The caller proves the first NUL at the conversion.
+fn load(relation checked, i32 count, u64 index, access.object vector, access.fact window,
+    host_slot input, access.object bytes, c_string.first_nul end) c_string.view {
+    c_string.argument actual = select(checked, count, index, vector, window, input, bytes);
+    return c_string.apply(checked.conversion, actual, bytes, end);
+}

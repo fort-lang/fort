@@ -9,9 +9,12 @@ import fort.proof.access;
 import fort.proof.c_string;
 import fort.proof.model;
 import fort.proof.program;
+import fort.proof.startup_slot;
 import fort.scope;
 import fort.session;
 import fort.types;
+import startup_slots;
+import startup_trace;
 import std.strbuf;
 import std.sys;
 
@@ -108,8 +111,9 @@ fn check_actual(string os, string arch, string std_root) void {
     session.config_set(&context->m.s, "target_arch", arch);
     session.config_set(&context->m.s, "target_abi", "");
     modules.set_std_dir(&context->m.set, std_root);
-    check_env.add(context, "main.ft",
-        "fn main(string@ arguments) i32 { return cast(arguments.len, i32); }\n");
+    check_env.add3(context, "main.ft",
+        "fn main(string@ arguments) i32 { return cast(arguments.len, i32); }\n",
+        "fn other(char* text) string { return \"other\"; }\n", "");
     if (!check_env.check_entry(context, "main.ft")) {
         eprintln(check_env.report_text(context, 0));
         panic("the actual argument fixture does not check");
@@ -135,6 +139,13 @@ fn check_actual(string os, string arch, string std_root) void {
     program.executable_entry sequence =
         program.bind_executable(prepared, &context->ck, &context->m.set);
     check_startup_caller(prepared, sequence, checked);
+    startup_slot.relation slot = program.startup_argument_slot(prepared, &context->ck);
+    if (slot.verdict.outcome != model.outcome.proved) {
+        eprintln(slot.verdict.reason, " at ", slot.verdict.at.line, ":", slot.verdict.at.col);
+        panic("the argument load needs a proof");
+    }
+    startup_slots.check(context, prepared, slot);
+    startup_trace.check(context, prepared, slot);
     println(os, " checked the standard C-string view");
 }
 
