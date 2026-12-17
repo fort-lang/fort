@@ -1,0 +1,515 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| held call frame controls ok
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.access;
+import fort.proof.model;
+import fort.proof.raw;
+import fort.proof.visits;
+import fort.types;
+import proof_env;
+
+fn assert_location(diag.loc actual, string file, u32 line, u32 col) void {
+    assert(actual.file == file && actual.line == line && actual.col == col);
+}
+
+fn source_at(raw.state* flow, u32 line) u32 {
+    u32 mut found = 0;
+    for (u32 mut i = 1; i <= flow->issued; i += 1) {
+        if (flow->sources[i].created.line == line) {
+            assert(found == 0);
+            found = i;
+        }
+    }
+    return found;
+}
+
+fn replay_frames(proof_env.env* context, raw.state mut* flow) void {
+    fir.func*@ bodies = context->closure[..];
+    assert(proof.verify(bodies, 0, &context->lower->rt).valid);
+    visits.cache mut* own marks = new(visits.cache);
+    defer visits.drop(move(marks));
+    bool mut@ own visiting = new(bool, bodies.len);
+    defer del(visiting);
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    flow->visits = marks;
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
+    access.fact@ arguments = {};
+    access.fact mut returned = {};
+    assert(raw.execute(bodies, 0, arguments, flow, &returned));
+    assert(flow->frame_slots == 0 && flow->depth == 0);
+    for (u64 mut i = 0; i < bodies.len; i += 1) {
+        assert(checked[i] && !visiting[i]);
+    }
+    flow->visits = null;
+    bool mut@ empty = {};
+    flow->visiting = empty;
+    flow->checked = empty;
+}
+
+fn check_callee_sources(raw.state* flow, string file) void {
+    u32[2] mut scratches = {};
+    u64 mut count = 0;
+    for (u32 mut i = 1; i <= flow->issued; i += 1) {
+        raw.source slot = flow->sources[i];
+        if (slot.created.line == 4) {
+            assert(count < scratches.len);
+            assert_location(slot.created, file, 4, 9);
+            assert_location(slot.retired, file, 6, 5);
+            assert(slot.storage.identity == i && !slot.storage.live && !slot.allocation);
+            scratches[count] = i;
+            count += 1;
+        }
+    }
+    assert(count == scratches.len && scratches[0] != scratches[1]);
+    assert(flow->sources[scratches[0]].first == flow->sources[scratches[1]].first);
+}
+
+fn repeated_result_fields(bool addressed, bool read_first) void {
+    string[16] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn observe(i32* value) void { i32 copy = *value; }",
+        "fn select(i32* result) i32* {",
+        "    i32 scratch = 7;",
+        "    observe(&scratch);",
+        "    return result;",
+        "}",
+        "fn main() i32 {",
+        "    i32 first = 11;",
+        "    i32 second = 22;",
+        "    pair mut record = {};",
+        addressed ? "    pair mut* view = &record;" : "",
+        addressed ? "    view->first = select(&first);" : "    record.first = select(&first);",
+        addressed ? "    view->second = select(&second);" : "    record.second = select(&second);",
+        read_first ? "    return *record.first;" : "    return *record.second;",
+        "}",
+    };
+    string[3] names = {"main", "select", "observe"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    assert(raw.select(context->closure[..]) == raw.strategy.required);
+    string file = context->closure[0]->sym->decl.file;
+    u32 expected_line = read_first ? 9 : 10;
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved);
+    assert_location(verdict.source, file, expected_line, 9);
+
+    raw.state mut* own flow = new(raw.state);
+    defer del(flow);
+    replay_frames(context, flow);
+    check_callee_sources(flow, file);
+    u32 record = source_at(flow, 11);
+    assert((record != 0) == addressed);
+    if (addressed) {
+        raw.source slot = flow->sources[record];
+        assert(!slot.storage.live && !slot.allocation);
+        assert_location(slot.created, file, 11, 14);
+        assert(flow->values[slot.first].initialized);
+        assert(flow->values[slot.first + 1].written < flow->values[slot.first + 2].written);
+        assert(flow->values[slot.first + 1].value.source == source_at(flow, 9));
+        assert(flow->values[slot.first + 2].value.source == source_at(flow, 10));
+    }
+}
+
+struct call_site {
+    u32 block;
+    u32 position;
+}
+
+fn call_at(fir.func* body, u32 line) call_site {
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call && stmt->loc.line == line) {
+                return call_site{block, i};
+            }
+        }
+    }
+    panic("the expected call is absent");
+}
+
+fn exact_outward_field(bool direct_store) void {
+    string[16] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn replace(i32* mut* slot, i32* source) i32* {",
+        "    i32 temporary = 7;",
+        "    *slot = &temporary;",
+        "    return source;",
+        "}",
+        "fn main() i32 {",
+        "    i32 first = 11;",
+        "    i32 second = 22;",
+        "    pair mut record = {};",
+        "    record.first = replace(&record.first, &first);",
+        "    i32* mut* left = &record.first;",
+        "    i32* mut* right = &record.second;",
+        direct_store ? "    record.second = replace(right, &second);" :
+            "    *right = replace(right, &second);",
+        "    return *record.second;",
+        "}",
+    };
+    string[2] names = {"main", "replace"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    string file = body->sym->decl.file;
+    model.result positive = proof_env.prove(context);
+    assert(positive.outcome == model.outcome.proved);
+    assert_location(positive.source, file, 9, 9);
+
+    call_site site = call_at(body, 14);
+    raw.result_link link = raw.link_result(body, site.block, site.position);
+    assert(!link.unsupported && link.last == site.position + 1);
+    fir.block mut* call_block = fir.block_mut(body, site.block);
+    fir.statement mut* store = &call_block->statements.items[link.last];
+    fir.place original = store->place;
+    if (direct_store) {
+        assert(original.proj_len == 1 && !fir.place_indirect(body, original));
+        assert(fir.place_projection(body, original, 0).field == 1);
+        store->place = fir.place_field(body, fir.place_local(original.local), 0);
+    } else {
+        assert(original.proj_len == 1 && fir.place_indirect(body, original));
+        u32 mut left = 1;
+        while (left < fir.local_count(body) && fir.local_name(fir.local_at(body, left)) != "left") {
+            left += 1;
+        }
+        assert(left < fir.local_count(body));
+        store->place.local = left;
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result changed = proof_env.prove(context);
+    assert(changed.outcome == model.outcome.violation);
+    assert(changed.reason == model.reason.ended_source);
+    assert(changed.retained_borrow && !changed.returned_borrow);
+    diag.loc call = fir.block_statement(body, site.block, site.position)->loc;
+    assert_location(changed.at, file, call.line, call.col);
+    assert_location(changed.related, file, 5, 5);
+    assert_location(changed.source, file, 3, 9);
+    store->place = original;
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+}
+
+fn repeated_owner_fields(bool refresh, bool addressed) void {
+    string[21] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn renew(i32 mut* own mut input) i32 mut* own {",
+        "    del(input);",
+        "    input = new(i32);",
+        "    return move(input);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own mut first = new(i32);",
+        "    i32 mut* own mut second = new(i32);",
+        "    pair mut record = {first, second};",
+        addressed ? "    pair mut* slot = &record;" : "",
+        "    first = renew(move(first));",
+        addressed ? "    slot->first = first;" : "    record.first = first;",
+        "    second = renew(move(second));",
+        refresh ? (addressed ? "    slot->second = second;" : "    record.second = second;") : "",
+        "    i32 one = *record.first;",
+        "    i32 two = *record.second;",
+        "    del(first);",
+        "    del(second);",
+        "    return two;",
+        "}",
+    };
+    string[2] names = {"main", "renew"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    string file = context->closure[0]->sym->decl.file;
+    model.result verdict = proof_env.prove(context);
+    if (refresh) {
+        assert(verdict.outcome == model.outcome.proved);
+        assert_location(verdict.source, file, 4, 13);
+    } else {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert_location(verdict.at, file, 17, 15);
+        assert_location(verdict.related, file, 3, 5);
+        assert(!verdict.retained_borrow && !verdict.returned_borrow);
+        diag.sink mut* own report = diag.make();
+        defer diag.drop_made(move(report));
+        model.report(verdict, report);
+        assert(report->errors == 1 && diag.record_count(report) == 2);
+        diag.record access_row = diag.record_at(report, 0);
+        diag.record release_row = diag.record_at(report, 1);
+        assert(access_row.severity == diag.severity.error &&
+            access_row.msg == "ownership proof found a released source");
+        assert(release_row.severity == diag.severity.note &&
+            release_row.msg == "the source was released here");
+        assert_location(access_row.loc, file, 17, 15);
+        assert_location(release_row.loc, file, 3, 5);
+    }
+}
+
+fn assignment_on_line(fir.func mut* body, u32 line, fir.rvalue_kind kind) fir.statement mut* {
+    fir.statement mut* mut found = null;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        fir.block mut* statements_block = fir.block_mut(body, b);
+        for (u64 mut i = 0; i < statements_block->statements.len; i += 1) {
+            fir.statement mut* stmt = &statements_block->statements.items[i];
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->loc.line == line && stmt->value.kind == kind) {
+                assert(found == null);
+                found = stmt;
+            }
+        }
+    }
+    assert(found != null);
+    return found;
+}
+
+fn partial_record_on_reused_frame() void {
+    string[16] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn fill(i32* source) i32* {",
+        "    pair kept = {source, source};",
+        "    return kept.second;",
+        "}",
+        "fn read(i32* source) i32* {",
+        "    pair kept = {source, source};",
+        "    return kept.second;",
+        "}",
+        "fn main() i32 {",
+        "    i32 earlier = 11;",
+        "    i32 later = 22;",
+        "    i32* first = fill(&earlier);",
+        "    i32* second = read(&later);",
+        "    return *second;",
+        "}",
+    };
+    string[3] names = {"main", "fill", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ bodies = context->closure[..];
+    string file = bodies[0]->sym->decl.file;
+    model.overwrite_facts facts = {};
+    model.result complete = raw.walk_checks(bodies, 0, facts);
+    assert(complete.outcome == model.outcome.proved);
+    assert_location(complete.source, file, 12, 9);
+    assert(fir.local_count(bodies[1]) == fir.local_count(bodies[2]));
+
+    fir.func mut* read = &context->bodies[2];
+    fir.statement mut* initializer = assignment_on_line(read, 7, fir.rvalue_kind.rv_aggregate);
+    fir.statement saved = *initializer;
+    assert(model.direct(read, initializer->place) && initializer->value.ops_len == 2);
+    fir.operand input = fir.rvalue_operand(read, initializer->value, 0);
+    // Initialize the first leaf only. The previous call initialized both leaves.
+    initializer->place = fir.place_field(read, initializer->place, 0);
+    initializer->value = fir.rvalue_use(read, input);
+    assert(proof.verify(bodies, 0, &context->lower->rt).valid);
+    model.result missing = raw.walk_checks(bodies, 0, facts);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.unavailable);
+    assert_location(missing.at, file, 8, 16);
+
+    fir.statement mut* result = assignment_on_line(read, 8, fir.rvalue_kind.rv_use);
+    fir.rvalue old_result = result->value;
+    fir.operand selected = fir.rvalue_operand(read, result->value, 0);
+    assert(selected.kind == fir.operand_kind.ok_copy && selected.place.proj_len == 1);
+    assert(fir.place_projection(read, selected.place, 0).field == 1);
+    fir.place base = fir.place_local(selected.place.local);
+    result->value = fir.rvalue_use(read, fir.operand_copy(fir.place_field(read, base, 0)));
+    assert(proof.verify(bodies, 0, &context->lower->rt).valid);
+    model.result initialized = raw.walk_checks(bodies, 0, facts);
+    assert(initialized.outcome == model.outcome.proved);
+    assert_location(initialized.source, file, 12, 9);
+    result->value = old_result;
+    *initializer = saved;
+    assert(raw.walk_checks(bodies, 0, facts).outcome == model.outcome.proved);
+}
+
+fn address_through_record_argument(bool writable) void {
+    string[13] lines = {
+        "struct pair { i32* first; i32* second; }",
+        "fn load(i32** address) i32* { return *address; }",
+        writable ? "fn choose(pair mut* view) i32* {" : "fn choose(pair* view) i32* {",
+        "    i32** slot = &view->second;",
+        "    return load(slot);",
+        "}",
+        "fn main() i32 {",
+        "    i32 first = 11;",
+        "    i32 second = 22;",
+        "    pair mut fields = {&first, &second};",
+        "    i32* result = choose(&fields);",
+        "    return *result;",
+        "}",
+    };
+    string[3] names = {"main", "choose", "load"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    string file = context->closure[0]->sym->decl.file;
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved);
+    assert_location(verdict.source, file, 9, 9);
+
+    fir.func mut* body = &context->bodies[1];
+    fir.statement mut* addr = assignment_on_line(body, 4, fir.rvalue_kind.rv_addr);
+    fir.place original = addr->value.place;
+    bool original_permission = addr->value.is_mut;
+    assert(!original_permission || writable);
+    assert(original.proj_len == 2);
+    assert(fir.place_projection(body, original, 0).kind == fir.proj_kind.pj_deref);
+    assert(fir.place_projection(body, original, 1).field == 1);
+    fir.place base = fir.place_deref(body, fir.place_local(original.local));
+    addr->value.place = fir.place_field(body, base, 0);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result sibling = proof_env.prove(context);
+    assert(sibling.outcome == model.outcome.proved);
+    assert_location(sibling.source, file, 8, 9);
+
+    addr->value.place = original;
+    addr->value.is_mut = true;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result write_permission = proof_env.prove(context);
+    if (writable) {
+        assert(write_permission.outcome == model.outcome.proved);
+        assert_location(write_permission.source, file, 9, 9);
+    } else {
+        assert(write_permission.outcome == model.outcome.incomplete);
+        assert(write_permission.reason == model.reason.unsupported);
+        assert_location(write_permission.at, file, addr->loc.line, addr->loc.col);
+    }
+    addr->value.is_mut = original_permission;
+    model.result restored = proof_env.prove(context);
+    assert(restored.outcome == model.outcome.proved);
+    assert_location(restored.source, file, 9, 9);
+}
+
+fn record_address_limit(types.node* record) void {
+    raw.state mut* own flow = new(raw.state);
+    defer del(flow);
+    u32 width = 1 + fir.struct_field_count(record);
+    flow->issued = raw.MAX_STORAGE - 1;
+    raw.cell mut first = {.active = true, .created = {.line = 3, .col = 9}};
+    raw.cell mut next = {.active = true, .created = {.line = 4, .col = 9}};
+    diag.loc reserve_at = {.line = 5, .col = 13};
+    assert(raw.reserve_local(flow, &first, record, reserve_at));
+    assert(raw.reserve_local(flow, &next, record, reserve_at));
+    assert(flow->issued == raw.MAX_STORAGE - 1);
+    assert(first.first == next.first + width);
+    assert(first.storage == 0 && next.storage == 0);
+
+    assert(raw.address_local(flow, &first, record, reserve_at));
+    u32 last = raw.MAX_STORAGE;
+    assert(first.storage == last && flow->issued == last);
+    assert(flow->sources[last].storage.identity == last);
+    assert(flow->sources[last].storage.layout == record);
+    assert(flow->sources[last].first == first.first);
+    assert_location(flow->sources[last].created, "", 3, 9);
+    assert(raw.address_local(flow, &first, record, reserve_at));
+    assert(first.storage == last && flow->issued == last);
+
+    diag.loc end_at = {.line = 6, .col = 5};
+    raw.retire_local(flow, first.storage, end_at);
+    for (u32 mut i = 0; i < width; i += 1) {
+        flow->values[next.first + i] = raw.stored{.initialized = true, .written = 10 + i};
+    }
+    diag.loc address_at = {.line = 8, .col = 15};
+    assert(!raw.address_local(flow, &next, record, address_at));
+    assert(next.storage == 0 && flow->issued == last);
+    assert(flow->frame_slots == 2 * width && flow->slots_used == 0);
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.limit);
+    assert_location(flow->result.at, "", 8, 15);
+    assert(!flow->sources[last].storage.live && flow->sources[last].first == first.first);
+    assert_location(flow->sources[last].retired, "", 6, 5);
+    for (u32 mut i = 0; i < width; i += 1) {
+        assert(flow->values[next.first + i].initialized);
+        assert(flow->values[next.first + i].written == 10 + i);
+    }
+}
+
+fn record_slot_boundary(types.node* record, bool frame_first, u32 spare) void {
+    raw.state mut* own flow = new(raw.state);
+    defer del(flow);
+    u32 width = 1 + fir.struct_field_count(record);
+    // Leave two complete record rows between the allocation range and the frames.
+    flow->frame_slots = raw.MAX_VALUE_SLOTS - 2 * width - spare;
+    raw.cell mut local = {.active = true, .created = {.line = 3, .col = 9}};
+    u32 mut low = 0;
+    diag.loc reserve_at = {.line = 5, .col = 13};
+    if (frame_first) {
+        assert(raw.reserve_local(flow, &local, record, reserve_at));
+        assert(raw.fresh(flow, record, false, reserve_at, &low));
+    } else {
+        assert(raw.fresh(flow, record, false, reserve_at, &low));
+        assert(raw.reserve_local(flow, &local, record, reserve_at));
+    }
+    assert(local.storage == 0 && local.first == width + spare + 1);
+    assert(low == 1 && flow->sources[low].first == 1);
+    assert(flow->slots_used == width);
+    assert(flow->frame_slots == raw.MAX_VALUE_SLOTS - width - spare);
+    assert(raw.address_local(flow, &local, record, reserve_at));
+    assert(flow->sources[local.storage].first == local.first);
+    assert(flow->sources[local.storage].created.line == 3 && flow->issued == 2);
+    for (u32 mut i = 0; i < width; i += 1) {
+        assert(!flow->values[local.first + i].initialized);
+        flow->values[1 + i].written = 5 + i;
+        flow->values[local.first + i].written = 11 + i;
+    }
+    diag.loc failed_at = {.line = 6, .col = 25};
+    if (frame_first) {
+        raw.cell mut extra = {};
+        assert(!raw.reserve_local(flow, &extra, record, failed_at));
+        assert(extra.first == 0);
+    } else {
+        u32 mut extra = 0;
+        assert(!raw.fresh(flow, record, false, failed_at, &extra));
+        assert(extra == 0);
+    }
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.limit);
+    assert_location(flow->result.at, "", 6, 25);
+    assert(flow->issued == 2 && flow->slots_used == width);
+    assert(flow->frame_slots == raw.MAX_VALUE_SLOTS - width - spare);
+    for (u32 mut i = 0; i < width; i += 1) {
+        assert(flow->values[1 + i].written == 5 + i);
+        assert(flow->values[local.first + i].written == 11 + i);
+    }
+}
+
+fn record_rows() void {
+    string[5] lines = {
+        "struct row { i32* first; i32* second; }",
+        "fn main() i32 {",
+        "    row value = {};",
+        "    return 0;",
+        "}",
+    };
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    assert(fir.local_name(fir.local_at(body, 1)) == "value");
+    types.node* row = fir.local_at(body, 1)->ty;
+    assert(row->kind == types.type_kind.k_struct && fir.struct_field_count(row) == 2);
+    record_address_limit(row);
+    for (u32 mut spare = 0; spare < 3; spare += 1) {
+        record_slot_boundary(row, true, spare);
+        record_slot_boundary(row, false, spare);
+    }
+}
+
+fn main() i32 {
+    bool[2] modes = {false, true};
+    for (bool addressed : modes) {
+        repeated_result_fields(addressed, false);
+        repeated_result_fields(addressed, true);
+        repeated_owner_fields(false, addressed);
+        repeated_owner_fields(true, addressed);
+        address_through_record_argument(addressed);
+    }
+    exact_outward_field(false);
+    exact_outward_field(true);
+    partial_record_on_reused_frame();
+    record_rows();
+    println("held call frame controls ok");
+    return 0;
+}
