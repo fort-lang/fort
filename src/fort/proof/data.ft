@@ -10,6 +10,7 @@ import fort.gen;
 import fort.gen_data;
 import fort.lexer;
 import fort.modules;
+import fort.scope;
 import fort.types;
 
 u64 MAX_LEAVES = 65536;
@@ -123,6 +124,30 @@ fn has_symbol(check.checker* ck, ast.sym* symbol) bool {
         i += 1;
     }
     return false;
+}
+
+/// Finds a selected standard declaration in this checker's symbol table.
+fn standard_symbol(check.checker* ck, string name, string member, ast.sym_kind kind) ast.sym* {
+    if (ck == null || ck->set == null) {
+        return null;
+    }
+    modules.module* unit = modules.find(ck->set, name);
+    if (unit == null || unit->ast == null || !unit->selected || unit->interface || unit->outside ||
+        !modules.from_trusted_root(ck->set, unit->path) || !modules.trusted(unit)) {
+        return null;
+    }
+    scope.binding* selected = scope.find(&unit->names, member);
+    if (selected == null || selected->node == null) {
+        return null;
+    }
+    ast.sym* symbol = selected->node->sym;
+    if (symbol == null || symbol->error || symbol->owner != unit->ast->sym ||
+        symbol->kind != kind || symbol->name != member || symbol->node != selected->node ||
+        symbol->ty == null ||
+        !has_symbol(ck, symbol)) {
+        return null;
+    }
+    return symbol;
 }
 
 fn unit_of(check.checker* ck, ast.sym* symbol) modules.module* {

@@ -17,8 +17,6 @@ import fort.proof.c_string;
 import fort.proof.data;
 import fort.proof.mapping;
 import fort.proof.model;
-import fort.scope;
-import fort.session;
 import fort.types;
 
 enum failure_kind {
@@ -325,48 +323,14 @@ fn checked_target(input* prepared, ast.sym* symbol, types.node* expected) u64 {
     return count;
 }
 
-fn standard_symbol(modules.module* unit, string name, ast.sym_kind kind) ast.sym* {
-    if (unit == null || !unit->selected || unit->interface || unit->outside ||
-        !modules.trusted(unit)) {
-        return null;
-    }
-    scope.binding* selected = scope.find(&unit->names, name);
-    if (selected == null || selected->node == null) {
-        return null;
-    }
-    ast.sym* symbol = selected->node->sym;
-    if (symbol == null || symbol->error || symbol->owner != unit->ast->sym ||
-        symbol->kind != kind || symbol->node != selected->node || symbol->ty == null) {
-        return null;
-    }
-    return symbol;
-}
-
-fn mapping_flags(session.session* settings) u64 {
-    string mut os = "";
-    string mut arch = "";
-    string mut abi = "";
-    if (!session.config_get(settings, "target_os", &os) ||
-        !session.config_get(settings, "target_arch", &arch) ||
-        !session.config_get(settings, "target_abi", &abi) || abi != "") {
-        return 0;
-    }
-    if (os == "macos" && arch == "aarch64") {
-        return 4098;
-    }
-    if (os == "linux" && arch == "x86_64") {
-        return 34;
-    }
-    return 0;
-}
-
 /// Checks the reservation wrapper of this prepared program.
 fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
-    if (!prepared->ready || ck == null || ck != prepared->initial.checked || ck->set == null) {
+    if (prepared == null || !prepared->ready ||
+        ck == null || ck != prepared->initial.checked || ck->set == null) {
         return mapping.relation{.verdict = model.missing(model.reason.body_identity, diag.loc{})};
     }
-    ast.sym* wrapper = standard_symbol(modules.find(ck->set, "std.heap"), "map_bytes",
-        ast.sym_kind.s_fn);
+    mapping.target selected = mapping.select(ck);
+    ast.sym* wrapper = selected.wrapper;
     if (wrapper == null) {
         return mapping.relation{.verdict = model.missing(model.reason.missing_summary, diag.loc{})};
     }
@@ -375,9 +339,7 @@ fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
         return mapping.relation{.verdict = model.missing(model.reason.body_identity,
             wrapper->decl)};
     }
-    ast.sym* mapper = standard_symbol(modules.find(ck->set, "std.libc"), "mmap",
-        ast.sym_kind.s_extern_fn);
-    return mapping.validate(body_at(prepared, id), mapper, mapping_flags(ck->sess));
+    return mapping.validate(body_at(prepared, id), selected.mapper, selected.flags);
 }
 
 /// Checks the C-string view relation. Its caller must prove the argument conditions.
@@ -386,11 +348,9 @@ fn c_string_view(input* prepared, check.checker* ck) c_string.relation {
         ck == null || ck != prepared->initial.checked || ck->set == null) {
         return c_string.relation{.verdict = model.missing(model.reason.body_identity, diag.loc{})};
     }
-    ast.sym* wrapper = standard_symbol(modules.find(ck->set, "std.str"), "from_cstr",
-        ast.sym_kind.s_fn);
-    ast.sym* strlen = standard_symbol(modules.find(ck->set, "std.libc"), "strlen",
-        ast.sym_kind.s_extern_fn);
-    if (!data.has_symbol(ck, wrapper) || !data.has_symbol(ck, strlen)) {
+    ast.sym* wrapper = data.standard_symbol(ck, "std.str", "from_cstr", ast.sym_kind.s_fn);
+    ast.sym* strlen = data.standard_symbol(ck, "std.libc", "strlen", ast.sym_kind.s_extern_fn);
+    if (wrapper == null || strlen == null) {
         return c_string.relation{
             .verdict = model.missing(model.reason.missing_summary, diag.loc{})};
     }
@@ -542,7 +502,8 @@ fn resolve(input* prepared, u64 body, u32 block, u32 position) target {
 /// Runs the current proof on these exact bodies and runtime premises.
 /// Preparation grants no permission to rewrite a check.
 fn prove(input* prepared, u64 entry) model.result {
-    return proof.prove(bodies(prepared), entry, &prepared->rt);
+    return proof.prove_mapping(bodies(prepared), entry, &prepared->rt,
+        mapping.select(prepared->initial.checked));
 }
 
 /// Checks explicit process termination from the checked initial module data.
@@ -566,13 +527,13 @@ fn matches_entry(fir.func* body, fir.func*@ refs, u64 entry) bool {
 }
 
 fn rewrite_overwrites(fir.func mut* body, fir.func*@ refs, u64 entry,
-    fir_verify.runtime* premises) model.result {
+    fir_verify.runtime* premises, mapping.target mapper) model.result {
     if (!matches_entry(body, refs, entry)) {
         return model.missing(model.reason.body_identity, diag.loc{});
     }
     bool mut@ own checks = new(bool, fir.block_count(body));
     defer del(checks);
-    model.result verdict = proof.prove_checks(refs, entry, premises, checks[..]);
+    model.result verdict = proof.prove_mapping_checks(refs, entry, premises, checks[..], mapper);
     if (verdict.outcome != model.outcome.proved) {
         return verdict;
     }
@@ -623,7 +584,7 @@ fn check_release_guards(fir.func*@ refs, u64 entry, fir_verify.runtime* premises
 }
 
 fn rewrite_entry(fir.func mut* body, fir.func*@ refs, u64 entry,
-    fir_verify.runtime* premises, bool release_guards) model.result {
+    fir_verify.runtime* premises, bool release_guards, mapping.target mapper) model.result {
     if (!matches_entry(body, refs, entry)) {
         return model.missing(model.reason.body_identity, diag.loc{});
     }
@@ -662,7 +623,7 @@ fn rewrite_entry(fir.func mut* body, fir.func*@ refs, u64 entry,
     }
     fir.func mut* trial = &staged->funcs.items[staged_entry];
     fir_verify.runtime strict = fir_verify.unexcused(premises);
-    model.result verdict = rewrite_overwrites(trial, checked[..], entry, &strict);
+    model.result verdict = rewrite_overwrites(trial, checked[..], entry, &strict, mapper);
     if (verdict.outcome != model.outcome.proved) {
         return verdict;
     }
@@ -692,12 +653,13 @@ fn build_mode(input mut* prepared, u64 entry, bool release) model.result {
     fir_verify.runtime mut premises = prepared->rt;
     fir_verify.excuse_mode(&premises, release);
     fir.func*@ refs = bodies(prepared);
+    mapping.target mapper = mapping.select(prepared->initial.checked);
     if (release) {
         for (u64 mut i = 0; i < refs.len; i += 1) {
             if (has_release_guard(refs[i])) {
-                return rewrite_entry(body, refs, entry, &premises, true);
+                return rewrite_entry(body, refs, entry, &premises, true, mapper);
             }
         }
     }
-    return rewrite_entry(body, refs, entry, &premises, false);
+    return rewrite_entry(body, refs, entry, &premises, false, mapper);
 }

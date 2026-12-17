@@ -1822,12 +1822,18 @@ came here.
   `std.libc.mmap` declaration from the same checked program. It verifies the size guard,
   the call operands, the failure test, and each return. A non-null result reserves at least
   the checked extent. The relation supplies no page access or owner.
+  Mapping, C-string, and thread status use the same checked standard-symbol lookup.
   `proof.program.c_string_view` binds the selected `std.str.from_cstr` body and `std.libc.strlen`.
   It checks both returns and the exact pointer and bounds of the slice.
   A proved null argument gives the empty string.
   The concrete transfer needs a caller-proved first NUL and live access through that byte.
   The result keeps the source identity and ends before the NUL.
   Startup replay still needs to establish the argument vector and C-string premises.
+  A scalar access during mapping replay uses the original Fort source and byte window.
+  Replay checks the held scalar destination again after the right side.
+  A one-element scalar allocation uses the scalar layout.
+  A whole store of the same scalar type replaces that source's numeric fact.
+  A later read through an alias uses the updated fact.
   The input also retains selected module data with checked symbols, types, folded values,
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row
@@ -3507,6 +3513,15 @@ module have one row each.
   `out of memory` (D10.9 rule 5). Evidence: `test/lang/run/stdlib/190` and `193` refuse a chosen
   call through `test/lang/ffi/heap_calls.c`; the rows `D10.9-5-map-failed` and `D10.9-1-unmap-huge`
   of `tools/mutations/heap_fort.json` turn the run tests red. State: guarded. Method: probed.
+  Prepared ownership proof consumes the validated wrapper at its direct call.
+  A short request and the C failure result give no source.
+  The proof uses the address window of the selected target for the call with a null hint.
+  The smallest supported pages give the upper bound on the window's capacity.
+  The proof subtracts the rounded lower extent of each reservation on the same path.
+  A request above the remaining bound gives no source.
+  Check each possible success for safety. A definite diagnostic needs a checked reaching path.
+  A successful reservation keeps its checked type and byte extent in one source record.
+  Each access still needs proof of page permissions.
 - **H02. `libc.munmap`.** Sites: `std/heap.ft:187`, in `add_segment`, and `std/heap.ft:730`, in
   `can_map`. C behavior: POSIX `munmap` ends the mapping of the range; a later mapping can take it.
   Guard: each call ends a whole mapping that `map_bytes` gave in the same call, before an allocation

@@ -9,6 +9,7 @@ import fort.prim;
 import fort.proof.access;
 import fort.proof.data;
 import fort.proof.foreign;
+import fort.proof.mapping;
 import fort.proof.model;
 import fort.proof.span.certificate;
 import fort.proof.span.induction;
@@ -20,6 +21,22 @@ import fort.types;
 u32 MAX_STORAGE = 1024;
 u32 MAX_STEPS = 16384;
 u64 MAX_ELEMENTS = 4096;
+u32 MAX_MAPPING_CHOICES = 16;
+
+struct decisions {
+    u32 count;
+    u32 present;
+}
+
+/// Each pending path changes one choice after a shared prefix.
+struct mapping_paths {
+    decisions current;
+    decisions[MAX_MAPPING_CHOICES + 1] pending;
+    u32 count;
+    u32 next;
+    u32 steps;
+    bool reached;
+}
 
 struct datum {
     window.header header;
@@ -50,6 +67,8 @@ struct source {
     bool initialized;
     datum value;
     u32 written;
+    // A reservation has an extent and no accessible bytes.
+    u64 reserved_bytes;
     ast.sym* global;
     diag.loc created;
     diag.loc retired;
@@ -70,6 +89,12 @@ struct state {
     u32 writes;
     data.table* globals;
     ast.sym* last_scalar_extern;
+    mapping.target mapper;
+    mapping_paths mut* paths;
+    bool in_loop;
+    // Each counted page belongs to a reservation on a possible success path.
+    // Each counted reservation stays live until replay ends.
+    u64 reserved_pages;
     model.result result;
 }
 
@@ -106,8 +131,15 @@ fn is_supported(types.node* ty) bool {
         ty->kind == types.type_kind.k_void;
 }
 
+fn mapping_reference(state* flow, types.node* ty) bool {
+    return flow->mapper.wrapper != null && !ty->is_own &&
+        (ty->kind == types.type_kind.k_voidptr ||
+         (ty->kind == types.type_kind.k_ptr &&
+          ty->elem == flow->mapper.wrapper->ty->elem->elem));
+}
+
 fn slot_type(state* flow, types.node* ty) bool {
-    return is_supported(ty) ||
+    return is_supported(ty) || mapping_reference(flow, ty) ||
         (flow->globals != null && (global_address_type(ty) || record_borrow(ty)));
 }
 
@@ -129,6 +161,10 @@ fn required(fir.func*@ bodies) bool {
 }
 
 fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
+    if (definite && flow->reserved_pages != 0) {
+        flow->result = model.missing(model.reason.unsupported, at);
+        return false;
+    }
     flow->result.outcome = definite ? model.outcome.violation : model.outcome.incomplete;
     flow->result.reason = why;
     flow->result.at = at;
@@ -319,12 +355,14 @@ fn checked_access(state mut* flow, access.fact selected, types.node* ty, diag.lo
     if (!live(flow, selected, at)) {
         return false;
     }
-    if (access.check(flow->sources[selected.source].storage, selected, types.type_sizeof(ty),
-        types.type_alignof(ty), write) != access.status.accepted) {
+    source origin = flow->sources[selected.source];
+    if (origin.reserved_bytes != 0 ||
+        access.check(origin.storage, selected, types.type_sizeof(ty), types.type_alignof(ty),
+            write) != access.status.accepted) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     if (!write) {
-        flow->result.source = flow->sources[selected.source].created;
+        flow->result.source = origin.created;
     }
     return true;
 }
@@ -487,14 +525,14 @@ fn element(fir.func* body, fir.place selected_place, frame* current, state mut* 
     if (!available(current, flow, selected_place.local)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    if (flow->globals != null && part.kind == fir.proj_kind.pj_deref &&
-        is_reference(base) && model.scalar(base->elem)) {
+    if ((flow->globals != null || flow->mapper.wrapper != null) &&
+        part.kind == fir.proj_kind.pj_deref && is_reference(base) && model.scalar(base->elem)) {
         *selected = read_slot(current, flow, selected_place.local).header.reference;
         bool status_cell = flow->status_storage != 0 && selected->source == flow->status_storage;
         if (status_cell && !thread_status.pointer(base)) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        if (!write || status_cell) {
+        if (!write || status_cell || flow->mapper.wrapper != null) {
             return checked_access(flow, *selected, base->elem, at, write);
         }
     }
@@ -541,7 +579,8 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         if (item.value.kind == fir.const_kind.ck_zero ||
             item.value.kind == fir.const_kind.ck_null) {
             result->known = is_scalar(ty);
-            return is_supported(ty) || fail(flow, model.reason.unsupported, at, false);
+            return is_supported(ty) || mapping_reference(flow, ty) ||
+                fail(flow, model.reason.unsupported, at, false);
         }
         if (item.value.kind == fir.const_kind.ck_bool) {
             result->known = true;
@@ -632,7 +671,15 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         return fail(flow, model.reason.unsupported, at, false);
     }
     *result = datum{};
-    return element(body, item.place, current, flow, at, false, &selected);
+    if (!element(body, item.place, current, flow, at, false, &selected)) {
+        return false;
+    }
+    source* origin = &flow->sources[selected.source];
+    if (flow->mapper.wrapper != null && selected.source != flow->status_storage &&
+        selected.offset == 0 && types.type_equal(origin->storage.layout, ty)) {
+        *result = origin->value;
+    }
+    return true;
 }
 
 fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow,
@@ -758,6 +805,46 @@ fn scalar_foreign_call(fir.func* body, fir.rvalue value, frame mut* current, sta
     return true;
 }
 
+fn reserve(state mut* flow, mapping.relation checked, induction.interval length, diag.loc at,
+    datum mut* returned) bool {
+    if (length.valid && length.last < checked.minimum_bytes) {
+        return true;
+    }
+    u64 extent = length.valid && length.first > checked.minimum_bytes ? length.first :
+        checked.minimum_bytes;
+    // The checked guard is positive. Round the lower extent without adding to it.
+    u64 pages = (extent - 1) / mapping.PAGE_4K + 1;
+    u64 capacity = checked.maximum_bytes / mapping.PAGE_4K;
+    if (flow->reserved_pages >= capacity || pages > capacity - flow->reserved_pages) {
+        return true;
+    }
+    mapping_paths mut* paths = flow->paths;
+    if (flow->in_loop || paths->next == MAX_MAPPING_CHOICES) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    u32 bit = cast(1, u32) << paths->next;
+    paths->next += 1;
+    if (paths->next > paths->current.count) {
+        // Replay the absent result now. Check the present result from the same prefix later.
+        paths->pending[paths->count] = decisions{paths->next, paths->current.present | bit};
+        paths->count += 1;
+        return true;
+    }
+    if ((paths->current.present & bit) == 0) {
+        return true;
+    }
+    types.node* layout = checked.mapper->ty->elem->elem;
+    u32 mut identity = 0;
+    if (!fresh(flow, layout, false, checked.origin, &identity)) {
+        return false;
+    }
+    flow->sources[identity].reserved_bytes = extent;
+    flow->reserved_pages += pages;
+    returned->header.reference = access.initial(flow->sources[identity].storage);
+    returned->header.reference.end = 0;
+    return true;
+}
+
 fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     state mut* flow, diag.loc at, datum mut* returned) bool {
     if (value.callee == fir.callee_kind.cl_extern && flow->globals != null) {
@@ -784,8 +871,9 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         fir.operand actual = fir.rvalue_operand(body, value, i);
         diag.loc argument_at = fir.operand_location(actual, at);
         types.node* supplied = fir.operand_type(body, actual);
-        bool record = flow->globals != null && record_borrow(target);
-        if ((!is_supported(target) && !record) ||
+        bool mapped = mapping_reference(flow, target);
+        bool record = !mapped && flow->globals != null && record_borrow(target);
+        if ((!is_supported(target) && !record && !mapped) ||
             (record && !record_copy(target, supplied, actual.kind)) ||
             (target->is_own && (!is_span(target) || !supplied->is_own ||
                                actual.kind != fir.operand_kind.ok_move))) {
@@ -809,11 +897,24 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
             return false;
         }
     }
+    if (bodies[index]->sym == flow->mapper.wrapper) {
+        flow->paths->reached = true;
+        mapping.relation checked = mapping.validate(bodies[index], flow->mapper.mapper,
+            flow->mapper.flags);
+        if (checked.verdict.outcome != model.outcome.proved) {
+            flow->result = checked.verdict;
+            return false;
+        }
+        flow->checked[index] = true;
+        return reserve(flow, checked, scalar_range(arguments[checked.length_local - 1]), at,
+            returned);
+    }
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
     }
     types.node* returned_type = bodies[index]->ty->elem;
-    if (!slot_type(flow, returned_type) || record_borrow(returned_type)) {
+    if (!slot_type(flow, returned_type) ||
+        (record_borrow(returned_type) && !mapping_reference(flow, returned_type))) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
@@ -835,6 +936,10 @@ fn status_address(state mut* flow, fir.rvalue expression, types.node* target, di
     }
     result->header.reference = access.initial(flow->sources[identity].storage);
     return true;
+}
+
+fn null_pointer(fir.operand item) bool {
+    return item.kind == fir.operand_kind.ok_const && item.value.kind == fir.const_kind.ck_null;
 }
 
 fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
@@ -863,7 +968,8 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     }
     if (expression.kind == fir.rvalue_kind.rv_addr && is_reference(target) &&
         model.direct(body, expression.place) &&
-        (is_span(target->elem) || (flow->globals != null && model.scalar(target->elem))) &&
+        (is_span(target->elem) || (model.scalar(target->elem) &&
+         (flow->globals != null || flow->mapper.wrapper != null))) &&
         types.type_equal(target->elem, fir.place_type(body, expression.place))) {
         cell slot = current->slots[expression.place.local];
         if (!slot.active || slot.storage == 0) {
@@ -879,7 +985,7 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
             &count) || !count.known || count.integer > MAX_ELEMENTS) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        types.node* layout = count.integer == 0 ? expression.ty :
+        types.node* layout = count.integer <= 1 ? expression.ty :
             types.type_array(flow->layouts, expression.ty, count.integer);
         u32 mut identity = 0;
         if (!fresh(flow, layout, true, at, &identity)) {
@@ -936,6 +1042,16 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
          expression.kind == fir.rvalue_kind.rv_cast) && expression.ops_len == 1) {
         fir.operand item = fir.rvalue_operand(body, expression, 0);
         types.node* original = fir.operand_type(body, item);
+        if (mapping_reference(flow, target)) {
+            bool copy = expression.kind == fir.rvalue_kind.rv_use &&
+                types.type_assignable(target, original);
+            bool erase = expression.kind == fir.rvalue_kind.rv_cast &&
+                mapping_reference(flow, original) && target->kind == types.type_kind.k_voidptr;
+            if (!copy && !erase) {
+                return fail(flow, model.reason.unsupported, at, false);
+            }
+            return operand(body, item, current, flow, at, result);
+        }
         if ((is_scalar(target) && !is_scalar(original)) ||
             (is_span(target) && !is_span(original)) ||
             (is_reference(target) && !is_reference(original)) ||
@@ -974,12 +1090,20 @@ fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* t
     }
     if (expression.ops_len == 2 && is_scalar(target)) {
         fir.operand first = fir.rvalue_operand(body, expression, 0);
+        fir.operand second = fir.rvalue_operand(body, expression, 1);
         datum mut left = {};
         datum mut right = {};
         if (!operand(body, first, current, flow, at, &left) ||
-            !operand(body, fir.rvalue_operand(body, expression, 1), current, flow, at,
-                &right)) {
+            !operand(body, second, current, flow, at, &right)) {
             return false;
+        }
+        if ((expression.kind == fir.rvalue_kind.rv_eq || expression.kind == fir.rvalue_kind.rv_ne)
+            && ((null_pointer(first) && mapping_reference(flow, fir.operand_type(body, second))) ||
+                (null_pointer(second) && mapping_reference(flow, fir.operand_type(body, first))))) {
+            bool equal = left.header.reference.source == right.header.reference.source;
+            result->known = true;
+            result->integer = equal == (expression.kind == fir.rvalue_kind.rv_eq) ? 1 : 0;
+            return true;
         }
         switch (expression.kind) {
         case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne, fir.rvalue_kind.rv_lt,
@@ -1232,7 +1356,20 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         flow->sources[slot].written = flow->writes;
         return true;
     }
-    return checked_access(flow, selected, target, stmt->loc, true);
+    if (!checked_access(flow, selected, target, stmt->loc, true)) {
+        return false;
+    }
+    source mut* origin = &flow->sources[selected.source];
+    if (flow->mapper.wrapper != null && selected.source != flow->status_storage &&
+        model.scalar(origin->storage.layout)) {
+        // Direct reads of this source must use the facts after the write.
+        origin->value = datum{};
+        if (selected.offset == 0 && types.type_equal(origin->storage.layout, target)) {
+            origin->initialized = true;
+            origin->value = result;
+        }
+    }
+    return true;
 }
 
 fn failed_check(state mut* flow, diag.loc at) bool {
@@ -1369,6 +1506,9 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
     if (!start.known || !count.known || start.integer >= count.integer) {
         return fail(flow, model.reason.unsupported, at, false);
     }
+    bool was_in_loop = flow->in_loop;
+    flow->in_loop = true;
+    defer { flow->in_loop = was_in_loop; }
     if (path->exact) {
         return repeat_exact(bodies, body, head, plan, current, flow, start.integer, count.integer);
     }
@@ -1585,17 +1725,9 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
 }
 
 /// The caller verifies the closure and keeps it unchanged until replay returns.
-fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
-    return walk_entry_checks(bodies, entry, null, null, facts);
-}
-
 /// The executable caller supplies the checked initial data and its unchanged module.
-fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code) model.result {
-    return walk_entry_checks(bodies, entry, globals, code, model.overwrite_facts{});
-}
-
-fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
-    model.overwrite_facts facts) model.result {
+fn walk_mapping_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
+    model.overwrite_facts facts, mapping.target mapper, bool mut* reached_mapper) model.result {
     if (bodies[entry]->ty->params.len != 0 || !model.scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -1619,14 +1751,50 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
             return model.missing(model.reason.invalid_candidate, why.at);
         }
     }
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    mapping_paths mut paths = {};
+    defer { *reached_mapper = paths.reached; }
+    bool mut normal_return = false;
+    model.result mut combined = {};
+    do {
+        paths.next = 0;
+        model.result verdict =
+            walk_path(bodies, entry, globals, facts, mapper, &paths, checked[..]);
+        if (verdict.outcome != model.outcome.proved) {
+            return verdict;
+        }
+        normal_return = normal_return || verdict.termination == model.termination.none;
+        if (combined.outcome != model.outcome.proved) {
+            combined = verdict;
+        } else if (combined.termination != verdict.termination) {
+            combined.termination = model.termination.none;
+            combined.at = diag.loc{};
+        }
+        if (paths.count == 0) {
+            break;
+        }
+        paths.count -= 1;
+        paths.current = paths.pending[paths.count];
+    } while (true);
+    if (normal_return) {
+        for (u64 mut body = 0; body < bodies.len; body += 1) {
+            if (!checked[body]) {
+                return model.missing(model.reason.unsupported, model.location(bodies[body]));
+            }
+        }
+    }
+    return combined;
+}
+
+fn walk_path(fir.func*@ bodies, u64 entry, data.table* globals, model.overwrite_facts facts,
+    mapping.target mapper, mapping_paths mut* paths, bool mut@ checked) model.result {
     state mut* own flow = new(state);
     defer del(flow);
     bool mut@ own visiting = new(bool, bodies.len);
     defer del(visiting);
-    bool mut@ own checked = new(bool, bodies.len);
-    defer del(checked);
     flow->visiting = visiting[..];
-    flow->checked = checked[..];
+    flow->checked = checked;
     flow->overwrites = facts;
     visits.cache mut* own saved_visits = new(visits.cache);
     defer visits.drop(move(saved_visits));
@@ -1635,6 +1803,10 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     if (globals != null) {
         flow->status_accessor = thread_status.accessor(globals->checked);
     }
+    flow->mapper = mapper;
+    flow->paths = paths;
+    flow->steps = paths->steps;
+    defer { paths->steps = flow->steps; }
     types.table mut* own layouts = types.table_make();
     del(flow->layouts);
     flow->layouts = move(layouts);
@@ -1650,13 +1822,6 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     }
     if (globals != null) {
         return model.missing(model.reason.missing_summary, model.location(bodies[entry]));
-    }
-    index = 0;
-    while (index < bodies.len) {
-        if (!flow->checked[index]) {
-            return model.missing(model.reason.unsupported, model.location(bodies[index]));
-        }
-        index += 1;
     }
     if (!exit_owners(flow, model.location(bodies[entry]))) {
         return flow->result;

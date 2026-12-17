@@ -1,0 +1,48 @@
+//! run
+//! link: ffi/mapping_result.c
+//! stdout:
+//| mapping result ok
+import extern;
+
+struct region {
+    u64[2] words;
+}
+
+// C: mapping_result_reserve, test/lang/ffi/mapping_result.c.
+// gives: MAP_FAILED or a private reservation of 16 bytes with no page access.
+// writes: no fort storage. keeps: no pointer. calls: no fort function. frees: nothing.
+extern fn mapping_result_reserve(u64 bytes, i32 fail) region mut*;
+// C: mapping_result_calls, test/lang/ffi/mapping_result.c.
+// gives: the number of reserve calls.
+// writes: nothing. keeps: nothing. calls: nothing. frees: nothing.
+extern fn mapping_result_calls() i32;
+// C: mapping_result_release, test/lang/ffi/mapping_result.c.
+// gives: zero on success. writes: nothing. keeps: nothing. calls: nothing.
+// frees: the 16-byte reservation at address.
+extern fn mapping_result_release(void* address) i32;
+
+// gives: null or the unmodified reservation from mapping_result_reserve.
+// The caller retains it until the test releases it.
+// C call mapping_result_reserve: no pointer argument.
+fn map_bytes(u64 bytes, i32 fail) region mut* {
+    if (bytes < 16) {
+        return null;
+    }
+    region mut* result = mapping_result_reserve(bytes, fail);
+    if (cast(result, u64) == 18446744073709551615) {
+        return null;
+    }
+    return result;
+}
+
+// C call mapping_result_calls x3: no pointer argument.
+// C call mapping_result_release: address names the 16-byte reservation that map_bytes gives.
+fn main() i32 {
+    assert(map_bytes(15, 0) == null && mapping_result_calls() == 0);
+    assert(map_bytes(16, 1) == null && mapping_result_calls() == 1);
+    region mut* reserved = map_bytes(16, 0);
+    assert(reserved != null && mapping_result_calls() == 2);
+    assert(mapping_result_release(cast(reserved, void*)) == 0);
+    println("mapping result ok");
+    return 0;
+}

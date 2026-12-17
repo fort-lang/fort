@@ -1,14 +1,26 @@
 /// Checks the reserved mapping result of the standard library wrapper.
 import fort.ast;
+import fort.check;
 import fort.consts;
 import fort.diag;
 import fort.fir;
 import fort.prim;
+import fort.proof.data;
 import fort.proof.foreign;
 import fort.proof.model;
+import fort.session;
 import fort.types;
 
 u64 MAP_FAILED_BITS = 18446744073709551615;
+u64 DARWIN_PRIVATE_ANON = 4098;
+u64 LINUX_PRIVATE_ANON = 34;
+u64 PAGE_4K = 4096;
+
+struct target {
+    ast.sym* wrapper;
+    ast.sym* mapper;
+    u64 flags;
+}
 
 /// The extent applies only to a non-null result. It supplies no page access.
 struct relation {
@@ -16,14 +28,63 @@ struct relation {
     fir.func* body;
     ast.sym* mapper;
     u64 minimum_bytes;
+    u64 maximum_bytes;
     u32 length_local;
     u32 protection_local;
     diag.loc origin;
 }
 
+fn target_flags(session.session* settings) u64 {
+    string mut os = "";
+    string mut arch = "";
+    string mut abi = "";
+    if (!session.config_get(settings, "target_os", &os) ||
+        !session.config_get(settings, "target_arch", &arch) ||
+        !session.config_get(settings, "target_abi", &abi) || abi != "") {
+        return 0;
+    }
+    if (os == "macos" && arch == "aarch64") {
+        return DARWIN_PRIVATE_ANON;
+    }
+    if (os == "linux" && arch == "x86_64") {
+        return LINUX_PRIVATE_ANON;
+    }
+    return 0;
+}
+
+fn window_end(u64 flags) u64 {
+    if (flags == DARWIN_PRIVATE_ANON) {
+        // XNU MACH_VM_MAX_ADDRESS for macOS arm64.
+        return 0x7FFFFE000000;
+    }
+    if (flags == LINUX_PRIVATE_ANON) {
+        // Linux DEFAULT_MAP_WINDOW for a null address hint on x86-64.
+        return 0x7FFFFFFFF000;
+    }
+    return 0;
+}
+
+// Keep only whole pages. A non-null mapping starts after the first page.
+fn maximum_bytes(u64 end, u64 page) u64 {
+    u64 pages = end / page;
+    return pages == 0 ? 0 : (pages - 1) * page;
+}
+
+/// Binds replay to the two declarations selected by the checked program.
+fn select(check.checker* ck) target {
+    if (ck == null || ck->set == null) {
+        return target{};
+    }
+    ast.sym* wrapper = data.standard_symbol(ck, "std.heap", "map_bytes", ast.sym_kind.s_fn);
+    ast.sym* mapper = data.standard_symbol(ck, "std.libc", "mmap", ast.sym_kind.s_extern_fn);
+    return target{wrapper, mapper, target_flags(ck->sess)};
+}
+
 fn mutable_record_pointer(types.node* ty) bool {
     return ty != null && ty->kind == types.type_kind.k_ptr && !ty->is_own && ty->is_mut &&
-        ty->elem->kind == types.type_kind.k_struct;
+        ty->elem->kind == types.type_kind.k_struct &&
+        types.type_layout_state(ty->elem) == types.layout_state.l_resolved &&
+        types.type_size_fits(ty->elem);
 }
 
 fn missing(diag.loc at) relation {
@@ -106,7 +167,8 @@ fn valid_call(fir.func* body, fir.statement* stmt, ast.sym* mapper, u64 flags) b
 fn validate(fir.func* body, ast.sym* mapper, u64 flags) relation {
     diag.loc at = model.location(body);
     types.node* result = body->ty->elem;
-    if (mapper == null || flags == 0 || body->ty->params.len != 2 ||
+    u64 end = window_end(flags);
+    if (mapper == null || end == 0 || body->ty->params.len != 2 ||
         !types.is_prim(body->ty->params[0], prim.prim_kind.prim_u64) ||
         !types.is_prim(body->ty->params[1], prim.prim_kind.prim_i32) ||
         !mutable_record_pointer(result) ||
@@ -163,7 +225,9 @@ fn validate(fir.func* body, ast.sym* mapper, u64 flags) relation {
         !returns(body, accepted, true, local->local, true)) {
         return missing(tested.loc);
     }
+    // The smallest supported page gives an upper bound for all target page sizes.
     return relation{.verdict = model.result{.outcome = model.outcome.proved},
-        .body = body, .mapper = mapper, .minimum_bytes = minimum, .length_local = 1,
-        .protection_local = 2, .origin = call->loc};
+        .body = body, .mapper = mapper, .minimum_bytes = minimum,
+        .maximum_bytes = maximum_bytes(end, PAGE_4K),
+        .length_local = 1, .protection_local = 2, .origin = call->loc};
 }
