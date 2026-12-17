@@ -1818,6 +1818,12 @@ came here.
   The binder checks each target's symbol, exact fort type, and prepared body position.
   Allocation, release, and retained overflow checks use the emitter's runtime names.
   The binding keeps the FIR operation position and source location. It supplies only a target.
+  `proof.program.startup_count_request` checks the executable wrapper's prepared argument
+  initializer. It validates the empty owner against checked initial data and checks the resolved
+  release body on null. The signed count test selects a return before any argument pointer read
+  or allocation. On the positive branch, each cast preserves the count. The request keeps that
+  count, the checked string element width, the FIR site, and the exact allocator body.
+  The relation gives no allocation result or initialized argument view.
   `proof.program.reserved_mapping` binds the selected `std.heap.map_bytes` body and
   `std.libc.mmap` declaration from the same checked program. It verifies the size guard,
   the call operands, the failure test, and each return. A non-null result reserves at least

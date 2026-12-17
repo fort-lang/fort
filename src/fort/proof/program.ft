@@ -17,6 +17,7 @@ import fort.proof.c_string;
 import fort.proof.data;
 import fort.proof.mapping;
 import fort.proof.model;
+import fort.proof.startup_count;
 import fort.scope;
 import fort.session;
 import fort.types;
@@ -230,6 +231,7 @@ fn find(input* prepared, ast.sym* symbol) u64 {
 
 /// Body IDs follow the emitted wrapper order.
 struct executable_entry {
+    diag.loc mismatch;
     u64[4] bodies;
     bool takes_args;
     bool valid;
@@ -425,7 +427,12 @@ fn bind_executable(input* prepared, check.checker mut* ck, modules.module_set* s
         types.node* expected = expected_entry_type(&ck->types, name, out.takes_args);
         u64 id = checked_target(prepared, symbol, expected);
         if (id == missing) {
-            return executable_entry{};
+            if (symbol != null) {
+                return executable_entry{.mismatch = symbol->decl};
+            }
+            modules.module* runtime = modules.find(set, "std.rt");
+            diag.loc at = runtime == null ? selected->decl : diag.loc_make(runtime->file, 1, 1);
+            return executable_entry{.mismatch = at};
         }
         out.bodies[i] = id;
     }
@@ -488,6 +495,61 @@ fn statement_runtime(input* prepared, check.checker mut* ck, u64 body, u32 block
         return runtime_edge(prepared, ck, site, "std.rt.release", runtime_symbol(ck, site.call));
     }
     return runtime_target{};
+}
+
+/// Checks only process start through the argument allocation request or empty return.
+fn startup_count_request(input* prepared, check.checker mut* ck) startup_count.relation {
+    if (ck == null || ck->set == null) {
+        return startup_count.refuse(model.reason.body_identity, diag.loc{});
+    }
+    executable_entry wrapper = bind_executable(prepared, ck, ck->set);
+    if (!wrapper.valid) {
+        return startup_count.refuse(model.reason.body_identity, wrapper.mismatch);
+    }
+    u64 id = wrapper.bodies[0];
+    fir.func* body = body_at(prepared, id);
+    failure mut why = {};
+    if (!inspect(body, &prepared->rt, &why)) {
+        return startup_count.refuse(model.reason.invalid_fir, why.at);
+    }
+    ast.sym* owner = standard_symbol(modules.find(ck->set, "std.rt"), "args_store",
+        ast.sym_kind.s_global);
+    if (owner == null || owner->owner != body->sym->owner) {
+        return startup_count.refuse(model.reason.body_identity, body->sym->decl);
+    }
+    model.result prefix = startup_count.validate_release_site(body, owner);
+    if (prefix.outcome != model.outcome.proved) {
+        return startup_count.relation{.verdict = prefix};
+    }
+    if (!startup_count.empty_owner(&prepared->initial, &prepared->code, owner)) {
+        return startup_count.refuse(model.reason.invalid_candidate, owner->decl);
+    }
+    runtime_target release = statement_runtime(prepared, ck, id, 0, startup_count.RELEASE_POSITION);
+    if (release.binding.kind != boundary.fort_body) {
+        return startup_count.refuse(model.reason.missing_summary, release.at);
+    }
+    fir.func* release_body = body_at(prepared, release.binding.body);
+    if (!inspect(release_body, &prepared->rt, &why)) {
+        return startup_count.refuse(model.reason.invalid_fir, why.at);
+    }
+    if (!startup_count.release_returns_on_null(release_body)) {
+        return startup_count.refuse(model.reason.unsupported, release.at);
+    }
+    startup_count.relation mut checked = startup_count.validate_request(body, owner);
+    if (checked.verdict.outcome != model.outcome.proved) {
+        return checked;
+    }
+    model.operation_site site = checked.request_site;
+    runtime_target allocator = statement_runtime(prepared, ck, id, site.block, site.position);
+    if (allocator.binding.kind != boundary.fort_body) {
+        return startup_count.refuse(model.reason.missing_summary, allocator.at);
+    }
+    fir.func* target = body_at(prepared, allocator.binding.body);
+    if (target == null || !inspect(target, &prepared->rt, &why)) {
+        return startup_count.refuse(model.reason.invalid_fir, allocator.at);
+    }
+    checked.allocator = target;
+    return checked;
 }
 
 /// Resolves retained overflow failures. The terminator follows the block's statements.
