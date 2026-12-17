@@ -1,0 +1,54 @@
+//! run
+import std.libc;
+import std.sys;
+
+$if ($cfg(target_os) == "linux") {
+    import std.command;
+}
+
+$if ($cfg(target_os) == "linux") {
+    fn check_error(string name, string@ env, i32 expected) void {
+        string[1] argv = {name};
+        i32 mut status = 77;
+        sys.set_errno(libc.EINTR);
+        assert(sys.run(argv[..], env, &status) == sys.run_result.rr_not_started);
+        assert(sys.errno() == expected && status == 77);
+    }
+
+    fn check_path_search() void {
+        char[4097] mut path = {};
+        for (u64 mut i = 0; i < 4096; i++) {
+            path[i] = 'x';
+        }
+        path[4096] = ':';
+        char[256] mut name = {};
+        for (u64 mut i = 0; i < name.len; i++) {
+            name[i] = 'x';
+        }
+        string long_name = cast(name[..], string);
+        string skipped = cast(path[..4096], string);
+        string[2] path_only = {"PATH", skipped};
+        string[6] invalid_empty = {"PATH", skipped, "", "value", "FORT_COMMAND_TEST", "ok"};
+        string[4] invalid_equals = {"a=b", "value", "PATH", skipped};
+        check_error("true", path_only[..], libc.EINTR);
+        check_error("true", invalid_empty[..], libc.EINVAL);
+        check_error("true", invalid_equals[..], libc.EINVAL);
+        check_error(long_name, path_only[..], libc.EINTR);
+        check_error(long_name, invalid_empty[..], libc.EINVAL);
+        string[2] current_directory = {"PATH", ""};
+        check_error(long_name, current_directory[..], command.ENAMETOOLONG);
+        string[2] missing_directory = {"PATH", "no-such-fort-directory"};
+        check_error(long_name, missing_directory[..], libc.ENOENT);
+        string[2] skipped_then_empty = {"PATH", cast(path[..], string)};
+        check_error(long_name, skipped_then_empty[..], command.ENAMETOOLONG);
+        string[2] eligible = {"PATH", cast(path[..4095], string)};
+        check_error("true", eligible[..], command.ENAMETOOLONG);
+    }
+}
+
+fn main() i32 {
+    $if ($cfg(target_os) == "linux") {
+        check_path_search();
+    }
+    return 0;
+}

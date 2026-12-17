@@ -263,34 +263,49 @@ call it.
   name that is not there is no failure. Returns `false` with the errno of `unsetenv`: `EINVAL`
   for an empty name or a name that contains `=`. A NUL in `name` limits it to its prefix.
   Ownership: none.
-- On Linux, `copy_environment` replaces the contents of an `environment_snapshot`. Its `bytes`
+- `copy_environment` replaces the contents of an `environment_snapshot`. Its `bytes`
   hold the entries in C vector order. One NUL ends each of its `count` entries. The caller owns
   the buffer. It can read the copy after a later environment change. The function gives zero on
   success, or an errno value and an empty snapshot on failure. A null vector is empty.
 
-  The source standard root reads the live `environ` data symbol. The bootstrap root uses a
-  dynamic lookup. The copy reads one slot at a time through the first null slot. It checks the
+  Darwin reads the live slot from `_NSGetEnviron`. Linux reads the `environ` data symbol.
+  The Linux bootstrap root uses a dynamic lookup. The copy reads one slot at a time through the first null slot. It checks the
   vector offsets and byte count against the signed 64-bit limit. A missing slot gives `ENOENT`.
   A size failure gives `E2BIG`. The copy keeps no C pointer after it returns (D6.9, D9.8).
-- `run`: runs the command `argv` in a child process and waits for it. `argv[0]` names the
-  program, which `execvp(3)` looks for in `PATH`. `env` holds pairs of a name and a value, which
-  the child sets with `setenv(3)` before the exec; a pair that `setenv` refuses leaves the
-  environment of the child as it was, and the environment of the caller does not change. The
-  child gets the descriptors of the caller. `run` makes each C string before `fork(2)`, so the
-  child calls only `close(2)`, `setenv`, `execvp`, the errno accessor of the C library through
-  `errno` (`__errno_location` on Linux, `__error` on Darwin), `write(2)` and `_exit(2)`. A pipe
-  whose write end closes at the exec tells the parent whether the exec succeeded: after a failed
-  exec the child writes its errno to the pipe and ends with status 127.
-  Returns `rr_done` with the wait status of
-  `waitpid(2)` in `*status`: the exit status in its second byte, and a signal that ended the
-  child in its low seven bits. Returns `rr_not_started` when `pipe(2)`, `fcntl(2)`, `fork(2)` or
-  `execvp` fails, with the errno of that call, and with `EINVAL` for an empty `argv` or an odd
-  count of strings in `env`. Returns `rr_not_waited` when `waitpid` fails with an errno other
-  than `EINTR`, which it retries. `run` waits for a child that it started in each case but the
-  last, so no zombie stays. `*status` changes only for `rr_done`. A NUL in a string of `argv` or
-  `env` ends that string. `run` flushes no runtime output buffer, and the child flushes none: a
-  caller whose output must come before the output of the command calls `io.flush` first.
-  Ownership: none; `run` frees the C strings that it makes.
+- `run` starts the command named by `argv[0]` in a child and waits for it.
+  It copies the current environment and applies the name and value pairs in `env` in order.
+  It ignores an empty name and a name that contains `=`. A NUL ends each input string.
+  The caller's environment stays unchanged.
+  For a name with no slash, `run` searches the effective child `PATH` as `execvp(3)` does.
+  It uses the target's default search path when `PATH` is absent.
+  On Linux, if the search skips all candidates, it retains the errno at search entry.
+  An invalid environment name sets that search errno to `EINVAL`.
+  It uses `posix_spawn(3)` with the selected path and tries `/bin/sh` after `ENOEXEC`.
+  On Darwin, a shell start error ends the search and gives the caller that error.
+  The child inherits the caller's descriptors according to their close-on-exec flags.
+  The parent reserves two descriptors with `pipe(2)` and sets the write end's close-on-exec flag.
+  It closes both descriptors before it starts the command.
+  On a successful wait, `run` returns `rr_done` and writes the raw `waitpid(2)` status.
+  The status holds the exit code in its second byte and the terminating signal in its low seven bits.
+  `run` returns `rr_not_started` with `EINVAL` for an empty `argv` or an odd count in `env`.
+  It returns `rr_not_started` with the error from descriptor reservation, environment copy or start.
+  It retries `waitpid` after `EINTR` and returns `rr_not_waited` with errno after another wait error.
+  Only `rr_done` changes `*status`. The parent releases the argument and environment copies.
+  Call `io.flush` first to put the caller's buffered output before the command's output.
+
+  On Darwin, an overlong PATH item produces an `execvP` diagnostic.
+  The parent blocks `SIGPIPE` and `SIGXFSZ` during the write.
+  It consumes each new signal that the write adds.
+  It keeps any signal that was pending before the write and restores the caller's mask.
+  An unblocked diagnostic signal with the default action ends the search.
+  In that case `run` returns the raw signal status.
+  If the caller set the system to discard child statuses, `run` returns `rr_not_waited`
+  with `ECHILD`.
+
+  The copy keeps the vector and its strings live while the calls in it preserve the environment.
+  Fort admits one thread (D9.8). The argument and environment vectors each end in a null pointer.
+  Each prior pointer names a NUL-ended fort buffer that stays live through the spawn call.
+  No pointer to the original environment leaves the copy (D6.9).
 
 ```fort
 import std.strbuf;
