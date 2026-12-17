@@ -1,0 +1,169 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| frame reuse ok
+/// Reuse cell storage across concrete calls. Keep suspended frames separate.
+import fort.diag;
+import fort.fir;
+import fort.proof.model;
+import fort.proof.span;
+import fort.proof.visits;
+import proof_env;
+
+fn capacity() void {
+    span.state mut* own flow = span.make_state();
+    defer span.drop_state(move(flow));
+    diag.loc at = {.line = 5, .col = 11};
+    flow->depth = 1;
+    span.cell mut@ outer = span.frame_slots(flow, 4, 0, 3, at);
+    assert(outer.len == 3 && flow->steps == 10);
+    outer[1].active = true;
+    outer[1].storage = 65;
+    flow->depth = 2;
+    span.cell mut@ inner = span.frame_slots(flow, 4, 1, 7, at);
+    assert(inner.len == 7 && flow->steps == 24);
+    inner[1].storage = 33;
+    assert(outer[1].active && outer[1].storage == 65);
+    assert(flow->counted[0].body_index == 0);
+    assert(flow->counted[1].body_index == 1);
+
+    // A smaller body pays for its own scan. A larger body also pays for growth.
+    assert(span.frame_slots(flow, 4, 2, 2, at).len == 2);
+    assert(flow->steps == 26 && flow->counted[1].slots.len == 7);
+    assert(flow->counted[1].body_index == 2);
+    assert(span.frame_slots(flow, 4, 3, 12, at).len == 12);
+    assert(flow->steps == 50 && flow->counted[1].slots.len == 12);
+    assert(flow->counted[1].body_index == 3);
+    assert(outer[1].active && outer[1].storage == 65);
+    flow->depth = 1;
+    assert(span.frame_slots(flow, 4, 0, 3, at).len == 3);
+    assert(flow->steps == 53);
+}
+
+fn limits() void {
+    span.state mut* own flow = span.make_state();
+    defer span.drop_state(move(flow));
+    diag.loc at = {.line = 11, .col = 2};
+    flow->depth = 1;
+    assert(span.frame_slots(flow, 2, 0, 0, at).len == 0);
+    assert(flow->result.reason == model.reason.invalid_candidate);
+    assert(flow->steps == 0 && flow->counted.len == 0);
+    assert(span.frame_slots(flow, 2, 0, 4, at).len == 4);
+    assert(flow->steps == 10);
+    flow->steps = span.MAX_STEPS - 9;
+    assert(span.frame_slots(flow, 2, 1, 5, at).len == 0);
+    assert(flow->steps == span.MAX_STEPS - 4);
+    assert(flow->result.reason == model.reason.limit);
+    assert(flow->result.at.line == 11 && flow->result.at.col == 2);
+    assert(flow->counted[0].slots.len == 4);
+    assert(span.frame_slots(flow, 2, 1, 4, at).len == 4);
+    assert(flow->steps == span.MAX_STEPS);
+    assert(span.frame_slots(flow, 2, 1, 1, at).len == 0);
+    assert(flow->result.reason == model.reason.limit);
+    assert(flow->counted[0].slots.len == 4);
+}
+
+fn depth_limits() void {
+    span.state mut* own flow = span.make_state();
+    defer span.drop_state(move(flow));
+    diag.loc at = {.line = 2, .col = 5};
+    u64 count = model.MAX_FRAMES + 1;
+    assert(span.counted_slot(flow, count, 1, at) == null);
+    assert(flow->result.reason == model.reason.invalid_candidate);
+    assert(flow->steps == 0);
+    flow->depth = count;
+    assert(span.counted_slot(flow, count, 1, at) == null);
+    assert(flow->steps == 0);
+    flow->depth = model.MAX_FRAMES;
+    assert(span.counted_slot(flow, count, count, at) == null);
+    assert(flow->steps == 0);
+    assert(span.counted_slot(flow, count, count - 1, at) != null);
+    assert(flow->counted.len == model.MAX_FRAMES);
+    assert(flow->counted[model.MAX_FRAMES - 1].body_index == count - 1);
+    assert(cast(flow->steps, u64) == model.MAX_FRAMES);
+    flow->depth = 1;
+    assert(span.counted_slot(flow, 2, 1, at) == null);
+    assert(flow->result.reason == model.reason.invalid_candidate);
+    assert(flow->counted.len == model.MAX_FRAMES);
+}
+
+fn repeated() void {
+    string[3] source = {
+        "fn leaf(i32 value) i32 { return value; }",
+        "fn relay(i32 value) i32 { return leaf(value); }",
+        "fn copy(i32 value) i32 { i32 saved = value; return saved; }",
+    };
+    string[3] names = {"relay", "leaf", "copy"};
+    proof_env.env mut* own context = proof_env.make(source[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func*@ bodies = context->closure[..];
+    visits.cache mut* own traces = new(visits.cache);
+    defer visits.drop(move(traces));
+    bool[3] mut visiting = {};
+    bool[3] mut checked = {};
+    span.state mut* own flow = span.make_state();
+    defer span.drop_state(move(flow));
+    flow->visits = traces;
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
+    flow->concrete_loop = true;
+    span.datum[1] mut args = {};
+    span.datum mut result = {};
+    diag.loc at = {.line = 1, .col = 5};
+    args[0] = span.datum{.known = true, .integer = 17};
+    assert(span.execute(bodies, 0, args[..], flow, &result, at));
+    assert(result.known && result.integer == 17);
+    assert(checked[0] && checked[1] && !checked[2]);
+    assert(flow->depth == 0 && flow->live_slots == 0);
+    assert(flow->counted[0].slots.len == cast(fir.local_count(bodies[0]), u64));
+    assert(flow->counted[1].slots.len == cast(fir.local_count(bodies[1]), u64));
+
+    span.counted_paths mut* paths = &flow->counted[0];
+    assert(span.index_counted_heads(bodies[0], flow, paths, at));
+    u64 width = cast(fir.block_count(bodies[0]), u64);
+    assert(paths->heads.len == width);
+
+    // Neither a stale identity nor a saved destination can enter the next call.
+    for (u64 mut i = 0; i < 2; i += 1) {
+        flow->counted[i].slots[1].storage = 77;
+        flow->counted[i].slots[1].held_boolean = 86;
+        flow->counted[i].slots[1].held_projection.source = 51;
+        flow->counted[i].slots[1].array_statement = 23;
+    }
+    args[0].integer = 31;
+    assert(span.execute(bodies, 0, args[..], flow, &result, at));
+    assert(result.known && result.integer == 31);
+    assert(!visiting[0] && !visiting[1]);
+    for (u64 mut i = 0; i < 2; i += 1) {
+        span.cell item = flow->counted[i].slots[1];
+        assert(item.storage != 0 && item.storage != 77);
+        assert(!flow->sources[item.storage].storage.live);
+        assert(item.held_boolean == 0 && item.held_projection.source == 0);
+        assert(item.array_statement == 0 && flow->sources[item.storage].value.integer == 31);
+    }
+    // Only an unchanged body can reuse the same loop index.
+    assert(paths->heads.len == width);
+    args[0].integer = 53;
+    assert(span.execute(bodies, 2, args[..], flow, &result, at));
+    assert(result.known && result.integer == 53);
+    assert(checked[2] && !visiting[2]);
+    assert(paths->body_index == 2 && paths->heads.len == 0);
+    u32 prior = flow->issued;
+    assert(prior != 0 && !flow->sources[prior].storage.live);
+    args[0].integer = 19;
+    assert(span.execute(bodies, 2, args[..], flow, &result, at));
+    assert(result.known && result.integer == 19);
+    assert(flow->issued > prior);
+    assert(!flow->sources[prior].storage.live);
+    assert(!flow->sources[flow->issued].storage.live);
+    assert(flow->live_slots == 0 && flow->depth == 0);
+}
+
+fn main() i32 {
+    capacity();
+    limits();
+    depth_limits();
+    repeated();
+    println("frame reuse ok");
+    return 0;
+}

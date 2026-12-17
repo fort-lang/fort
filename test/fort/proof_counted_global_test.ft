@@ -211,7 +211,7 @@ fn check_stops() void {
         "    libc.exit(7);",
         "}",
     };
-    expect(changed_bound[..], loop_path.refused, unsupported, 6);
+    expect(changed_bound[..], loop_path.refused, unsupported, 8);
 
     string[10] reference = {
         "i32 BASE = 7;",
@@ -226,6 +226,25 @@ fn check_stops() void {
         "}",
     };
     expect(reference[..], loop_path.refused, unsupported, 8);
+}
+
+fn check_linear_continue() void {
+    string[12] lines = {
+        "i32[2] mut table = {};",
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    u64 count = 2;",
+        "    while (index < count) {",
+        "        table[index] = 5;",
+        "        index++;",
+        "        continue;",
+        "    }",
+        "    if (index == count) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], loop_path.exact, model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 11);
 }
 
 fn check_budget() void {
@@ -255,7 +274,7 @@ fn check_budget() void {
         "}",
     };
     expect(repeated_store[..], loop_path.exact, model.result{.outcome = model.outcome.incomplete,
-        .reason = model.reason.limit}, 6);
+        .reason = model.reason.limit}, 7);
 
     string[9] span_store = {
         "fn main() i32 {",
@@ -272,10 +291,64 @@ fn check_budget() void {
         .termination = model.termination.process_exit}, 9);
 }
 
+fn check_standalone_abort() void {
+    string[9] lines = {
+        "i32[1] mut table = {};",
+        "fn main() i32 {",
+        "    i32@ vacant = {};",
+        "    u64 mut index = 1;",
+        "    for (; index < 2; index++) {",
+        "        table[index] = 7;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    setup(context, lines[..]);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    check_path(program.bodies(prepared)[entry], loop_path.exact);
+    model.result actual = program.prove(prepared, entry);
+    assert(actual.outcome == model.outcome.proved);
+    assert(actual.termination == model.termination.abort);
+    assert(actual.at.line == 7 && actual.at.col == 14);
+}
+
+fn check_exact_do_loop() void {
+    string[12] mut lines = {
+        "i32[3] mut table = {};",
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    u64 mut writes = 0;",
+        "    do {",
+        "        table[index] = 7;",
+        "        writes += 1;",
+        "        index++;",
+        "    } while (index < 3);",
+        "    if (writes == 3 && index == 3) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    expect(lines[..], loop_path.exact, exited, 11);
+    lines[8] = "    } while (index < 4);";
+    expect(lines[..], loop_path.exact, model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.missing_summary}, 7);
+}
+
 fn main() i32 {
+    check_exact_do_loop();
+    check_standalone_abort();
     check_exact();
     check_signed_laps();
     check_stops();
+    check_linear_continue();
     check_budget();
     println("counted global replay ok");
     return 0;

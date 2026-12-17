@@ -863,14 +863,38 @@ came here.
   The path preserves a local bound, span headers, and identities. Its last write to the index adds one.
   Replay checks the first iteration with its actual index. It checks the remaining accesses over the index interval.
   Span calls reuse block marks by call depth. They record the actual blocks on each path.
-  After counted replay succeeds, clear the head mark before checking the exit.
+  Interval replay clears the head mark before checking the exit.
+  Concrete replay checks counted global stores. It uses normal replay for known branches and calls.
+  Each full lap keeps the counter and any local bound in the same storage. Its back edge adds one.
+  A validated linear path can end at its checked continue edge.
+  An unvalidated candidate needs the lowered loop blocks and the matching loop keyword on its edge.
+  A reached violation keeps its location. An early return checks the unwind and frame obligations.
+  An unknown edge, a repeated block within a lap, or a supported unwind can give incomplete proof.
+  Check the incoming jump before clearing assignment marks or indexing candidate heads.
+  A for or while loop enters at its keyword. A do loop can reach its test through a continue.
+  In that case, the current trace already contains the body. The jump alone proves no loop.
+  A depth change preserves the suspended caller's loop heads, frame and lap trace.
+  Reuse at the same depth discards the loop heads when the body changes.
+  Replay indexes candidate heads for that body. It checks reachability from the entered arm.
+  The reachability walk and each lap use marks separate from the outer path.
+  Replay clears the lap marks before it checks the header again.
+  The work budget charges the index, reachability, laps, repeated lookups, and called frame work.
+  New visit rows charge their allocated capacity. Induction marks do the same in a concrete call.
+  Reuse adds no allocation charge. Each concrete call clears the cells in its verified frame.
+  Charge the entry scan on each call. Charge growth only when the saved row is too short.
+  Concrete calls charge each validation lookup. A new walk spends the remaining replay budget
+  on statements, operands, terminators and switch arms. Only the same FIR body and head can reuse
+  the last path. A new validation clears the assignment marks for the current local count.
+  Replay checks the current values again. Widening charges one scan of the locals.
+  A checked call allocates an argument row by its verified arity and releases it on return.
+  Only the function for non-call expressions needs expression scratch.
   Frame cleanup clears the recorded marks without following new edges.
   Counted validation uses a separate scratch table. It clears only its checked prefix.
   Each symbolic access needs a live source and a byte window that covers all its elements.
   Executable replay continues past an overflow guard only when it proves the condition false.
   An unknown or true overflow condition requires a separate proof of the failure path.
   The exit test runs again with an index equal to the count. Unknown bounds and unsupported effects give incomplete proof.
-  Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replayed statements.
+  Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replay work units.
   Each body certificate permits 1,024 statements and terminators together.
 - **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).
   `proof.program.prove_executable` starts from checked initial module data.

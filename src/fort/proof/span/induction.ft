@@ -192,6 +192,12 @@ fn validate(fir.func* body, u32 head, candidate plan) checked_path {
 /// Check the full path before replay widens the index or forgets any scalar value.
 fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mut* scratch,
     bool mut@ assigned) checked_path {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    return validate_limited(body, head, plan, scratch, assigned, &work);
+}
+
+fn validate_limited(fir.func* body, u32 head, candidate plan, visits.table mut* scratch,
+    bool mut@ assigned, model.summary_budget mut* work) checked_path {
     u32 locals = fir.local_count(body);
     if (locals > model.MAX_FRAME_SLOTS || assigned.len != cast(locals, u64)) {
         return checked_path{};
@@ -209,7 +215,6 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
     bool mut exact_path = false;
     bool mut span_write = false;
     bool mut@ visited = visits.acquire_marks(scratch, body);
-    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
     u32 mut marked = 0;
     defer visits.clear_from(body, visited, plan.enters, marked);
     u32 mut block = plan.enters;
@@ -220,14 +225,14 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
         visited[block] = true;
         marked += 1;
         fir.terminator* term = &fir.block_at(body, block)->term;
-        if (!model.charge_terminator(&work, *term) ||
+        if (!model.charge_terminator(work, *term) ||
             (term->kind != fir.term_kind.tk_goto && !check_edge(term))) {
             return checked_path{};
         }
         u32 count = fir.block_statement_count(body, block);
         for (u32 mut i = 0; i < count; i += 1) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            if (!model.charge_statement(&work, stmt) || stmt->kind != fir.stmt_kind.st_assign) {
+            if (!model.charge_statement(work, stmt) || stmt->kind != fir.stmt_kind.st_assign) {
                 return checked_path{};
             }
             bool direct = model.direct(body, stmt->place);

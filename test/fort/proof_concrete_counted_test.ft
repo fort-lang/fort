@@ -1,0 +1,1139 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| concrete counted replay ok
+import check_env;
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.proof.model;
+import fort.proof.program;
+import fort.proof.span.induction;
+import heap;
+import lower_env;
+import modules_env;
+import std.str;
+import std.strbuf;
+
+fn append_lines(strbuf.str_buf mut* text, string@ lines) void {
+    for (u64 mut i = 0; i < lines.len; i += 1) {
+        strbuf.append(text, lines[i]);
+        strbuf.push(text, '\n');
+    }
+}
+
+fn collect(check_env.env mut* context, program.input mut* prepared, string source) u64 {
+    strbuf.str_buf mut runtime = strbuf.create();
+    defer del(runtime.data);
+    append_lines(&runtime, lower_env.RUNTIME[..]);
+    check_env.add(context, "std/rt.ft", strbuf.view(&runtime));
+    check_env.add(context, "std/libc.ft", "extern fn exit(i32 status) noreturn;\n");
+    modules_env.std_dir_without_runtime(&context->m, "std");
+    check_env.add3(context, "main.ft", "import extern; import std.libc;\n", source, "");
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the counted branch fixture does not check");
+    }
+    program.failure mut why = {};
+    assert(program.collect(&context->ck, &context->m.set,
+        fir_verify.runtime_of(&context->ck), prepared, &why));
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry < program.bodies(prepared).len);
+    model.result executable = program.prove_executable(prepared, entry);
+    assert(executable.outcome == model.outcome.incomplete);
+    assert(executable.reason == model.reason.body_identity);
+    assert(executable.termination == model.termination.none);
+    return entry;
+}
+
+fn counted_head(fir.func* body) u32 {
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        if (induction.suggest(body, b).valid) {
+            return b;
+        }
+    }
+    panic("expected a checked counted header");
+}
+
+enum interval_path { none, declined, accepted }
+
+fn compare(model.result actual, model.result expected) void {
+    if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
+        actual.termination != expected.termination || actual.at.line != expected.at.line ||
+        (expected.at.col != 0 && expected.at.col != actual.at.col)) {
+        eprintln("got ", actual.outcome, " ", actual.reason, " ", actual.termination,
+            " at ", actual.at.file, ":", actual.at.line, ":", actual.at.col);
+        eprintln("expected ", expected.outcome, " ", expected.reason, " ", expected.termination,
+            " at line ", expected.at.line, " column ", expected.at.col);
+        panic("unexpected counted branch proof result");
+    }
+    assert(str.ends_with(actual.at.file, "main.ft"));
+    if (expected.related.line != 0) {
+        assert(str.ends_with(actual.related.file, "main.ft"));
+        assert(actual.related.line == expected.related.line);
+        assert(actual.related.col == expected.related.col);
+    }
+}
+
+fn expect_source(string source, model.result expected, interval_path kind) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = collect(context, prepared, source);
+    if (kind != interval_path.none) {
+        fir.func* body = program.bodies(prepared)[entry];
+        u32 head = counted_head(body);
+        induction.candidate plan = induction.suggest(body, head);
+        assert(induction.validate(body, head, plan).valid == (kind == interval_path.accepted));
+    }
+    // Each replay must release its layout table and counted paths on every outcome.
+    u64 before = heap.live_view();
+    compare(program.prove_initial_body(prepared, entry), expected);
+    assert(heap.live_view() == before);
+}
+
+fn expect(string@ lines, model.result mut expected, u32 site, interval_path kind) void {
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    append_lines(&source, lines);
+    expected.at.line = site;
+    expect_source(strbuf.view(&source), expected, kind);
+}
+
+model.result EXITED = {.outcome = model.outcome.proved,
+    .termination = model.termination.process_exit};
+model.result UNKNOWN = {.outcome = model.outcome.incomplete, .reason = model.reason.unsupported};
+model.result LIMIT = {.outcome = model.outcome.incomplete, .reason = model.reason.limit};
+model.result GUARD = {.outcome = model.outcome.incomplete, .reason = model.reason.missing_summary};
+
+fn check_known_branches() void {
+    string[23] mut lines = {
+        "bool mut first = false;",
+        "bool mut second = false;",
+        "bool mut third = false;",
+        "fn record(u64 i) u64 {",
+        "    if (i == 0) { first = true; } else { third = true; }",
+        "    return i + 1;",
+        "}",
+        "fn main() i32 {",
+        "    u64 count = 4;",
+        "    u64 mut total = 0;",
+        "    u64 mut i = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i == 1 || i == 3) {",
+        "            second = true;",
+        "        } else {",
+        "            total += record(i);",
+        "        }",
+        "    }",
+        "    if (i == count && first && second && third && total == 4) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 21, interval_path.declined);
+    lines[11] = "    for (; i < 4; i++) {";
+    expect(lines[..], EXITED, 21, interval_path.declined);
+    lines[11] = "    for (; i < count; i++) {";
+
+    // A false initial header does not call record or change any global.
+    lines[8] = "    u64 count = 0;";
+    lines[18] =
+        "    if (i == 0 && first == false && second == false && third == false && total == 0) {";
+    expect(lines[..], EXITED, 21, interval_path.declined);
+
+    // The first lap calls record and the rechecked header selects the normal exit.
+    lines[8] = "    u64 count = 1;";
+    lines[18] = "    if (i == 1 && first && second == false && third == false && total == 1) {";
+    expect(lines[..], EXITED, 21, interval_path.declined);
+
+    // An incoming counter can start above zero. It still takes the exact last increment.
+    lines[8] = "    u64 count = 4;";
+    lines[10] = "    u64 mut i = 2;";
+    lines[18] = "    if (i == 4 && first == false && second && third && total == 3) {";
+    expect(lines[..], EXITED, 21, interval_path.declined);
+}
+
+// The first call changes the next index. Each store keeps its own selected field.
+fn check_projected_branches() void {
+    string[17] mut lines = {
+        "struct record { i32 word; }",
+        "record[2] mut cells = {};",
+        "bool mut first = true;",
+        "fn index() u64 { return first ? 0 : 1; }",
+        "fn next() i32 {",
+        "    if (first) { first = false; return 7; }",
+        "    return 9;",
+        "}",
+        "fn main() i32 {",
+        "    bool mut seen = false;",
+        "    for (u64 mut i = 0; i < 2; i++) {",
+        "        cells[index()].word = next();",
+        "        if (cells[i].word == 7) { seen = true; }",
+        "    }",
+        "    if (seen && cells[0].word == 7 && cells[1].word == 9) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 16, interval_path.declined);
+
+    // A second index past the end must stop before the second call.
+    lines[3] = "fn index() u64 { return first ? 0 : 2; }";
+    expect(lines[..], GUARD, 13, interval_path.declined);
+}
+
+fn check_guards() void {
+    string[15] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    u64 mut i = 0;",
+        "    u64 mut hits = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i > 0) {",
+        "            assert(i < 3);",
+        "            hits += 1;",
+        "        }",
+        "    }",
+        "    if (i == 3 && hits == 2) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 13, interval_path.declined);
+    lines[6] = "            assert(i < 2);";
+    expect(lines[..], GUARD, 8, interval_path.declined);
+
+    // Overflow is a separate failed guard. Its continuation must not reach the exit.
+    lines[6] = "            assert(i < 3);";
+    lines[3] = "    u64 mut hits = 18446744073709551614;";
+    expect(lines[..], UNKNOWN, 9, interval_path.declined);
+}
+
+fn check_upper_unsigned_bound() void {
+    string[12] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 18446744073709551615;",
+        "    u64 mut i = 18446744073709551613;",
+        "    u64 mut hits = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i == 18446744073709551614) { hits += 1; }",
+        "    }",
+        "    if (i == count && hits == 1) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 10, interval_path.declined);
+    lines[2] = "    u64 mut i = 18446744073709551615;";
+    lines[7] = "    if (i == count && hits == 0) {";
+    expect(lines[..], EXITED, 10, interval_path.declined);
+}
+
+fn check_unknown_values() void {
+    string[16] mut lines = {
+        "extern fn read_scalar(i32 id) i32;",
+        "fn main() i32 {",
+        "    i32 input = read_scalar(4);",
+        "    u64 count = 3;",
+        "    u64 mut i = 0;",
+        "    bool mut touched = false;",
+        "    for (; i < count; i++) {",
+        "        if (i == 2 && input == 0) {",
+        "            touched = true;",
+        "        }",
+        "    }",
+        "    if (touched == false && i == count) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 9, interval_path.declined);
+    lines[3] = "    u64 count = 2;";
+    expect(lines[..], EXITED, 14, interval_path.declined);
+    lines[3] = "    u64 count = cast(input, u64);";
+    expect(lines[..], UNKNOWN, 8, interval_path.declined);
+    lines[3] = "    u64 count = 2;";
+    lines[4] = "    u64 mut i = cast(input, u64);";
+    expect(lines[..], UNKNOWN, 8, interval_path.declined);
+}
+
+fn check_counter_and_bound_changes() void {
+    string[15] mut lines = {
+        "fn main() i32 {",
+        "    u64 mut count = 3;",
+        "    u64 mut i = 0;",
+        "    bool mut visited = false;",
+        "    for (; i < count; i++) {",
+        "        if (i == 1) {",
+        "            i = 2;",
+        "            visited = true;",
+        "        }",
+        "    }",
+        "    if (visited) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 8, interval_path.declined);
+    lines[6] = "            count = 2;";
+    expect(lines[..], UNKNOWN, 8, interval_path.declined);
+
+    // Restoring a changed bound in a later statement does not restore its invariant.
+    lines[7] = "            count = 3; visited = true;";
+    expect(lines[..], UNKNOWN, 8, interval_path.declined);
+
+    // Reject only a reached change. This branch does not change either checked slot.
+    lines[5] = "        if (i == 7) {";
+    expect(lines[..], EXITED, 15, interval_path.declined);
+    lines[5] = "        if (i == 1) {";
+    lines[6] = "            count = 3;";
+    expect(lines[..], EXITED, 13, interval_path.declined);
+}
+
+fn check_early_edges() void {
+    string[14] mut lines = {
+        "fn stop() noreturn { libc.exit(1); }",
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    u64 mut sum = 0;",
+        "    u64 mut i = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i == 1) {",
+        "            break;",
+        "        }",
+        "        sum += i;",
+        "    }",
+        "    if (i == 3 && sum == 2) { libc.exit(7); }",
+        "    libc.exit(2);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 9, interval_path.declined);
+    lines[7] = "            return 1;";
+    expect(lines[..], UNKNOWN, 9, interval_path.declined);
+    lines[7] = "            libc.exit(1);";
+    expect(lines[..], UNKNOWN, 9, interval_path.declined);
+    lines[7] = "            stop();";
+    expect(lines[..], UNKNOWN, 2, interval_path.declined);
+
+    // Continue reaches the ordinary increment block.
+    lines[7] = "            continue;";
+    expect(lines[..], EXITED, 13, interval_path.declined);
+
+    // An early edge on an untaken arm cannot make an exact lap incomplete.
+    lines[6] = "        if (i == 7) {";
+    lines[7] = "            break;";
+    lines[11] = "    if (i == 3 && sum == 3) { libc.exit(7); }";
+    expect(lines[..], EXITED, 13, interval_path.declined);
+}
+
+fn check_missing_increment() void {
+    string[9] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 4;",
+        "    u64 mut i = 0;",
+        "    while (i < count) {",
+        "        if (i == 2) { break; }",
+        "        i += 2;",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    // The ordinary acyclic path reaches the repeated header and stops.
+    expect(lines[..], UNKNOWN, 5, interval_path.declined);
+    lines[4] = "        if (i == 0) { break; }";
+    expect(lines[..], EXITED, 9, interval_path.declined);
+
+    // A continue edge cannot supply the loop's matching increment.
+    lines[4] = "        if (i == 0) { i += 1; continue; }";
+    expect(lines[..], UNKNOWN, 5, interval_path.declined);
+}
+
+fn check_selected_violation() void {
+    string[15] mut lines = {
+        "fn read() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return *view;",
+        "}",
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        if (i == 1) {",
+        "            read();",
+        "        }",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result violation = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.col = 12},
+        .related = {.line = 5, .col = 5}};
+    expect(lines[..], violation, 6, interval_path.declined);
+    lines[7] = "    u64 count = 1;";
+    expect(lines[..], EXITED, 15, interval_path.declined);
+
+    // The reached overwrite check retains the owner and checks the new value in order.
+    lines[7] = "    u64 count = 3;";
+    lines[1] = "    i32 mut* own mut owner = new(i32);";
+    lines[3] = "    owner = new(i32);";
+    lines[4] = "    return 0;";
+    lines[2] = "";
+    model.result owner = {.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation};
+    expect(lines[..], owner, 5, interval_path.declined);
+}
+
+fn check_nested_calls() void {
+    string[18] mut lines = {
+        "fn inner(u64 count, u64 selected) u64 {",
+        "    u64 mut value = 0;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        if (i == selected) { value += i + 1; }",
+        "    }",
+        "    return value;",
+        "}",
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    u64 mut total = 0;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        if (i != 1) { total += inner(count, i); }",
+        "    }",
+        "    if (total == 4) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 16, interval_path.declined);
+    lines[11] = "        if (i != 1) { total += inner(i, i); }";
+    lines[13] = "    if (total == 0) {";
+    expect(lines[..], EXITED, 16, interval_path.declined);
+}
+
+fn check_repeated_block() void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        bool mut ready = true;",
+        "        while (ready) {",
+        "            ready = false;",
+        "        }",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 6, interval_path.declined);
+}
+
+fn check_replay_work() void {
+    string[12] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 64;",
+        "    u64 mut i = 0;",
+        "    u64 mut total = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i == 17) { total += 1; }",
+        "    }",
+        "    if (i == count && total == 1) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 10, interval_path.declined);
+    lines[1] = "    u64 count = 16384;";
+    expect(lines[..], LIMIT, 6, interval_path.declined);
+}
+
+fn check_span_guards() void {
+    string[14] mut lines = {
+        "fn main() i32 {",
+        "    i32 mut@ own values = new(i32, 3);",
+        "    u64 count = 3;",
+        "    u64 end = 2;",
+        "    i32@ prefix = values[..end];",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        if (i == 1) {",
+        "            i32 item = prefix[i];",
+        "",
+        "        }",
+        "    }",
+        "    del(values);",
+        "    libc.exit(7);",
+        "}",
+    };
+    // An in-range read can be unused. The checked access still needs a live source.
+    expect(lines[..], EXITED, 14, interval_path.declined);
+    lines[6] = "        if (i == 2) {";
+    expect(lines[..], GUARD, 9, interval_path.declined);
+
+    // The later iteration is past the selected arm. The check at that arm remains unreachable.
+    lines[2] = "    u64 count = 2;";
+    expect(lines[..], EXITED, 14, interval_path.declined);
+    lines[2] = "    u64 count = 3;";
+    lines[6] = "        if (i == 1) {";
+    lines[4] = "    i32@ prefix = values[..end]; del(values);";
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .related = {.line = 6, .col = 34}};
+    expect(lines[..], stale, 9, interval_path.declined);
+}
+
+fn check_local_storage_per_lap() void {
+    string[17] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    u64 mut sum = 0;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        i32 mut@ own items = new(i32, 1);",
+        "        i32@ view = items;",
+        "        if (i > 0) {",
+        "            i32 element = view[0];",
+        "            sum += i;",
+        "        }",
+        "        del(items);",
+        "    }",
+        "    if (sum == 3) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 15, interval_path.declined);
+    lines[10] = "        if (i != 2) { del(items); }";
+    model.result owner = {.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation};
+    expect(lines[..], owner, 13, interval_path.declined);
+}
+
+fn check_separate_loop_marks() void {
+    string[16] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 3;",
+        "    u64 mut total = 0;",
+        "    u64 mut i = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i != 2) { total += 1; }",
+        "    }",
+        "    u64 mut j = 0;",
+        "    for (; j < count; j++) {",
+        "        if (j == 1) { total += 5; }",
+        "    }",
+        "    if (i == count && j == count && total == 7) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 14, interval_path.declined);
+    lines[9] = "        if (j == 1) { total += 5; j = 0; }";
+    expect(lines[..], UNKNOWN, 11, interval_path.declined);
+}
+
+fn call_work_fixture(u64 other_bodies, model.result expected) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (u64 mut i = 0; i < other_bodies; i += 1) {
+        strbuf.append(&text, "fn before_");
+        strbuf.append_u64(&text, i);
+        strbuf.append(&text, "() void {}\n");
+    }
+    string[12] lines = {
+        "fn touch() void {}",
+        "fn main() i32 {",
+        "    u64 count = 32;",
+        "    u64 mut i = 0;",
+        "    for (; i < count; i++) {",
+        "        if (i < count) { touch(); }",
+        "    }",
+        "    if (i == count) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    append_lines(&text, lines[..]);
+    expect_call_work(strbuf.view(&text), other_bodies, expected);
+}
+
+fn expect_call_work(string source, u64 other_bodies, model.result mut expected) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = collect(context, prepared, source);
+    u64 touch = program.find(prepared, check_env.sym_main(context, "touch"));
+    assert(touch >= other_bodies && touch < program.bodies(prepared).len);
+    expected.at.line += cast(other_bodies, u32);
+    compare(program.prove_initial_body(prepared, entry), expected);
+}
+
+fn check_lookup_work() void {
+    model.result mut success = EXITED;
+    success.at.line = 10;
+    call_work_fixture(0, success);
+    model.result mut stopped = LIMIT;
+    stopped.at.line = 7;
+    stopped.at.col = 31;
+    call_work_fixture(511, stopped);
+}
+
+fn check_acyclic_increment() void {
+    string[12] mut lines = {
+        "fn main() i32 {",
+        "    u64 count = 2;",
+        "    u64 mut index = 0;",
+        "    bool mut seen = false;",
+        "    if (index == 0) { index++; }",
+        "    if (index < count) { seen = true; }",
+        "    if (seen == false) { libc.exit(1); }",
+        "    i32 mut* own item = new(i32);",
+        "    i32* view = item;",
+        "    del(item);",
+        "    libc.exit(*view);",
+        "}",
+    };
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.col = 14},
+        .related = {.line = 11, .col = 5}};
+    expect(lines[..], stale, 12, interval_path.declined);
+    lines[10] = "    libc.exit(7);";
+    expect(lines[..], EXITED, 12, interval_path.declined);
+}
+
+fn check_comparison_work() void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    string[4] start = {
+        "fn main() i32 {",
+        "    u64 count = 2;",
+        "    u64 mut index = 1;",
+        "    bool mut ready = false;",
+    };
+    append_lines(&text, start[..]);
+    for (u64 mut i = 0; i < 100; i += 1) {
+        strbuf.append(&text, "    if (index < count) { ready = true; }\n");
+    }
+    string[3] ending = {"    if (ready) { libc.exit(7); }", "    libc.exit(1);", "}"};
+    append_lines(&text, ending[..]);
+    model.result mut expected = EXITED;
+    expected.at.line = 106;
+    expect_source(strbuf.view(&text), expected, interval_path.declined);
+}
+
+fn check_branched_do_loop() void {
+    string[12] mut lines = {
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    u64 mut hits = 0;",
+        "    do {",
+        "        if (index != 1) { hits += 1; }",
+        "        index++;",
+        "    } while (index < 3);",
+        "    if (index == 3 && hits == 2) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 10, interval_path.declined);
+    lines[6] = "    } while (index < 1);";
+    lines[7] = "    if (index == 1 && hits == 1) {";
+    expect(lines[..], EXITED, 10, interval_path.declined);
+
+    // The first continue reaches the test at a different source position.
+    lines[4] = "        if (index == 0) { index++; continue; }";
+    lines[6] = "    } while (index < 3);";
+    lines[7] = "    if (index == 3) {";
+    expect(lines[..], EXITED, 10, interval_path.declined);
+
+    // A linear do loop can use the interval path through a continue.
+    lines[4] = "        index++;";
+    lines[5] = "        continue;";
+    lines[6] = "    } while (index < 16384);";
+    lines[7] = "    if (index == 16384) {";
+    expect(lines[..], EXITED, 10, interval_path.accepted);
+}
+
+fn check_repeated_entry() void {
+    string[22] mut lines = {
+        "fn tally(u64 start, u64 count) u64 {",
+        "    u64 mut index = start;",
+        "    u64 mut value = 0;",
+        "    while (index < count) {",
+        "        if (index == start) {",
+        "            value += 1;",
+        "        } else {",
+        "            value += 2;",
+        "        }",
+        "        index++;",
+        "    }",
+        "    return value;",
+        "}",
+        "fn main() i32 {",
+        "    u64 zero = tally(0, 0);",
+        "    u64 first = tally(0, 1);",
+        "    u64 both = tally(1, 3);",
+        "    if (zero == 0 && first == 1 && both == 3) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 20, interval_path.none);
+    lines[14] = "    u64 zero = tally(3, 2);";
+    expect(lines[..], EXITED, 20, interval_path.none);
+
+    // The first transition runs when the entry condition holds.
+    lines[5] = "            value += 5;";
+    lines[17] = "    if (zero == 0 && first == 5 && both == 7) {";
+    expect(lines[..], EXITED, 20, interval_path.none);
+}
+
+fn check_enclosing_loop() void {
+    string[14] mut lines = {
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    bool mut again = true;",
+        "    do {",
+        "        if (index == 0) { index++; }",
+        "        if (index < 3) { again = false; } else { again = true; }",
+        "    } while (again);",
+        "    index = 0;",
+        "    i32 mut* own item = new(i32);",
+        "    i32* view = item;",
+        "    del(item);",
+        "    libc.exit(*view);",
+        "    libc.exit(1);",
+        "}",
+    };
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.col = 14},
+        .related = {.line = 12, .col = 5}};
+    expect(lines[..], stale, 13, interval_path.declined);
+    lines[11] = "    if (index == 0) { libc.exit(7); }";
+    expect(lines[..], EXITED, 13, interval_path.declined);
+}
+
+fn check_expression_switch() void {
+    string[12] mut lines = {
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    u64 count = 3;",
+        "    bool ready = false;",
+        "    while (index < count ? ready : false) { index++; }",
+        "    index = 3;",
+        "    i32 mut* own item = new(i32);",
+        "    i32* view = item;",
+        "    del(item);",
+        "    libc.exit(*view);",
+        "    libc.exit(1);",
+        "}",
+    };
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.col = 14},
+        .related = {.line = 10, .col = 5}};
+    expect(lines[..], stale, 11, interval_path.declined);
+    lines[9] = "    if (index == 3) { libc.exit(7); }";
+    expect(lines[..], EXITED, 11, interval_path.declined);
+}
+
+fn check_return_owners() void {
+    string[12] mut parameter = {
+        "fn check(i32 mut@ own items, u64 mut index) i32 {",
+        "    for (; index < 3; index++) {",
+        "        if (index == 0) { return 1; }",
+        "    }",
+        "    del(items);",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own items = new(i32, 1);",
+        "    check(move(items), 0);",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result owner = {.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation, .at = {.col = 27}};
+    expect(parameter[..], owner, 4, interval_path.none);
+    parameter[2] = "        if (index == 0) { del(items); return 1; }";
+    expect(parameter[..], UNKNOWN, 4, interval_path.none);
+    parameter[9] = "    check(move(items), 3);";
+    expect(parameter[..], EXITED, 12, interval_path.none);
+
+    string[9] mut local = {
+        "fn main() i32 {",
+        "    u64 mut index = 0;",
+        "    i32 mut* own item = new(i32);",
+        "    for (; index < 3; index++) {",
+        "        if (index == 0) { return 1; }",
+        "    }",
+        "    del(item);",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(local[..], owner, 6, interval_path.declined);
+    local[4] = "        if (index == 0) { del(item); return 1; }";
+    expect(local[..], UNKNOWN, 6, interval_path.declined);
+
+    local[4] = "        if (index == 0) { return 1; }";
+    local[1] = "    u64 mut index = 0; u64 count = 3;";
+    local[3] = "    for (; index < count; index++) {";
+    expect(local[..], owner, 6, interval_path.declined);
+}
+
+fn trace_fixture(u64 layers) string own {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (u64 mut depth = 0; depth < layers; depth += 1) {
+        strbuf.append(&text, "fn trace_");
+        strbuf.append_u64(&text, depth);
+        strbuf.append(&text, "() void { if (false) { ");
+        for (u64 mut i = 0; i < 455; i += 1) {
+            strbuf.append(&text, "if (false) {} ");
+        }
+        strbuf.append(&text, "} ");
+        if (depth + 1 < layers) {
+            strbuf.append(&text, "trace_");
+            strbuf.append_u64(&text, depth + 1);
+            strbuf.append(&text, "(); ");
+        }
+        strbuf.append(&text, "}\n");
+    }
+    string[6] ending = {
+        "fn main() i32 {",
+        "    for (u64 mut index = 0; index < 2; index++) {",
+        "        trace_0();",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    append_lines(&text, ending[..]);
+    return strbuf.take(&text);
+}
+
+fn expect_trace_growth(u64 layers, model.result expected) void {
+    string own input = trace_fixture(layers);
+    defer del(input);
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = collect(context, prepared, input);
+    u64 mut verified = 0;
+    fir.func*@ bodies = program.bodies(prepared);
+    for (u64 mut id = 0; id < bodies.len; id += 1) {
+        if (str.starts_with(bodies[id]->sym->name, "trace_")) {
+            assert(fir.block_count(bodies[id]) == 913);
+            verified += 1;
+        }
+    }
+    assert(verified == layers);
+    compare(program.prove_initial_body(prepared, entry), expected);
+}
+
+fn check_trace_growth() void {
+    model.result mut expected = EXITED;
+    expected.at.line = 11;
+    expect_trace_growth(5, expected);
+    expected = LIMIT;
+    expected.at.line = 10;
+    expected.at.col = 21;
+    expect_trace_growth(10, expected);
+}
+
+fn induction_fixture(u64 calls) string own {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn leaf() void {\n    if (false) { ");
+    for (u64 mut i = 0; i < 455; i += 1) {
+        strbuf.append(&text, "if (false) {} ");
+    }
+    strbuf.append(&text, "}\n    for (u64 mut index = 0; index < 1; index++) {}\n}\n");
+    strbuf.append(&text, "fn main() i32 {\n    for (u64 mut index = 0; index < ");
+    strbuf.append_u64(&text, calls);
+    strbuf.append(&text, "; index++) { leaf(); }\n    libc.exit(7);\n}\n");
+    return strbuf.take(&text);
+}
+
+fn check_induction_work() void {
+    string own reused = induction_fixture(68);
+    defer del(reused);
+    model.result mut expected = EXITED;
+    expected.at.line = 8;
+    expect_source(reused, expected, interval_path.declined);
+
+    string own exhausted = induction_fixture(69);
+    defer del(exhausted);
+    expected = LIMIT;
+    expected.at.line = 5;
+    expected.at.col = 1;
+    expect_source(exhausted, expected, interval_path.declined);
+}
+
+// Indexing ten acyclic bodies would hide the released source in main.
+fn entry_comparisons(string prefix) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (u64 mut i = 0; i < 10; i += 1) {
+        strbuf.append(&text, "fn entry_");
+        strbuf.append_u64(&text, i);
+        strbuf.append(&text, "(u64 index) void {\n    ");
+        strbuf.append(&text, prefix);
+        strbuf.append(&text, "if (index < 3) { ");
+        if (i == 0) {
+            strbuf.append(&text, "return;");
+        } else {
+            strbuf.append(&text, "entry_");
+            strbuf.append_u64(&text, i - 1);
+            strbuf.append(&text, "(index);");
+        }
+        strbuf.append(&text, " }\n    if (false) { ");
+        for (u64 mut j = 0; j < 450; j += 1) {
+            strbuf.append(&text, "if (false) {} ");
+        }
+        strbuf.append(&text, "}\n}\n");
+    }
+    string[7] ending = {
+        "fn main() i32 {",
+        "    entry_9(0);",
+        "    i32 mut* own p = new(i32);",
+        "    i32* view = p;",
+        "    del(p);",
+        "    libc.exit(*view);",
+        "}",
+    };
+    append_lines(&text, ending[..]);
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.line = 47, .col = 14},
+        .related = {.line = 46, .col = 5}};
+    expect_source(strbuf.view(&text), stale, interval_path.none);
+}
+
+fn check_entry_comparisons() void {
+    // The comparison can start at entry, after a switch or after another statement's jump.
+    entry_comparisons("");
+    entry_comparisons("if (false) {} ");
+    entry_comparisons("if (true) {} ");
+}
+
+fn check_callee_comparisons() void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn helper(u64 i) void {\n    bool mut ready = false;\n");
+    // Clearing the assignment row at each comparison would exhaust the work limit.
+    for (u64 mut i = 0; i < 130; i += 1) {
+        strbuf.append(&text, "    if (i < 3) { ready = true; }\n");
+    }
+    string[9] ending = {
+        "    i32 mut* own p = new(i32);",
+        "    i32* view = p;",
+        "    del(p);",
+        "    libc.exit(*view);",
+        "}",
+        "fn main() i32 {",
+        "    for (u64 mut i = 0; i < 1; i++) { helper(i); }",
+        "    libc.exit(7);",
+        "}",
+    };
+    append_lines(&text, ending[..]);
+    model.result stale = {.outcome = model.outcome.violation,
+        .reason = model.reason.released_source, .at = {.line = 137, .col = 14},
+        .related = {.line = 136, .col = 5}};
+    expect_source(strbuf.view(&text), stale, interval_path.declined);
+}
+
+fn append_calls(strbuf.str_buf mut* text, u64 calls) void {
+    strbuf.append(text, "fn main() i32 {\n    for (u64 mut i = 0; i < ");
+    strbuf.append_u64(text, calls);
+    strbuf.append(text, "; i++) { leaf(); }\n    libc.exit(7);\n}\n");
+}
+
+enum next_validation { same, other_head, other_body }
+
+fn validation_fixture(next_validation next, u64 calls, model.result expected) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    string[3] start = {
+        "fn leaf() void {",
+        "    u64 mut value = 0;",
+        "    for (u64 mut j = 0; j < 1; j++) {",
+    };
+    append_lines(&text, start[..]);
+    for (u64 mut i = 0; i < 800; i += 1) {
+        strbuf.append(&text, "value = 1; ");
+    }
+    strbuf.append(&text, "\n    }\n");
+    if (next == next_validation.other_body) {
+        strbuf.append(&text, "    other();\n}\nfn other() void {\n");
+    }
+    if (next != next_validation.same) {
+        strbuf.append(&text, "    for (u64 mut k = 0; k < 1; k++) {}\n");
+    }
+    strbuf.append(&text, "}\n");
+    append_calls(&text, calls);
+    expect_source(strbuf.view(&text), expected, interval_path.declined);
+}
+
+fn check_validation_work() void {
+    // Sixteen calls can reuse one validation of the 800 assignments.
+    model.result mut expected = EXITED;
+    expected.at.line = 10;
+    validation_fixture(next_validation.same, 16, expected);
+
+    // Even a reused path must charge the first validation.
+    expected = LIMIT;
+    expected.at.line = 5;
+    validation_fixture(next_validation.same, 17, expected);
+
+    // A different head or body requires a new validation within the remaining work.
+    validation_fixture(next_validation.other_head, 12, expected);
+    validation_fixture(next_validation.other_body, 8, expected);
+}
+
+fn interval_scans(u64 calls, bool widen, model.result expected) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn leaf() void {\n");
+    for (u64 mut i = 0; i < 22; i += 1) {
+        if (widen) {
+            strbuf.append(&text, "    for (u64 mut j = 0; j < 3; j++) {}\n");
+        } else {
+            strbuf.append(&text, "    for (u64 mut j = 0; j < 1; j++) {}\n");
+        }
+    }
+    strbuf.append(&text, "}\n");
+    append_calls(&text, calls);
+    expect_source(strbuf.view(&text), expected, interval_path.declined);
+}
+
+fn check_interval_scans() void {
+    // Each of 22 intervals widens 89 locals. A single lap needs no widening.
+    model.result mut expected = EXITED;
+    expected.at.line = 28;
+    interval_scans(1, true, expected);
+    interval_scans(4, false, expected);
+    expected = LIMIT;
+    expected.at.line = 7;
+    expected.at.col = 33;
+    interval_scans(4, true, expected);
+}
+
+fn frame_fixture(u64 frames, bool nested) string own {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "bool mut done = false;\n");
+    for (u64 mut level = 0; level + 1 < frames; level += 1) {
+        strbuf.append(&text, "fn step_");
+        strbuf.append_u64(&text, level);
+        strbuf.append(&text, "() void { ");
+        if (level + 2 == frames) {
+            strbuf.append(&text, "done = true;");
+        } else {
+            // A late loop measures the frame limit independently of the work limit.
+            bool in_loop = nested || level == 54;
+            if (in_loop) {
+                strbuf.append(&text, "u64 count = 2; ");
+                strbuf.append(&text, "for (u64 mut i = 0; i < count; i++) { if (i == 1) { ");
+            }
+            strbuf.append(&text, "step_");
+            strbuf.append_u64(&text, level + 1);
+            strbuf.append(&text, "();");
+            if (in_loop) {
+                strbuf.append(&text, " } }");
+            }
+        }
+        strbuf.append(&text, " }\n");
+    }
+    string[5] entry = {
+        "fn main() i32 {",
+        "    step_0();",
+        "    if (done) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    append_lines(&text, entry[..]);
+    return strbuf.take(&text);
+}
+
+fn check_frame_limit() void {
+    assert(model.MAX_FRAMES == 64);
+    string own admitted = frame_fixture(64, false);
+    defer del(admitted);
+    model.result mut expected = EXITED;
+    expected.at.line = 68;
+    expect_source(admitted, expected, interval_path.none);
+
+    string own excess = frame_fixture(65, false);
+    defer del(excess);
+    expected = LIMIT;
+    expected.at.line = 65;
+    expected.at.col = 28;
+    expect_source(excess, expected, interval_path.none);
+
+    string own nested = frame_fixture(24, true);
+    defer del(nested);
+    expected = EXITED;
+    expected.at.line = 28;
+    expect_source(nested, expected, interval_path.none);
+}
+
+fn check_interval_path() void {
+    string[11] lines = {
+        "fn main() i32 {",
+        "    u64 count = 16384;",
+        "    u64 mut i = 0;",
+        "    while (i < count) {",
+        "        i += 1;",
+        "    }",
+        "    if (i == count) {",
+        "        libc.exit(7);",
+        "    }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect(lines[..], EXITED, 9, interval_path.accepted);
+}
+
+fn main() i32 {
+    check_known_branches();
+    check_projected_branches();
+    check_guards();
+    check_upper_unsigned_bound();
+    check_unknown_values();
+    check_counter_and_bound_changes();
+    check_early_edges();
+    check_missing_increment();
+    check_selected_violation();
+    check_nested_calls();
+    check_repeated_block();
+    check_replay_work();
+    check_span_guards();
+    check_local_storage_per_lap();
+    check_separate_loop_marks();
+    check_lookup_work();
+    check_acyclic_increment();
+    check_comparison_work();
+    check_branched_do_loop();
+    check_enclosing_loop();
+    check_expression_switch();
+    check_return_owners();
+    check_trace_growth();
+    check_induction_work();
+    check_entry_comparisons();
+    check_callee_comparisons();
+    check_validation_work();
+    check_interval_scans();
+    check_frame_limit();
+    check_repeated_entry();
+    check_interval_path();
+    println("concrete counted replay ok");
+    return 0;
+}

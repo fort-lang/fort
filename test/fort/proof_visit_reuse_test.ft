@@ -286,7 +286,52 @@ fn counted_replay() void {
     println("counted validation reuse ok");
 }
 
+fn trace_growth() void {
+    string[4] lines = {
+        "fn small() void {}",
+        "fn larger() void {}",
+        "fn largest() void {}",
+        "fn main() i32 { small(); larger(); largest(); return 0; }",
+    };
+    string[4] names = {"main", "small", "larger", "largest"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    extend_body(&context->bodies[1], 5);
+    extend_body(&context->bodies[2], 7);
+    extend_body(&context->bodies[3], 11);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+
+    fir.func* small = context->closure[1];
+    fir.func* larger = context->closure[2];
+    fir.func* largest = context->closure[3];
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    visits.table mut* row = visits.frame(saved, 0);
+    assert(visits.trace_growth(row, larger) == 14);
+    assert(visits.marks_growth(row, larger) == 7);
+    assert(row->marks.len == 0 && row->blocks.len == 0);
+    assert(visits.acquire_marks(row, small).len == 5);
+    assert(visits.trace_growth(row, small) == 5);
+    assert(row->marks.len == 5 && row->blocks.len == 0);
+    assert(visits.trace_growth(row, larger) == 20);
+    assert(visits.marks_growth(row, larger) == 10);
+    visits.trace mut path = visits.table_trace(row, larger);
+    assert(path.marks.len == 7 && path.blocks.len == 7);
+    assert(row->marks.len == 10 && row->blocks.len == 10);
+    visits.mark(&path, 0);
+    visits.mark(&path, 6);
+    visits.clear_trace(&path);
+    assert(!path.marks[0] && !path.marks[6]);
+    assert(visits.trace_growth(row, small) == 0);
+    assert(visits.trace_growth(row, larger) == 0);
+    assert(visits.marks_growth(row, larger) == 0);
+    assert(visits.trace_growth(row, largest) == 40);
+    assert(visits.marks_growth(row, largest) == 20);
+    assert(visits.frame(saved, 1)->marks.len == 0);
+}
+
 fn main() i32 {
+    trace_growth();
     raw_replay();
     field_replay();
     field_diagnostic_replay();
