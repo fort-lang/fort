@@ -1,0 +1,678 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| sized proof frames ok
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.field.inference;
+import fort.proof.field.summary as field_summary;
+import fort.proof.infer;
+import fort.proof.model;
+import fort.proof.recursion;
+import fort.proof.span.induction;
+import fort.proof.summary;
+import fort.proof.targets;
+import fort.proof.visits;
+import proof_env;
+import proof_loop_field_env;
+import proof_wide_call;
+import std.strbuf;
+
+fn make_wide(string@ lines, string@ names, string declaration) proof_env.env mut* own {
+    strbuf.str_buf mut source = {};
+    defer del(source.data);
+    for (u64 mut index = 0; index < lines.len; index += 1) {
+        string line = lines[index];
+        if (line == "padding") {
+            for (u64 mut i = 0; i < 300; i += 1) {
+                strbuf.append(&source, "    ");
+                strbuf.append(&source, declaration);
+                strbuf.append(&source, " pad_");
+                strbuf.append_u64(&source, i);
+                if (declaration == "i32*") {
+                    strbuf.append(&source, " = first;\n");
+                    continue;
+                }
+                strbuf.append(&source, declaration == "bool" ? " = false;\n" : " = 29;\n");
+            }
+        } else {
+            strbuf.append(&source, line);
+            strbuf.append(&source, "\n");
+        }
+    }
+    string[1] input = {strbuf.view(&source)};
+    return proof_env.make(input[..], names);
+}
+
+fn check_wide(string label, string@ lines, string@ names, u32 wide, string declaration,
+    model.result expected) void {
+    proof_env.env mut* own context = make_wide(lines, names, declaration);
+    defer proof_env.drop_made(move(context));
+    assert(fir.local_count(context->closure[wide]) >= 300);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result checked = proof_env.prove(context);
+    bool matches = checked.outcome == expected.outcome && checked.reason == expected.reason &&
+        (expected.at.line == 0 || checked.at.line == expected.at.line) &&
+        (expected.at.col == 0 || checked.at.col == expected.at.col) &&
+        (expected.related.line == 0 || checked.related.line == expected.related.line) &&
+        (expected.related.col == 0 || checked.related.col == expected.related.col);
+    if (!matches) {
+        eprintln(label, " gave ", checked.outcome, " ", checked.reason, " at ",
+            checked.at.line, ":", checked.at.col, " related ", checked.related.line, ":",
+            checked.related.col);
+    }
+    assert(matches);
+}
+
+fn scalar_replays_a_wide_callee() void {
+    string[12] lines = {
+        "fn write(i32 mut* value) void {",
+        "padding",
+        "    *value = pad_299;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    write(owner);",
+        "    write(owner);",
+        "    i32 answer = *owner;",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "write"};
+    check_wide("scalar", lines[..], names[..], 1, "i32",
+        model.result{.outcome = model.outcome.proved});
+}
+
+fn field_replays_a_wide_entry(bool stale) void {
+    string[18] mut lines = {
+        "struct box { i32* view; }",
+        "fn set(box mut* first, box mut* second, i32* fresh) void {",
+        "    first->view = fresh;",
+        "    first->view = second->view;",
+        "}",
+        "fn main() i32 {",
+        "padding",
+        "    i32 mut* own left = new(i32);",
+        "    i32 mut* own right = new(i32);",
+        "    *left = 11;",
+        "    *right = pad_299;",
+        "    box mut first = {.view = right};",
+        "    box mut second = {.view = right};",
+        "    set(&first, &second, left);",
+        "    del(left);",
+        "    i32 answer = *first.view;",
+        "    del(right);",
+        "    return answer; }",
+    };
+    string[2] names = {"main", "set"};
+    model.result mut expected = {.outcome = model.outcome.proved};
+    if (stale) {
+        lines[14] = "    del(right);";
+        lines[16] = "    del(left);";
+        expected = model.result{.outcome = model.outcome.violation,
+            .reason = model.reason.released_source, .at = diag.loc{.line = 315, .col = 18},
+            .related = diag.loc{.line = 314, .col = 5}};
+    }
+    check_wide("field", lines[..], names[..], 0, "i32", expected);
+}
+
+fn raw_replays_a_wide_callee() void {
+    string[9] lines = {
+        "fn write(u8 mut* value) void {",
+        "padding",
+        "    *value = pad_299;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut value = 0;",
+        "    write(cast(&value, u8 mut*));",
+        "    return value;",
+        "}",
+    };
+    string[2] names = {"main", "write"};
+    check_wide("raw", lines[..], names[..], 1, "u8",
+        model.result{.outcome = model.outcome.proved});
+}
+
+fn span_replays_a_counted_loop_in_a_wide_callee() void {
+    string[19] lines = {
+        "fn read(i32@ view, u64 count) i32 {",
+        "    if (count > view.len) { return -1; }",
+        "padding",
+        "    i32 mut sum = pad_299;",
+        "    u64 mut index = 0;",
+        "    while (index < count) {",
+        "        sum += view[index];",
+        "        index += 1;",
+        "    }",
+        "    return sum;",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut@ own owner = new(i32, 2);",
+        "    owner[0] = 11;",
+        "    owner[1] = 18;",
+        "    i32 answer = read(owner, 2);",
+        "    del(owner);",
+        "    return answer;",
+        "}",
+    };
+    string[2] names = {"main", "read"};
+    check_wide("counted span", lines[..], names[..], 1, "i32",
+        model.result{.outcome = model.outcome.proved});
+}
+
+fn finite_targets_use_the_wide_selector_row() void {
+    string[18] lines = {
+        "fn first(i32* a, i32* b) i32* { return a; }",
+        "fn second(i32* a, i32* b) i32* { return b; }",
+        "fn pick(bool left) fn (i32*, i32*) i32* {",
+        "padding",
+        "    bool choice = left;",
+        "    if (choice) { return first; }",
+        "    return second;",
+        "}",
+        "fn entry(bool left) i32 {",
+        "    i32 mut* own a = new(i32);",
+        "    i32 mut* own b = new(i32);",
+        "    fn (i32*, i32*) i32* target = pick(left);",
+        "    i32* view = target(a, b);",
+        "    i32 answer = *view;",
+        "    del(a);",
+        "    del(b);",
+        "    return answer;",
+        "}",
+    };
+    string[4] names = {"entry", "first", "second", "pick"};
+    check_wide("finite targets", lines[..], names[..], 3, "bool",
+        model.result{.outcome = model.outcome.proved});
+}
+
+fn a_wide_callee_reports_both_source_locations() void {
+    string[8] lines = {
+        "fn read() i32 {",
+        "padding",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    del(owner);",
+        "    return *view;",
+        "}",
+        "fn main() i32 { return read(); }",
+    };
+    string[2] names = {"main", "read"};
+    check_wide("stale callee", lines[..], names[..], 1, "i32",
+        model.result{.outcome = model.outcome.violation, .reason = model.reason.released_source,
+            .at = diag.loc{.line = 305, .col = 12}, .related = diag.loc{.line = 304, .col = 5}});
+}
+
+fn an_unsupported_wide_entry_stays_unproved() void {
+    string[4] lines = {"fn main() i32 {", "padding", "    return pad_299 * pad_298;", "}"};
+    string[1] names = {"main"};
+    check_wide("unsupported", lines[..], names[..], 0, "i32",
+        model.result{.outcome = model.outcome.incomplete, .reason = model.reason.unsupported,
+            .at = diag.loc{.line = 302}});
+}
+
+fn extend_width(proof_env.env mut* context, u32 index, u32 count) void {
+    fir.func mut* body = &context->bodies[index];
+    assert(fir.local_count(body) <= count);
+    while (fir.local_count(body) < count) {
+        fir.local_add(body, body->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+}
+
+fn check_scalar_padding(proof_env.env mut* context, model.result expected) void {
+    fir.func mut* helper = &context->bodies[1];
+    fir.local mut* slot = fir.local_mut(helper, fir.local_count(helper) - 1);
+    fir.local original = *slot;
+    assert(slot->kind == fir.local_kind.lk_temp);
+    slot->ty = context->closure[0]->ty->elem;
+    slot->loc = diag.loc_make("main.ft", 73, 11);
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    field_summary.relation@ fields = {};
+    summary.relation@ scalar = {};
+    field_summary.candidate proposed = inference.suggest(helper, fields, scalar);
+    model.result standalone = field_summary.validate(helper, proposed, fields, scalar);
+    assert(standalone.outcome == model.outcome.incomplete);
+    if (fir.local_count(helper) <= model.MAX_FRAME_SLOTS) {
+        assert(standalone.reason == model.reason.unsupported);
+        proof_wide_call.same_location(standalone.at, slot->loc);
+    } else {
+        assert(standalone.reason == model.reason.limit);
+        proof_wide_call.same_location(standalone.at, model.location(helper));
+    }
+    if (expected.outcome == model.outcome.proved) {
+        // This row fits with its callers. The unsupported local still prevents proof.
+        proof_wide_call.same_verdict(proof_env.prove(context), standalone);
+    } else {
+        proof_wide_call.same_verdict(proof_env.prove(context), expected);
+    }
+    *slot = original;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+}
+
+fn check_named_field_local(string@ lines, string@ names, u32 suspended,
+    model.result mut combined) void {
+    proof_env.env mut* own context = proof_env.make(lines, names);
+    defer proof_env.drop_made(move(context));
+    fir.func* helper = context->closure[1];
+    field_summary.relation@ fields = {};
+    summary.relation@ scalar = {};
+    field_summary.candidate proposed = inference.suggest(helper, fields, scalar);
+    assert(proposed.complete && proposed.count == 4);
+    assert(proposed.operations[0]->kind == fir.stmt_kind.st_live);
+    assert(proposed.operations[1]->kind == fir.stmt_kind.st_assign);
+    assert(proposed.operations[3]->kind == fir.stmt_kind.st_dead);
+    fir.local* slot = fir.local_at(helper, proposed.operations[0]->local);
+    assert(slot->kind == fir.local_kind.lk_named && slot->sym->name == "n");
+    model.result standalone = field_summary.validate(helper, proposed, fields, scalar);
+    assert(standalone.outcome == model.outcome.incomplete);
+    assert(standalone.reason == model.reason.unsupported);
+    proof_wide_call.same_location(standalone.at, slot->loc);
+
+    // The two sandboxes have different paths. Keep the caller's source ranges.
+    combined.at.file = slot->loc.file;
+    if (combined.reason == model.reason.released_source) {
+        combined.related.file = slot->loc.file;
+    }
+    model.result fits = combined.reason == model.reason.limit ? standalone : combined;
+    proof_wide_call.same_verdict(proof_env.prove(context), fits);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS - suspended);
+    proof_wide_call.same_verdict(proof_env.prove(context), fits);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS - suspended + 1);
+    proof_wide_call.same_verdict(proof_env.prove(context), combined);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    proof_wide_call.same_verdict(field_summary.validate(helper, proposed, fields, scalar),
+        standalone);
+    proof_wide_call.same_verdict(proof_env.prove(context), combined);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    assert(field_summary.validate(helper, proposed, fields, scalar).reason == model.reason.limit);
+    proof_wide_call.same_verdict(proof_env.prove(context), combined);
+}
+
+fn field_capacity(bool nested, bool released) void {
+    string[15] mut lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* target, i32* incoming) void { target->view = incoming; }",
+        "fn wrap(box mut* target, i32* incoming) void {",
+        "    update(target, incoming);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* view = owner;",
+        "    box mut item = {};",
+        released ? "    del(owner);" : "",
+        nested ? "    wrap(&item, view);" : "    update(&item, view);",
+        released ? "" : "    i32 answer = *item.view;",
+        released ? "" : "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[3] names = {"main", "update", "wrap"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[0..nested ? 3 : 2]);
+    defer proof_env.drop_made(move(context));
+    fir.func* helper = context->closure[1];
+    fir.func mut* caller = &context->bodies[nested ? 2 : 0];
+    fir.statement* call = proof_wide_call.find_call(caller, helper);
+    model.result narrow = proof_env.prove(context);
+    if (released) {
+        assert(narrow.outcome == model.outcome.violation);
+        assert(narrow.reason == model.reason.released_source && narrow.related.line == 10);
+        assert(narrow.at.line == 11 && narrow.at.col > 10);
+    } else {
+        assert(narrow.outcome == model.outcome.proved && narrow.source.line == 7);
+    }
+    u32 mut suspended = fir.local_count(context->closure[0]);
+    if (nested) {
+        suspended += fir.local_count(caller);
+    }
+    extend_width(context, 1, model.MAX_FRAME_SLOTS - suspended);
+    proof_wide_call.same_verdict(proof_env.prove(context), narrow);
+    check_scalar_padding(context, narrow);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS - suspended + 1);
+    model.result combined = proof_env.prove(context);
+    if (released) {
+        proof_wide_call.same_verdict(combined, narrow);
+    } else {
+        assert(combined.outcome == model.outcome.incomplete);
+        assert(combined.reason == model.reason.limit);
+        proof_wide_call.same_location(combined.at, call->loc);
+        assert(combined.related.line == 0 && combined.source.line == 0);
+    }
+
+    check_scalar_padding(context, combined);
+
+    // Standalone checks admit the full row without a suspended caller.
+    field_summary.relation@ fields = {};
+    summary.relation@ scalar = {};
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    field_summary.candidate proposed = inference.suggest(helper, fields, scalar);
+    assert(proposed.complete && proposed.count == 1);
+    model.result fits = field_summary.validate(helper, proposed, fields, scalar);
+    assert(fits.outcome == model.outcome.proved);
+    check_scalar_padding(context, combined);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    assert(!inference.suggest(helper, fields, scalar).complete);
+    model.result standalone = field_summary.validate(helper, proposed, fields, scalar);
+    assert(standalone.outcome == model.outcome.incomplete);
+    assert(standalone.reason == model.reason.limit);
+    proof_wide_call.same_location(standalone.at, model.location(helper));
+    proof_wide_call.same_verdict(proof_env.prove(context), combined);
+    check_scalar_padding(context, combined);
+
+    lines[1] = "fn update(box mut* p, i32* x) void { i32 n = 1; p->view = x; }";
+    check_named_field_local(lines[..], names[0..nested ? 3 : 2], suspended, combined);
+}
+
+fn uncalled_field_capacity() void {
+    string[3] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* target, i32* incoming) void { target->view = incoming; }",
+        "fn main() i32 { box item = {}; return 0; }",
+    };
+    string[2] names = {"main", "update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    model.result checked = proof_env.prove(context);
+    assert(checked.outcome == model.outcome.incomplete && checked.reason == model.reason.limit);
+    proof_wide_call.same_location(checked.at, model.location(context->closure[1]));
+}
+
+fn loop_field_capacity() void {
+    proof_env.env mut* own context = proof_loop_field_env.make(6);
+    defer proof_env.drop_made(move(context));
+    fir.statement* call = proof_wide_call.find_call(&context->bodies[0], context->closure[1]);
+    model.result narrow = proof_env.prove(context);
+    assert(narrow.outcome == model.outcome.proved);
+    u32 suspended = fir.local_count(context->closure[0]);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS - suspended);
+    proof_wide_call.same_verdict(proof_env.prove(context), narrow);
+    check_scalar_padding(context, narrow);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    model.result combined = proof_env.prove(context);
+    assert(combined.outcome == model.outcome.incomplete && combined.reason == model.reason.limit);
+    proof_wide_call.same_location(combined.at, call->loc);
+    check_scalar_padding(context, combined);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    proof_wide_call.same_verdict(proof_env.prove(context), combined);
+}
+
+fn high_borrow_slot_keeps_the_updated_origin() void {
+    string[7] lines = {
+        "fn choose(i32* first, i32* second) i32* {",
+        "padding",
+        "    i32* mut chosen = pad_299;",
+        "    chosen = second;",
+        "    return chosen;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[2] names = {"main", "choose"};
+    proof_env.env mut* own context = make_wide(lines[..], names[..], "i32*");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[1];
+    assert(fir.local_count(body) > 300);
+    summary.relation@ none = {};
+    summary.candidate proposed = infer.suggest(body, none);
+    assert(proposed.origin == 2);
+    assert(summary.validate(body, proposed, none).outcome == model.outcome.proved);
+    summary.candidate stale = {body, 1};
+    model.result rejected = summary.validate(body, stale, none);
+    assert(rejected.reason == model.reason.invalid_candidate);
+    assert(rejected.operation.body == body && rejected.at.line == 304);
+
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    assert(infer.suggest(body, none).origin == 2);
+    assert(summary.validate(body, proposed, none).outcome == model.outcome.proved);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    assert(infer.suggest(body, none).origin == 0);
+    model.result limited = summary.validate(body, proposed, none);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.at.line == 304 && limited.at.col == model.location(body).col);
+}
+
+fn rows_left(u32 count) model.summary_budget {
+    return model.summary_budget{.left = model.MAX_SUMMARY_WORK,
+        .row_work = model.MAX_ROW_WORK - count};
+}
+
+fn recursive_rows_bind_each_peer_argument() void {
+    string[12] lines = {
+        "fn wide(bool again, i32* first, i32* second) i32* {",
+        "padding",
+        "    bool recurse = again;",
+        "    i32* keep = first;",
+        "    if (recurse) { return small(false, second, keep); }",
+        "    return keep;",
+        "}",
+        "fn small(bool again, i32* first, i32* second) i32* {",
+        "    if (again) { return wide(false, second, first); }",
+        "    return first;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[3] names = {"main", "wide", "small"};
+    proof_env.env mut* own context = make_wide(lines[..], names[..], "bool");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[1];
+    u32 width = fir.local_count(body);
+    assert(width > 300 && fir.local_count(context->closure[2]) < 10);
+    summary.relation[3] none = {};
+    summary.relation[3] mut proposed = {};
+    assert(recursion.suggest(context->closure[..], 0, none[..], proposed[..]).outcome ==
+        model.outcome.proved);
+    for (u32 mut id = 1; id < 3; id += 1) {
+        assert(proposed[id].case_count == 2);
+        assert(proposed[id].cases[0] == 2 && proposed[id].cases[1] == 3);
+    }
+    assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).outcome ==
+        model.outcome.proved);
+    proposed[1].cases[1] = 2;
+    assert(recursion.validate(context->closure[..], 0, none[..], proposed[..]).reason ==
+        model.reason.invalid_candidate);
+    proposed[1].cases[1] = 3;
+
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    visits.table mut* scratch = visits.frame(saved, 0);
+    // The proposal and the checker must each pay for one complete local row.
+    model.summary_budget mut work = rows_left(width);
+    recursion.origin_fact mut origin =
+        recursion.guess(body, 1, proposed[..], &work, scratch, null, null);
+    assert(origin.parameter == 3 && work.row_work == model.MAX_ROW_WORK);
+    assert(!work.exhausted);
+    work = rows_left(width - 1);
+    origin = recursion.guess(body, 1, proposed[..], &work, scratch, null, null);
+    assert(origin.parameter == 0 && work.exhausted && work.at.line == 304);
+    assert(work.row_work == model.MAX_ROW_WORK - width + 1);
+
+    work = rows_left(width - 1);
+    recursion.case_check mut limited =
+        recursion.check_case(body, 1, 3, proposed[..], &work, scratch, null);
+    assert(work.exhausted && limited.input == 1 && limited.stopped == null);
+    assert(limited.verdict.reason == model.reason.limit && limited.verdict.at.line == 304);
+    // The checker also inspects the three actual arguments of the peer call.
+    work = rows_left(width + 2);
+    limited = recursion.check_case(body, 1, 3, proposed[..], &work, scratch, null);
+    assert(work.exhausted && work.at.line == 304 && limited.input == 1);
+    assert(limited.verdict.reason == model.reason.limit && limited.verdict.at.line == 304);
+    assert(limited.stopped != null && limited.stopped->value.ops_len == 3);
+    assert(work.row_work == model.MAX_ROW_WORK - 2);
+    work = rows_left(width + 3);
+    recursion.case_check checked =
+        recursion.check_case(body, 1, 3, proposed[..], &work, scratch, null);
+    assert(checked.verdict.outcome == model.outcome.proved);
+    assert(!work.exhausted && work.row_work == model.MAX_ROW_WORK);
+
+    // Keep the accepted small relation when the peer cannot reserve its row.
+    summary.relation[3] mut known = {};
+    known[2] = proposed[2];
+    extend_width(context, 1, model.MAX_FRAME_SLOTS);
+    model.result admitted = recursion.suggest(context->closure[..], 0, known[..], proposed[..]);
+    assert(admitted.outcome == model.outcome.proved && proposed[1].body == body);
+    assert(proposed[1].cases[0] == 2 && proposed[1].cases[1] == 3);
+    extend_width(context, 1, model.MAX_FRAME_SLOTS + 1);
+    model.result rejected = recursion.suggest(context->closure[..], 0, known[..], proposed[..]);
+    assert(rejected.outcome == model.outcome.incomplete && rejected.reason == model.reason.limit);
+    assert(rejected.at.line == 304 && rejected.at.col == model.location(body).col);
+    assert(proposed[0].body == null && proposed[1].body == null);
+    assert(proposed[1].case_count == 0 && proposed[1].cases[0] == 0 && proposed[1].cases[1] == 0);
+    assert(proposed[2].body == known[2].body && proposed[2].case_count == 2);
+    assert(proposed[2].cases[0] == 2 && proposed[2].cases[1] == 3);
+
+    // The two scheduler paths must stop before validation can publish any case.
+    recursion.case_row[3] mut recorded = {};
+    work = rows_left(model.MAX_ROW_WORK);
+    recursion.case_check ready = recursion.derive_ready(body, known[..], &proposed[1],
+        &recorded[1], &work, scratch);
+    assert(ready.verdict.reason == model.reason.limit && ready.verdict.at.line == 304);
+    assert(ready.input == 0 && work.exhausted && work.row_work == 0 && proposed[1].body == null);
+    known[2] = summary.relation{};
+    u64[2] members = {1, 2};
+    u64[3] positions = {0, 0, 1};
+    work = rows_left(model.MAX_ROW_WORK);
+    recursion.component_check component = recursion.derive_component(context->closure[..],
+        members[..], positions[..], known[..], proposed[..], recorded[..], &work, scratch);
+    assert(component.member == 1 && component.validation.input == 0);
+    assert(component.validation.verdict.reason == model.reason.limit && work.exhausted);
+    assert(component.validation.verdict.at.line == 304 && work.row_work == 0);
+    assert(known[1].body == null && known[2].body == null);
+}
+
+fn finite_targets_charge_each_high_selector_row() void {
+    string[11] lines = {
+        "fn first() i32 { return 11; }",
+        "fn second() i32 { return 22; }",
+        "fn pick(bool left) fn () i32 {",
+        "padding",
+        "    bool choice = left;",
+        "    fn () i32 selected = first;",
+        "    if (choice) { return selected; }",
+        "    fn () i32 fallback = second;",
+        "    return fallback;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    string[4] names = {"main", "first", "second", "pick"};
+    proof_env.env mut* own context = make_wide(lines[..], names[..], "bool");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[3];
+    u32 width = fir.local_count(body);
+    assert(width > 300);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    visits.table mut* scratch = visits.frame(saved, 0);
+    model.summary_budget mut work = rows_left(2 * width - 1);
+    targets.candidate partial = targets.suggest_limited(body, &work, scratch);
+    assert(partial.body == body && partial.case_count == 0);
+    assert(partial.targets[0] == null && partial.targets[1] == null);
+    assert(work.exhausted && work.at.line == 306);
+    assert(work.row_work == model.MAX_ROW_WORK - width + 1);
+
+    work = rows_left(2 * width);
+    targets.candidate proposed = targets.suggest_limited(body, &work, scratch);
+    assert(!work.exhausted && work.row_work == model.MAX_ROW_WORK);
+    assert(proposed.case_count == 2 && proposed.targets[0] == context->closure[2]->sym);
+    assert(proposed.targets[1] == context->closure[1]->sym);
+
+    targets.case_row mut recorded = {};
+    work = rows_left(2 * width - 1);
+    targets.validation mut checked =
+        targets.validate_cases(body, proposed, &recorded, &work, scratch);
+    assert(checked.input == 1 && checked.verdict.reason == model.reason.limit);
+    assert(work.exhausted && work.at.line == 306 && checked.verdict.at.line == 306);
+    assert(work.row_work == model.MAX_ROW_WORK - width + 1);
+
+    work = rows_left(2 * width);
+    checked = targets.validate_cases(body, proposed, &recorded, &work, scratch);
+    assert(checked.verdict.outcome == model.outcome.proved);
+    assert(!work.exhausted && work.row_work == model.MAX_ROW_WORK);
+    targets.candidate mut wrong = proposed;
+    wrong.targets[1] = proposed.targets[0];
+    assert(targets.validate(body, wrong).reason == model.reason.invalid_candidate);
+
+    extend_width(context, 3, model.MAX_FRAME_SLOTS + 1);
+    assert(targets.suggest(body).case_count == 0);
+    model.result limited = targets.validate(body, proposed);
+    assert(limited.reason == model.reason.limit && limited.at.line == 306);
+}
+
+fn counted_paths_clear_high_assignments() void {
+    string[10] lines = {
+        "fn fill(i32 mut@ items, u64 count) void {",
+        "padding",
+        "    u64 mut first = 0;",
+        "    u64 mut second = 0;",
+        "    while (first < count) { items[first] = 1; first += 1; }",
+        "    while (second < 2) { items[second] = 2; second += 1; }",
+        "}",
+        "fn main() i32 {",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "fill"};
+    proof_env.env mut* own context = make_wide(lines[..], names[..], "i32");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[1];
+    u32 width = fir.local_count(body);
+    assert(width > 300);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    bool mut@ own marks = new(bool, width + 1);
+    defer del(marks);
+    // Start with stale marks beyond the old width. Keep a guard after the row.
+    for (u64 mut i = 0; i < marks.len; i += 1) {
+        marks[i] = true;
+    }
+    u32 mut previous = 0;
+    u32 mut heads = 0;
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        induction.candidate plan = induction.suggest(body, block);
+        if (!plan.valid) {
+            continue;
+        }
+        assert(plan.index > 300 && plan.index != previous);
+        assert(!induction.validate_with_marks(body, block, plan, &saved->induction,
+            marks[..]).valid);
+        assert(!induction.validate_with_marks(body, block, plan, &saved->induction,
+            marks[..width - 1]).valid);
+        induction.checked_path path = induction.validate_with_marks(body, block, plan,
+            &saved->induction, marks[..width]);
+        assert(path.valid && !path.exact && marks[plan.index]);
+        assert(!marks[previous] && !marks[2] && !marks[300]);
+        assert(marks[width]);
+        for (u32 mut i = 0; i < fir.block_count(body); i += 1) {
+            assert(!saved->induction.marks[i]);
+        }
+        previous = plan.index;
+        heads += 1;
+    }
+    assert(heads == 2);
+}
+
+fn main() i32 {
+    counted_paths_clear_high_assignments();
+    high_borrow_slot_keeps_the_updated_origin();
+    recursive_rows_bind_each_peer_argument();
+    finite_targets_charge_each_high_selector_row();
+    scalar_replays_a_wide_callee();
+    field_capacity(false, false);
+    field_capacity(false, true);
+    field_capacity(true, false);
+    field_capacity(true, true);
+    uncalled_field_capacity();
+    loop_field_capacity();
+    field_replays_a_wide_entry(false);
+    field_replays_a_wide_entry(true);
+    raw_replays_a_wide_callee();
+    span_replays_a_counted_loop_in_a_wide_callee();
+    finite_targets_use_the_wide_selector_row();
+    a_wide_callee_reports_both_source_locations();
+    an_unsupported_wide_entry_stays_unproved();
+    println("sized proof frames ok");
+    return 0;
+}

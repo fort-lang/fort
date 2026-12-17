@@ -70,7 +70,6 @@ struct candidate {
 struct checked_path {
     bool valid;
     bool exact;
-    bool[model.MAX_LOCALS] assigned;
 }
 
 fn direct_copy(fir.func* body, fir.operand input) bool {
@@ -178,16 +177,23 @@ fn successor(fir.func* body, fir.rvalue value) bool {
 }
 
 fn validate(fir.func* body, u32 head, candidate plan) checked_path {
+    u32 locals = fir.local_count(body);
+    if (locals > model.MAX_FRAME_SLOTS) {
+        return checked_path{};
+    }
     visits.table mut scratch = {};
     defer del(scratch.marks);
     defer del(scratch.blocks);
-    return validate_with_marks(body, head, plan, &scratch);
+    bool mut@ own assigned = new(bool, locals);
+    defer del(assigned);
+    return validate_with_marks(body, head, plan, &scratch, assigned[..]);
 }
 
 /// Check the full path before replay widens the index or forgets any scalar value.
-fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mut* scratch)
-    checked_path {
-    if (fir.local_count(body) > model.MAX_LOCALS) {
+fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mut* scratch,
+    bool mut@ assigned) checked_path {
+    u32 locals = fir.local_count(body);
+    if (locals > model.MAX_FRAME_SLOTS || assigned.len != cast(locals, u64)) {
         return checked_path{};
     }
     candidate actual = suggest(body, head);
@@ -197,7 +203,10 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
         plan.enters == head || plan.exits == head || plan.enters == plan.exits) {
         return checked_path{};
     }
-    checked_path mut path = {};
+    for (u64 mut i = 0; i < assigned.len; i += 1) {
+        assigned[i] = false;
+    }
+    bool mut exact_path = false;
     bool mut span_write = false;
     bool mut@ visited = visits.acquire_marks(scratch, body);
     model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
@@ -234,15 +243,14 @@ fn validate_with_marks(fir.func* body, u32 head, candidate plan, visits.table mu
                      i != count - 1 || !successor(body, stmt->value)))) {
                     return checked_path{};
                 }
-                path.assigned[slot] = true;
+                assigned[slot] = true;
             } else if (stmt->place.base == fir.base_kind.bk_global) {
-                path.exact = true;
+                exact_path = true;
             } else {
                 span_write = true;
             }
         }
         block = term->target;
     }
-    path.valid = path.assigned[plan.index] && !(path.exact && span_write);
-    return path;
+    return checked_path{assigned[plan.index] && !(exact_path && span_write), exact_path};
 }

@@ -3,10 +3,12 @@
 //! stdout:
 //| verified scalar owner call boundaries ok
 /// Checks the owner that enters, returns from, or remains in a checked callee.
+import fort.ast;
 import fort.fir;
 import fort.proof;
 import fort.proof.model;
 import proof_env;
+import proof_wide_call;
 
 fn empty_owners_enter_and_return() void {
     string[12] lines = {
@@ -186,12 +188,13 @@ fn a_foreign_owner_result_requires_its_own_proof() void {
     assert(found.reason == model.reason.unsupported && found.at.line == 5);
 }
 
-fn check_explicit_actual_before_held_transfer(bool last_stale) void {
+fn check_explicit_actual_before_held_transfer(bool last_stale, bool indirect) void {
     string[17] lines = {
         "fn replace(i32 mut* own mut value) i32 mut* own {",
         "    del(value); return new(i32);",
         "}",
-        "fn take(i32* first, i32 mut* own second, i32* last) i32 mut* own {",
+        indirect ? "fn take(i32* first, i32 mut* own second, i32 last) i32 mut* own {" :
+            "fn take(i32* first, i32 mut* own second, i32* last) i32 mut* own {",
         "    return move(second);",
         "}",
         "fn main() i32 {",
@@ -200,13 +203,15 @@ fn check_explicit_actual_before_held_transfer(bool last_stale) void {
         "    i32 mut* own late = new(i32);",
         "    i32* last = late;",
         last_stale ? "    del(late);" : "",
-        "    i32 mut* own result = take(first, replace(move(owner)), last);",
+        indirect ? "    i32 mut* own result = take(first, replace(move(owner)), *last);" :
+            "    i32 mut* own result = take(first, replace(move(owner)), last);",
         "    del(result);",
         last_stale ? "" : "    del(late);",
         "    return 0;",
         "}",
     };
     string[3] names = {"main", "take", "replace"};
+    ast.sym mut symbol = {};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
     assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
@@ -214,6 +219,10 @@ fn check_explicit_actual_before_held_transfer(bool last_stale) void {
     assert(checked.outcome == model.outcome.violation &&
         checked.reason == model.reason.released_source && checked.at.line == 13);
     assert(checked.related.line == (last_stale ? 12 : 2));
+    assert(checked.source.line == (indirect && !last_stale ? 10 : 0));
+    proof_wide_call.pad(context, &symbol, 1, model.MAX_FRAME_SLOTS + 1);
+    model.result wide = proof_env.prove(context);
+    proof_wide_call.same_verdict(wide, checked);
 }
 
 fn main() i32 {
@@ -226,8 +235,10 @@ fn main() i32 {
     frame_cleanup_uses_the_actual_owner(false);
     a_changed_body_needs_new_validation();
     a_foreign_owner_result_requires_its_own_proof();
-    check_explicit_actual_before_held_transfer(true);
-    check_explicit_actual_before_held_transfer(false);
+    check_explicit_actual_before_held_transfer(true, false);
+    check_explicit_actual_before_held_transfer(false, false);
+    check_explicit_actual_before_held_transfer(true, true);
+    check_explicit_actual_before_held_transfer(false, true);
     println("verified scalar owner call boundaries ok");
     return 0;
 }

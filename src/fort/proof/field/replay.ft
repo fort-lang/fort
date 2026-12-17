@@ -13,8 +13,10 @@ import fort.proof.visits;
 import fort.types;
 
 u32 MAX_STEPS = 16384;
+u32 MAX_OBJECTS = 256;
+u32 MAX_LOCAL_VISITS = 4194304;
 // An unbound record pointer has a value with no object or nullness fact.
-u32 UNKNOWN_OBJECT = model.MAX_LOCALS + 1;
+u32 UNKNOWN_OBJECT = MAX_OBJECTS + 1;
 
 struct storage {
     bool live;
@@ -29,11 +31,12 @@ struct storage {
 struct state {
     bool published_fields;
     replay.state scalar;
-    u32[model.MAX_LOCALS] objects;
-    storage[model.MAX_LOCALS + 1] storage;
+    u32 mut@ objects;
+    storage[MAX_OBJECTS + 1] storage;
     u32 issued;
     u32 writes;
     u32 steps;
+    u32 local_visits;
     u32 statement;
     bool mut@ checks;
     fir.statement* diagnostic_stop;
@@ -44,14 +47,6 @@ struct selected {
     u32 object;
     u32 field;
     bool dereference;
-}
-
-struct local_facts {
-    replay.cell slot;
-    u8 boolean_value;
-    replay.null_test nullness;
-    ast.sym* target;
-    u32 object;
 }
 
 fn refuse(state mut* flow, model.reason why, diag.loc at) bool {
@@ -148,7 +143,7 @@ fn read_borrow(fir.func* body, fir.operand item, state mut* flow, diag.loc at,
         if (!replay.readable(&flow->scalar, item.place.local)) {
             return refuse(flow, model.reason.unavailable, at);
         }
-        *identity = flow->scalar.slots[item.place.local].identity;
+        *identity = flow->scalar.locals.slots[item.place.local].identity;
     } else {
         selected mut source = {};
         if (!select(body, item.place, flow, at, &source)) {
@@ -231,14 +226,14 @@ fn write_aggregate(fir.func* body, fir.statement* stmt, state mut* flow, bool di
         if (stmt->stmt == 0) {
             return refuse(flow, model.reason.unsupported, stmt->loc);
         }
-        if (flow->issued == model.MAX_LOCALS) {
+        if (flow->issued == MAX_OBJECTS) {
             return refuse(flow, model.reason.limit, stmt->loc);
         }
         flow->issued += 1;
         flow->objects[slot] = flow->issued;
         flow->storage[flow->issued] = storage{.live = true, .ty = ty,
             .temporary = true, .statement = stmt->stmt};
-        flow->scalar.slots[slot] = replay.cell{true, false, 0};
+        flow->scalar.locals.slots[slot] = replay.cell{true, false, 0};
     }
     u32 object = flow->objects[slot];
     if (!check_container(flow, object, ty, stmt->loc)) {
@@ -274,7 +269,7 @@ fn write_aggregate(fir.func* body, fir.statement* stmt, state mut* flow, bool di
         return refuse(flow, model.reason.unsupported, stmt->loc);
     }
     flow->storage[object].fields = values;
-    flow->scalar.slots[stmt->place.local].initialized = true;
+    flow->scalar.locals.slots[stmt->place.local].initialized = true;
     return true;
 }
 
@@ -328,6 +323,9 @@ fn read_record(fir.func* body, fir.operand item, types.node* target, state mut* 
 
 fn check_call_arguments(fir.func* body, fir.rvalue value, types.node* signature, state mut* flow,
     diag.loc at, bool diagnostic) bool {
+    if (!replay.charge_rows(&flow->scalar, value.ops_len, at)) {
+        return false;
+    }
     bool foreign_call = value.callee == fir.callee_kind.cl_extern;
     for (u32 mut i = 0; i < value.ops_len; i += 1) {
         fir.operand item = fir.rvalue_operand(body, value, i);
@@ -410,9 +408,10 @@ fn check_call_prefix(fir.func* body, fir.rvalue mut* value, state mut* flow,
 
 fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relation@ known,
     summary.relation@ scalar, field_summary.call_relation selected, diag.loc at,
-    u32 mut* returned, bool diagnostic) bool {
+    u32 mut* returned, bool allow_foreign) bool {
     if (value.callee != fir.callee_kind.cl_fn) {
-        if (diagnostic && foreign.returning(value) && foreign.scalar(value.callee_sym->ty->elem)) {
+        if (allow_foreign && foreign.returning(value) &&
+            foreign.scalar(value.callee_sym->ty->elem)) {
             // The prefix checks the arguments with the field state.
             *returned = 0;
             return true;
@@ -431,8 +430,14 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
     fir.func* field_body = selected.from_scalar ? null : called;
     u64 mut scalar_index = selected.from_scalar ? selected.index : scalar.len;
     bool mut scalar_call = selected.from_scalar && model.call_result(called->ty->elem);
-    replay.cell[model.MAX_LOCALS] mut arguments = {};
-    u32[model.MAX_LOCALS] mut objects = {};
+    u32 width = replay.parameter_width(value.ops_len);
+    if (!replay.charge_rows(&flow->scalar, width == 0 ? value.ops_len : width, at)) {
+        return false;
+    }
+    replay.cell mut@ own arguments = new(replay.cell, width);
+    defer del(arguments);
+    u32 mut@ own objects = new(u32, width);
+    defer del(objects);
     u32 mut i = 0;
     while (i < value.ops_len) {
         fir.operand item = fir.rvalue_operand(body, value, i);
@@ -449,6 +454,7 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
             return refuse(flow, model.reason.unsupported, argument_at);
         }
         u32 mut identity = 0;
+        u32 mut object = 0;
         if (scalar_call && model.scalar(target)) {
             if (!read_scalar_operand(body, item, flow, argument_at)) {
                 return false;
@@ -473,24 +479,24 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
             }
         } else if (field_summary.is_reference(target) && item.kind == fir.operand_kind.ok_copy &&
             model.direct(body, item.place) && replay.readable(&flow->scalar, item.place.local)) {
-            objects[i + 1] = flow->objects[item.place.local];
-            if (objects[i + 1] != 0 &&
-                !check_container(flow, objects[i + 1], target->elem, argument_at)) {
+            object = flow->objects[item.place.local];
+            if (object != 0 && !check_container(flow, object, target->elem, argument_at)) {
                 return false;
             }
-        } else if (field_summary.is_reference(target) &&
-            item.kind == fir.operand_kind.ok_const &&
-            (item.value.kind == fir.const_kind.ck_zero ||
-             item.value.kind == fir.const_kind.ck_null)) {
-            objects[i + 1] = 0;
-        } else {
+        } else if (!field_summary.is_reference(target) || !replay.null_literal(item)) {
             return refuse(flow, model.reason.unsupported, argument_at);
         }
-        arguments[i + 1] = replay.cell{true, true, identity};
+        if (width != 0) {
+            arguments[i + 1] = replay.cell{true, true, identity};
+            objects[i + 1] = object;
+        }
         i += 1;
     }
+    if (width == 0) {
+        return refuse(flow, model.reason.limit, at);
+    }
     if (scalar_call) {
-        return replay.run_call(scalar, scalar_index, &flow->scalar, &arguments, at);
+        return replay.run_call(scalar, scalar_index, &flow->scalar, arguments[..], at);
     }
     if (field_body == null) {
         u32 mut origin = 0;
@@ -504,30 +510,29 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
     if (!replay.enter(field_body, &flow->scalar, at)) {
         return false;
     }
-    // Each suspended frame retains one bounded table of caller slot facts.
-    local_facts mut@ own saved = new(local_facts, cast(model.MAX_LOCALS, u64));
-    defer del(saved);
+    if (selected.deferred_local != null) {
+        replay.leave(&flow->scalar);
+        return refuse(flow, model.reason.unsupported, selected.deferred_local->loc);
+    }
+    u32 locals = fir.local_count(field_body);
+    replay.local_storage mut* own rows = replay.make_rows(locals);
+    defer replay.drop_rows(move(rows));
+    u32 mut@ own current = new(u32, locals);
+    defer del(current);
+    replay.local_rows saved = flow->scalar.locals;
+    u32 mut@ saved_objects = flow->objects;
     u32 saved_statement = flow->statement;
-    for (u32 mut slot = 0; slot < model.MAX_LOCALS; slot += 1) {
-        saved[slot] = local_facts{flow->scalar.slots[slot], flow->scalar.booleans[slot],
-            flow->scalar.null_tests[slot], flow->scalar.targets[slot], flow->objects[slot]};
-        flow->scalar.slots[slot] = arguments[slot];
-        flow->scalar.booleans[slot] = 0;
-        flow->scalar.null_tests[slot] = replay.null_test{};
-        flow->scalar.targets[slot] = null;
+    flow->scalar.locals = replay.row_view(rows);
+    flow->objects = current[..];
+    for (u64 mut slot = 1; slot < arguments.len; slot += 1) {
+        flow->scalar.locals.slots[slot] = arguments[slot];
         flow->objects[slot] = objects[slot];
     }
     u32 before = flow->writes;
     bool complete = walk_body(field_body, flow, known, scalar, false);
     replay.leave(&flow->scalar);
-    for (u32 mut slot = 0; slot < model.MAX_LOCALS; slot += 1) {
-        local_facts facts = saved[slot];
-        flow->scalar.slots[slot] = facts.slot;
-        flow->scalar.booleans[slot] = facts.boolean_value;
-        flow->scalar.null_tests[slot] = facts.nullness;
-        flow->scalar.targets[slot] = facts.target;
-        flow->objects[slot] = facts.object;
-    }
+    flow->scalar.locals = saved;
+    flow->objects = saved_objects;
     flow->statement = saved_statement;
     if (!complete || !check_retained(flow, before, at)) {
         return false;
@@ -536,9 +541,14 @@ fn call(fir.func* body, fir.rvalue value, state mut* flow, field_summary.relatio
     return true;
 }
 
-fn end_temporaries(fir.func* body, state mut* flow, fir.statement* stmt) void {
+fn end_temporaries(fir.func* body, state mut* flow, fir.statement* stmt) bool {
+    u32 locals = fir.local_count(body);
+    if (locals > MAX_LOCAL_VISITS - flow->local_visits) {
+        return refuse(flow, model.reason.limit, stmt->loc);
+    }
+    flow->local_visits += locals;
     u32 mut local = 0;
-    while (local < fir.local_count(body)) {
+    while (local < locals) {
         u32 object = flow->objects[local];
         if (object != 0 && object != UNKNOWN_OBJECT && flow->storage[object].temporary &&
             flow->storage[object].statement != stmt->stmt && flow->storage[object].live) {
@@ -547,12 +557,15 @@ fn end_temporaries(fir.func* body, state mut* flow, fir.statement* stmt) void {
         }
         local += 1;
     }
+    return true;
 }
 
 fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.relation@ known,
     summary.relation@ scalar, bool diagnostic) bool {
     diag.loc at = stmt->loc;
-    end_temporaries(body, flow, stmt);
+    if (!end_temporaries(body, flow, stmt)) {
+        return false;
+    }
     flow->statement = stmt->stmt;
     if (stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) {
         u32 slot = stmt->local;
@@ -562,7 +575,7 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         }
         if (field_summary.is_structure(ty)) {
             if (stmt->kind == fir.stmt_kind.st_live) {
-                if (flow->issued == model.MAX_LOCALS) {
+                if (flow->issued == MAX_OBJECTS) {
                     return refuse(flow, model.reason.limit, at);
                 }
                 flow->issued += 1;
@@ -627,17 +640,28 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         }
     }
     fir.rvalue mut call_value = stmt->value;
+    bool projected_call = !direct && model.scalar(target) &&
+        call_value.kind == fir.rvalue_kind.rv_call;
+    if (projected_call && !replay.access(body, stmt->place, &flow->scalar, at, false)) {
+        return false;
+    }
     field_summary.call_relation mut relation = {};
     if (call_value.kind == fir.rvalue_kind.rv_call &&
         !check_call_prefix(body, &call_value, flow, known, scalar, at, diagnostic, &relation)) {
         return false;
+    }
+    if (projected_call) {
+        // Reuse the prefix check. The store needs its destination again after the call.
+        u32 mut ignored = 0;
+        return call(body, call_value, flow, known, scalar, relation, at, &ignored, true) &&
+            replay.access(body, stmt->place, &flow->scalar, at, false);
     }
     if (!direct || target->kind == types.type_kind.k_fn) {
         return replay.apply(body, stmt, &flow->scalar, scalar, diagnostic);
     }
     u32 slot = stmt->place.local;
     if (fir.local_at(body, slot)->kind == fir.local_kind.lk_named &&
-        !flow->scalar.slots[slot].active) {
+        !flow->scalar.locals.slots[slot].active) {
         return replay.apply(body, stmt, &flow->scalar, scalar, diagnostic);
     }
     if (field_summary.is_structure(target)) {
@@ -673,7 +697,7 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
             return false;
         }
         flow->objects[slot] = object;
-        flow->scalar.slots[slot] = replay.cell{true, true, 0};
+        flow->scalar.locals.slots[slot] = replay.cell{true, true, 0};
         return true;
     }
     if (stmt->value.kind == fir.rvalue_kind.rv_call) {
@@ -681,7 +705,7 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         if (!call(body, call_value, flow, known, scalar, relation, at, &identity, diagnostic)) {
             return false;
         }
-        flow->scalar.slots[slot] = replay.cell{true, true, identity};
+        flow->scalar.locals.slots[slot] = replay.cell{true, true, identity};
         return true;
     }
     if (diagnostic && ((model.integer32(target) && replay.add_or_subtract(stmt->value.kind)) ||
@@ -689,8 +713,8 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         if (!read_i32_pair(body, stmt->value, flow, at)) {
             return false;
         }
-        flow->scalar.slots[slot] = replay.cell{true, true, 0};
-        flow->scalar.booleans[slot] = 0;
+        flow->scalar.locals.slots[slot] = replay.cell{true, true, 0};
+        flow->scalar.locals.booleans[slot] = 0;
         return true;
     }
     if (diagnostic && boolean.is_type(target)) {
@@ -706,9 +730,9 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
                 is_null = object == 0 ? boolean.TRUE : boolean.FALSE;
             }
             bool equal = stmt->value.kind == fir.rvalue_kind.rv_eq;
-            flow->scalar.booleans[slot] = replay.null_test_value(equal, is_null);
-            flow->scalar.null_tests[slot] = replay.null_test{};
-            flow->scalar.slots[slot] = replay.cell{true, true, 0};
+            flow->scalar.locals.booleans[slot] = replay.null_test_value(equal, is_null);
+            flow->scalar.locals.null_tests[slot] = replay.null_test{};
+            flow->scalar.locals.slots[slot] = replay.cell{true, true, 0};
             return true;
         }
     }
@@ -717,7 +741,7 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         if (!enum_report && !read_scalar(body, stmt->value, flow, at)) {
             return false;
         }
-        flow->scalar.slots[slot] = replay.cell{true, true, 0};
+        flow->scalar.locals.slots[slot] = replay.cell{true, true, 0};
         return true;
     }
     if (model.borrowed(target) && stmt->value.kind == fir.rvalue_kind.rv_use &&
@@ -726,7 +750,7 @@ fn apply(fir.func* body, fir.statement* stmt, state mut* flow, field_summary.rel
         if (!copy_borrow(body, fir.rvalue_operand(body, stmt->value, 0), flow, at, &identity)) {
             return false;
         }
-        flow->scalar.slots[slot] = replay.cell{true, true, identity};
+        flow->scalar.locals.slots[slot] = replay.cell{true, true, identity};
         return true;
     }
     return replay.apply(body, stmt, &flow->scalar, scalar, diagnostic);
@@ -802,7 +826,7 @@ fn walk_path(fir.func* body, state mut* flow, field_summary.relation@ known,
             }
             if (diagnostic) {
                 types.node* result = body->ty->elem;
-                u32 origin = flow->scalar.slots[0].identity;
+                u32 origin = flow->scalar.locals.slots[0].identity;
                 if (model.borrowed(result) && !check_borrow_copy(flow, origin, term.loc, true)) {
                     return false;
                 }
@@ -825,7 +849,7 @@ fn walk_path(fir.func* body, state mut* flow, field_summary.relation@ known,
                 !replay.readable(&flow->scalar, term.cond.place.local)) {
                 return refuse(flow, model.reason.unsupported, term.loc);
             }
-            u32 next = boolean.target(body, term, flow->scalar.booleans[..]);
+            u32 next = boolean.target(body, term, flow->scalar.locals.booleans[..]);
             if (next == 0) {
                 return refuse(flow, model.reason.unsupported, term.loc);
             }
@@ -839,7 +863,7 @@ fn walk_path(fir.func* body, state mut* flow, field_summary.relation@ known,
                 !replay.readable(&flow->scalar, term.place.local)) {
                 return refuse(flow, model.reason.unsupported, term.loc);
             }
-            if (flow->scalar.slots[term.place.local].identity != 0) {
+            if (flow->scalar.locals.slots[term.place.local].identity != 0) {
                 return replay.violate(&flow->scalar, model.reason.owner_obligation, term.loc);
             }
             if (entry) {
@@ -864,15 +888,29 @@ fn walk_path(fir.func* body, state mut* flow, field_summary.relation@ known,
 fn diagnose_prefix(fir.func* body, field_summary.relation@ known, summary.relation@ scalar,
     u32 input, state mut* flow) model.prefix {
     flow->scalar.calls.fixed_tables = true;
-    flow->scalar.active[0] = body;
-    flow->scalar.depth = 1;
     model.summary_budget mut* work = flow->scalar.summary_work;
     if (work != null &&
         !model.charge_summary(work, 2 * body->ty->params.len, model.location(body))) {
         return model.prefix{.verdict = model.missing(model.reason.limit, work->at)};
     }
+    if (!replay.enter(body, &flow->scalar, model.location(body))) {
+        return model.prefix{.verdict = flow->scalar.result};
+    }
+    defer replay.leave(&flow->scalar);
+    u32 locals = fir.local_count(body);
+    replay.local_storage mut* own rows = replay.make_rows(locals);
+    defer replay.drop_rows(move(rows));
+    u32 mut@ own objects = new(u32, locals);
+    defer del(objects);
+    flow->scalar.locals = replay.row_view(rows);
+    flow->objects = objects[..];
+    defer {
+        flow->scalar.locals = replay.local_rows{};
+        u32 mut@ none = {};
+        flow->objects = none;
+    }
     if (input < boolean.count(body)) {
-        boolean.seed(body, input, flow->scalar.booleans[..]);
+        boolean.seed(body, input, flow->scalar.locals.booleans[..]);
     }
     for (u32 mut i = 1; cast(i, u64) <= body->ty->params.len; i += 1) {
         types.node* ty = fir.local_at(body, i)->ty;
@@ -881,7 +919,7 @@ fn diagnose_prefix(fir.func* body, field_summary.relation@ known, summary.relati
         bool readable = borrowed || record || model.scalar(ty) || boolean.is_type(ty) ||
             ty->kind == types.type_kind.k_fn;
         u32 origin = borrowed ? replay.symbolic_borrow(i) : 0;
-        flow->scalar.slots[i] = replay.cell{true, readable, origin};
+        flow->scalar.locals.slots[i] = replay.cell{true, readable, origin};
         flow->objects[i] = record ? UNKNOWN_OBJECT : 0;
     }
     if (walk_path(body, flow, known, scalar, false, true)) {
@@ -986,8 +1024,17 @@ fn walk_entry(fir.func* body, field_summary.relation@ known, summary.relation@ s
     flow.scalar.calls.field_work = published_fields ? null : &eligibility;
     flow.scalar.calls.fixed_tables = true;
     flow.scalar.replayed = replayed;
-    flow.scalar.active[0] = body;
-    flow.scalar.depth = 1;
+    if (!replay.enter(body, &flow.scalar, model.location(body))) {
+        return flow.scalar.result;
+    }
+    defer replay.leave(&flow.scalar);
+    u32 locals = fir.local_count(body);
+    replay.local_storage mut* own rows = replay.make_rows(locals);
+    defer replay.drop_rows(move(rows));
+    u32 mut@ own objects = new(u32, locals);
+    defer del(objects);
+    flow.scalar.locals = replay.row_view(rows);
+    flow.objects = objects[..];
     visits.cache mut* own saved = new(visits.cache);
     defer visits.drop(move(saved));
     flow.scalar.visits = saved;

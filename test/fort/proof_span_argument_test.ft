@@ -3,8 +3,13 @@
 //! stdout:
 //| span call argument checks ok
 /// Checks borrowed arguments at the call boundary and at later uses.
+import fort.ast;
+import fort.diag;
+import fort.fir;
+import fort.proof;
 import fort.proof.model;
 import proof_env;
+import proof_wide_call;
 import std.str;
 
 fn aborting_call(bool pointer, bool returns_void, bool stale) void {
@@ -120,6 +125,7 @@ fn remaining_arguments_precede_held_transfers(bool stale_second) void {
         "}",
     };
     string[3] names = {"main", "retire", "sink"};
+    ast.sym mut symbol = {};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
     model.result verdict = proof_env.prove(context);
@@ -127,6 +133,46 @@ fn remaining_arguments_precede_held_transfers(bool stale_second) void {
     assert(verdict.reason == model.reason.released_source);
     assert(verdict.at.line == 9 && verdict.at.col == (stale_second ? 35 : 9));
     assert(verdict.related.line == (stale_second ? 8 : 1));
+    assert(verdict.source.line == (stale_second ? 0 : 6));
+    proof_wide_call.pad(context, &symbol, 2, model.MAX_FRAME_SLOTS);
+    model.result wide = proof_env.prove(context);
+    proof_wide_call.same_verdict(wide, verdict);
+}
+
+fn first_held_transfer(bool reverse) void {
+    string[12] lines = {
+        "fn release_a(i32 mut@ own p) i32 { del(p); return 0; }",
+        "fn release_b(i32 mut@ own p) i32 { del(p); return 0; }",
+        "fn sink(i32@ left, i32@ right, i32 x, i32 y) void {}",
+        "fn main() i32 {",
+        "    i32 mut@ own first = new(i32, 1);",
+        "    i32 mut@ own second = new(i32, 1);",
+        "    i32@ a = first;",
+        "    i32@ b = second;",
+        reverse ? "    sink(b, a," : "    sink(a, b,",
+        "        release_a(move(first)), release_b(move(second)));",
+        "    return 0;",
+        "}",
+    };
+    string[4] names = {"main", "sink", "release_a", "release_b"};
+    ast.sym mut symbol = {};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    fir.statement* call = proof_wide_call.find_call(body, context->closure[1]);
+    for (u32 mut i = 0; i < 2; i += 1) {
+        fir.operand item = fir.rvalue_operand(body, call->value, i);
+        assert(item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place));
+        assert(fir.local_at(body, item.place.local)->kind == fir.local_kind.lk_temp);
+    }
+    model.result normal = proof_env.prove(context);
+    assert(normal.outcome == model.outcome.violation);
+    assert(normal.reason == model.reason.released_source);
+    assert(normal.at.line == 9 && normal.at.col == 9);
+    assert(normal.related.line == (reverse ? 2 : 1));
+    proof_wide_call.pad(context, &symbol, 1, model.MAX_FRAME_SLOTS + 3);
+    model.result wide = proof_env.prove(context);
+    proof_wide_call.same_verdict(wide, normal);
 }
 
 fn an_unsupported_temporary_can_follow_a_proved_abort(bool aborts) void {
@@ -175,6 +221,21 @@ fn span_result(bool supported, bool stale) void {
         assert(verdict.outcome == model.outcome.proved && verdict.reason == model.reason.none);
         return;
     }
+    check_span_diagnostic(verdict, stale, false);
+    // The combined width includes the suspended caller and the callee result slot.
+    fir.func mut* callee = &context->bodies[1];
+    u32 remaining = model.MAX_FRAME_SLOTS - fir.local_count(context->closure[0]);
+    while (fir.local_count(callee) < remaining) {
+        fir.local_add(callee, callee->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    check_span_diagnostic(proof_env.prove(context), stale, false);
+    fir.local_add(callee, callee->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    check_span_diagnostic(proof_env.prove(context), stale, true);
+}
+
+fn check_span_diagnostic(model.result verdict, bool stale, bool too_wide) void {
     assert(str.ends_with(verdict.at.file, "main.ft") && verdict.at.line == 6);
     if (stale) {
         assert(verdict.outcome == model.outcome.violation);
@@ -182,12 +243,41 @@ fn span_result(bool supported, bool stale) void {
         assert(verdict.at.col == 27);
     } else {
         assert(verdict.outcome == model.outcome.incomplete);
-        assert(verdict.reason == model.reason.unsupported);
-        assert(verdict.at.col == 26);
+        assert(verdict.reason == (too_wide ? model.reason.limit : model.reason.unsupported));
+        assert(verdict.at.col == 26 && verdict.related.line == 0);
     }
 }
 
+fn unsupported_owner_result() void {
+    string[7] lines = {
+        "fn make(i32@ view) i32 mut@ own { return new(i32, 1); }",
+        "fn main() i32 {",
+        "    i32@ view = {};",
+        "    i32 mut@ own owner = make(view);",
+        "    del(owner);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "make"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    model.result rejected = proof_env.prove(context);
+    assert(rejected.outcome == model.outcome.incomplete);
+    assert(rejected.reason == model.reason.unsupported && rejected.at.line == 1);
+    fir.func mut* callee = &context->bodies[1];
+    u32 remaining = model.MAX_FRAME_SLOTS - fir.local_count(context->closure[0]);
+    while (fir.local_count(callee) <= remaining) {
+        fir.local_add(callee, context->closure[0]->ty->elem, fir.local_kind.lk_temp, null,
+            diag.loc{});
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result limited = proof_env.prove(context);
+    assert(limited.outcome == model.outcome.incomplete);
+    assert(limited.reason == model.reason.limit && limited.at.line == 4 && limited.at.col == 30);
+}
+
 fn main() i32 {
+    unsupported_owner_result();
     aborting_call(false, false, true);
     aborting_call(false, true, true);
     aborting_call(true, false, true);
@@ -199,6 +289,8 @@ fn main() i32 {
     consuming_call(false);
     consuming_call(true);
     stale_span_precedes_a_later_unsupported_read();
+    first_held_transfer(false);
+    first_held_transfer(true);
     remaining_arguments_precede_held_transfers(true);
     remaining_arguments_precede_held_transfers(false);
     an_unsupported_temporary_can_follow_a_proved_abort(true);

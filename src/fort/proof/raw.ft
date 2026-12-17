@@ -21,7 +21,7 @@ struct cell {
 }
 
 struct frame {
-    cell[model.MAX_LOCALS] slots;
+    cell mut@ slots;
 }
 
 struct source {
@@ -43,6 +43,8 @@ struct state {
     bool mut@ checked;
     model.overwrite_facts overwrites;
     u64 depth;
+    u32 live_slots;
+    u32 row_work;
     u32 issued;
     u32 steps;
     retry mut* progress;
@@ -255,6 +257,13 @@ fn operand(fir.func* body, fir.operand item, frame mut* current, state mut* flow
     return scalar(ty) || fail(flow, model.reason.unsupported, at, false);
 }
 
+fn transfer_argument(state mut* flow, access.fact actual, types.node* target, diag.loc at) bool {
+    if (target->is_own) {
+        return owner_source(flow, actual, target, at);
+    }
+    return actual.source == 0 || live(flow, actual, at);
+}
+
 fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     state mut* flow, diag.loc at, access.fact mut* returned) bool {
     if (value.callee != fir.callee_kind.cl_fn) {
@@ -272,8 +281,15 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         return fail(flow, model.reason.missing_summary, at, false);
     }
     types.node* signature = bodies[index]->ty;
+    if (!model.charge_rows(&flow->row_work, value.ops_len)) {
+        return fail(flow, model.reason.limit, at, false);
+    }
     bool transfers_owner = owner_signature(signature);
-    access.fact[model.MAX_LOCALS] mut arguments = {};
+    // Each frame also needs a result slot. Check the reads even when no frame can fit.
+    bool oversized = value.ops_len >= model.MAX_FRAME_SLOTS;
+    access.fact mut@ own arguments = new(access.fact, oversized ? 0 : value.ops_len);
+    defer del(arguments);
+    model.result mut transfer_failure = {};
     u32 mut i = 0;
     while (i < value.ops_len) {
         types.node* target = signature->params[i];
@@ -292,27 +308,40 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         // A direct temporary already holds the evaluated argument.
         bool held = item.kind != fir.operand_kind.ok_const && model.direct(body, item.place) &&
             fir.local_at(body, item.place.local)->kind == fir.local_kind.lk_temp;
-        if (!operand(body, item, current, flow, argument_at, !held, &arguments[i])) {
+        access.fact mut argument = {};
+        if (!operand(body, item, current, flow, argument_at, !held, &argument)) {
             return false;
+        }
+        if (!oversized) {
+            arguments[i] = argument;
+        } else if (transfer_failure.reason == model.reason.none && argument.source != 0) {
+            // Reads cannot retire a source. Delay the first failed transfer until all reads finish.
+            model.result before = flow->result;
+            if (!transfer_argument(flow, argument, target, at)) {
+                transfer_failure = flow->result;
+                flow->result = before;
+            }
         }
         i += 1;
     }
+    if (transfer_failure.reason != model.reason.none) {
+        transfer_failure.source = flow->result.source;
+        flow->result = transfer_failure;
+        return false;
+    }
+    if (oversized) {
+        return fail(flow, model.reason.limit, at, false);
+    }
     // Check each transfer after the explicit argument reads.
     for (u32 mut j = 0; j < value.ops_len; j += 1) {
-        types.node* target = signature->params[j];
-        access.fact actual = arguments[j];
-        if (target->is_own) {
-            if (!owner_source(flow, actual, target, at)) {
-                return false;
-            }
-        } else if (actual.source != 0 && !live(flow, actual, at)) {
+        if (!transfer_argument(flow, arguments[j], signature->params[j], at)) {
             return false;
         }
     }
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
     }
-    return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
+    return execute(bodies, index, arguments[..], flow, returned, at);
 }
 
 fn value(fir.func*@ bodies, fir.func* body, fir.rvalue expression, types.node* target,
@@ -489,10 +518,19 @@ fn charge_switch_arms(state mut* flow, u32 count, diag.loc at) bool {
 }
 
 fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow,
-    access.fact mut* returned) bool {
+    access.fact mut* returned, diag.loc at) bool {
     fir.func* body = bodies[index];
+    if (flow->visiting[index]) {
+        return fail(flow, model.reason.unsupported, model.location(body), false);
+    }
+    u32 locals = fir.local_count(body);
+    if (!model.charge_rows(&flow->row_work, locals) ||
+        !model.reserve_slots(&flow->live_slots, locals)) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    defer { flow->live_slots -= locals; }
     bool returns_owner = body->ty->elem->is_own;
-    if (flow->visiting[index] || (returns_owner && !owner_signature(body->ty))) {
+    if (returns_owner && !owner_signature(body->ty)) {
         return fail(flow, model.reason.unsupported, model.location(body), false);
     }
     u32 boundary = flow->issued;
@@ -502,8 +540,9 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         flow->depth -= 1;
         flow->visiting[index] = false;
     }
-    frame mut* own current = new(frame);
-    defer del(current);
+    cell mut@ own slots = new(cell, locals);
+    defer del(slots);
+    frame mut current = {slots[..]};
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
@@ -513,14 +552,14 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
         if (local_at->kind != fir.local_kind.lk_named) {
-            current->slots[i].active = true;
-            current->slots[i].created =
+            current.slots[i].active = true;
+            current.slots[i].created =
                 local_at->kind == fir.local_kind.lk_param && local_at->sym != null
                     ? local_at->sym->decl : local_at->loc;
         }
         if (cast(i, u64) > 0 && cast(i, u64) <= arguments.len) {
-            current->slots[i].initialized = true;
-            current->slots[i].value = arguments[i - 1];
+            current.slots[i].initialized = true;
+            current.slots[i].value = arguments[i - 1];
         }
         i += 1;
     }
@@ -533,7 +572,7 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         u32 statements = fir.block_statement_count(body, block);
         while (i < statements) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, current, flow)) {
+            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, &current, flow)) {
                 return false;
             }
             record_checked(flow, body, block, i);
@@ -544,22 +583,22 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
             return false;
         }
         if (term.kind == fir.term_kind.tk_return) {
-            if (body->ty->elem->kind != types.type_kind.k_void && !available(current, 0)) {
+            if (body->ty->elem->kind != types.type_kind.k_void && !available(&current, 0)) {
                 return fail(flow, model.reason.unavailable, term.loc, false);
             }
-            access.fact result = current->slots[0].value;
+            access.fact result = current.slots[0].value;
             if (returns_owner) {
                 if (!owner_source(flow, result, body->ty->elem, term.loc)) {
                     return false;
                 }
-                current->slots[0].value = access.fact{};
+                current.slots[0].value = access.fact{};
             }
             i = 0;
             while (i < fir.local_count(body)) {
-                if (fir.local_at(body, i)->ty->is_own && current->slots[i].value.source != 0) {
+                if (fir.local_at(body, i)->ty->is_own && current.slots[i].value.source != 0) {
                     return fail(flow, model.reason.owner_obligation, term.loc, true);
                 }
-                retire_local(flow, current->slots[i].storage, term.loc);
+                retire_local(flow, current.slots[i].storage, term.loc);
                 i += 1;
             }
             // Check the held result after the deferred operations and the end of the frame.
@@ -585,10 +624,10 @@ fn execute(fir.func*@ bodies, u64 index, access.fact@ arguments, state mut* flow
         }
         u32 mut next = term.target;
         if (term.kind == fir.term_kind.tk_check_overwrite) {
-            if (!model.direct(body, term.place) || !available(current, term.place.local)) {
+            if (!model.direct(body, term.place) || !available(&current, term.place.local)) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
-            if (current->slots[term.place.local].value.source != 0) {
+            if (current.slots[term.place.local].value.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
             model.record_overwrite(flow->overwrites, body, block);
@@ -633,9 +672,9 @@ fn walk_with_retry(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
     flow->checked = checked[..];
     flow->overwrites = facts;
     flow->progress = progress;
-    access.fact[1] arguments = {};
+    access.fact@ arguments = {};
     access.fact mut returned = {};
-    if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
+    if (!execute(bodies, entry, arguments, flow, &returned, model.location(bodies[entry]))) {
         return flow->result;
     }
     u64 mut i = 0;

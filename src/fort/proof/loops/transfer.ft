@@ -170,6 +170,8 @@ fn storage(fir.func* body, fir.statement* stmt, state.frame mut* flow, u32 block
         if (starts && flow->object_ended) {
             return model.missing(model.reason.unsupported, stmt->loc);
         }
+        // The verified root has at most one container. Keep its slot after its lifetime ends.
+        flow->container_slot = slot;
         flow->field = state.cell{.active = starts};
         if (!starts) {
             flow->object_ended = true;
@@ -190,7 +192,8 @@ fn assign(fir.func* body, fir.statement* stmt, state.frame mut* flow,
     if (state.object_reference(ty) || stmt->value.kind == fir.rvalue_kind.rv_call ||
         (model.borrowed(ty) && field.selects(body, selected))) {
         bool mut written = false;
-        return field.apply(body, body, stmt, flow, known, work, saved_visits, 1, &written);
+        return field.apply(body, body, stmt, flow, known, work, saved_visits,
+            field.live_frames{1, fir.local_count(body)}, &written);
     }
     if (state.structure(ty) && model.direct(body, selected)) {
         if (!flow->slots[selected.local].active || !flow->field.active) {
@@ -211,7 +214,8 @@ fn assign(fir.func* body, fir.statement* stmt, state.frame mut* flow,
         stmt->value.ops_len == 1 &&
         field.selects(body, fir.rvalue_operand(body, stmt->value, 0).place)) {
         bool mut written = false;
-        return field.apply(body, body, stmt, flow, known, work, saved_visits, 1, &written);
+        return field.apply(body, body, stmt, flow, known, work, saved_visits,
+            field.live_frames{1, fir.local_count(body)}, &written);
     }
     if (!model.direct(body, selected)) {
         if (!model.scalar(ty)) {

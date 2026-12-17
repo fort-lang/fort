@@ -1,5 +1,6 @@
 /// Proposes finite code results and checks each boolean input against the verified helper body.
 import fort.ast;
+import fort.diag;
 import fort.fir;
 import fort.proof.boolean;
 import fort.proof.model;
@@ -65,11 +66,16 @@ fn code(fir.func* body, fir.operand item, slot@ slots) ast.sym* {
 /// Inference follows definitions. It does not prove that the helper has no memory effects.
 fn guess(fir.func* body, u32 input, model.summary_budget mut* work,
     visits.table mut* scratch) ast.sym* {
-    if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
+    u32 locals = fir.local_count(body);
+    diag.loc at = model.location(body);
+    if (!model.charge_summary(work, body->ty->params.len, at) ||
+        !model.charge_summary_rows(work, locals, at)) {
         return null;
     }
-    slot[model.MAX_LOCALS] mut slots = {};
-    u8[model.MAX_LOCALS] mut values = {};
+    slot mut@ own slots = new(slot, locals);
+    defer del(slots);
+    u8 mut@ own values = new(u8, locals);
+    defer del(values);
     boolean.seed(body, input, values[..]);
     visits.trace mut walked = visits.summary_trace(scratch, body, work);
     if (work->exhausted) {
@@ -124,6 +130,9 @@ fn guess(fir.func* body, u32 input, model.summary_budget mut* work,
 
 fn suggest_limited(fir.func* body, model.summary_budget mut* work,
     visits.table mut* scratch) candidate {
+    if (fir.local_count(body) > model.MAX_FRAME_SLOTS) {
+        return candidate{.body = body};
+    }
     if (!model.charge_summary(work, 1 + body->ty->params.len, model.location(body))) {
         return candidate{.body = body};
     }
@@ -209,11 +218,16 @@ fn statement(fir.func* body, fir.statement* stmt, slot mut@ slots, u8 mut@ value
 /// Each case must match its return edge. No candidate can omit a reaching boolean value.
 fn check_case(fir.func* body, u32 input, ast.sym* expected,
     model.summary_budget mut* work, visits.table mut* scratch) validation {
-    if (!model.charge_summary(work, 2 * body->ty->params.len, model.location(body))) {
+    u32 locals = fir.local_count(body);
+    diag.loc at = model.location(body);
+    if (!model.charge_summary(work, 2 * body->ty->params.len, at) ||
+        !model.charge_summary_rows(work, locals, at)) {
         return validation{.verdict = model.missing(model.reason.limit, work->at), .input = input};
     }
-    slot[model.MAX_LOCALS] mut slots = {};
-    u8[model.MAX_LOCALS] mut values = {};
+    slot mut@ own slots = new(slot, locals);
+    defer del(slots);
+    u8 mut@ own values = new(u8, locals);
+    defer del(values);
     boolean.seed(body, input, values[..]);
     u32 mut i = 1;
     while (cast(i, u64) <= body->ty->params.len) {
@@ -280,6 +294,9 @@ fn validate_cases(fir.func* body, candidate proposed, case_row mut* recorded,
     if (proposed.body != body) {
         return validation{.verdict = model.missing(model.reason.body_identity,
             model.location(body))};
+    }
+    if (fir.local_count(body) > model.MAX_FRAME_SLOTS) {
+        return validation{.verdict = model.missing(model.reason.limit, model.location(body))};
     }
     if (!model.charge_summary(work, 1 + body->ty->params.len, model.location(body))) {
         return validation{.verdict = model.missing(model.reason.limit, work->at)};

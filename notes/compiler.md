@@ -2046,14 +2046,44 @@ came here.
   Check the later input cases when one case returns an empty function value.
   These fallbacks cannot defer a caller. Check other cases and members of the same component.
   Proof tables use the exact size of the verified closure.
-  The replay frame limit includes the entry frame. Report the limit at the next call.
+  A live frame uses the local count of its verified body. A call uses its checked parameter count.
+  The entry and suspended callers count toward the limits of 64 frames and 16,384 live slots.
+  Report each limit at the entry or call that requires the frame. Release the charge on return.
+  Field summary signatures retain their independent limit of 255 parameters.
+  Standalone field inference and validation reject a body above 16,384 slots.
+  The scheduler can check the ordered operations of a larger body without scanning its local row.
+  This relation requires replay. A reached call checks the arguments before it reports the limit.
+  For a reachable helper that requires field replay, keep the first unsupported local.
+  Report that local only after replay checks the arguments and reserves the frame.
+  For a body that fits alone, standalone validation checks the local types immediately.
+  The scheduler does the same for an uncalled helper.
+  After a successful entry proof, the scheduler checks helpers that still require replay.
+  The row-work budget allows 16,777,216 logical slot visits per replay or summary phase.
+  One visit covers a fixed number of columns and scans for one slot.
+  Charge frame setup, argument rows, nullness copies, and counted span scratch use.
+  Field replay also limits temporary retirement scans to 4,194,304 local visits.
+  Each retirement scan charges its row width before it reads the row.
+  The nullness alternatives keep separate rows. Their live saved rows have a 65,536-slot limit.
+  Loop candidates keep at most 512 rows and 131,072 cells. A search reads at most that many cells.
+  Inference and validation each do at most 513 searches. Each check first validates the row shape.
+  Replay writes only to its own row.
   Raw replay allocates one visiting flag and one checked flag per verified body.
-  The closure size and the limit of 64 live frames are independent.
-  Raw and span replay check each argument read before they advance to the next argument.
+  Frame and slot limits apply to active calls.
+  Scalar, field, raw and span replay check direct call arguments in FIR order.
+  A call with 16,384 or more arguments cannot fit its result slot.
+  Charge the argument scan and check each read without storing a parameter row.
+  For oversized calls, raw and span replay keep the first failed transfer until the reads finish.
+  Report a failed read before a failed transfer. Report a failed transfer before the frame limit.
+  A delayed transfer failure keeps the origin of the last successful indirect read.
+  Executable span replay charges each scalar foreign argument once before the first read.
+  A checked exit status costs one visit.
+  A foreign call without arguments uses no argument slots.
+  A field prefix without a selected relation charges its own argument scan.
+  A projected scalar store uses that scan and checks the destination before and after the call.
+  The frame and live slot limits apply after the reads and before replay checks callee locals.
   An executable record borrow names one inline record in a checked global.
   The callee's parameter slot keeps the source and byte window of that record.
   Replay checks the scalar field inside the record and gives the load an unknown value.
-  The frame limit applies after these checks and before replay checks callee locals.
   A diagnostic uses the actual's source location when the lowerer records it.
   Span replay checks the result slot type at the call after it checks the frame limit.
   Replay checks support for a temporary type when it reaches the operation that needs the type.

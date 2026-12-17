@@ -84,9 +84,6 @@ fn verify(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) preflight {
         if (!signature_holds(body) || fir.block_count(body) == 0) {
             return preflight{false, model.missing(model.reason.invalid_fir, diag.loc{})};
         }
-        if (fir.local_count(body) > model.MAX_LOCALS) {
-            return preflight{false, model.missing(model.reason.limit, diag.loc{})};
-        }
         u64 mut j = 0;
         while (j < i) {
             if (bodies[j]->sym == body->sym || bodies[j] == body) {
@@ -537,8 +534,8 @@ fn check_unreplayed_bodies(diagnostic_search* scan, bool@ replayed,
 }
 
 // Keep validation results until the ready queue drains.
-fn check_ready(fir.func* body, bool field_candidate, bool scalar_calls, schedule.graph* edges,
-    field_summary.relation mut@ fields,
+fn check_ready(fir.func* body, bool field_candidate, bool called, bool scalar_calls,
+    schedule.graph* edges, field_summary.relation mut@ fields,
     summary.relation mut@ known, u64 id, schedule.measurement mut* measured,
     recursion.case_row mut* recorded, model.summary_budget mut* work,
     visits.table mut* scratch, visits.cache mut* diagnostic_scratch,
@@ -557,13 +554,15 @@ fn check_ready(fir.func* body, bool field_candidate, bool scalar_calls, schedule
             measured->validations += 1;
             field_summary.validation mut checked =
                 field_summary.validate_operations_for_source(body, proposed, fields[..], known[..],
-                    work, scratch, field_summary.relation_source.published_summary);
+                    work, scratch, field_summary.relation_source.published_summary,
+                    called && !scalar);
             if (work->exhausted) {
                 return recursion.case_check{.verdict = checked.verdict};
             }
             if (checked.verdict.outcome == model.outcome.proved) {
                 fields[id] = field_summary.relation{.body = body,
-                    .needs_scalar_replay = checked.needs_scalar_replay};
+                    .needs_scalar_replay = checked.needs_scalar_replay,
+                    .deferred_local = checked.deferred_local};
                 signatures.record_published(field_arities, body->ty);
                 if (!scalar || needs_field_callee(edges, id, fields[..], known[..])) {
                     return recursion.case_check{.verdict = checked.verdict};
@@ -664,6 +663,9 @@ fn largest_summary_body(fir.func*@ bodies, u64 entry, bool field_mode,
 // The caller verifies the closure. Reaching facts remain private until the proof succeeds.
 fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
     schedule.measurement mut* measured) model.result {
+    if (fir.local_count(bodies[entry]) > model.MAX_FRAME_SLOTS) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
+    }
     model.overwrite_facts facts = {bodies[entry], reached};
     bool loop_mode = loops.selected(bodies[entry]);
     if (bodies.len == 1 && loop_mode) {
@@ -914,8 +916,8 @@ fn prove_summaries(fir.func*@ bodies, u64 entry, model.overwrite_facts facts,
             fir.func* body = bodies[id];
             bool candidate = field_mode &&
                 field_candidate(body, field_candidates, &candidate_storage);
-            recursion.case_check checked = check_ready(body, candidate, scalar_calls, edges,
-                fields[..], known[..], id, measured, &recorded[id], &work, scratch,
+            recursion.case_check checked = check_ready(body, candidate, called[id], scalar_calls,
+                edges, fields[..], known[..], id, measured, &recorded[id], &work, scratch,
                 diagnostic_scratch, &field_arities);
             if (work.exhausted) {
                 return summary_limit(earliest, id, checked.input, checked.verdict);
@@ -1100,6 +1102,9 @@ fn prove_executable(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
             return model.missing(model.reason.body_identity, model.location(bodies[i]));
         }
         i += 1;
+    }
+    if (fir.local_count(bodies[entry]) > model.MAX_FRAME_SLOTS) {
+        return model.missing(model.reason.limit, model.location(bodies[entry]));
     }
     return span.walk_entry(bodies, entry, globals, code);
 }

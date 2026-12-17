@@ -10,8 +10,12 @@ import fort.fir_verify;
 import fort.proof.foreign;
 import fort.proof.model;
 import fort.proof.program;
+import fort.proof.span;
+import fort.proof.visits;
+import fort.types;
 import lower_env;
 import modules_env;
+import proof_wide_call;
 import std.str;
 import std.strbuf;
 
@@ -425,7 +429,137 @@ fn checks_negative_values_give_no_range() void {
     }
 }
 
+fn replay_rows(program.input* prepared, u64 entry, u32 allowance, u32 charged) model.result {
+    fir.func*@ bodies = program.bodies(prepared);
+    u32 slots = fir.local_count(bodies[entry]);
+    bool mut@ own visiting = new(bool, bodies.len);
+    defer del(visiting);
+    bool mut@ own checked = new(bool, bodies.len);
+    defer del(checked);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    span.state mut* own flow = new(span.state);
+    defer {
+        types.table mut* own layouts = move(flow->layouts);
+        del(flow);
+        types.table_drop_made(move(layouts));
+    }
+    types.table mut* own created = types.table_make();
+    del(flow->layouts);
+    flow->layouts = move(created);
+    flow->visiting = visiting[..];
+    flow->checked = checked[..];
+    flow->visits = saved;
+    flow->globals = &prepared->initial;
+    flow->row_work = model.MAX_ROW_WORK - slots - allowance;
+    span.datum@ arguments = {};
+    span.datum mut returned = {};
+    bool complete = span.execute(bodies, entry, arguments, flow, &returned,
+        model.location(bodies[entry]));
+    assert(checked[entry] && flow->depth == 0 && flow->live_slots == 0);
+    assert(flow->row_work == model.MAX_ROW_WORK - allowance + charged);
+    if (complete) {
+        assert(!visiting[entry] && flow->result.termination != model.termination.none);
+        flow->result.outcome = model.outcome.proved;
+    }
+    return flow->result;
+}
+
+fn stopped_at_call(program.input* prepared, u64 entry, u32 allowance, u32 charged,
+    u32 line) void {
+    model.result limited = replay_rows(prepared, entry, allowance, charged);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.termination == model.termination.none && limited.related.line == 0);
+    fir.func* body = program.bodies(prepared)[entry];
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == line &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                proof_wide_call.same_location(limited.at, stmt->loc);
+                return;
+            }
+        }
+    }
+    panic("expected a call on the limited line");
+}
+
+fn foreign_scans_share_the_frame_budget() void {
+    string[8] lines = {
+        "extern fn scalar(i32 a, i32 b) i32;",
+        "extern fn zero() i32;",
+        "fn main() i32 {",
+        "    scalar(1, 2);",
+        "    i32 status = scalar(3, 4);",
+        "    zero();",
+        "    libc.exit(status);",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
+    model.result normal = program.prove_executable(prepared, entry);
+    assert(normal.termination == model.termination.process_exit && normal.at.line == 8);
+    proof_wide_call.same_verdict(replay_rows(prepared, entry, 5, 5), normal);
+    stopped_at_call(prepared, entry, 4, 4, 8);
+    stopped_at_call(prepared, entry, 3, 2, 6);
+    stopped_at_call(prepared, entry, 1, 0, 5);
+}
+
+fn foreign_read_needs_its_full_scan(bool terminal) void {
+    string[8] lines = {
+        "extern fn scalar(i32 a, i32 b) i32;",
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* stale = owner;",
+        "    del(owner);",
+        terminal ? "    libc._exit(*stale);" : "    scalar(1, *stale);",
+        terminal ? "" : "    libc.abort();",
+        "}",
+    };
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
+    model.result normal = program.prove_executable(prepared, entry);
+    assert(normal.outcome == model.outcome.violation);
+    assert(normal.reason == model.reason.released_source);
+    assert(normal.at.line == 7 && normal.related.line == 6);
+    u32 cost = terminal ? 1 : 2;
+    proof_wide_call.same_verdict(replay_rows(prepared, entry, cost, cost), normal);
+    stopped_at_call(prepared, entry, cost - 1, 0, 7);
+}
+
+fn calls_without_scans(bool unsupported) void {
+    string[2] lines = {
+        "extern fn scalar(i32 n, ...) i32;",
+        "extern fn zero() i32;",
+    };
+    string source = unsupported ? "fn main() i32 { scalar(1, 2); libc.abort(); }" :
+        "fn main() i32 { zero(); libc.abort(); }";
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = prepare_execution(context, prepared, lines[..], source, SHUTDOWN);
+    model.result normal = program.prove_executable(prepared, entry);
+    if (unsupported) {
+        assert(normal.reason == model.reason.unsupported);
+    } else {
+        assert(normal.termination == model.termination.abort);
+    }
+    proof_wide_call.same_verdict(replay_rows(prepared, entry, 0, 0), normal);
+}
+
 fn main() i32 {
+    foreign_scans_share_the_frame_budget();
+    foreign_read_needs_its_full_scan(false);
+    foreign_read_needs_its_full_scan(true);
+    calls_without_scans(false);
+    calls_without_scans(true);
     a_matching_declaration_needs_a_checked_identity();
     foreign_returns_preserve_owners_and_supply_unknown_scalars();
     the_first_bad_scalar_read_stops_the_call();

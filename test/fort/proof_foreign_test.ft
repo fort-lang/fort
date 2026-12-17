@@ -8,6 +8,9 @@ import fort.diag;
 import fort.fir;
 import fort.proof.foreign;
 import fort.proof.model;
+import fort.proof.replay;
+import fort.proof.summary;
+import fort.proof.visits;
 import proof_env;
 
 fn expect(string@ lines, model.outcome expected, model.reason why, u32 line) model.result {
@@ -24,6 +27,41 @@ fn expect(string@ lines, model.outcome expected, model.reason why, u32 line) mod
     verdict.related.file = "";
     verdict.source.file = "";
     return verdict;
+}
+
+fn foreign_row_budget(string@ lines, model.reason expected) void {
+    string[1] names = {"main"};
+    proof_env.env mut* own context = proof_env.make(lines, names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    fir.statement* call = call_declaration(&context->bodies[0]);
+    assert(call->value.callee == fir.callee_kind.cl_extern && call->value.ops_len > 0);
+    summary.relation@ known = {};
+    bool mut@ replayed = {};
+    bool mut@ own checks = new(bool, fir.block_count(body));
+    defer del(checks);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    u32 width = fir.local_count(body) + call->value.ops_len;
+    replay.entry_work mut work = {.rows = model.MAX_ROW_WORK - width};
+    model.result checked = replay.walk_case_work(body, known, 0, checks[..], &work,
+        replayed, saved);
+    assert(checked.reason == expected && work.rows == model.MAX_ROW_WORK);
+    if (expected == model.reason.none) {
+        assert(checked.outcome == model.outcome.proved);
+    } else if (expected == model.reason.released_source) {
+        assert(checked.outcome == model.outcome.violation && checked.related.line == 7);
+        assert(checked.at.line == 8 && checked.at.col > call->loc.col);
+    } else {
+        assert(checked.outcome == model.outcome.incomplete && checked.at.line == call->loc.line);
+    }
+
+    work = replay.entry_work{.rows = model.MAX_ROW_WORK - width + 1};
+    model.result limited = replay.walk_case_work(body, known, 0, checks[..], &work,
+        replayed, saved);
+    assert(limited.outcome == model.outcome.incomplete && limited.reason == model.reason.limit);
+    assert(limited.at.line == call->loc.line && limited.at.col == call->loc.col);
+    assert(limited.related.line == 0 && work.rows == model.MAX_ROW_WORK - call->value.ops_len + 1);
 }
 
 fn a_live_borrow_needs_no_foreign_body() void {
@@ -59,6 +97,7 @@ fn empty_and_scalar_arguments_need_no_source() void {
         "}",
     };
     expect(scalar[..], model.outcome.proved, model.reason.none, 0);
+    foreign_row_budget(scalar[..], model.reason.none);
     string[8] copied = {
         "import extern;",
         "extern fn read(i32* value, i32 number) i32;",
@@ -70,6 +109,7 @@ fn empty_and_scalar_arguments_need_no_source() void {
         "",
     };
     expect(copied[..], model.outcome.proved, model.reason.none, 0);
+    foreign_row_budget(copied[..], model.reason.none);
 }
 
 fn a_released_argument_keeps_its_release_location() void {
@@ -87,6 +127,7 @@ fn a_released_argument_keeps_its_release_location() void {
     string[1] names = {"main"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
+    foreign_row_budget(lines[..], model.reason.released_source);
     model.result verdict = proof_env.prove(context);
     assert(verdict.outcome == model.outcome.violation);
     assert(verdict.reason == model.reason.released_source);
@@ -283,6 +324,7 @@ fn variable_arguments_and_other_types_stay_incomplete() void {
         "}",
     };
     expect(variable[..], model.outcome.incomplete, model.reason.unsupported, 4);
+    foreign_row_budget(variable[..], model.reason.unsupported);
     string[5] wide = {
         "import extern;",
         "extern fn read(u64 number) i32;",

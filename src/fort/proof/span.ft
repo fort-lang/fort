@@ -54,7 +54,7 @@ struct projected_body {
 struct frame {
     u64 body_index;
     u32 statement;
-    cell[model.MAX_LOCALS] slots;
+    cell mut@ slots;
 }
 
 struct source {
@@ -79,6 +79,8 @@ struct state {
     u64 depth;
     ast.sym* status_accessor;
     u32 status_storage;
+    u32 live_slots;
+    u32 row_work;
     u32 issued;
     u32 steps;
     u32 writes;
@@ -926,6 +928,10 @@ fn exit_owners(state mut* flow, diag.loc at) bool {
     return true;
 }
 
+fn charge_arguments(state mut* flow, u32 count, diag.loc at) bool {
+    return model.charge_rows(&flow->row_work, count) || fail(flow, model.reason.limit, at, false);
+}
+
 fn terminal_call(fir.func* body, fir.rvalue value, frame mut* current, state mut* flow,
     diag.loc at) bool {
     model.termination ending = terminal_kind(flow->globals->checked, value);
@@ -933,6 +939,9 @@ fn terminal_call(fir.func* body, fir.rvalue value, frame mut* current, state mut
         return fail(flow, model.reason.unsupported, at, false);
     }
     if (ending == model.termination.process_exit) {
+        if (!charge_arguments(flow, value.ops_len, at)) {
+            return false;
+        }
         fir.operand item = fir.rvalue_operand(body, value, 0);
         if (!foreign.scalar(fir.operand_type(body, item)) ||
             item.kind == fir.operand_kind.ok_move) {
@@ -980,7 +989,8 @@ fn scalar_foreign_call(fir.func* body, fir.rvalue value, frame mut* current, sta
             return fail(flow, model.reason.unsupported, at, false);
         }
     }
-    if (!checked_scalar_symbol(flow, value.callee_sym, at)) {
+    if (!checked_scalar_symbol(flow, value.callee_sym, at) ||
+        !charge_arguments(flow, value.ops_len, at)) {
         return false;
     }
     for (u32 mut i = 0; i < value.ops_len; i += 1) {
@@ -1019,11 +1029,14 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (index == bodies.len || cast(value.ops_len, u64) != bodies[index]->ty->params.len) {
         return fail(flow, model.reason.missing_summary, at, false);
     }
-    if (value.ops_len > model.MAX_LOCALS) {
-        return fail(flow, model.reason.limit, at, false);
+    if (!charge_arguments(flow, value.ops_len, at)) {
+        return false;
     }
-    datum mut@ own arguments = new(datum, value.ops_len);
+    // Each frame also needs a result slot. Check the reads even when no frame can fit.
+    bool oversized = value.ops_len >= model.MAX_FRAME_SLOTS;
+    datum mut@ own arguments = new(datum, oversized ? 0 : value.ops_len);
     defer del(arguments);
+    model.result mut transfer_failure = {};
     u32 mut i = 0;
     while (i < value.ops_len) {
         types.node* target = bodies[index]->ty->params[i];
@@ -1040,14 +1053,34 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
         // A direct temporary already holds the evaluated argument.
         bool held = actual.kind != fir.operand_kind.ok_const && model.direct(body, actual.place) &&
             fir.local_at(body, actual.place.local)->kind == fir.local_kind.lk_temp;
-        if (!read_operand(body, actual, current, flow, argument_at, !held, &arguments[i])) {
+        datum mut argument = {};
+        if (!read_operand(body, actual, current, flow, argument_at, !held, &argument)) {
             return false;
         }
-        if (record && !record_window(flow, arguments[i].header.reference, target->elem,
+        if (record && !record_window(flow, argument.header.reference, target->elem,
             argument_at)) {
             return false;
         }
+        if (!oversized) {
+            arguments[i] = argument;
+        } else if (transfer_failure.reason == model.reason.none &&
+            argument.header.reference.source != 0) {
+            // Reads cannot retire a source. Delay the first failed transfer until all reads finish.
+            model.result before = flow->result;
+            if (!use_value(flow, argument, at)) {
+                transfer_failure = flow->result;
+                flow->result = before;
+            }
+        }
         i += 1;
+    }
+    if (transfer_failure.reason != model.reason.none) {
+        transfer_failure.source = flow->result.source;
+        flow->result = transfer_failure;
+        return false;
+    }
+    if (oversized) {
+        return fail(flow, model.reason.limit, at, false);
     }
     // The transfer needs live sources after the remaining argument reads.
     for (u32 mut j = 0; j < value.ops_len; j += 1) {
@@ -1058,11 +1091,7 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     if (flow->depth >= model.MAX_FRAMES) {
         return fail(flow, model.reason.limit, at, false);
     }
-    types.node* returned_type = bodies[index]->ty->elem;
-    if (!slot_type(flow, returned_type) || record_borrow(returned_type)) {
-        return fail(flow, model.reason.unsupported, at, false);
-    }
-    return execute(bodies, index, arguments[0..value.ops_len], flow, returned);
+    return execute(bodies, index, arguments[..], flow, returned, at);
 }
 
 fn status_address(state mut* flow, fir.rvalue expression, types.node* target, diag.loc at,
@@ -1646,7 +1675,7 @@ fn repeat_exact(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate
 }
 
 fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
-    induction.checked_path* path, frame mut* current, state mut* flow) bool {
+    bool exact, bool@ assigned, frame mut* current, state mut* flow) bool {
     diag.loc at = fir.block_at(body, head)->term.loc;
     u32 storage = current->slots[plan.index].storage;
     datum start = read_slot(current, flow, plan.index);
@@ -1657,7 +1686,7 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
     if (!start.known || !count.known || start.integer >= count.integer) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    if (path->exact) {
+    if (exact) {
         return repeat_exact(bodies, body, head, plan, current, flow, start.integer, count.integer);
     }
     if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
@@ -1676,7 +1705,7 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
     }
     // Only the index and stable inputs keep numeric facts at the inductive head.
     for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
-        if (path->assigned[local]) {
+        if (assigned[local]) {
             flow->sources[current->slots[local].storage].value = datum{};
         }
     }
@@ -1705,9 +1734,21 @@ fn boolean_target(fir.func* body, fir.terminator* term, bool yes) u32 {
 }
 
 fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
-    datum mut* returned) bool {
+    datum mut* returned, diag.loc at) bool {
     fir.func* body = bodies[index];
-    if (flow->visiting[index] || body->ty->elem->is_own) {
+    if (flow->visiting[index]) {
+        return fail(flow, model.reason.unsupported, model.location(body), false);
+    }
+    u32 locals = fir.local_count(body);
+    if (!model.charge_rows(&flow->row_work, locals) ||
+        !model.reserve_slots(&flow->live_slots, locals)) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    defer { flow->live_slots -= locals; }
+    if (!slot_type(flow, body->ty->elem) || record_borrow(body->ty->elem)) {
+        return fail(flow, model.reason.unsupported, at, false);
+    }
+    if (body->ty->elem->is_own) {
         return fail(flow, model.reason.unsupported, model.location(body), false);
     }
     flow->depth += 1;
@@ -1716,9 +1757,9 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     flow->checked[index] = true;
     u32 boundary = flow->issued;
     u32 writes = flow->writes;
-    frame mut* own current = new(frame);
-    defer del(current);
-    current->body_index = index;
+    cell mut@ own slots = new(cell, locals);
+    defer del(slots);
+    frame mut current = {.slots = slots[..], .body_index = index};
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         fir.local* local_at = fir.local_at(body, i);
@@ -1727,15 +1768,15 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             return fail(flow, model.reason.unsupported, local_at->loc, false);
         }
         if (local_at->kind != fir.local_kind.lk_named) {
-            current->slots[i].active = true;
+            current.slots[i].active = true;
             // A proved abort can leave a temporary's assignment unreachable.
             if (supported && local_at->ty->kind != types.type_kind.k_void &&
-                !fresh(flow, local_at->ty, false, local_at->loc, &current->slots[i].storage)) {
+                !fresh(flow, local_at->ty, false, local_at->loc, &current.slots[i].storage)) {
                 return false;
             }
         }
         if (i > 0 && cast(i, u64) <= arguments.len) {
-            u32 identity = current->slots[i].storage;
+            u32 identity = current.slots[i].storage;
             flow->sources[identity].initialized = true;
             flow->sources[identity].value = arguments[i - 1];
         }
@@ -1749,7 +1790,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         i = 0;
         while (i < fir.block_statement_count(body, block)) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, current, flow)) {
+            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, &current, flow)) {
                 return false;
             }
             if (flow->result.termination != model.termination.none) {
@@ -1764,14 +1805,14 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         }
         if (term.kind == fir.term_kind.tk_return) {
             if (body->ty->elem->kind != types.type_kind.k_void) {
-                if (!available(current, flow, 0)) {
+                if (!available(&current, flow, 0)) {
                     return fail(flow, model.reason.unavailable, term.loc, false);
                 }
-                *returned = read_slot(current, flow, 0);
+                *returned = read_slot(&current, flow, 0);
             }
             i = 0;
             while (i < fir.local_count(body)) {
-                u32 identity = current->slots[i].storage;
+                u32 identity = current.slots[i].storage;
                 if (identity != 0) {
                     if (fir.local_at(body, i)->ty->is_own &&
                         flow->sources[identity].value.header.reference.source != 0) {
@@ -1803,9 +1844,9 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool)) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
             }
-            current->statement = term.stmt;
-            bool loaded = operand(body, term.cond, current, flow, term.loc, &condition);
-            current->statement = 0;
+            current.statement = term.stmt;
+            bool loaded = operand(body, term.cond, &current, flow, term.loc, &condition);
+            current.statement = 0;
             if (!loaded) {
                 return false;
             }
@@ -1815,10 +1856,16 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             u32 next = boolean_target(body, &term, condition.integer != 0);
             induction.candidate plan = induction.suggest(body, block);
             if (plan.valid && next == plan.enters) {
-                induction.checked_path path = induction.validate_with_marks(body, block,
-                    plan, &flow->visits->induction);
+                if (!model.charge_rows(&flow->row_work, locals)) {
+                    return fail(flow, model.reason.limit, term.loc, false);
+                }
+                bool mut@ own assigned = new(bool, locals);
+                defer del(assigned);
+                induction.checked_path path = induction.validate_with_marks(body, block, plan,
+                    &flow->visits->induction, assigned[..]);
                 if (path.valid) {
-                    if (!repeat_loop(bodies, body, block, plan, &path, current, flow)) {
+                    if (!repeat_loop(bodies, body, block, plan, path.exact, assigned[..],
+                        &current, flow)) {
                         return false;
                     }
                     if (flow->result.termination != model.termination.none) {
@@ -1840,11 +1887,11 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
                     return false;
                 }
             } else if (model.direct(body, term.place) &&
-                available(current, flow, term.place.local)) {
-                identity = current->slots[term.place.local].storage;
+                available(&current, flow, term.place.local)) {
+                identity = current.slots[term.place.local].storage;
             } else if (flow->globals == null) {
                 return fail(flow, model.reason.unsupported, term.loc, false);
-            } else if (!select_slot(body, term.place, current, flow, term.loc, &identity)) {
+            } else if (!select_slot(body, term.place, &current, flow, term.loc, &identity)) {
                 return false;
             }
             if (flow->sources[identity].value.header.reference.source != 0) {
@@ -1853,7 +1900,7 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             model.record_overwrite(flow->overwrites, body, block);
         } else if (term.kind == fir.term_kind.tk_check) {
             datum mut condition = {};
-            if (!check_operands(body, &term, current, flow, &condition)) {
+            if (!check_operands(body, &term, &current, flow, &condition)) {
                 return false;
             }
             if (!condition.known) {
@@ -1931,9 +1978,9 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     del(flow->layouts);
     flow->layouts = move(layouts);
     defer types.table_drop_made(move(flow->layouts));
-    datum[1] arguments = {};
+    datum@ arguments = {};
     datum mut returned = {};
-    if (!execute(bodies, entry, arguments[0..0], flow, &returned)) {
+    if (!execute(bodies, entry, arguments, flow, &returned, model.location(bodies[entry]))) {
         return flow->result;
     }
     if (flow->result.termination != model.termination.none) {

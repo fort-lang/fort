@@ -207,6 +207,52 @@ fn a_certificate_cannot_omit_or_reorder_writes() void {
         model.reason.invalid_candidate);
 }
 
+fn a_deferred_local_still_requires_the_full_candidate() void {
+    string[5] lines = {
+        "struct box { i32* view; }",
+        "fn update(box mut* target, i32* incoming) void {",
+        "    i32 n = 1;",
+        "    target->view = incoming;",
+        "}",
+    };
+    string[1] names = {"update"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    schedule.graph mut* own edges = schedule.make();
+    defer schedule.drop_made(move(edges));
+    assert(schedule.build(context->closure[..], edges));
+    fir.func* body = context->closure[0];
+    field_summary.relation@ fields = {};
+    summary.relation@ scalar = {};
+    field_summary.candidate mut proposed = inference.suggest(body, fields, scalar);
+    assert(proposed.complete && proposed.count == 4);
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    visits.table mut* scratch = visits.frame(saved, 0);
+    field_summary.relation_source source = field_summary.relation_source.published_summary;
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK,
+        .bodies = context->closure[..], .directory = edges->directory[..]};
+    field_summary.validation checked = field_summary.validate_operations_for_source(body,
+        proposed, fields, scalar, &work, scratch, source, true);
+    assert(checked.verdict.outcome == model.outcome.proved && checked.needs_scalar_replay);
+    assert(checked.deferred_local == fir.local_at(body, proposed.operations[0]->local));
+
+    // The trace now fits. Pay for the local row, the live marker and the initializer.
+    work.left = cast(fir.local_count(body), u64) + 3;
+    field_summary.validation short = field_summary.validate_operations_for_source(body,
+        proposed, fields, scalar, &work, scratch, source, true);
+    assert(work.exhausted && short.verdict.reason == model.reason.limit);
+    assert(short.stopped == proposed.operations[2] && short.verdict.at.line == 4);
+
+    work = model.summary_budget{.left = model.MAX_SUMMARY_WORK,
+        .bodies = context->closure[..], .directory = edges->directory[..]};
+    proposed.operations[2] = proposed.operations[3];
+    field_summary.validation changed = field_summary.validate_operations_for_source(body,
+        proposed, fields, scalar, &work, scratch, source, true);
+    assert(changed.verdict.reason == model.reason.invalid_candidate);
+    assert(changed.verdict.at.line == 4);
+}
+
 fn field_validation_uses_the_field_relation_first() void {
     string[2] lines = {
         "fn leaf() void {}",
@@ -634,7 +680,7 @@ fn field_signatures_index_the_checked_rows() void {
     assert(!signatures.contains(indexed, fields[..], never, &no_work, at));
     assert(!signatures.contains(indexed, fields[..], returns_value, &no_work, at));
     assert(!no_work.exhausted && indexed->inspected == 0 && indexed->queries.count == 0);
-    types.node*[model.MAX_LOCALS] mut wider_params = {};
+    types.node*[model.FIELD_ARITY_LIMIT] mut wider_params = {};
     for (u64 mut i = 0; i < wider_params.len; i += 1) {
         wider_params[i] = absent->params[0];
     }
@@ -775,11 +821,11 @@ fn field_signatures_index_the_checked_rows() void {
     }
 }
 
-fn an_unmodeled_effect_prevents_closure_proof() void {
+fn an_unmodeled_effect_prevents_closure_proof(bool scalar_call) void {
     string[14] lines = {
         "struct box { i32* view; }",
         "fn update(box mut* target, i32 mut* incoming) void {",
-        "    target->view = incoming;",
+        scalar_call ? "    target->view = incoming; visit(1);" : "    target->view = incoming;",
         "    *incoming = 7;",
         "}",
         "fn main() i32 {",
@@ -790,10 +836,10 @@ fn an_unmodeled_effect_prevents_closure_proof() void {
         "    del(owner);",
         "    return answer;",
         "}",
-        "",
+        "fn visit(i32 n) void {}",
     };
-    string[2] names = {"main", "update"};
-    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    string[3] names = {"main", "update", "visit"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[0..scalar_call ? 3 : 2]);
     defer proof_env.drop_made(move(context));
     model.result verdict = proof_env.prove(context);
     assert(verdict.outcome == model.outcome.incomplete);
@@ -1130,6 +1176,7 @@ fn main() i32 {
     a_callee_can_replace_an_empty_parameter();
     an_empty_parameter_rejects_at_the_container_access();
     a_certificate_cannot_omit_or_reorder_writes();
+    a_deferred_local_still_requires_the_full_candidate();
     field_validation_uses_the_field_relation_first();
     bool scalar = scalar_signatures_skip_field_lookup();
     an_empty_borrow_can_select_the_scalar_alternative();
@@ -1146,7 +1193,8 @@ fn main() i32 {
     exact_indexes_charge_only_used_rows_and_growth();
     scalar_index_checks_the_current_relation();
     field_signatures_index_the_checked_rows();
-    an_unmodeled_effect_prevents_closure_proof();
+    an_unmodeled_effect_prevents_closure_proof(false);
+    an_unmodeled_effect_prevents_closure_proof(true);
     missing_field_callees_prevent_proof();
     containing_storage_ends_before_its_source();
     replacing_a_stale_field_with_null_does_not_read_it();
