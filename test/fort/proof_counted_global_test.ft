@@ -76,22 +76,32 @@ fn expect(string@ lines, loop_path path, model.result expected, u32 line) void {
     }
 }
 
-fn check_exact() void {
-    model.result exited = {.outcome = model.outcome.proved,
-        .termination = model.termination.process_exit};
+fn check_buffers(string setup_line, string header, loop_path path, model.result expected,
+    u32 line) void {
     string[10] measured = {
         "struct cell { i32 fd; bool line_buffered; }",
         "cell[9] mut table = {};",
         "fn main() i32 {",
-        "    u64 count = 9;",
-        "    for (u64 mut index = 1; index < count; index++) {",
+        setup_line,
+        header,
         "        table[index].fd = -1;",
         "        table[index].line_buffered = false;",
         "    }",
         "    libc.exit(7);",
         "}",
     };
-    expect(measured[..], loop_path.exact, exited, 10);
+    expect(measured[..], path, expected, line);
+}
+
+fn check_exact() void {
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    check_buffers("    u64 count = 9;", "    for (u64 mut index = 1; index < count; index++) {",
+        loop_path.exact, exited, 10);
+    check_buffers("", "    for (u64 mut index = 1; index < 9; index++) {",
+        loop_path.exact, exited, 10);
+    check_buffers("", "    for (u64 mut index = 9; index < 9; index++) {",
+        loop_path.exact, exited, 10);
 
     string[14] counter = {
         "struct cell { i32 fd; i32* own owner; }",
@@ -129,6 +139,10 @@ fn check_exact() void {
 }
 
 fn check_stops() void {
+    model.result bounds = {.outcome = model.outcome.incomplete,
+        .reason = model.reason.missing_summary};
+    check_buffers("", "    for (u64 mut index = 1; index < 10; index++) {",
+        loop_path.exact, bounds, 7);
     string[9] past_end = {
         "struct cell { i32 fd; }",
         "cell[2] mut table = {};",
@@ -140,11 +154,15 @@ fn check_stops() void {
         "    libc.exit(7);",
         "}",
     };
-    expect(past_end[..], loop_path.exact, model.result{.outcome = model.outcome.incomplete,
-        .reason = model.reason.missing_summary}, 7);
+    expect(past_end[..], loop_path.exact, bounds, 7);
 
     model.result unsupported = {.outcome = model.outcome.incomplete,
         .reason = model.reason.unsupported};
+    // Each step copies 2 into the index. Only the first step advances it.
+    check_buffers("    u64 start = 1;",
+        "    for (u64 mut index = 1; index < 9; index = start + 1) {",
+        loop_path.refused, unsupported, 6);
+
     string[10] changed_bound = {
         "struct cell { i32 fd; }",
         "cell[2] mut table = {};",
