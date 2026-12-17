@@ -73,7 +73,7 @@ fn selected(fir.func* body) bool {
 }
 
 fn supported(fir.func* body) model.result {
-    if (fir.local_count(body) > model.MAX_LOCALS) {
+    if (fir.local_count(body) > model.MAX_FRAME_SLOTS) {
         return model.missing(model.reason.limit, model.location(body));
     }
     if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
@@ -164,17 +164,29 @@ fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bound
     if (shape.outcome != model.outcome.proved) {
         return shape;
     }
+    u32 locals = fir.local_count(body);
+    u64 width = cast(locals, u64);
+    if (locals == 0 || proposed->snapshots.len > cast(state.MAX_SNAPSHOT_CELLS, u64) ||
+        cast(proposed->len, u64) * width > proposed->snapshots.len) {
+        return model.missing(model.reason.invalid_candidate, at);
+    }
+    state.cell@ snapshots = proposed->snapshots[..];
     u32 mut i = 0;
     while (i < proposed->len) {
         state.entry* item = &proposed->entries[i];
-        if (item->block >= fir.block_count(body) || !state.coherent(body, &item->before) ||
-            !valid_anchors(body, &item->before)) {
+        state.cell@ row = item->before.slots;
+        u64 first = cast(i, u64) * width;
+        if (item->block >= fir.block_count(body) || row.len != width ||
+            &row[0] != &snapshots[first] ||
+            !state.coherent(body, &item->before) || !valid_anchors(body, &item->before)) {
             return model.missing(model.reason.invalid_candidate, at);
         }
         i += 1;
     }
-    state.frame mut flow = {};
-    u32 mut index = state.find(proposed, 0, &flow, fir.local_count(body));
+    state.cell mut@ own slots = new(state.cell, locals);
+    defer del(slots);
+    state.frame mut flow = {.slots = slots[..], .row_work = locals};
+    u32 mut index = state.find(proposed, 0, &flow, locals);
     if (index == proposed->len) {
         return model.missing(model.reason.invalid_candidate, at);
     }
@@ -200,7 +212,7 @@ fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bound
         if (target == fir.block_count(body)) {
             break;
         }
-        index = state.find(proposed, target, &flow, fir.local_count(body));
+        index = state.find(proposed, target, &flow, locals);
         if (index == proposed->len) {
             return model.missing(model.reason.invalid_candidate,
                 fir.block_at(body, cursor)->term.loc);
@@ -247,6 +259,7 @@ fn prove_checks(fir.func* body, field_summary.relation@ known, model.overwrite_f
 
 fn drop_candidate(state.candidate mut* own proposed) void {
     del(proposed->entries);
+    del(proposed->snapshots);
     del(proposed);
 }
 

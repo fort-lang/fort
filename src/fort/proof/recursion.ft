@@ -119,11 +119,23 @@ fn called_origin(fir.func* body, fir.rvalue call, u8@ values, summary.relation@ 
 fn guess(fir.func* body, u32 input, summary.relation@ proposed,
     model.summary_budget mut* work, visits.table mut* scratch, case_queue* cases,
     model.relation_index mut* indexes) origin_fact {
-    if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
+    diag.loc at = model.location(body);
+    if (!model.charge_summary(work, body->ty->params.len, at)) {
         return origin_fact{};
     }
-    origin_fact[model.MAX_LOCALS] mut origins = {};
-    u8[model.MAX_LOCALS] mut values = {};
+    u32 locals = fir.local_count(body);
+    if (locals > model.MAX_FRAME_SLOTS) {
+        work->exhausted = true;
+        work->at = at;
+        return origin_fact{};
+    }
+    if (!model.charge_summary_rows(work, locals, at)) {
+        return origin_fact{};
+    }
+    origin_fact mut@ own origins = new(origin_fact, locals);
+    defer del(origins);
+    u8 mut@ own values = new(u8, locals);
+    defer del(values);
     boolean.seed(body, input, values[..]);
     u32 mut i = 1;
     while (cast(i, u64) <= body->ty->params.len) {
@@ -264,8 +276,8 @@ fn borrow_result(fir.func* body, fir.statement* stmt, replay.state mut* flow,
         if (replay.null_literal(source)) {
             return borrow_fact{.known = true};
         }
-        if (replay.copy_available(body, source, flow->slots[..])) {
-            return borrow_fact{true, flow->slots[source.place.local].identity};
+        if (replay.copy_available(body, source, flow->locals.slots[..])) {
+            return borrow_fact{true, flow->locals.slots[source.place.local].identity};
         }
         return borrow_fact{};
     }
@@ -295,7 +307,7 @@ fn borrow_result(fir.func* body, fir.statement* stmt, replay.state mut* flow,
         return borrow_fact{};
     }
     fir.operand source = fir.rvalue_operand(body, item, parameter - 1);
-    return borrow_fact{true, flow->slots[source.place.local].identity};
+    return borrow_fact{true, flow->locals.slots[source.place.local].identity};
 }
 
 fn scalar_copy(fir.func* body, fir.rvalue value, replay.cell@ slots) bool {
@@ -319,12 +331,12 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
     case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
         u32 local = stmt->local;
         bool starts = stmt->kind == fir.stmt_kind.st_live;
-        if (local == 0 || flow->slots[local].active == starts) {
+        if (local == 0 || flow->locals.slots[local].active == starts) {
             return false;
         }
-        flow->slots[local] = replay.cell{.active = starts};
-        flow->booleans[local] = 0;
-        flow->targets[local] = null;
+        flow->locals.slots[local] = replay.cell{.active = starts};
+        flow->locals.booleans[local] = 0;
+        flow->locals.targets[local] = null;
         return true;
     case fir.stmt_kind.st_assign:
         if (!model.direct(body, stmt->place)) {
@@ -332,7 +344,7 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
         }
         u32 local = stmt->place.local;
         if (fir.local_at(body, local)->kind == fir.local_kind.lk_named &&
-            !flow->slots[local].active) {
+            !flow->locals.slots[local].active) {
             return false;
         }
         types.node* ty = fir.place_type(body, stmt->place);
@@ -341,7 +353,7 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
             if (!fact.known) {
                 return false;
             }
-            flow->slots[local] = replay.cell{true, true, fact.origin};
+            flow->locals.slots[local] = replay.cell{true, true, fact.origin};
             return true;
         }
         fir.rvalue value = stmt->value;
@@ -355,7 +367,7 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
                 if (!replay.assign_boolean(body, stmt, flow, true)) {
                     return false;
                 }
-                flow->slots[local] = replay.cell{true, true, 0};
+                flow->locals.slots[local] = replay.cell{true, true, 0};
                 return true;
             }
             if (value.ops_len != 1 ||
@@ -366,25 +378,25 @@ fn statement(fir.func* body, fir.statement* stmt, replay.state mut* flow,
             if (!boolean.is_type(fir.operand_type(body, source))) {
                 return false;
             }
-            u8 fact = boolean.value(body, value, flow->booleans[..]);
+            u8 fact = boolean.value(body, value, flow->locals.booleans[..]);
             if (source.kind == fir.operand_kind.ok_const ? fact == 0 :
-                !replay.copy_available(body, source, flow->slots[..])) {
+                !replay.copy_available(body, source, flow->locals.slots[..])) {
                 return false;
             }
-            flow->slots[local] = replay.cell{true, true, 0};
-            flow->booleans[local] = fact;
+            flow->locals.slots[local] = replay.cell{true, true, 0};
+            flow->locals.booleans[local] = fact;
             return true;
         }
         if (ty->kind == types.type_kind.k_fn) {
             if (!replay.code_assignment(body, stmt, flow, proposed, diagnostic)) {
                 return false;
             }
-            flow->slots[local] = replay.cell{true, true, 0};
+            flow->locals.slots[local] = replay.cell{true, true, 0};
             return true;
         }
-        if (model.scalar(ty) && (scalar_copy(body, value, flow->slots[..]) ||
+        if (model.scalar(ty) && (scalar_copy(body, value, flow->locals.slots[..]) ||
             (diagnostic && model.literal_enum_report_cast(body, value)))) {
-            flow->slots[local] = replay.cell{true, true, 0};
+            flow->locals.slots[local] = replay.cell{true, true, 0};
             return true;
         }
         return false;
@@ -420,7 +432,7 @@ fn statement_failure(fir.func* body, fir.statement* stmt, u8@ values,
 
 fn local_allocation(fir.func* body, fir.place at, replay.state* flow) bool {
     return at.base == fir.base_kind.bk_local && at.local < fir.local_count(body) &&
-        local_source(flow, flow->slots[at.local].identity);
+        local_source(flow, flow->locals.slots[at.local].identity);
 }
 
 // Use scalar replay for storage, local allocation operations, and checked arithmetic.
@@ -456,8 +468,8 @@ fn scalar_diagnostic(fir.func* body, fir.statement* stmt, replay.state* flow) bo
     if (item.kind == fir.operand_kind.ok_copy && local_allocation(body, item.place, flow)) {
         return true;
     }
-    if (!model.borrowed(ty) || !replay.copy_available(body, item, flow->slots[..]) ||
-        flow->slots[item.place.local].identity != 0) {
+    if (!model.borrowed(ty) || !replay.copy_available(body, item, flow->locals.slots[..]) ||
+        flow->locals.slots[item.place.local].identity != 0) {
         return false;
     }
     types.node* source = fir.operand_type(body, item);
@@ -478,18 +490,24 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
     if (!model.charge_summary(work, body->ty->params.len, model.location(body))) {
         return path{.prefix = model.prefix{.verdict = model.missing(model.reason.limit, work->at)}};
     }
-    replay.state mut flow = {.summary_work = work, .visits = saved, .depth = 1,
+    replay.state mut flow = {.summary_work = work, .visits = saved,
         .calls = model.call_cache{.fixed_tables = true, .index = indexes}};
-    flow.active[0] = body;
+    if (!replay.enter(body, &flow, model.location(body))) {
+        return path{.prefix = model.prefix{.verdict = flow.result}};
+    }
+    defer replay.leave(&flow);
+    replay.local_storage mut* own rows = replay.make_rows(fir.local_count(body));
+    defer replay.drop_rows(move(rows));
+    flow.locals = replay.row_view(rows);
     if (input < boolean.MAX_CASES) {
-        boolean.seed(body, input, flow.booleans[..]);
+        boolean.seed(body, input, flow.locals.booleans[..]);
     }
     u32 mut i = 1;
     while (cast(i, u64) <= body->ty->params.len) {
         types.node* ty = fir.local_at(body, i)->ty;
         // A symbolic parameter origin cannot identify a scalar allocation.
         u32 symbolic = diagnostic ? replay.symbolic_borrow(i) : i;
-        flow.slots[i] = replay.cell{true, !diagnostic || !ty->is_own,
+        flow.locals.slots[i] = replay.cell{true, !diagnostic || !ty->is_own,
             model.borrowed(ty) ? symbolic : 0};
         i += 1;
     }
@@ -521,7 +539,7 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             }
             if (!checked || work->exhausted) {
                 if (flow.result.reason == model.reason.none && !work->exhausted) {
-                    model.reason why = statement_failure(body, stmt, flow.booleans[..],
+                    model.reason why = statement_failure(body, stmt, flow.locals.booleans[..],
                         proposed, &flow.calls, work);
                     flow.result = model.missing(why, stmt->loc);
                 }
@@ -553,11 +571,11 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
         }
         if (term.kind == fir.term_kind.tk_return) {
             types.node* result = body->ty->elem;
-            if (result->kind != types.type_kind.k_void && !flow.slots[0].initialized) {
+            if (result->kind != types.type_kind.k_void && !flow.locals.slots[0].initialized) {
                 return path{.prefix = model.prefix{.verdict =
                     model.missing(model.reason.unavailable, term.loc)}, .reached = stop == null};
             }
-            u32 origin = flow.slots[0].identity;
+            u32 origin = flow.locals.slots[0].identity;
             // Deferred operations can retire the selected result's allocation.
             if (diagnostic && model.borrowed(result) && local_source(&flow, origin) &&
                 !replay.live(&flow, origin, term.loc)) {
@@ -590,7 +608,7 @@ fn check_path(fir.func* body, u32 input, summary.relation@ proposed, bool diagno
             cursor = term.target;
             continue;
         }
-        u32 next = next_block(body, term, flow.booleans[..]);
+        u32 next = next_block(body, term, flow.locals.booleans[..]);
         if (next == 0) {
             return path{.prefix = model.prefix{.verdict =
                 model.missing(model.reason.unsupported, term.loc)}, .reached = stop == null};

@@ -7,11 +7,30 @@ import fort.prim;
 import fort.types;
 import std.str;
 
-u32 MAX_LOCALS = 256;
+u32 MAX_FRAME_SLOTS = 16384;
+u32 MAX_ROW_WORK = 16777216;
+u32 FIELD_ARITY_LIMIT = 256;
 u64 MAX_FRAMES = 64;
 u32 MAX_ALLOCATIONS = 256;
 u32 MAX_FOREIGN_SOURCES = 256;
 u64 MAX_SUMMARY_WORK = 65536;
+
+fn reserve_slots(u32 mut* used, u32 count) bool {
+    if (count > MAX_FRAME_SLOTS || *used > MAX_FRAME_SLOTS - count) {
+        return false;
+    }
+    *used += count;
+    return true;
+}
+
+// Each row visit costs one unit per local or parameter.
+fn charge_rows(u32 mut* used, u32 count) bool {
+    if (count > MAX_ROW_WORK || *used > MAX_ROW_WORK - count) {
+        return false;
+    }
+    *used += count;
+    return true;
+}
 
 enum replay_mode { unclassified, scalar, field, selectors }
 
@@ -37,6 +56,7 @@ fn replay_mode_before_calls(fir.func* body, bool field_mode) replay_mode {
 struct summary_budget {
     u64 left;
     u64 trace_entries;
+    u32 row_work;
     bool exhausted;
     diag.loc at;
     fir.func*@ bodies;
@@ -54,6 +74,18 @@ fn charge_summary(summary_budget mut* work, u64 count, diag.loc at) bool {
         return false;
     }
     work->left -= count;
+    return true;
+}
+
+fn charge_summary_rows(summary_budget mut* work, u32 count, diag.loc at) bool {
+    if (work->exhausted) {
+        return false;
+    }
+    if (!charge_rows(&work->row_work, count)) {
+        work->exhausted = true;
+        work->at = at;
+        return false;
+    }
     return true;
 }
 

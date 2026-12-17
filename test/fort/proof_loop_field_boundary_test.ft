@@ -3,6 +3,8 @@
 //! stdout:
 //| loop field candidates, calls, and boundaries ok
 /// Checks field writes, reaching paths, parameter cells, and unsupported combined effects.
+import fort.ast;
+import fort.diag;
 import fort.fir;
 import fort.proof;
 import fort.proof.field.inference;
@@ -16,7 +18,10 @@ import fort.proof.model;
 import fort.proof.visits;
 import fort.proof.summary;
 import proof_env;
+import proof_loop_env;
 import proof_loop_field_env;
+import proof_wide_call;
+import std.strbuf;
 
 fn certify(proof_env.env* context) field_summary.relation {
     field_summary.relation[1] fields = {};
@@ -39,13 +44,17 @@ fn a_header_cannot_omit_the_retired_field() void {
     assert(loops.validate_with_fields(body, proposed, bounds, fields[..]).outcome ==
         model.outcome.proved);
     u32 mut removed = 0;
+    diag.loc mut back_edge = {};
     u32 mut i = 0;
     while (i < proposed->len) {
         fir.terminator term = fir.block_at(body, proposed->entries[i].block)->term;
         if (proposed->entries[i].before.field.source == state.source.retired &&
             term.kind == fir.term_kind.tk_switch && term.loc.line == 14) {
-            proposed->len -= 1;
-            proposed->entries[i] = proposed->entries[proposed->len];
+            if (removed == 0) {
+                assert(i > 0);
+                back_edge = fir.block_at(body, proposed->entries[i - 1].block)->term.loc;
+            }
+            proof_loop_env.remove_alternative(proposed, i);
             removed += 1;
         } else {
             i += 1;
@@ -55,6 +64,8 @@ fn a_header_cannot_omit_the_retired_field() void {
     model.result missing = loops.validate_with_fields(body, proposed, bounds, fields[..]);
     assert(missing.outcome == model.outcome.incomplete &&
         missing.reason == model.reason.invalid_candidate);
+    assert(missing.at.line == back_edge.line && missing.at.col == back_edge.col);
+    assert(back_edge.line != model.location(body).line);
 }
 
 fn a_certificate_cannot_skip_the_callee_write() void {
@@ -117,9 +128,14 @@ fn an_extra_candidate_cannot_supply_a_violation() void {
         block += 1;
     }
     assert(read_block < fir.block_count(body) && release_block < fir.block_count(body));
-    state.frame mut forged = {};
+    u32 locals = fir.local_count(body);
+    u32 first = proposed->len * locals;
+    state.frame mut forged = {.slots = proposed->snapshots[first..first + locals]};
     u32 mut slot = 0;
     while (slot < fir.local_count(body)) {
+        if (state.structure(fir.local_at(body, slot)->ty)) {
+            forged.container_slot = slot;
+        }
         forged.slots[slot] = state.cell{.active = true, .initialized = true};
         slot += 1;
     }
@@ -342,7 +358,9 @@ fn a_retired_argument_reports_before_the_frame_limit() void {
     field_summary.relation[1] fields = {certify(context)};
     fir.func* body = context->closure[0];
     fir.statement* mut call = null;
-    state.frame mut flow = {};
+    state.cell mut@ own slots = new(state.cell, fir.local_count(body));
+    defer del(slots);
+    state.frame mut flow = {.slots = slots[..]};
     for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
         for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
             fir.statement* stmt = fir.block_statement(body, b, i);
@@ -358,13 +376,15 @@ fn a_retired_argument_reports_before_the_frame_limit() void {
     }
     assert(call != null && flow.field.source == state.source.retired);
     fir.operand argument = fir.rvalue_operand(body, call->value, 0);
+    flow.container_slot = argument.place.local;
     flow.slots[argument.place.local] = state.cell{.active = true, .initialized = true};
     u32 mut work = 0;
     bool mut written = false;
     visits.cache mut* own saved_visits = new(visits.cache);
     defer visits.drop(move(saved_visits));
     model.result verdict = field.call(body, body, call->value, &flow, fields[..], &work,
-        saved_visits, model.MAX_FRAMES, call->loc, &written);
+        saved_visits, field.live_frames{model.MAX_FRAMES, fir.local_count(body)},
+        call->loc, &written);
     assert(verdict.outcome == model.outcome.violation &&
         verdict.reason == model.reason.released_source);
     assert(verdict.at.line == 7 && verdict.related.line == 6);
@@ -456,7 +476,111 @@ fn an_ended_container_does_not_follow_the_allocation() void {
     assert(verdict.at.line == 12 && verdict.related.line == 11);
 }
 
+fn field_arity_is_independent_of_width(u32 count, bool fits) void {
+    string[5] lines = {
+        "fn inspect(i32* p) void {}",
+        "fn main() i32 {",
+        "    inspect(null);",
+        "    return 0;",
+        "}",
+    };
+    string[2] names = {"main", "inspect"};
+    ast.sym mut symbol = {};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    proof_wide_call.expand(context, &symbol, count, 0);
+    fir.func mut* callee = &context->bodies[1];
+    while (fir.local_count(callee) < 300) {
+        fir.local_add(callee, callee->ty->params[0], fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    assert(field_summary.supports_signature(callee) == fits);
+    field_summary.relation@ none = {};
+    summary.relation@ scalar = {};
+    field_summary.candidate mut proposed = inference.suggest(callee, none, scalar);
+    assert(proposed.complete == fits && proposed.count == 0);
+    // Validation must check the signature even if a supplied candidate claims completion.
+    proposed.complete = true;
+    model.result checked = field_summary.validate(callee, proposed, none, scalar);
+    if (fits) {
+        assert(checked.outcome == model.outcome.proved);
+    } else {
+        assert(checked.outcome == model.outcome.incomplete && checked.reason == model.reason.limit);
+        assert(checked.at.line == 1);
+    }
+
+    fir.func* body = context->closure[0];
+    field_summary.relation[1] supplied = {field_summary.relation{.body = callee}};
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own rows = infer.suggest_with_fields(body, bounds, supplied[..]);
+    defer loops.drop_candidate(move(rows));
+    model.result replayed = loops.validate_with_fields(body, rows, bounds, supplied[..]);
+    if (fits) {
+        assert(rows->failure.reason == model.reason.none);
+        assert(replayed.outcome == model.outcome.proved);
+    } else {
+        assert(rows->failure.reason == model.reason.limit && rows->failure.at.line == 3);
+        assert(replayed.outcome == model.outcome.incomplete);
+        assert(replayed.reason == model.reason.limit);
+        assert(replayed.at.line == 3);
+    }
+}
+
+fn wide_container_fixture() proof_env.env mut* own {
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    strbuf.append(&source, "struct box { i32* view; }\n");
+    strbuf.append(&source, "fn clear(box mut* dst) void { dst->view = null; }\n");
+    strbuf.append(&source, "fn wrap(box mut* dst) void { clear(dst); clear(dst); }\n");
+    strbuf.append(&source, "fn main() i32 {\n");
+    for (u64 mut i = 0; i < 300; i += 1) {
+        strbuf.append(&source, "    i32 pad");
+        strbuf.append_u64(&source, i);
+        strbuf.append(&source, " = 1;\n");
+    }
+    strbuf.append(&source, "    box mut item = {};\n    wrap(&item);\n    return 0;\n}");
+    string[1] lines = {strbuf.view(&source)};
+    string[3] names = {"main", "clear", "wrap"};
+    return proof_env.make(lines[..], names[..]);
+}
+
+fn root_slot_survives_nested_field_calls() void {
+    proof_env.env mut* own context = wide_container_fixture();
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    fir.func* wrapper = context->closure[2];
+    field_summary.relation[2] mut fields = {certify(context), field_summary.relation{}};
+    summary.relation@ scalar = {};
+    field_summary.candidate proposed = inference.suggest(wrapper, fields[..], scalar);
+    assert(field_summary.validate(wrapper, proposed, fields[..], scalar).outcome ==
+        model.outcome.proved);
+    fields[1].body = wrapper;
+    assert(loops.supported(body).outcome == model.outcome.proved);
+    state.cell mut@ own slots = new(state.cell, fir.local_count(body));
+    defer del(slots);
+    state.frame mut flow = {.slots = slots[..], .row_work = fir.local_count(body)};
+    u32 mut work = state.MAX_WORK;
+    u32 mut target = 0;
+    visits.cache mut* own saved = new(visits.cache);
+    defer visits.drop(move(saved));
+    model.result checked = transfer.block_with_fields(body, 0, &flow, &work, &target,
+        fields[..], saved);
+    assert(checked.outcome == model.outcome.proved && target == fir.block_count(body));
+    assert(flow.container_slot > 300 && flow.object_ended);
+    assert(fir.local_at(body, flow.container_slot)->ty == wrapper->ty->params[0]->elem);
+    u32 nested = 2 + fir.local_count(wrapper) + 2 * (2 + fir.local_count(context->closure[1]));
+    assert(flow.row_work == fir.local_count(body) + nested);
+    model.result ended = field.container(body, &flow, wrapper->ty->params[0]->elem, true,
+        diag.loc{.line = 401});
+    assert(ended.outcome == model.outcome.violation);
+    assert(ended.reason == model.reason.released_source);
+    assert(ended.at.line == 401 && ended.related.line != 0);
+}
+
 fn main() i32 {
+    field_arity_is_independent_of_width(255, true);
+    field_arity_is_independent_of_width(256, false);
+    root_slot_survives_nested_field_calls();
     a_header_cannot_omit_the_retired_field();
     a_certificate_cannot_skip_the_callee_write();
     a_changed_callee_cannot_reuse_the_old_loop_candidate();

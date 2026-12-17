@@ -21,12 +21,14 @@ struct candidate {
 struct relation {
     fir.func* body;
     bool needs_scalar_replay;
+    fir.local* deferred_local;
 }
 
 struct validation {
     model.result verdict;
     fir.statement* stopped;
     bool needs_scalar_replay;
+    fir.local* deferred_local;
 }
 
 fn recent_field_miss(model.call_cache* calls, ast.sym* target, void* table, u64 length) bool {
@@ -155,6 +157,7 @@ struct call_relation {
     u64 index;
     bool from_scalar;
     bool needs_scalar_replay;
+    fir.local* deferred_local;
 }
 
 fn cached_call_type(types.node* signature, model.call_cache mut* calls,
@@ -206,7 +209,7 @@ fn find_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target
     bool field_result = known.len != 0 && target->ty != null &&
         target->ty->kind == types.type_kind.k_fn &&
         target->ty->elem->kind == types.type_kind.k_void &&
-        target->ty->params.len < cast(model.MAX_LOCALS, u64);
+        target->ty->params.len < cast(model.FIELD_ARITY_LIMIT, u64);
     bool published_fields = source == relation_source.published_replay;
     model.summary_budget mut* type_work = work == null && calls != null ? calls->field_work : work;
     if (work != null && work->directory.len != 0) {
@@ -217,7 +220,8 @@ fn find_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target
                 (published_fields || source == relation_source.published_summary ||
                  cached_call_type(target->ty, calls, type_work, at))) {
                 return call_relation{.body = body, .index = id,
-                    .needs_scalar_replay = known[id].needs_scalar_replay};
+                    .needs_scalar_replay = known[id].needs_scalar_replay,
+                    .deferred_local = known[id].deferred_local};
             }
             if (!work->exhausted && id < scalar.len && scalar[id].body == body) {
                 return call_relation{.body = body, .index = id, .from_scalar = true};
@@ -238,7 +242,8 @@ fn find_call_relation(relation@ known, summary.relation@ scalar, ast.sym* target
             (check_before_find || published_fields ||
              cached_call_type(target->ty, calls, type_work, at))) {
             return call_relation{.body = known[field].body, .index = field,
-                .needs_scalar_replay = known[field].needs_scalar_replay};
+                .needs_scalar_replay = known[field].needs_scalar_replay,
+                .deferred_local = known[field].deferred_local};
         }
     }
     if (type_work != null && type_work->exhausted) {
@@ -310,7 +315,7 @@ fn is_borrowed(types.node* ty) bool {
 fn check_call_type(types.node* signature, model.summary_budget mut* work, diag.loc at) bool {
     if (signature == null || signature->kind != types.type_kind.k_fn ||
         signature->elem->kind != types.type_kind.k_void ||
-        signature->params.len >= cast(model.MAX_LOCALS, u64)) {
+        signature->params.len >= cast(model.FIELD_ARITY_LIMIT, u64)) {
         return false;
     }
     u64 mut i = 0;
@@ -423,12 +428,16 @@ fn unsupported_local(fir.func* body) fir.local* {
 /// Checks the complete footprint. An empty candidate cannot hide a body write.
 fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ known,
     summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch,
-    relation_source source) validation {
+    relation_source source, bool defer_local_check) validation {
     diag.loc at = model.location(body);
     if (proposed.body != body) {
         return validation{.verdict = model.missing(model.reason.body_identity, at)};
     }
-    if (fir.local_count(body) > model.MAX_LOCALS) {
+    bool verified_fields = source == relation_source.published_summary &&
+        work->directory.len != 0;
+    bool oversized = fir.local_count(body) > model.MAX_FRAME_SLOTS;
+    if ((!verified_fields && oversized) ||
+        body->ty->params.len >= cast(model.FIELD_ARITY_LIMIT, u64)) {
         return validation{.verdict = model.missing(model.reason.limit, at)};
     }
     if (!proposed.complete || proposed.count > MAX_OPERATIONS) {
@@ -437,20 +446,26 @@ fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ 
     if (body->ty->elem->kind != types.type_kind.k_void) {
         return validation{.verdict = model.missing(model.reason.unsupported, at)};
     }
-    if (!model.charge_summary(work, cast(fir.local_count(body), u64), at)) {
-        return validation{.verdict = model.missing(model.reason.limit, work->at)};
+    // Only the scheduler can defer a frame limit to the call. It checks unreplayed bodies too.
+    fir.local* mut deferred_local = null;
+    if (!oversized) {
+        if (!model.charge_summary(work, cast(fir.local_count(body), u64), at)) {
+            return validation{.verdict = model.missing(model.reason.limit, work->at)};
+        }
+        deferred_local = unsupported_local(body);
+        if (deferred_local != null && (!verified_fields || !defer_local_check)) {
+            return validation{.verdict = model.missing(model.reason.unsupported,
+                deferred_local->loc)};
+        }
     }
-    fir.local* unsupported = unsupported_local(body);
-    if (unsupported != null) {
-        return validation{.verdict = model.missing(model.reason.unsupported, unsupported->loc)};
-    }
+    // A deferred frame failure stops replay before any statement. Still check order and work.
+    bool defer_failure = defer_local_check && (oversized || deferred_local != null);
+    bool mut needs_scalar_replay = oversized || defer_failure;
     visits.trace mut walked = visits.summary_trace(scratch, body, work);
     if (work->exhausted) {
         return validation{.verdict = model.missing(model.reason.limit, work->at)};
     }
     defer visits.clear_trace(&walked);
-    bool verified_fields = source == relation_source.published_summary &&
-        work->directory.len != 0;
     model.relation_index mut* own indexes =
         model.make_relation_index(work, known.len != 0 || scalar.len != 0);
     defer model.drop_relation_index(move(indexes));
@@ -461,7 +476,6 @@ fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ 
         .field_types = field_types};
     u32 mut cursor = 0;
     u32 mut count = 0;
-    bool mut needs_scalar_replay = false;
     while (!walked.marks[cursor]) {
         visits.mark(&walked, cursor);
         u32 mut i = 0;
@@ -480,7 +494,7 @@ fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ 
                 return validation{.verdict = model.missing(model.reason.limit, work->at),
                     .stopped = stmt};
             }
-            if (checked == operation_support.unsupported) {
+            if (checked == operation_support.unsupported && !defer_failure) {
                 return validation{.verdict = model.missing(model.reason.unsupported, stmt->loc),
                     .stopped = stmt};
             }
@@ -499,7 +513,7 @@ fn validate_operations_for_source(fir.func* body, candidate proposed, relation@ 
                     term.loc)};
             }
             return validation{.verdict = model.result{.outcome = model.outcome.proved},
-                .needs_scalar_replay = needs_scalar_replay};
+                .needs_scalar_replay = needs_scalar_replay, .deferred_local = deferred_local};
         }
         if (term.kind != fir.term_kind.tk_goto) {
             return validation{.verdict = model.missing(model.reason.unsupported, term.loc)};
@@ -514,7 +528,7 @@ fn validate_operations(fir.func* body, candidate proposed, relation@ known,
     summary.relation@ scalar, model.summary_budget mut* work, visits.table mut* scratch)
     validation {
     return validate_operations_for_source(body, proposed, known, scalar, work, scratch,
-        relation_source.summary);
+        relation_source.summary, false);
 }
 
 fn validate(fir.func* body, candidate proposed, relation@ known,

@@ -7,6 +7,7 @@ import fort.proof.model;
 import fort.types;
 
 u32 MAX_STATES = 512;
+u32 MAX_SNAPSHOT_CELLS = 131072;
 u32 MAX_WORK = 65536;
 
 enum source { empty, current, retired }
@@ -22,7 +23,10 @@ struct cell {
 }
 
 struct frame {
-    cell[model.MAX_LOCALS] slots;
+    cell mut@ slots;
+    u32 row_work;
+    // The active replay derives this slot from the root storage marker.
+    u32 container_slot;
     bool live;
     bool read_source;
     cell field;
@@ -39,6 +43,7 @@ struct entry {
 struct candidate {
     fir.func* body;
     entry mut@ own entries;
+    cell mut@ own snapshots;
     u32 len;
     model.result failure;
 }
@@ -72,8 +77,19 @@ fn same_cell(cell a, cell b) bool {
         a.released_position == b.released_position;
 }
 
+fn snapshot(frame mut before, cell mut@ row) frame {
+    for (u64 mut slot = 0; slot < row.len; slot += 1) {
+        row[slot] = before.slots[slot];
+    }
+    before.slots = row;
+    before.row_work = 0;
+    before.container_slot = 0;
+    return before;
+}
+
 fn equal(frame* left, frame* right, u32 locals) bool {
-    if (left->live != right->live || left->read_source != right->read_source ||
+    if (left->slots.len != cast(locals, u64) || right->slots.len != cast(locals, u64) ||
+        left->live != right->live || left->read_source != right->read_source ||
         !same_cell(left->field, right->field) || left->object_ended != right->object_ended ||
         left->ended_block != right->ended_block || left->ended_position != right->ended_position) {
         return false;
@@ -101,7 +117,8 @@ fn find(candidate* proposed, u32 block, frame* before, u32 locals) u32 {
 }
 
 fn coherent(fir.func* body, frame* before) bool {
-    if (before->field.object || before->field.bit ||
+    if (before->slots.len != cast(fir.local_count(body), u64) ||
+        before->field.object || before->field.bit ||
         (before->object_ended && before->field.active) ||
         (before->field.source != source.empty &&
          (!before->field.active || !before->field.initialized)) ||
