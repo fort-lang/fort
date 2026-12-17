@@ -8,6 +8,7 @@ import fort.diag;
 import fort.fir;
 import fort.fir_verify;
 import fort.modules;
+import fort.proof.model;
 import fort.proof.program;
 import fort.types;
 import library_env;
@@ -134,6 +135,48 @@ fn add_source(check_env.env mut* context, bool takes_args) void {
     check_env.add(context, "main.ft", strbuf.view(&scratch));
 }
 
+fn check_missing_startup(program.input mut* prepared, program.executable_entry sequence) void {
+    fir.func*@ body_refs = program.bodies(prepared);
+    u64 entry = sequence.bodies[2];
+    u64 startup = sequence.bodies[0];
+    fir.func* actual = body_refs[startup];
+    model.result unproved = program.prove_executable(prepared, entry);
+    assert(unproved.outcome == model.outcome.incomplete);
+    assert(unproved.reason == model.reason.missing_summary);
+    assert(unproved.termination == model.termination.none);
+    assert(unproved.at.file == model.location(actual).file);
+    assert(unproved.at.line == model.location(actual).line);
+    assert(unproved.at.col == model.location(actual).col);
+
+    model.result other_entry = program.prove_executable(prepared, startup);
+    assert(other_entry.outcome == model.outcome.incomplete);
+    assert(other_entry.reason == model.reason.body_identity);
+    assert(other_entry.at.line == actual->sym->decl.line);
+
+    prepared->refs[startup] = null;
+    model.result missing = program.prove_executable(prepared, entry);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.body_identity);
+    assert(missing.at.line == body_refs[entry]->sym->decl.line);
+    prepared->refs[startup] = body_refs[sequence.bodies[1]];
+    model.result replaced = program.prove_executable(prepared, entry);
+    assert(replaced.outcome == model.outcome.incomplete);
+    assert(replaced.reason == model.reason.body_identity);
+    prepared->refs[startup] = actual;
+
+    fir.func mut* changed = &prepared->code.funcs.items[startup];
+    fir.block mut* first = fir.block_mut(changed, 0);
+    fir.terminator saved = first->term;
+    first->term.kind = fir.term_kind.tk_goto;
+    first->term.target = fir.block_count(changed);
+    model.result invalid = program.prove_executable(prepared, entry);
+    assert(invalid.outcome == model.outcome.incomplete);
+    assert(invalid.reason == model.reason.invalid_fir);
+    assert(invalid.at.file == unproved.at.file && invalid.at.line == unproved.at.line);
+    first->term = saved;
+    assert(program.prove_executable(prepared, entry).reason == model.reason.missing_summary);
+}
+
 fn check_executable(bool takes_args) void {
     check_env.env mut* own context = check_env.make();
     defer check_env.drop_made(move(context));
@@ -174,6 +217,7 @@ fn check_executable(bool takes_args) void {
     assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
     entry->ty = signature;
     assert(program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    check_missing_startup(prepared, sequence);
     check_operations(context, prepared);
 }
 
@@ -191,6 +235,10 @@ fn check_library() void {
         fir_verify.runtime_of(&context->ck), prepared, &why));
     assert(program.bodies(prepared).len == 6);
     assert(!program.bind_executable(prepared, &context->ck, &context->m.set).valid);
+    u64 entry = program.bodies(prepared).len;
+    model.result verdict = program.prove_executable(prepared, entry);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.body_identity);
 }
 
 fn main() i32 {

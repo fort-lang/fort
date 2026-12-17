@@ -37,6 +37,10 @@ fn prepare_sources(check_env.env mut* context, string os, string@ libc, string@ 
     strbuf.str_buf mut runtime = strbuf.create();
     defer del(runtime.data);
     append_lines(&runtime, lower_env.RUNTIME[..]);
+    strbuf.append(&runtime,
+        "fn alloc(u64 size, u64 count, char* file, u32 line, u32 col) void mut*");
+    strbuf.append(&runtime, " { return null; }\n");
+    strbuf.append(&runtime, "fn release(void* p, char* file, u32 line, u32 col) void {}\n");
     check_env.add(context, "std/rt.ft", strbuf.view(&runtime));
     strbuf.clear(&runtime);
     append_lines(&runtime, libc);
@@ -66,7 +70,11 @@ fn expect(string os, string@ libc, string@ entry, model.result expected, string 
     u64 body = program.find(prepared, check_env.sym_main(context, "main"));
     assert(body < program.bodies(prepared).len);
 
-    model.result actual = program.prove_executable(prepared, body);
+    model.result executable = program.prove_executable(prepared, body);
+    assert(executable.outcome == model.outcome.incomplete);
+    assert(executable.reason == model.reason.body_identity);
+    assert(executable.termination == model.termination.none);
+    model.result actual = program.prove_initial_body(prepared, body);
     if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
         actual.termination != expected.termination || actual.at.line != line ||
         !str.ends_with(actual.at.file, file)) {

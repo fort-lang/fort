@@ -17,6 +17,7 @@ import fort.proof.c_string;
 import fort.proof.data;
 import fort.proof.mapping;
 import fort.proof.model;
+import fort.proof.span;
 import fort.proof.startup_count;
 import fort.scope;
 import fort.session;
@@ -405,10 +406,11 @@ fn c_string_view(input* prepared, check.checker* ck) c_string.relation {
 }
 
 /// Resolves the emitted wrapper from a checked executable set. A library has no entry module.
-fn bind_executable(input* prepared, check.checker mut* ck, modules.module_set* set)
+fn bind_executable(input* prepared, check.checker* ck, modules.module_set* set)
     executable_entry {
     string[4] expected_order = {"std.rt.args_init", "std.rt.args", "", "std.rt.shutdown"};
-    if (ck == null || prepared->initial.checked != cast(ck, check.checker*) || ck->set != set ||
+    if (prepared == null || !prepared->ready || ck == null ||
+        prepared->initial.checked != ck || ck->set != set ||
         gen.MAIN_CALLS.len != expected_order.len) {
         return executable_entry{};
     }
@@ -416,6 +418,8 @@ fn bind_executable(input* prepared, check.checker mut* ck, modules.module_set* s
     if (selected == null) {
         return executable_entry{};
     }
+    types.table mut* own layout = types.table_make();
+    defer types.table_drop_made(move(layout));
     executable_entry mut out = {.takes_args = exec_entry.main_takes_args(selected)};
     u64 missing = bodies(prepared).len;
     for (u64 mut i = 0; i < expected_order.len; i += 1) {
@@ -424,7 +428,7 @@ fn bind_executable(input* prepared, check.checker mut* ck, modules.module_set* s
             return executable_entry{};
         }
         ast.sym* symbol = name == "" ? selected : runtime_symbol(ck, name);
-        types.node* expected = expected_entry_type(&ck->types, name, out.takes_args);
+        types.node* expected = expected_entry_type(layout, name, out.takes_args);
         u64 id = checked_target(prepared, symbol, expected);
         if (id == missing) {
             if (symbol != null) {
@@ -607,10 +611,62 @@ fn prove(input* prepared, u64 entry) model.result {
     return proof.prove(bodies(prepared), entry, &prepared->rt);
 }
 
-/// Checks explicit process termination from the checked initial module data.
+fn effect_body(input* prepared, types.table mut* types_at, string name) fir.func* {
+    ast.sym* symbol = runtime_symbol(prepared->initial.checked, name);
+    return body_at(prepared, checked_target(prepared, symbol,
+        expected_operation_type(types_at, name)));
+}
+
+/// Checks one body from process-initial storage under the abstract allocation model.
+fn prove_initial_body(input* prepared, u64 entry) model.result {
+    if (prepared == null) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    fir.func*@ refs = bodies(prepared);
+    proof.preflight verified = proof.verify(refs, entry, &prepared->rt);
+    if (!verified.valid) {
+        return verified.failure;
+    }
+    if (refs.len != prepared->code.funcs.len) {
+        return model.missing(model.reason.invalid_candidate, model.location(refs[entry]));
+    }
+    for (u64 mut id = 0; id < refs.len; id += 1) {
+        if (body_at(prepared, id) == null ||
+            !data.has_symbol(prepared->initial.checked, refs[id]->sym)) {
+            return model.missing(model.reason.body_identity, model.location(refs[id]));
+        }
+    }
+    if (fir.local_count(refs[entry]) > model.MAX_FRAME_SLOTS) {
+        return model.missing(model.reason.limit, model.location(refs[entry]));
+    }
+    types.table mut* own layout = types.table_make();
+    defer types.table_drop_made(move(layout));
+    span.scalar_runtime runtime = {effect_body(prepared, layout, fir_llvm.allocation_entry_name()),
+        effect_body(prepared, layout, fir_llvm.release_entry_name())};
+    return span.walk_entry(refs, entry, &prepared->initial, &prepared->code, runtime);
+}
+
+/// Checks the selected executable entry. Startup needs a proof for the wrapper's incoming state.
 fn prove_executable(input* prepared, u64 entry) model.result {
-    return proof.prove_executable(bodies(prepared), entry, &prepared->rt, &prepared->initial,
-        &prepared->code);
+    if (prepared == null) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    check.checker* ck = prepared->initial.checked;
+    fir.func* body = body_at(prepared, entry);
+    if (ck == null || ck->set == null || body == null) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    executable_entry wrapper = bind_executable(prepared, ck, ck->set);
+    if (!wrapper.valid || entry != wrapper.bodies[2]) {
+        diag.loc at = body->sym == null ? diag.loc{} : body->sym->decl;
+        return model.missing(model.reason.body_identity, at);
+    }
+    fir.func* startup = body_at(prepared, wrapper.bodies[0]);
+    failure mut why = {};
+    if (!inspect(startup, &prepared->rt, &why)) {
+        return model.missing(model.reason.invalid_fir, why.at);
+    }
+    return model.missing(model.reason.missing_summary, model.location(startup));
 }
 
 fn has_release_guard(fir.func* body) bool {

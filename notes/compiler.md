@@ -1838,14 +1838,16 @@ came here.
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row
   and byte offset. Equal literal text does not merge identities. Interface rows supply no
-  initializer. Only executable start supplies initial storage facts, before runtime initialization.
+  initializer. `prove_initial_body` starts a body at process-initial storage under abstract
+  allocation and release. This state precedes wrapper initialization.
+  `prove_executable` binds the emitted wrapper and checks its startup FIR. It reports an
+  incomplete verdict until startup has a proof for the wrapper's incoming state.
   Later calls use their checked incoming state. Incoming code origins name canonical checked
   symbols. Unknown origin tags supply no incoming facts. Static provenance support does not
   establish general global effects or allocation-bearing library state.
   For a direct projected scalar store, span replay selects inline struct fields and
   exact array elements in the original global layout before it reads the right side.
   It checks the same byte interval again at the store. The interval excludes reference slots.
-  Later reads of that interval require a scalar value proof.
   A held projected destination keeps its exact byte window across the right side.
   Program preparation lowers checked declarations and retains their verified FIR and source AST.
   Replay indexes each reached body when it first needs a projected destination hold.
@@ -1859,6 +1861,21 @@ came here.
   A compound assignment can load an unknown scalar through that window before a call.
   The final store consumes the hold and checks the original layout again.
   Each nested call allocates its argument row by verified arity and releases it on return.
+  A projected read checks the same layout and selects an exact typed scalar slot.
+  A write replaces the scalar fact at that global identity and offset, including across calls.
+  An unknown write replaces the old fact and prevents use of the initializer.
+  An unwritten slot gives zero if the checked emitter validates an all-zero initializer.
+  Replay keeps up to 256 written scalar slots. It charges each table probe to replay work.
+  Each emitted allocation or release can invalidate prior scalar facts. The validity check
+  includes whole Boolean globals and initializer facts for slots with no table row.
+  Replay scans the exact checked runtime target and its checked direct callees for writes.
+  A direct inline write can invalidate facts for its global root. An indirect write, an
+  unresolved call, or a nested implicit runtime call can invalidate facts for all global roots.
+  Replay charges the scans to its work budget. A later checked store supplies a new fact.
+  A read, move, release, or overwrite of an owning global checks that runtime calls preserve
+  its header. Exit checks apply the same rule to observed owning globals.
+  A use of a saved view also checks the allocation's current global owner.
+  A missing effect gives incomplete proof. Executable proof still requires checked startup.
 
 - **Finite code results keep boolean cases** (D17.22). `proof.targets` proposes a code symbol
   for each boolean input case. Its checker validates the complete return path for each case.
