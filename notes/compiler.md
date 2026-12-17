@@ -783,9 +783,23 @@ came here.
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).
   The scalar replay checks fixed `i32` and borrowed `i32*` arguments in FIR order.
-  Raw replay binds one scalar owner to a direct call that returns a scalar owner.
+  Raw replay binds one scalar owner to a direct call.
+  A scalar or void result requires the callee to discharge that owner.
+  An owning result can return the owner or a replacement.
   It runs the callee with the actual allocation identity. A move keeps the identity.
-  A replacement retires the old identity. The final caller store checks its local slot.
+  A replacement retires the old identity.
+  Raw replay keeps one value for each typed caller slot, including a record's borrowed fields.
+  A saved destination keeps its address through argument evaluation and the call.
+  Replay checks intermediate accesses when it selects the slot.
+  The final store matches the actual slot to the saved slot before it checks the saved access.
+  That access needs a live source, a valid window, and the required type.
+  The emitter loads the destination selector of a combined scalar call store after the call.
+  Raw replay must prove that this load gives the saved address.
+  An immutable view can read a compatible borrowed slot. A write requires the slot's exact type.
+  Forming a mutable address also requires a writable place.
+  A call result can reach that store through an immediate, checked copy from its result temporary.
+  Keep the saved address for scalar copies and compare it with the address at the store.
+  Replay checks outward borrows after this store. A different slot keeps its own outward obligation.
   Scalar replay validates i32 addition, subtraction, and their overflow flags in evaluation order.
   It checks the continuation of an overflow guard because release mode removes that guard.
   The guard supplies no ownership fact. Other unsupported conditions and computations prevent proof.
@@ -2118,8 +2132,11 @@ came here.
   The first address of a local instance reserves its source record with the storage start location.
   Later addresses of that instance use the same record. Storage end retires an issued record.
   A later instance of the local uses a new record. Unaddressed locals use no source record.
-  When summaries give incomplete proof for a direct scalar borrow result, raw replay can check the
-  same verified closure. Replay starts with a fresh overwrite table.
+  Local values use a separate range of slots. Return restores the caller's slot count.
+  The next call clears each slot before use. A retired source keeps its identity.
+  Raw replay can check the same closure after incomplete summary proof for a direct call.
+  The call can return a scalar borrow or consume a scalar owner and return scalar or void.
+  Replay starts with a fresh overwrite table.
   If both attempts give incomplete proof, replay uses its diagnostic after it checks the
   FIR operation that the summary reports.
   A fallback for a completed prefix keeps the return coordinates for this check.
