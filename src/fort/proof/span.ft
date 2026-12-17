@@ -9,11 +9,13 @@ import fort.prim;
 import fort.proof.access;
 import fort.proof.data;
 import fort.proof.foreign;
+import fort.proof.loops;
 import fort.proof.model;
 import fort.proof.span.certificate;
 import fort.proof.span.induction;
 import fort.proof.span.thread_status;
 import fort.proof.span.window;
+import fort.proof.startup_count;
 import fort.proof.visits;
 import fort.types;
 
@@ -23,6 +25,8 @@ u64 MAX_ELEMENTS = 4096;
 u32 MAX_PROJECTED_SCALARS = 256;
 
 struct datum {
+    // A missing source alone does not prove that this value is empty.
+    bool explicit_empty;
     window.header header;
     bool known;
     u64 integer;
@@ -82,9 +86,12 @@ struct projected_scalar {
     u32 epoch;
 }
 
+enum heap_model { check_return, assume_return }
+
 struct scalar_runtime {
     fir.func* alloc;
     fir.func* release;
+    heap_model premise;
 }
 
 struct state {
@@ -120,6 +127,11 @@ fn is_scalar(types.node* ty) bool {
 
 fn is_span(types.node* ty) bool {
     return ty != null && ty->kind == types.type_kind.k_span && model.scalar(ty->elem);
+}
+
+fn is_string_owner(types.node* ty) bool {
+    return ty != null && ty->kind == types.type_kind.k_span && ty->is_own && ty->is_mut &&
+        ty->elem->kind == types.type_kind.k_string && !ty->elem->is_own;
 }
 
 fn is_reference(types.node* ty) bool {
@@ -176,12 +188,17 @@ fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
     return false;
 }
 
-fn charge(state mut* flow, diag.loc at) bool {
-    if (flow->steps == MAX_STEPS) {
+fn charge_steps(state mut* flow, diag.loc at, u32 count) bool {
+    if (count > MAX_STEPS - flow->steps) {
+        flow->steps = MAX_STEPS;
         return fail(flow, model.reason.limit, at, false);
     }
-    flow->steps += 1;
+    flow->steps += count;
     return true;
+}
+
+fn charge(state mut* flow, diag.loc at) bool {
+    return charge_steps(flow, at, 1);
 }
 
 fn fresh(state mut* flow, types.node* ty, bool allocation, diag.loc at, u32 mut* identity) bool {
@@ -203,9 +220,12 @@ fn initial_boolean(check.checker* ck, ast.node* init) datum {
     return datum{};
 }
 
+enum global_binding { whole, aggregate, empty_string }
+
 // Bind the global to its original checked layout.
-fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool writable,
+fn bind_global(state mut* flow, fir.place place_at, global_binding binding, bool writable,
     diag.loc at, u32 mut* identity) bool {
+    bool aggregate_slot = binding == global_binding.aggregate;
     ast.sym* symbol = place_at.global;
     if (flow->globals == null || place_at.base != fir.base_kind.bk_global ||
         symbol == null || (writable && !symbol->mut0) ||
@@ -219,7 +239,8 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
             symbol->ty->kind != types.type_kind.k_array) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-    } else if (!boolean_slot && (!symbol->ty->is_own || !is_supported(symbol->ty))) {
+    } else if (binding == global_binding.empty_string ? !is_string_owner(symbol->ty) :
+               !boolean_slot && (!symbol->ty->is_own || !is_supported(symbol->ty))) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
@@ -250,10 +271,11 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
                 value = initial_boolean(flow->globals->checked, row.init);
             } else {
                 data.leaf initial = flow->globals->leaves[row.first];
-                if (initial.ty != row.ty || initial.offset != 0 ||
-                    initial.kind != data.origin.empty) {
+                if (initial.storage != row_index - 1 || initial.ty != row.ty ||
+                    initial.offset != 0 || initial.kind != data.origin.empty) {
                     return fail(flow, model.reason.invalid_candidate, at, false);
                 }
+                value.explicit_empty = true;
             }
         }
         if (!fresh(flow, row.ty, false, symbol->decl, identity)) {
@@ -272,7 +294,7 @@ fn global_slot(state mut* flow, fir.place place_at, diag.loc at, u32 mut* identi
     if (place_at.proj_len != 0) {
         return fail(flow, model.reason.unsupported, at, false);
     }
-    return bind_global(flow, place_at, false, true, at, identity);
+    return bind_global(flow, place_at, global_binding.whole, true, at, identity);
 }
 
 fn available(frame* current, state* flow, u32 slot) bool {
@@ -424,7 +446,7 @@ fn inline_window(fir.func* body, fir.place place_at, u32 first, types.node* base
 fn global_window(fir.func* body, fir.place place_at, types.node* target, frame* current,
     state mut* flow, diag.loc at, bool writable, access.fact mut* selected) bool {
     u32 mut identity = 0;
-    if (!bind_global(flow, place_at, true, writable, at, &identity)) {
+    if (!bind_global(flow, place_at, global_binding.aggregate, writable, at, &identity)) {
         return false;
     }
     *selected = access.initial(flow->sources[identity].storage);
@@ -971,7 +993,9 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
     types.node* ty = fir.operand_type(body, item);
     if (item.kind == fir.operand_kind.ok_const) {
         if (item.value.kind == fir.const_kind.ck_zero ||
-            item.value.kind == fir.const_kind.ck_null) {
+            (item.value.kind == fir.const_kind.ck_null && is_reference(ty))) {
+            // A constant can initialize an owner of the same shape without an own qualifier.
+            result->explicit_empty = is_reference(ty) || is_span(ty);
             result->known = is_scalar(ty);
             return is_supported(ty) || fail(flow, model.reason.unsupported, at, false);
         }
@@ -1030,7 +1054,7 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
             if (!ty->is_own) {
                 return fail(flow, model.reason.unsupported, at, false);
             }
-            flow->sources[storage_id].value = datum{};
+            flow->sources[storage_id].value = datum{.explicit_empty = true};
             if (!direct && result->header.reference.source != 0) {
                 flow->sources[result->header.reference.source].global_owner = 0;
             }
@@ -1375,6 +1399,9 @@ fn non_call_value(fir.func* body, fir.rvalue expression, types.node* target,
             &count) || !count.known || count.integer > MAX_ELEMENTS) {
             return fail(flow, model.reason.unsupported, at, false);
         }
+        if (!check_heap_effect(flow, flow->runtime.alloc, at)) {
+            return false;
+        }
         types.node* layout = count.integer == 0 ? expression.ty :
             types.type_array(flow->layouts, expression.ty, count.integer);
         u32 mut identity = 0;
@@ -1538,7 +1565,9 @@ fn storage(fir.func* body, fir.statement* stmt, frame mut* current, state mut* f
     }
     current->slots[stmt->local] = cell{.active = true, .storage = identity};
     if (fir.local_at(body, stmt->local)->ty->is_own) {
+        // Each live marker clears the complete storage of the new owner.
         flow->sources[identity].initialized = true;
+        flow->sources[identity].value.explicit_empty = true;
     }
     return true;
 }
@@ -1574,6 +1603,130 @@ fn take_held_destination(fir.func* body, fir.place selected, frame mut* current,
     return identity;
 }
 
+fn heap_pointer(types.node* ty) bool {
+    return ty != null && !ty->is_own &&
+        (ty->kind == types.type_kind.k_ptr || ty->kind == types.type_kind.k_voidptr);
+}
+
+fn heap_type(types.node* ty) bool {
+    return ty != null && !ty->is_own && (is_scalar(ty) || heap_pointer(ty));
+}
+
+fn heap_integer(types.node* ty, consts.cval literal) bool {
+    return model.scalar(ty) && !ty->is_own &&
+        data.same_value(literal, consts.int_make(literal.neg, literal.mag)) &&
+        consts.int_fits(literal, ty->prim);
+}
+
+fn heap_boolean(consts.cval literal) bool {
+    return data.same_value(literal, consts.cv_from_bool(literal.mag != 0));
+}
+
+fn heap_constant(fir.constant item) bool {
+    switch (item.kind) {
+    case fir.const_kind.ck_int:
+        return heap_integer(item.ty, item.value);
+    case fir.const_kind.ck_bool:
+        return heap_boolean(item.value);
+    case fir.const_kind.ck_null:
+        return heap_pointer(item.ty) && data.same_value(item.value, consts.cv_null());
+    case fir.const_kind.ck_zero:
+        return heap_type(item.ty) && data.same_value(item.value, consts.cv_none());
+    default:
+        return false;
+    }
+}
+
+// The signature supplies parameters. FIR verification checks temporary reads.
+// No live statement can activate a named local in this subset.
+fn heap_local(fir.func* body, fir.place at, bool destination) bool {
+    if (!model.direct(body, at)) {
+        return false;
+    }
+    fir.local* slot = fir.local_at(body, at.local);
+    return heap_type(slot->ty) && (slot->kind == fir.local_kind.lk_param ||
+        slot->kind == fir.local_kind.lk_temp ||
+        (destination && slot->kind == fir.local_kind.lk_return));
+}
+
+fn local_input(fir.func* body, fir.operand item) bool {
+    if (item.kind == fir.operand_kind.ok_const) {
+        return heap_constant(item.value);
+    }
+    return item.kind == fir.operand_kind.ok_copy && heap_local(body, item.place, false);
+}
+
+fn heap_switch(fir.func* body, fir.terminator* term) bool {
+    if (!local_input(body, term->cond)) {
+        return false;
+    }
+    types.node* ty = fir.operand_type(body, term->cond);
+    for (u32 mut i = 0; i < term->arms_len; i += 1) {
+        consts.cval label = fir.term_arm(body, term, i).value;
+        if (types.is_prim(ty, prim.prim_kind.prim_bool) ?
+            !heap_boolean(label) : !heap_integer(ty, label)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// An unresolved heap call can exit normally before a later abort. Only local
+// computations preserve the caller's facts and exclude that exit here.
+fn check_heap_effect(state mut* flow, fir.func* body, diag.loc at) bool {
+    if (flow->globals == null || flow->runtime.premise == heap_model.assume_return) {
+        return true;
+    }
+    if (body == null) {
+        return fail(flow, model.reason.missing_summary, at, false);
+    }
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        fir.terminator term = fir.block_at(body, block)->term;
+        if (term.kind == fir.term_kind.tk_switch) {
+            // The terminator covers a binary branch. Charge extra arms before reading them.
+            if (term.arms_len > 1 && !charge_steps(flow, at, term.arms_len - 1)) {
+                return false;
+            }
+            if (!heap_switch(body, &term)) {
+                return fail(flow, model.reason.missing_summary, at, false);
+            }
+        } else if (term.kind != fir.term_kind.tk_return && term.kind != fir.term_kind.tk_goto) {
+            return fail(flow, model.reason.missing_summary, at, false);
+        }
+        for (u32 mut i = 0; i < fir.block_statement_count(body, block); i += 1) {
+            if (!charge(flow, at)) {
+                return false;
+            }
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind != fir.stmt_kind.st_assign || !heap_local(body, stmt->place, true) ||
+                (stmt->value.kind != fir.rvalue_kind.rv_use &&
+                 stmt->value.kind != fir.rvalue_kind.rv_eq)) {
+                return fail(flow, model.reason.missing_summary, at, false);
+            }
+            for (u32 mut j = 0; j < stmt->value.ops_len; j += 1) {
+                if (!local_input(body, fir.rvalue_operand(body, stmt->value, j))) {
+                    return fail(flow, model.reason.missing_summary, at, false);
+                }
+            }
+        }
+    }
+    // Only a return can end these paths. A cycle needs a separate termination proof.
+    return !loops.cycle(body) || fail(flow, model.reason.missing_summary, at, false);
+}
+
+fn is_empty_owner(source selected, types.node* ty, u32 slot) bool {
+    access.fact ref = selected.value.header.reference;
+    return selected.value.explicit_empty && selected.storage.live && selected.initialized &&
+        !selected.allocation && slot != 0 && selected.storage.identity == slot &&
+        ty != null && selected.storage.layout == ty && ty->is_own &&
+        (is_span(ty) || is_reference(ty) || is_string_owner(ty)) &&
+        selected.value.header.length == 0 && ref.source == 0 && ref.layout == null &&
+        ref.begin == 0 && ref.offset == 0 && ref.end == 0 && ref.alignment == 0;
+}
+
 fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* current,
     state mut* flow) bool {
     current->statement = stmt->stmt;
@@ -1587,7 +1740,10 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     bool mut projected = global && stmt->place.proj_len != 0;
     bool whole_global = global && !projected;
     u32 mut slot = direct ? current->slots[stmt->place.local].storage : 0;
-    if (whole_global && !global_slot(flow, stmt->place, stmt->loc, &slot)) {
+    bool strings = whole_global && stmt->kind == fir.stmt_kind.st_del &&
+        flow->runtime.premise != heap_model.assume_return && is_string_owner(target);
+    global_binding binding = strings ? global_binding.empty_string : global_binding.whole;
+    if (whole_global && !bind_global(flow, stmt->place, binding, true, stmt->loc, &slot)) {
         return false;
     }
     if (stmt->kind == fir.stmt_kind.st_del) {
@@ -1598,6 +1754,21 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
             return false;
         }
         datum old = flow->sources[slot].value;
+        if (flow->globals != null && flow->runtime.premise != heap_model.assume_return &&
+            (strings || old.explicit_empty || old.header.reference.source == 0)) {
+            if (!is_empty_owner(flow->sources[slot], target, slot)) {
+                return fail(flow, model.reason.invalid_candidate, stmt->loc, false);
+            }
+            if (flow->runtime.release == null) {
+                return fail(flow, model.reason.missing_summary, stmt->loc, false);
+            }
+            // The null path has one comparison, one switch and one return.
+            if (!charge_steps(flow, stmt->loc, 3)) {
+                return false;
+            }
+            return startup_count.release_returns_on_null(flow->runtime.release) ||
+                fail(flow, model.reason.unsupported, stmt->loc, false);
+        }
         if (old.header.reference.source != 0) {
             if (!live(flow, old.header.reference, stmt->loc)) {
                 return false;
@@ -1606,9 +1777,12 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
             if (!selected.allocation || old.header.reference.offset != 0) {
                 return fail(flow, model.reason.unsupported, stmt->loc, false);
             }
+            if (!check_heap_effect(flow, flow->runtime.release, stmt->loc)) {
+                return false;
+            }
             flow->sources[old.header.reference.source].storage.live = false;
             flow->sources[old.header.reference.source].retired = stmt->loc;
-            flow->sources[slot].value = datum{};
+            flow->sources[slot].value = datum{.explicit_empty = true};
         }
         flow->scalar_epoch += 1;
         flow->release_epoch = flow->scalar_epoch;

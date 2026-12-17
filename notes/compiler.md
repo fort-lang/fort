@@ -873,7 +873,7 @@ came here.
   Limits are 4,096 allocation elements, 1,024 storage identities, and 16,384 replayed statements.
   Each body certificate permits 1,024 statements and terminators together.
 - **Executable replay checks owners when a resolved process exit executes** (D11.6, D17.22).
-  `proof.program.prove_executable` starts from checked initial module data.
+  `proof.program.prove_initial_body` starts from checked initial module data.
   A returning extern needs an admitted declaration with fixed `i32` inputs and an `i32` result.
   Replay charges each entry of the checked symbol search. It saves one exact hit.
   It charges and checks arguments in FIR order. The foreign premise preserves caller facts.
@@ -1824,6 +1824,24 @@ came here.
   or allocation. On the positive branch, each cast preserves the count. The request keeps that
   count, the checked string element width, the FIR site, and the exact allocator body.
   The relation gives no allocation result or initialized argument view.
+  The initial body proof binds the implicit release to the same verified target.
+  For an empty release, replay checks the complete current value of the owner slot.
+  A missing allocation identity alone gives no proof of an empty owner.
+  A constant that initializes an empty span must use `ck_zero`.
+  A supported pointer can use `ck_zero` or `ck_null`.
+  The destination slot must own its value. The constant needs only the matching shape.
+  A live marker clears the entire named owner before a subsequent store.
+  The checked null branch preserves global facts even if another branch changes globals.
+  Its comparison, switch and return each use one step from the caller.
+  An allocation or a nonempty release can exit normally or loop before a later abort.
+  Replay checks the runtime effects and excludes cycles before it applies either operation.
+  The heap scan admits integers, Booleans and non-owning pointers.
+  It checks the kind and value of each constant and each switch label.
+  A copy reads a parameter or a temporary with a verified assignment.
+  The scan accepts no live statement. It rejects named locals as sources and destinations.
+  The cycle check follows goto targets, switch arms and default edges from entry.
+  A switch costs one step plus one step for each arm after the first.
+  Missing proof or exhausted work stops replay at that operation.
   `proof.program.reserved_mapping` binds the selected `std.heap.map_bytes` body and
   `std.libc.mmap` declaration from the same checked program. It verifies the size guard,
   the call operands, the failure test, and each return. A non-null result reserves at least
@@ -1847,8 +1865,13 @@ came here.
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row
   and byte offset. Equal literal text does not merge identities. Interface rows supply no
-  initializer. `prove_initial_body` starts a body at process-initial storage under abstract
-  allocation and release. This state precedes wrapper initialization.
+  initializer. `prove_initial_body` starts a body at process-initial storage.
+  This state precedes wrapper initialization. Allocation gives an abstract fresh object.
+  The proof checks the return and effects of each reached heap call.
+  With `heap_model.assume_return`, `probe_initial_body` assumes that heap calls return.
+  That probe checks projected reads against possible runtime writes.
+  It cannot establish an empty argument release or authorize emission.
+  Neither body result supplies the startup state of the executable.
   `prove_executable` binds the emitted wrapper and checks its startup FIR. It reports an
   incomplete verdict until startup has a proof for the wrapper's incoming state.
   Later calls use their checked incoming state. Incoming code origins name canonical checked
