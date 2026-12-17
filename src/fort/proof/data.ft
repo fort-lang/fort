@@ -45,6 +45,7 @@ struct storage {
     ast.node* init;
     u64 first;
     u64 count;
+    bool zero_init;
 }
 
 /// The checker and module set stay unchanged until this table ends.
@@ -345,10 +346,11 @@ fn initialize(check.checker* ck, fir.module* code, table mut* out, u64 storage_i
     gen.emitter mut* own writer = gen.make(ck->sess, gen.gen_options{});
     defer gen.drop_made(move(writer));
     writer->ck = ck;
-    gen_data.const_value(writer, &writer->globals, supplied.ty, supplied.init);
+    bool zero = gen_data.const_value(writer, &writer->globals, supplied.ty, supplied.init);
     if (writer->failed) {
         return refuse(why, failure_kind.initializer, supplied.sym, supplied.sym->decl);
     }
+    out->rows[storage_id].zero_init = zero;
     return derive(ck, code, out, storage_id, supplied.ty, supplied.init, 0, 0, why);
 }
 
@@ -443,7 +445,8 @@ fn validate(table* facts, fir.module* code, leaf@ candidate, failure mut* why) b
         storage left = facts->rows[i];
         storage right = expected->rows[i];
         if (left.unit != right.unit || left.symbol != right.symbol || left.ty != right.ty ||
-            left.init != right.init || left.first != right.first || left.count != right.count) {
+            left.init != right.init || left.first != right.first || left.count != right.count ||
+            left.zero_init != right.zero_init) {
             return refuse(why, failure_kind.identity, right.symbol, right.symbol->decl);
         }
         i += 1;

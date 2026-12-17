@@ -53,6 +53,10 @@ fn prepare_sources(check_env.env mut* context, string@ helpers, string entry,
     strbuf.append(&text,
         "fn fail_overflow(char* file, u32 line, u32 col) noreturn { libc.exit(13); }\n");
     append_lines(&text, lower_env.RUNTIME[4..]);
+    strbuf.append(&text,
+        "fn alloc(u64 size, u64 count, char* file, u32 line, u32 col) void mut*");
+    strbuf.append(&text, " { return null; }\n");
+    strbuf.append(&text, "fn release(void* p, char* file, u32 line, u32 col) void {}\n");
     check_env.add(context, "std/rt.ft", strbuf.view(&text));
     modules_env.std_dir_without_runtime(&context->m, "std");
     strbuf.clear(&text);
@@ -90,7 +94,7 @@ fn expect_at(string@ helpers, string entry, string shutdown, model.outcome expec
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 entry_index = prepare_execution(context, prepared, helpers, entry, shutdown);
-    model.result verdict = program.prove_executable(prepared, entry_index);
+    model.result verdict = program.prove_initial_body(prepared, entry_index);
     if (verdict.outcome != expected || verdict.termination != ending) {
         eprintln("proof outcome ", verdict.outcome, ", reason ", verdict.reason, ", termination ",
             verdict.termination, ", source ", verdict.at.file, " ", verdict.at.line);
@@ -235,7 +239,7 @@ fn expect_foreign(string@ helpers, string entry, model.result expected) void {
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 entry_index = prepare_execution(context, prepared, helpers, entry, SHUTDOWN);
-    model.result checked = program.prove_executable(prepared, entry_index);
+    model.result checked = program.prove_initial_body(prepared, entry_index);
     bool matches = checked.outcome == expected.outcome && checked.reason == expected.reason &&
         checked.termination == expected.termination && str.ends_with(checked.at.file, "main.ft") &&
         (expected.at.line == 0 || checked.at.line == expected.at.line) &&
@@ -316,7 +320,8 @@ fn a_matching_declaration_needs_a_checked_identity() void {
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 index = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
-    assert(program.prove_executable(prepared, index).termination == model.termination.process_exit);
+    model.result initial = program.prove_initial_body(prepared, index);
+    assert(initial.termination == model.termination.process_exit);
     fir.func mut* body = &prepared->code.funcs.items[index];
     fir.statement mut* mut second = null;
     for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
@@ -342,7 +347,7 @@ fn a_matching_declaration_needs_a_checked_identity() void {
     copy.node = declaration;
     second->value.callee_sym = &copy;
     assert(foreign.returning(second->value));
-    model.result checked = program.prove_executable(prepared, index);
+    model.result checked = program.prove_initial_body(prepared, index);
     second->value.callee_sym = original;
     assert(checked.outcome == model.outcome.incomplete &&
         checked.reason == model.reason.unsupported && checked.at.line == 5 &&
@@ -500,7 +505,7 @@ fn foreign_scans_share_the_frame_budget() void {
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 entry = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
-    model.result normal = program.prove_executable(prepared, entry);
+    model.result normal = program.prove_initial_body(prepared, entry);
     assert(normal.termination == model.termination.process_exit && normal.at.line == 8);
     proof_wide_call.same_verdict(replay_rows(prepared, entry, 5, 5), normal);
     stopped_at_call(prepared, entry, 4, 4, 8);
@@ -524,7 +529,7 @@ fn foreign_read_needs_its_full_scan(bool terminal) void {
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 entry = prepare_execution(context, prepared, lines[..], "", SHUTDOWN);
-    model.result normal = program.prove_executable(prepared, entry);
+    model.result normal = program.prove_initial_body(prepared, entry);
     assert(normal.outcome == model.outcome.violation);
     assert(normal.reason == model.reason.released_source);
     assert(normal.at.line == 7 && normal.related.line == 6);
@@ -545,7 +550,7 @@ fn calls_without_scans(bool unsupported) void {
     program.input mut* own prepared = program.make();
     defer program.drop_made(move(prepared));
     u64 entry = prepare_execution(context, prepared, lines[..], source, SHUTDOWN);
-    model.result normal = program.prove_executable(prepared, entry);
+    model.result normal = program.prove_initial_body(prepared, entry);
     if (unsupported) {
         assert(normal.reason == model.reason.unsupported);
     } else {
@@ -554,7 +559,30 @@ fn calls_without_scans(bool unsupported) void {
     proof_wide_call.same_verdict(replay_rows(prepared, entry, 0, 0), normal);
 }
 
+// A parameter needs the wrapper state. An oversized verified frame must report
+// its limit before the initial body proof checks that parameter.
+fn initial_frame_limit() void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    string@ empty = {};
+    u64 index = prepare_execution(context, prepared, empty,
+        "fn main(string@ args) i32 { return 0; }", SHUTDOWN);
+    fir.func mut* body = &prepared->code.funcs.items[index];
+    while (fir.local_count(body) < model.MAX_FRAME_SLOTS) {
+        fir.local_add(body, body->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    model.result fits = program.prove_initial_body(prepared, index);
+    assert(fits.outcome == model.outcome.incomplete && fits.reason == model.reason.unsupported);
+    fir.local_add(body, body->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    model.result exceeds = program.prove_initial_body(prepared, index);
+    assert(exceeds.outcome == model.outcome.incomplete && exceeds.reason == model.reason.limit);
+    proof_wide_call.same_location(exceeds.at, model.location(body));
+}
+
 fn main() i32 {
+    initial_frame_limit();
     foreign_scans_share_the_frame_budget();
     foreign_read_needs_its_full_scan(false);
     foreign_read_needs_its_full_scan(true);

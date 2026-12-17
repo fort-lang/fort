@@ -20,6 +20,7 @@ import fort.types;
 u32 MAX_STORAGE = 1024;
 u32 MAX_STEPS = 16384;
 u64 MAX_ELEMENTS = 4096;
+u32 MAX_PROJECTED_SCALARS = 256;
 
 struct datum {
     window.header header;
@@ -64,12 +65,30 @@ struct source {
     datum value;
     u32 written;
     ast.sym* global;
+    u32 global_owner;
+    bool initial_zero;
+    u32 scalar_epoch;
     diag.loc created;
     diag.loc retired;
 }
 
+struct projected_scalar {
+    u32 source;
+    u64 offset;
+    types.node* ty;
+    bool known;
+    u64 integer;
+    u32 epoch;
+}
+
+struct scalar_runtime {
+    fir.func* alloc;
+    fir.func* release;
+}
+
 struct state {
     source[MAX_STORAGE + 1] sources;
+    projected_scalar[MAX_PROJECTED_SCALARS] projected_scalars;
     types.table mut* own layouts;
     bool mut@ visiting;
     bool mut@ checked;
@@ -85,6 +104,11 @@ struct state {
     u32 steps;
     u32 writes;
     data.table* globals;
+    fir.func*@ bodies;
+    scalar_runtime runtime;
+    u32 scalar_epoch;
+    u32 alloc_epoch;
+    u32 release_epoch;
     ast.sym* last_scalar_extern;
     model.result result;
 }
@@ -205,6 +229,9 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
     }
     u64 mut row_index = 0;
     while (row_index < flow->globals->rows.len) {
+        if (aggregate_slot && !charge(flow, at)) {
+            return false;
+        }
         data.storage row = flow->globals->rows[row_index];
         row_index += 1;
         if (row.symbol != symbol || row.ty != symbol->ty) {
@@ -232,6 +259,7 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
             return false;
         }
         flow->sources[*identity].global = symbol;
+        flow->sources[*identity].initial_zero = row.zero_init;
         flow->sources[*identity].initialized = !aggregate_slot;
         flow->sources[*identity].value = value;
         return true;
@@ -267,7 +295,7 @@ fn live(state mut* flow, access.fact value, diag.loc at) bool {
         flow->result.related = flow->sources[value.source].retired;
         return fail(flow, model.reason.released_source, at, true);
     }
-    return true;
+    return check_global_owner(flow, flow->sources[value.source].global_owner, at);
 }
 
 fn scalar_range(datum input) induction.interval {
@@ -403,12 +431,12 @@ fn global_window(fir.func* body, fir.place place_at, types.node* target, frame* 
 }
 
 fn global_projection(fir.func* body, fir.place place_at, types.node* target, frame* current,
-    state mut* flow, diag.loc at, access.fact mut* selected) bool {
-    if (!is_scalar(target)) {
+    state mut* flow, diag.loc at, bool write, access.fact mut* selected) bool {
+    if (place_at.proj_len == 0 || !is_scalar(target)) {
         return fail(flow, model.reason.unsupported, at, false);
     }
     return global_window(body, place_at, target, current, flow, at, true, selected) &&
-        checked_access(flow, *selected, target, at, true);
+        checked_access(flow, *selected, target, at, write);
 }
 
 fn record_window(state mut* flow, access.fact selected, types.node* ty, diag.loc at) bool {
@@ -451,6 +479,169 @@ fn held_array_projection(fir.func* body, fir.place place_at, types.node* array,
     *selected = item->held_array;
     return record_window(flow, *selected, array, at) &&
         inline_window(body, place_at, 1, array, target, current, flow, at, selected);
+}
+
+fn find_projected_scalar(state mut* flow, access.fact selected, types.node* target, diag.loc at,
+    u32 mut* found) bool {
+    u64 mixed = selected.offset ^ (selected.offset >> 8) ^ cast(selected.source, u64);
+    u32 mut row = cast(mixed, u32) % MAX_PROJECTED_SCALARS;
+    for (u32 mut i = 0; i < MAX_PROJECTED_SCALARS; i += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        projected_scalar* prior = &flow->projected_scalars[row];
+        if (prior->source == 0) {
+            *found = row;
+            return true;
+        }
+        if (prior->source == selected.source && prior->offset == selected.offset) {
+            if (!types.type_equal(prior->ty, target)) {
+                return fail(flow, model.reason.invalid_candidate, at, false);
+            }
+            *found = row;
+            return true;
+        }
+        row = (row + 1) % MAX_PROJECTED_SCALARS;
+    }
+    return fail(flow, model.reason.limit, at, false);
+}
+
+// A direct inline write affects only its base. An indirect write can alias any global.
+fn write_preserves(state mut* flow, fir.func* body, fir.place out, ast.sym* global,
+    diag.loc at) bool {
+    if (out.base == fir.base_kind.bk_global && out.global == global) {
+        return false;
+    }
+    if (out.proj_len > MAX_STEPS - flow->steps) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += out.proj_len;
+    return !fir.place_indirect(body, out);
+}
+
+// Inspect every block. A failed check has no returning edge and a terminator cannot move data.
+fn runtime_preserves(state mut* flow, fir.func* body, ast.sym* global, diag.loc at,
+    u64 depth) bool {
+    if (body == null || depth == model.MAX_FRAMES) {
+        return false;
+    }
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            if (!charge(flow, at)) {
+                return false;
+            }
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            if (stmt->kind == fir.stmt_kind.st_del) {
+                return false;
+            }
+            if (stmt->kind != fir.stmt_kind.st_assign) {
+                continue;
+            }
+            fir.rvalue value = stmt->value;
+            if (!write_preserves(flow, body, stmt->place, global, at) ||
+                value.kind == fir.rvalue_kind.rv_alloc || value.kind == fir.rvalue_kind.rv_regrow) {
+                return false;
+            }
+            for (u32 mut j = 0; j < value.ops_len; j += 1) {
+                if (!charge(flow, at)) {
+                    return false;
+                }
+                fir.operand item = fir.rvalue_operand(body, value, j);
+                if (item.kind == fir.operand_kind.ok_move &&
+                    !write_preserves(flow, body, item.place, global, at)) {
+                    return false;
+                }
+            }
+            if (value.kind == fir.rvalue_kind.rv_call) {
+                if (value.callee != fir.callee_kind.cl_fn) {
+                    return false;
+                }
+                u64 mut k = 0;
+                while (k < flow->bodies.len && flow->bodies[k]->sym != value.callee_sym) {
+                    if (!charge(flow, at)) {
+                        return false;
+                    }
+                    k += 1;
+                }
+                if (k == flow->bodies.len ||
+                    !runtime_preserves(flow, flow->bodies[k], global, at, depth + 1)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn preserves_root(state mut* flow, ast.sym* global, u32 epoch, diag.loc at) bool {
+    return (epoch >= flow->alloc_epoch ||
+        runtime_preserves(flow, flow->runtime.alloc, global, at, 0)) &&
+        (epoch >= flow->release_epoch ||
+         runtime_preserves(flow, flow->runtime.release, global, at, 0));
+}
+
+fn validate_scalar_effects(state mut* flow, ast.sym* global, u32 epoch, diag.loc at,
+    datum mut* value) bool {
+    if (value->known && !preserves_root(flow, global, epoch, at)) {
+        *value = datum{};
+    }
+    return flow->result.reason != model.reason.limit;
+}
+
+// Keep an owning value only when each intervening runtime call preserves its slot.
+fn check_global_owner(state mut* flow, u32 slot, diag.loc at) bool {
+    source old = flow->sources[slot];
+    if (old.global == null || !old.storage.layout->is_own) {
+        return true;
+    }
+    if (!preserves_root(flow, old.global, old.scalar_epoch, at)) {
+        return flow->result.reason != model.reason.limit &&
+            fail(flow, model.reason.missing_summary, at, false);
+    }
+    flow->sources[slot].scalar_epoch = flow->scalar_epoch;
+    return true;
+}
+
+fn read_projected_scalar(fir.func* body, fir.place place_at, types.node* target, frame* current,
+    state mut* flow, diag.loc at, datum mut* result) bool {
+    access.fact mut selected = {};
+    u32 mut row = 0;
+    if (!global_projection(body, place_at, target, current, flow, at, false, &selected) ||
+        !find_projected_scalar(flow, selected, target, at, &row)) {
+        return false;
+    }
+    projected_scalar prior = flow->projected_scalars[row];
+    if (prior.source == 0) {
+        *result = datum{.known = flow->sources[selected.source].initial_zero};
+    } else {
+        *result = datum{.known = prior.known, .integer = prior.integer};
+    }
+    return validate_scalar_effects(flow, place_at.global, prior.epoch, at, result);
+}
+
+/// Records the final write to a checked projection after right-side replay.
+fn store_projected_scalar(state mut* flow, access.fact selected, types.node* target, diag.loc at,
+    datum value) bool {
+    if (!checked_access(flow, selected, target, at, true)) {
+        return false;
+    }
+    if (flow->sources[selected.source].global == null || !is_scalar(target) ||
+        selected.begin != selected.offset ||
+        selected.end - selected.offset != types.type_sizeof(target)) {
+        return fail(flow, model.reason.invalid_candidate, at, false);
+    }
+    u32 mut row = 0;
+    if (!find_projected_scalar(flow, selected, target, at, &row)) {
+        return false;
+    }
+    // An unknown write occupies a row. A later read cannot use the initial value.
+    flow->projected_scalars[row] = projected_scalar{
+        selected.source, selected.offset, target, value.known, value.known ? value.integer : 0,
+        flow->scalar_epoch};
+    return true;
 }
 
 /// Select an exact slot without reading the reference that it contains.
@@ -800,6 +991,12 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
     if (item.kind != fir.operand_kind.ok_copy && item.kind != fir.operand_kind.ok_move) {
         return fail(flow, model.reason.unsupported, at, false);
     }
+    if (item.place.base == fir.base_kind.bk_global && item.place.proj_len != 0) {
+        if (item.kind != fir.operand_kind.ok_copy) {
+            return fail(flow, model.reason.unsupported, at, false);
+        }
+        return read_projected_scalar(body, item.place, ty, current, flow, at, result);
+    }
     bool direct = model.direct(body, item.place);
     if (direct || item.place.base == fir.base_kind.bk_global) {
         u32 mut storage_id = 0;
@@ -811,10 +1008,18 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         } else if (!global_slot(flow, item.place, at, &storage_id)) {
             return false;
         }
+        if (!direct && !check_global_owner(flow, storage_id, at)) {
+            return false;
+        }
         *result = flow->sources[storage_id].value;
         // Only a typed dereference can use the status address.
         if (flow->status_storage != 0 && result->header.reference.source == flow->status_storage) {
             return fail(flow, model.reason.unsupported, at, false);
+        }
+        if (!direct && types.is_prim(ty, prim.prim_kind.prim_bool) &&
+            !validate_scalar_effects(flow, item.place.global,
+                flow->sources[storage_id].scalar_epoch, at, result)) {
+            return false;
         }
         if (check_source && !use_value(flow, *result, at)) {
             return false;
@@ -824,6 +1029,9 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
                 return fail(flow, model.reason.unsupported, at, false);
             }
             flow->sources[storage_id].value = datum{};
+            if (!direct && result->header.reference.source != 0) {
+                flow->sources[result->header.reference.source].global_owner = 0;
+            }
         }
         return true;
     }
@@ -860,7 +1068,7 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
     if (is_span(ty)) {
         u32 mut identity = 0;
         if (!select_slot(body, item.place, current, flow, at, &identity) ||
-            !flow->sources[identity].initialized) {
+            !flow->sources[identity].initialized || !check_global_owner(flow, identity, at)) {
             return false;
         }
         *result = flow->sources[identity].value;
@@ -913,9 +1121,14 @@ fn exit_owners(state mut* flow, diag.loc at) bool {
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
         source slot = flow->sources[i];
         if (!slot.allocation && slot.storage.live && slot.initialized &&
-            slot.storage.layout->is_own && slot.value.header.reference.source != 0) {
-            flow->result.related = slot.created;
-            return fail(flow, model.reason.owner_obligation, at, true);
+            slot.storage.layout->is_own) {
+            if (!check_global_owner(flow, i, at)) {
+                return false;
+            }
+            if (slot.value.header.reference.source != 0) {
+                flow->result.related = slot.created;
+                return fail(flow, model.reason.owner_obligation, at, true);
+            }
         }
     }
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
@@ -1166,6 +1379,9 @@ fn non_call_value(fir.func* body, fir.rvalue expression, types.node* target,
         if (!fresh(flow, layout, true, at, &identity)) {
             return false;
         }
+        // Each reached operation uses one charged statement, so the epoch fits in u32.
+        flow->scalar_epoch += 1;
+        flow->alloc_epoch = flow->scalar_epoch;
         result->header.reference = access.initial(flow->sources[identity].storage);
         result->header.reference.end = count.integer * types.type_sizeof(expression.ty);
         return true;
@@ -1376,6 +1592,9 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         if ((!direct && !whole_global) || !target->is_own || !flow->sources[slot].initialized) {
             return fail(flow, model.reason.unsupported, stmt->loc, false);
         }
+        if (!check_global_owner(flow, slot, stmt->loc)) {
+            return false;
+        }
         datum old = flow->sources[slot].value;
         if (old.header.reference.source != 0) {
             if (!live(flow, old.header.reference, stmt->loc)) {
@@ -1389,7 +1608,9 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
             flow->sources[old.header.reference.source].retired = stmt->loc;
             flow->sources[slot].value = datum{};
         }
-        return true;
+        flow->scalar_epoch += 1;
+        flow->release_epoch = flow->scalar_epoch;
+        return check_global_owner(flow, slot, stmt->loc);
     }
     if (stmt->kind != fir.stmt_kind.st_assign) {
         return fail(flow, model.reason.unsupported, stmt->loc, false);
@@ -1449,7 +1670,8 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         fir.statement* mut store = null;
         access.fact mut held = {};
         if (!projected_consumer(body, stmt, current, flow, &store) ||
-            !global_projection(body, right.place, target->elem, current, flow, stmt->loc, &held)) {
+            !global_projection(body, right.place, target->elem, current, flow, stmt->loc,
+                true, &held)) {
             return false;
         }
         if (slot != 0) {
@@ -1504,7 +1726,8 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     }
     if (projected) {
         if (selected.source == 0 &&
-            !global_projection(body, stmt->place, target, current, flow, stmt->loc, &selected)) {
+            !global_projection(body, stmt->place, target, current, flow, stmt->loc,
+                true, &selected)) {
             return false;
         }
     } else if (indirect_slot) {
@@ -1534,7 +1757,7 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
     }
     if (direct || whole_global || indirect_slot) {
         access.fact held = access.initial(flow->sources[slot].storage);
-        if (!live(flow, held, stmt->loc)) {
+        if (!live(flow, held, stmt->loc) || !check_global_owner(flow, slot, stmt->loc)) {
             return false;
         }
         if (target->is_own && flow->sources[slot].value.header.reference.source != 0) {
@@ -1545,9 +1768,17 @@ fn apply(fir.func*@ bodies, fir.func* body, fir.statement* stmt, frame mut* curr
         }
         flow->sources[slot].initialized = true;
         flow->sources[slot].value = result;
+        flow->sources[slot].scalar_epoch = flow->scalar_epoch;
+        if (flow->sources[slot].global != null && target->is_own &&
+            result.header.reference.source != 0) {
+            flow->sources[result.header.reference.source].global_owner = slot;
+        }
         flow->writes += 1;
         flow->sources[slot].written = flow->writes;
         return true;
+    }
+    if (projected) {
+        return store_projected_scalar(flow, selected, target, stmt->loc, result);
     }
     return checked_access(flow, selected, target, stmt->loc, true);
 }
@@ -1894,6 +2125,9 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             } else if (!select_slot(body, term.place, &current, flow, term.loc, &identity)) {
                 return false;
             }
+            if (!check_global_owner(flow, identity, term.loc)) {
+                return false;
+            }
             if (flow->sources[identity].value.header.reference.source != 0) {
                 return fail(flow, model.reason.owner_obligation, term.loc, true);
             }
@@ -1922,16 +2156,17 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
 
 /// The caller verifies the closure and keeps it unchanged until replay returns.
 fn walk_checks(fir.func*@ bodies, u64 entry, model.overwrite_facts facts) model.result {
-    return walk_entry_checks(bodies, entry, null, null, facts);
+    return walk_entry_checks(bodies, entry, null, null, facts, scalar_runtime{});
 }
 
-/// The executable caller supplies the checked initial data and its unchanged module.
-fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code) model.result {
-    return walk_entry_checks(bodies, entry, globals, code, model.overwrite_facts{});
+/// The caller supplies checked initial data and the exact runtime targets from this module.
+fn walk_entry(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
+    scalar_runtime runtime) model.result {
+    return walk_entry_checks(bodies, entry, globals, code, model.overwrite_facts{}, runtime);
 }
 
 fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.module* code,
-    model.overwrite_facts facts) model.result {
+    model.overwrite_facts facts, scalar_runtime runtime) model.result {
     if (bodies[entry]->ty->params.len != 0 || !model.scalar(bodies[entry]->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(bodies[entry]));
     }
@@ -1971,6 +2206,8 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     defer del(projected, drop_projected);
     flow->projected = projected[..];
     flow->globals = globals;
+    flow->bodies = bodies;
+    flow->runtime = runtime;
     if (globals != null) {
         flow->status_accessor = thread_status.accessor(globals->checked);
     }
