@@ -10,6 +10,7 @@ import fort.proof.field.replay as field_replay;
 import fort.proof.field.signatures;
 import fort.proof.field.summary as field_summary;
 import fort.proof.loops;
+import fort.proof.mapping;
 import fort.proof.model;
 import fort.proof.recursion;
 import fort.proof.replay;
@@ -601,6 +602,11 @@ fn check_ready(fir.func* body, bool field_candidate, bool scalar_calls, schedule
 /// Failure clears the facts. These facts authorize no later invocation or changed body.
 fn prove_measured_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     bool mut@ checks, schedule.measurement mut* measured) model.result {
+    return prove_selected_checks(bodies, entry, rt, checks, measured, mapping.target{});
+}
+
+fn prove_selected_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    bool mut@ checks, schedule.measurement mut* measured, mapping.target mapper) model.result {
     *measured = schedule.measurement{};
     u64 mut k = 0;
     while (k < checks.len) {
@@ -617,7 +623,7 @@ fn prove_measured_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     u32 blocks = fir.block_count(bodies[entry]);
     bool mut@ own reached = new(bool, blocks);
     defer del(reached);
-    model.result verdict = prove_verified(bodies, entry, reached[0 .. blocks], measured);
+    model.result verdict = prove_verified(bodies, entry, reached[..], measured, mapper);
     if (verdict.outcome == model.outcome.proved) {
         for (u32 mut b = 0; b < blocks; b += 1) {
             checks[b] = reached[b];
@@ -663,15 +669,24 @@ fn largest_summary_body(fir.func*@ bodies, u64 entry, bool field_mode,
 
 // The caller verifies the closure. Reaching facts remain private until the proof succeeds.
 fn prove_verified(fir.func*@ bodies, u64 entry, bool mut@ reached,
-    schedule.measurement mut* measured) model.result {
+    schedule.measurement mut* measured, mapping.target mapper) model.result {
     model.overwrite_facts facts = {bodies[entry], reached};
     bool loop_mode = loops.selected(bodies[entry]);
     if (bodies.len == 1 && loop_mode) {
         field_summary.relation@ none = {};
         return loops.prove_checks(bodies[entry], none, facts);
     }
-    if (span.required(bodies)) {
-        return span.walk_checks(bodies, entry, facts);
+    bool needs_spans = span.required(bodies);
+    if (needs_spans || mapper.wrapper != null) {
+        bool mut reached_mapper = false;
+        model.result checked = span.walk_mapping_checks(bodies, entry, null, null, facts, mapper,
+            &reached_mapper);
+        if (needs_spans || reached_mapper) {
+            return checked;
+        }
+        for (u64 mut b = 0; b < reached.len; b += 1) {
+            reached[b] = false;
+        }
     }
     raw.strategy choice = raw.select(bodies);
     if (choice == raw.strategy.required) {
@@ -1066,8 +1081,19 @@ fn prove_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     return prove_measured_checks(bodies, entry, rt, checks, &measured);
 }
 
+fn prove_mapping_checks(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    bool mut@ checks, mapping.target mapper) model.result {
+    schedule.measurement mut measured = {};
+    return prove_selected_checks(bodies, entry, rt, checks, &measured, mapper);
+}
+
 fn prove_measured(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     schedule.measurement mut* measured) model.result {
+    return prove_selected(bodies, entry, rt, measured, mapping.target{});
+}
+
+fn prove_selected(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    schedule.measurement mut* measured, mapping.target mapper) model.result {
     *measured = schedule.measurement{};
     preflight verified = verify(bodies, entry, rt);
     if (!verified.valid) {
@@ -1075,12 +1101,18 @@ fn prove_measured(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
     }
     bool mut@ own reached = new(bool, fir.block_count(bodies[entry]));
     defer del(reached);
-    return prove_verified(bodies, entry, reached[..], measured);
+    return prove_verified(bodies, entry, reached[..], measured, mapper);
 }
 
 fn prove(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt) model.result {
     schedule.measurement mut measured = {};
     return prove_measured(bodies, entry, rt, &measured);
+}
+
+fn prove_mapping(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
+    mapping.target mapper) model.result {
+    schedule.measurement mut measured = {};
+    return prove_selected(bodies, entry, rt, &measured, mapper);
 }
 
 /// Checks explicit process termination with the initial data from its checked module.
@@ -1101,5 +1133,7 @@ fn prove_executable(fir.func*@ bodies, u64 entry, fir_verify.runtime* rt,
         }
         i += 1;
     }
-    return span.walk_entry(bodies, entry, globals, code);
+    bool mut reached_mapper = false;
+    return span.walk_mapping_checks(bodies, entry, globals, code, model.overwrite_facts{},
+        mapping.select(globals->checked), &reached_mapper);
 }

@@ -8,12 +8,20 @@ import fort.consts;
 import fort.fir;
 import fort.fir_verify;
 import fort.modules;
+import fort.proof;
+import fort.proof.data;
+import fort.proof.foreign;
 import fort.proof.mapping;
 import fort.proof.model;
 import fort.proof.program;
+import fort.proof.span;
+import fort.proof.span.induction;
 import fort.scope;
 import fort.session;
+import fort.types;
 import modules_env;
+import standard_roots;
+import std.str;
 import std.strbuf;
 
 string DECL = "extern fn mmap(void* addr, u64 len, i32 prot, i32 flags, i32 fd, i64 off)";
@@ -22,23 +30,22 @@ string GUARD = "    if (bytes < 16) { return null; }\n";
 string CALL = "    libc.map_range mut* r = libc.mmap(null, bytes, prot, FLAGS, -1, 0);\n";
 string RESULT = "    if (cast(r, u64) == 18446744073709551615) { return null; }\n";
 
-fn fixture(check_env.env mut* context, string flags) void {
+fn fixture(check_env.env mut* context, string flags, string guard, string result) void {
     modules_env.std_dir(&context->m, "std");
-    modules_env.add3(&context->m, "std/libc.ft", "struct map_range { u64[2] words; }\n",
-        DECL, " map_range mut*;\n");
+    modules_env.add3(&context->m, "std/libc.ft",
+        "struct map_range { u64[2] words; }\nextern fn isatty(i32 descriptor) i32;\n",
+        DECL, " map_range mut*;\nextern fn exit(i32 status) noreturn;\n");
     modules_env.add3(&context->m, "std/other.ft", "import std.libc;\n",
         DECL, " libc.map_range mut*;\n");
     strbuf.str_buf mut source = strbuf.create();
     defer del(source.data);
     strbuf.append(&source, "import std.libc;\ni32 FLAGS = ");
     strbuf.append(&source, flags);
-    string[6] lines = {";\n", WRAPPER, GUARD, CALL, RESULT, "    return r;\n}\n"};
+    string[6] lines = {";\n", WRAPPER, guard, CALL, result, "    return r;\n}\n"};
     for (string line : lines) {
         strbuf.append(&source, line);
     }
     modules_env.add(&context->m, "std/heap.ft", strbuf.view(&source));
-    check_env.add(context, "main.ft",
-        "import std.heap;\nimport std.other;\nfn main() i32 { return 0; }\n");
 }
 
 fn refused(program.input* prepared, check_env.env* context, fir.func* body) void {
@@ -99,6 +106,165 @@ fn reject_changes(program.input mut* prepared, check_env.env* context,
         model.outcome.proved);
 }
 
+// The checker lowers these callers. The test never executes their memory accesses.
+fn real_callers(check_env.env mut* context) void {
+    string[24] lines = {
+        "import extern; import std.heap; import std.libc;",
+        "fn main() i32 {",
+        "    i32* empty = null;",
+        "    if (heap.map_bytes(4294967295, 0) != null) { return *empty; }",
+        "    libc.map_range* mapped = heap.map_bytes(4294967296, 0);",
+        "    void* address = cast(mapped, void*);",
+        "    if (address == null) {",
+        "        if (mapped != null) { return *empty; }",
+        "        libc.exit(75);",
+        "    }",
+        "    if (mapped == null) { return *empty; }",
+        "    libc.exit(0);",
+        "}",
+        "fn on_failure() i32 {",
+        "    i32* empty = null;",
+        "    if (heap.map_bytes(4294967296, 0) == null) { return *empty; }",
+        "    libc.exit(0);",
+        "}",
+        "fn last_word() i32 {",
+        "    libc.map_range mut* mapped = heap.map_bytes(4294967296, 3);",
+        "    if (mapped == null) { libc.exit(0); }",
+        "    mapped->words[536870911] = 1;",
+        "    libc.exit(0);",
+        "}",
+    };
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    for (string line : lines) {
+        strbuf.append(&source, line);
+        strbuf.push(&source, '\n');
+    }
+    check_env.add(context, "main.ft", strbuf.view(&source));
+}
+
+fn check_real_callers(check_env.env* context, program.input* prepared,
+    mapping.relation checked) void {
+    ast.sym* wrapper = check_env.sym_of(context, "std.heap", "map_bytes");
+    ast.sym* mapper = check_env.sym_of(context, "std.libc", "mmap");
+    assert(checked.body->sym == wrapper && checked.mapper == mapper);
+    assert(checked.origin.file == wrapper->decl.file);
+    assert(checked.origin.line > wrapper->decl.line);
+
+    types.node* layout = mapper->ty->elem->elem;
+    assert(types.type_sizeof(layout) == 4294967296 && types.field_count(layout) == 1);
+    types.field words = types.field_at(layout, 0);
+    assert(words.name == "words" && words.at == 0);
+    assert(words.ty->kind == types.type_kind.k_array && words.ty->len == 536870912);
+    assert(types.type_sizeof(words.ty->elem) == 8 && types.type_pointer_count(layout) == 0);
+
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    fir.func* body = program.bodies(prepared)[entry];
+    u64 bound = program.find(prepared, wrapper);
+    assert(program.bodies(prepared)[bound] == checked.body);
+    u32 mut calls = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut k = 0; k < fir.block_statement_count(body, b); k += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, k);
+            if (stmt->kind != fir.stmt_kind.st_assign ||
+                stmt->value.kind != fir.rvalue_kind.rv_call || stmt->value.callee_sym != wrapper) {
+                continue;
+            }
+            program.target resolved = program.resolve(prepared, entry, b, k);
+            assert(resolved.kind == program.boundary.fort_body && resolved.body == bound);
+            u64 mut length = 0;
+            assert(mapping.unsigned(fir.rvalue_operand(body, stmt->value, 0), &length));
+            assert(stmt->loc.line == 4 || stmt->loc.line == 5);
+            assert(length == (stmt->loc.line == 4 ? 4294967295 : 4294967296));
+            calls += 1;
+        }
+    }
+    assert(calls == 2);
+    model.result safe = program.prove_executable(prepared, entry);
+    assert(safe.outcome == model.outcome.proved && safe.reason == model.reason.none);
+    assert(safe.termination == model.termination.process_exit);
+
+    u64 absent = program.find(prepared, check_env.sym_main(context, "on_failure"));
+    model.result failed = program.prove_executable(prepared, absent);
+    assert(failed.outcome == model.outcome.violation && failed.reason == model.reason.empty_source);
+    assert(failed.at.file == body->sym->decl.file && failed.at.line == 16);
+
+    u64 present = program.find(prepared, check_env.sym_main(context, "last_word"));
+    model.result write = program.prove_executable(prepared, present);
+    assert(write.outcome == model.outcome.incomplete && write.reason == model.reason.unsupported);
+    assert(write.at.file == body->sym->decl.file && write.at.line == 22);
+}
+
+// A verified call can still name a declaration outside the selected checker's table.
+fn checks_mapper_binding(program.input mut* prepared, check_env.env* context,
+    mapping.relation checked) void {
+    mapping.target original = mapping.select(&context->ck);
+    u64 id = program.find(prepared, original.wrapper);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    u32 attempt = fir.block_at(body, 0)->term.otherwise;
+    fir.statement mut* call = &fir.block_mut(body, attempt)->statements.items[1];
+    ast.sym mut* selected = check_env.sym_of(context, "std.libc", "mmap");
+    assert(original.mapper == checked.mapper && original.mapper == cast(selected, ast.sym*));
+    assert(data.has_symbol(&context->ck, selected));
+
+    ast.sym mut* own clone = new(ast.sym);
+    defer del(clone);
+    *clone = *selected;
+    selected->node->sym = clone;
+    call->value.callee_sym = clone;
+    assert(!data.has_symbol(&context->ck, clone));
+    assert(foreign.admitted(call->value));
+    assert(mapping.validate(body, clone, original.flags).verdict.outcome == model.outcome.proved);
+    mapping.target replaced = mapping.select(&context->ck);
+    assert(replaced.mapper == null && replaced.wrapper == original.wrapper);
+    refused(prepared, context, body);
+    call->value.callee_sym = selected;
+    selected->node->sym = selected;
+
+    ast.sym mut* owner = selected->owner;
+    selected->owner = check_env.sym_of(context, "std.other", "mmap")->owner;
+    assert(selected->owner != owner && foreign.admitted(call->value));
+    assert(mapping.select(&context->ck).mapper == null);
+    refused(prepared, context, body);
+    selected->owner = owner;
+    assert(program.reserved_mapping(prepared, &context->ck).mapper == original.mapper);
+}
+
+fn checks_wrapper_binding(program.input mut* prepared, check_env.env* context,
+    mapping.relation checked) void {
+    ast.sym mut* selected = check_env.sym_of(context, "std.heap", "map_bytes");
+    u64 id = program.find(prepared, selected);
+    fir.func mut* body = &prepared->code.funcs.items[id];
+    assert(checked.body == cast(body, fir.func*) && data.has_symbol(&context->ck, selected));
+    ast.sym mut* own clone = new(ast.sym);
+    defer del(clone);
+    *clone = *selected;
+    selected->node->sym = clone;
+    body->sym = clone;
+    fir_verify.violation mut issue = {};
+    assert(!fir_verify.find_violation(body, &prepared->rt, &issue));
+    assert(!data.has_symbol(&context->ck, clone));
+    mapping.target replaced = mapping.select(&context->ck);
+    assert(replaced.wrapper == null && replaced.mapper == checked.mapper);
+    mapping.relation absent = program.reserved_mapping(prepared, &context->ck);
+    assert(absent.verdict.outcome == model.outcome.incomplete);
+    assert(absent.verdict.reason == model.reason.missing_summary);
+    assert(absent.body == null && absent.mapper == null);
+
+    // Restore the checked declaration first. The body still has the same name and type.
+    selected->node->sym = selected;
+    assert(mapping.select(&context->ck).wrapper == cast(selected, ast.sym*));
+    mapping.relation mismatched = program.reserved_mapping(prepared, &context->ck);
+    assert(mismatched.verdict.outcome == model.outcome.incomplete);
+    assert(mismatched.verdict.reason == model.reason.body_identity);
+    assert(mismatched.verdict.at.line == selected->decl.line);
+    assert(mismatched.body == null && mismatched.mapper == null);
+    body->sym = selected;
+    mapping.relation restored = program.reserved_mapping(prepared, &context->ck);
+    assert(restored.verdict.outcome == model.outcome.proved);
+    assert(restored.body == checked.body && restored.mapper == checked.mapper);
+}
+
 fn check_wrapper(string os, string arch, string flags, string std_root) void {
     check_env.env mut* own context = check_env.make();
     defer check_env.drop_made(move(context));
@@ -108,9 +274,11 @@ fn check_wrapper(string os, string arch, string flags, string std_root) void {
     bool real = std_root.len != 0;
     if (real) {
         modules.set_std_dir(&context->m.set, std_root);
-        check_env.add(context, "main.ft", "fn main() i32 { return 0; }\n");
+        real_callers(context);
     } else {
-        fixture(context, flags);
+        fixture(context, flags, GUARD, RESULT);
+        check_env.add(context, "main.ft",
+            "import std.heap;\nimport std.other;\nfn main() i32 { return 0; }\n");
     }
     if (!check_env.check_entry(context, "main.ft")) {
         eprintln(check_env.report_text(context, 0));
@@ -131,11 +299,515 @@ fn check_wrapper(string os, string arch, string flags, string std_root) void {
     assert(checked.body->sym->name == "map_bytes");
     assert(checked.mapper->owner->name == "std.libc" && checked.mapper->name == "mmap");
     assert(checked.minimum_bytes == (real ? 4294967296 : 16));
+    assert(checked.maximum_bytes == (os == "macos" ? 0x7FFFFDFFF000 : 0x7FFFFFFFE000));
     assert(checked.length_local == 1 && checked.protection_local == 2);
     assert(checked.origin.line != 0);
-    if (!real) {
+    check_extents(checked);
+    if (real) {
+        check_real_callers(context, prepared, checked);
+    } else {
+        string selected_root = context->m.set.std_dir;
+        context->m.set.std_dir = "";
+        mapping.relation absent_root = program.reserved_mapping(prepared, &context->ck);
+        assert(absent_root.verdict.outcome == model.outcome.incomplete);
+        assert(absent_root.verdict.reason == model.reason.missing_summary);
+        assert(absent_root.body == null && absent_root.mapper == null);
+        context->m.set.std_dir = selected_root;
+        checks_mapper_binding(prepared, context, checked);
+        checks_wrapper_binding(prepared, context, checked);
         reject_changes(prepared, context, checked, os == "linux" ? 4098 : 34);
     }
+}
+
+// Inspect the proof records. The real layout has 2^29 scalar words.
+fn check_extents(mapping.relation checked) void {
+    span.mapping_paths mut paths = {.current = span.decisions{2, 3}};
+    span.state mut* own flow = new(span.state);
+    flow->paths = &paths;
+    span.datum mut short = {};
+    span.datum mut too_large = {};
+    span.datum mut first = {};
+    span.datum mut second = {};
+    u64 minimum = checked.minimum_bytes;
+    assert(span.reserve(flow, checked, induction.exact(minimum - 1), checked.origin, &short));
+    assert(short.header.reference.source == 0 && flow->issued == 0 && paths.next == 0);
+    assert(flow->reserved_pages == 0);
+    induction.interval outside = {true, checked.maximum_bytes + 1, 9223372036854775808};
+    assert(span.reserve(flow, checked, outside, checked.origin, &too_large));
+    assert(too_large.header.reference.source == 0 && flow->issued == 0 && paths.next == 0);
+    assert(span.reserve(flow, checked, induction.exact(minimum + 8), checked.origin, &first));
+    u64 first_pages = (minimum + 8 + 4095) / 4096;
+    assert(flow->reserved_pages == first_pages);
+    assert(!span.fail(flow, model.reason.owner_obligation, checked.origin, true));
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(span.reserve(flow, checked, induction.interval{}, checked.origin, &second));
+    assert(flow->reserved_pages == first_pages + (minimum + 4095) / 4096);
+    assert(flow->issued == 2);
+    assert(first.header.reference.source == 1 && second.header.reference.source == 2);
+    assert(flow->sources[1].reserved_bytes == minimum + 8);
+    assert(flow->sources[2].reserved_bytes == minimum);
+    assert(flow->sources[1].created.line == checked.origin.line);
+    assert(first.header.reference.layout == checked.mapper->ty->elem->elem);
+    assert(first.header.reference.end == 0 && second.header.reference.end == 0);
+    types.table mut* own layouts = move(flow->layouts);
+    del(flow);
+    if (layouts != null) {
+        types.table_drop_made(move(layouts));
+    }
+}
+
+struct entry_result {
+    model.outcome outcome;
+    model.reason reason;
+    u32 line;
+    bool in_wrapper;
+}
+
+fn prepare_entry(check_env.env mut* context, program.input mut* prepared,
+    string source, string guard, string result, string os) u64 {
+    bool darwin = os == "macos";
+    session.config_set(&context->m.s, "target_os", os);
+    session.config_set(&context->m.s, "target_arch", darwin ? "aarch64" : "x86_64");
+    session.config_set(&context->m.s, "target_abi", "");
+    fixture(context, darwin ? "4098" : "34", guard, result);
+    if (str.find(source, "->words") >= 0 || str.find(result, "->words") >= 0) {
+        check_env.add2(context, "std/rt.ft",
+            "fn fail_bounds(i64 index, u64 len, char* file, u32 line, u32 col) noreturn {\n",
+            "    while (true) {}\n}\n");
+    }
+    check_env.add3(context, "main.ft", "import extern; import std.heap; import std.libc;\n",
+        "fn main() i32 {\n", source);
+    if (!check_env.check_entry(context, "main.ft")) {
+        eprintln(check_env.report_text(context, 0));
+        panic("the mapping caller does not check");
+    }
+    program.failure mut why = {};
+    fir_verify.runtime premises = fir_verify.runtime_of(&context->ck);
+    if (!program.collect(&context->ck, &context->m.set, premises, prepared, &why)) {
+        eprintln(why.kind, " ", why.at.file, ":", why.at.line, " ", why.violation.rule);
+        panic("the mapping caller does not lower");
+    }
+    u64 entry = program.find(prepared, check_env.sym_main(context, "main"));
+    assert(entry < program.bodies(prepared).len);
+    return entry;
+}
+
+fn entry_verdict(string source, string guard, string result, bool executable, string os)
+    entry_result {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = prepare_entry(context, prepared, source, guard, result, os);
+    model.result checked = executable ? program.prove_executable(prepared, entry) :
+        program.prove(prepared, entry);
+    if (!executable && checked.outcome == model.outcome.proved) {
+        assert(program.build_mode(prepared, entry, true).outcome == model.outcome.proved);
+    }
+    return entry_result{checked.outcome, checked.reason, checked.at.line,
+        str.ends_with(checked.at.file, "/heap.ft")};
+}
+
+fn checks_optional_result() void {
+    string caller = "    if (heap.map_bytes(15, 0) != null) { return *empty; }\n";
+    string reserve = "    libc.map_range* mapped = heap.map_bytes(16, 0);\n";
+    string alias_source = "    void* address = cast(mapped, void*);\n";
+    string[3] presence = {"    if (address == null) {\n",
+        "        if (mapped != null) { return *empty; }\n",
+        "    } else if (null == mapped) { return *empty; }\n"};
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    strbuf.append(&entry, "    i32* empty = null;\n");
+    strbuf.append(&entry, caller);
+    strbuf.append(&entry, reserve);
+    strbuf.append(&entry, alias_source);
+    for (string line : presence) {
+        strbuf.append(&entry, line);
+    }
+    string[2] endings = {"    return 0;\n}\n", "    libc.exit(0);\n}\n"};
+    u64 keep = entry.len;
+    for (string ending : endings) {
+        strbuf.append(&entry, ending);
+        entry_result checked = entry_verdict(strbuf.view(&entry), GUARD, RESULT,
+            ending == endings[1], "macos");
+        assert(checked.outcome == model.outcome.proved);
+        entry.len = keep;
+    }
+}
+
+// Passing a mapping through a call preserves its presence, without granting field access.
+fn check_forwarded_mapping(string os, bool read) void {
+    string[8] lines = {
+        "    libc.map_range* mapped = heap.map_bytes(16, 0);\n",
+        "    libc.map_range* forwarded = keep(mapped);\n",
+        "    if (mapped == null) {\n",
+        "        if (forwarded != null) { i32* empty = null; return *empty; }\n",
+        "    } else if (forwarded == null) { i32* empty = null; return *empty; }\n",
+        read ? "    if (forwarded != null) { return cast(forwarded->words[0], i32); }\n" : "",
+        "    libc.exit(0);\n}\n",
+        "fn keep(libc.map_range* input) libc.map_range* { return input; }\n",
+    };
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    for (string line : lines) {
+        strbuf.append(&source, line);
+    }
+    entry_result actual = entry_verdict(strbuf.view(&source), GUARD, RESULT, true, os);
+    if (read) {
+        assert(actual.outcome == model.outcome.incomplete && !actual.in_wrapper);
+        assert(actual.reason == model.reason.unsupported && actual.line == 8);
+    } else {
+        assert(actual.outcome == model.outcome.proved);
+    }
+}
+
+fn rejects_unproved_access() void {
+    string caller = "    libc.map_range mut* mapped = heap.map_bytes(16, 0);\n";
+    string guard = "    if (mapped == null) { return 0; }\n";
+    string[2] accesses = {"    return cast(mapped->words[0], i32);\n}\n",
+        "    mapped->words[0] = 23;\n    return 0;\n}\n"};
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    for (string access : accesses) {
+        strbuf.clear(&entry);
+        strbuf.append(&entry, caller);
+        strbuf.append(&entry, guard);
+        strbuf.append(&entry, access);
+        entry_result checked = entry_verdict(strbuf.view(&entry), GUARD, RESULT, false, "macos");
+        assert(checked.outcome == model.outcome.incomplete &&
+            checked.reason == model.reason.unsupported);
+        assert(!checked.in_wrapper && checked.line == 5);
+    }
+}
+
+fn scalar_write_entry(string@ lines, string os, bool executable) entry_result {
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    for (u64 mut i = 0; i < lines.len; i += 1) {
+        strbuf.append(&entry, lines[i]);
+    }
+    strbuf.append(&entry, "fn write(i32 mut* value) void { *value = 29; }\n");
+    return entry_verdict(strbuf.view(&entry), GUARD, RESULT, executable, os);
+}
+
+fn checks_scalar_writes() void {
+    string[2] systems = {"macos", "linux"};
+    string[6] normal = {
+        "    i32 mut* own owner = new(i32);\n",
+        "    libc.map_range* mapped = heap.map_bytes(16, 0);\n",
+        "    if (mapped == null) { del(owner); return 75; }\n",
+        "    write(owner);\n    i32 answer = *owner;\n    del(owner);\n",
+        "    i32* empty = null;\n    if (answer != 29) { return *empty; }\n",
+        "    return answer;\n}\n"};
+    string[3] executable = {
+        "    i32 mut* own owner = new(i32);\n",
+        "    heap.map_bytes(16, 0);\n    write(owner);\n",
+        "    i32 answer = *owner;\n    del(owner);\n    libc.exit(answer);\n}\n"};
+    for (string os : systems) {
+        assert(scalar_write_entry(normal[..], os, false).outcome == model.outcome.proved);
+        assert(scalar_write_entry(executable[..], os, true).outcome == model.outcome.proved);
+    }
+}
+
+fn checks_scalar_write_alias() void {
+    string[4] mut lines = {
+        "    heap.map_bytes(16, 0);\n    i32* empty = null;\n",
+        "    i32 mut changed = 0;\n    i32 mut untouched = 7;\n    write(&changed);\n",
+        "    if (changed != 29) { return *empty; }\n",
+        "    if (untouched != 7) { return *empty; }\n    return 0;\n}\n"};
+    assert(scalar_write_entry(lines[..], "macos", false).outcome == model.outcome.proved);
+    lines[2] = "    if (changed == 29) { return *empty; }\n";
+    entry_result checked = scalar_write_entry(lines[..], "macos", false);
+    assert(checked.outcome == model.outcome.violation);
+    assert(checked.reason == model.reason.empty_source && checked.line == 8);
+}
+
+fn rejects_unproved_scalar_writes() void {
+    string[1] empty_source = {"    heap.map_bytes(16, 0);\n    write(null);\n    return 0;\n}\n"};
+    entry_result empty = scalar_write_entry(empty_source[..], "macos", false);
+    assert(empty.outcome == model.outcome.violation && empty.reason == model.reason.empty_source);
+    assert(empty.line == 7);
+    string[2] released_source = {
+        "    i32 mut* own owner = new(i32);\n    i32 mut* view = owner;\n",
+        "    heap.map_bytes(16, 0);\n    del(owner);\n    write(view);\n    return 0;\n}\n"};
+    entry_result released = scalar_write_entry(released_source[..], "macos", false);
+    assert(released.outcome == model.outcome.violation &&
+        released.reason == model.reason.released_source && released.line == 7);
+    string[4] mapped_source = {
+        "    libc.map_range mut* mapped = heap.map_bytes(16, 0);\n",
+        "    if (mapped == null) { return 0; }\n",
+        "    i32 mut* own owner = new(i32);\n    write(owner);\n    del(owner);\n",
+        "    mapped->words[0] = 29;\n    return 0;\n}\n"};
+    entry_result mapped = scalar_write_entry(mapped_source[..], "macos", false);
+    assert(mapped.outcome == model.outcome.incomplete &&
+        mapped.reason == model.reason.unsupported && mapped.line == 8);
+}
+
+fn rejects_changed_wrapper() void {
+    string caller = "    heap.map_bytes(16, 0);\n    return 0;\n}\n";
+    string[3] changes = {
+        "    u64 first = r->words[0];\n    if(cast(r,u64)==18446744073709551615){return null;}\n",
+        "    if (cast(r, u64) == 0) { return null; }\n",
+        "    if (cast(r, u64) == 18446744073709551615) { return r; }\n",
+    };
+    for (string changed : changes) {
+        entry_result checked = entry_verdict(caller, GUARD, changed, false, "macos");
+        assert(checked.outcome == model.outcome.incomplete && checked.in_wrapper);
+    }
+    entry_result extent = entry_verdict(caller, "    if (bytes < 15) { return null; }\n",
+        RESULT, false, "macos");
+    assert(extent.outcome == model.outcome.incomplete && extent.in_wrapper);
+}
+
+fn checks_both_exit_paths() void {
+    string owner = "    i32 mut* own owner = new(i32);\n";
+    string mapper = "    libc.map_range mut* mapped = heap.map_bytes(16, 0);\n";
+    string ending = "    del(owner);\n    libc.exit(0);\n}\n";
+    string[2] branches = {"    if (mapped == null) { libc.exit(1); }\n",
+        "    if (mapped != null) { libc.exit(1); }\n"};
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    for (u64 mut i = 0; i < branches.len; i += 1) {
+        strbuf.clear(&entry);
+        strbuf.append(&entry, owner);
+        strbuf.append(&entry, mapper);
+        strbuf.append(&entry, branches[i]);
+        strbuf.append(&entry, ending);
+        entry_result checked = entry_verdict(strbuf.view(&entry), GUARD, RESULT, true, "macos");
+        model.outcome expected = i == 0 ? model.outcome.violation : model.outcome.incomplete;
+        model.reason expected_reason =
+            i == 0 ? model.reason.owner_obligation : model.reason.unsupported;
+        assert(checked.outcome == expected && checked.reason == expected_reason);
+        assert(checked.line == 5);
+    }
+}
+
+fn checks_scalar_extern_after_mapping() void {
+    string[2] systems = {"macos", "linux"};
+    for (string os : systems) {
+        string[8] mut lines = {
+            "    libc.map_range* mapped = heap.map_bytes(16, 0);\n",
+            "    i32 mut value = 7;\n",
+            "    write(&value);\n",
+            "    i32 status = libc.isatty(1);\n",
+            "    if (value != 29) { i32* empty = null; return *empty; }\n",
+            "    if (mapped != null) { libc.exit(status); }\n",
+            "    libc.exit(0);\n",
+            "}\n",
+        };
+        entry_result finished = scalar_write_entry(lines[..], os, true);
+        assert(finished.outcome == model.outcome.proved);
+        assert(finished.reason == model.reason.none);
+
+        // A checked scalar return remains unknown on each mapping alternative.
+        lines[5] = "    if (status == 0) { libc.exit(1); }\n";
+        entry_result unresolved = scalar_write_entry(lines[..], os, true);
+        assert(unresolved.outcome == model.outcome.incomplete);
+        assert(unresolved.reason == model.reason.unsupported && unresolved.line == 8);
+    }
+}
+
+fn check_length_at_exit(u64 length, string os, model.outcome expected) void {
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    strbuf.append(&entry, "    i32 mut* own owner = new(i32);\n");
+    strbuf.append(&entry, "    if (heap.map_bytes(");
+    strbuf.append_u64(&entry, length);
+    strbuf.append(&entry, ", 0) != null) {\n        libc.exit(1);\n    }\n");
+    strbuf.append(&entry, "    del(owner);\n    libc.exit(0);\n}\n");
+    entry_result checked = entry_verdict(strbuf.view(&entry), GUARD, RESULT, true, os);
+    assert(checked.outcome == expected);
+    if (expected == model.outcome.incomplete) {
+        assert(checked.reason == model.reason.unsupported && checked.line == 5);
+    }
+}
+
+fn checks_target_lengths() void {
+    string[2] systems = {"linux", "macos"};
+    for (string os : systems) {
+        u64 maximum = os == "macos" ? 0x7FFFFDFFF000 : 0x7FFFFFFFE000;
+        check_length_at_exit(4294967296, os, model.outcome.incomplete);
+        entry_result exact = entry_verdict(
+            "    heap.map_bytes(4294967296, 0);\n    libc.exit(0);\n}\n",
+            GUARD, RESULT, true, os);
+        assert(exact.outcome == model.outcome.proved);
+        check_length_at_exit(maximum + 1, os, model.outcome.proved);
+        check_length_at_exit(9223372036854775808, os, model.outcome.proved);
+        check_length_at_exit(18446744073709551615, os, model.outcome.proved);
+    }
+    check_length_at_exit(0x7FFFFDFFC000, "macos", model.outcome.incomplete);
+    check_length_at_exit(0x7FFFFDFFC001, "macos", model.outcome.incomplete);
+    check_length_at_exit(0x7FFFFDFFF000, "macos", model.outcome.incomplete);
+    entry_result safe = entry_verdict(
+        "    heap.map_bytes(0x7FFFFDFFF000, 0);\n    libc.exit(0);\n}\n",
+        GUARD, RESULT, true, "macos");
+    assert(safe.outcome == model.outcome.proved);
+}
+
+fn check_reservation_pair(u64 first, u64 second, bool first_present, string os,
+    model.outcome expected) void {
+    strbuf.str_buf mut entry = strbuf.create();
+    defer del(entry.data);
+    strbuf.append(&entry, "    i32 mut* own owner = new(i32);\n    bool mut present = false;\n");
+    strbuf.append(&entry, "    {\n        libc.map_range* mapped = heap.map_bytes(");
+    strbuf.append_u64(&entry, first);
+    strbuf.append(&entry, ", 0);\n        void* copy = cast(mapped, void*);\n");
+    strbuf.append(&entry, "        present = copy != null;\n    }\n");
+    strbuf.append(&entry, first_present ? "    if (present) {\n" : "    if (present == false) {\n");
+    strbuf.append(&entry, "        if (heap.map_bytes(");
+    strbuf.append_u64(&entry, second);
+    strbuf.append(&entry, ", 0) != null) {\n            libc.exit(1);\n        }\n    }\n");
+    strbuf.append(&entry, "    del(owner);\n    libc.exit(0);\n}\n");
+    entry_result checked = entry_verdict(strbuf.view(&entry), GUARD, RESULT, true, os);
+    assert(checked.outcome == expected);
+    if (expected == model.outcome.incomplete) {
+        assert(checked.reason == model.reason.unsupported && checked.line == 12);
+    }
+}
+
+fn checks_live_reservations() void {
+    string[2] systems = {"linux", "macos"};
+    for (string os : systems) {
+        u64 maximum = os == "macos" ? 0x7FFFFDFFF000 : 0x7FFFFFFFE000;
+        check_reservation_pair(0x500000000000, 0x500000000000, true, os, model.outcome.proved);
+        check_reservation_pair(0x500000000000, 0x500000000000, false, os, model.outcome.incomplete);
+        check_reservation_pair(4294967296, 4294967296, true, os, model.outcome.incomplete);
+        check_reservation_pair(maximum - 4294967296, 4294967296, true, os,
+            model.outcome.incomplete);
+        // The byte sum fits. Rounding each request adds one page to the sum.
+        check_reservation_pair(maximum - 4294967297, 4294967297, true, os, model.outcome.proved);
+    }
+}
+
+// A separate failure site for each pair detects lost paths and correlated choices.
+fn checks_independent_results() void {
+    string[2] first = {"    if (first == null) {\n", "    if (first != null) {\n"};
+    string[2] second = {"        if (second == null) { return *empty; }\n",
+        "        if (second != null) { return *empty; }\n"};
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    for (u64 mut i = 0; i < first.len; i += 1) {
+        for (u64 mut j = 0; j < second.len; j += 1) {
+            strbuf.clear(&source);
+            strbuf.append(&source, "    i32* empty = null;\n");
+            strbuf.append(&source, "    libc.map_range* first = heap.map_bytes(16, 0);\n");
+            strbuf.append(&source, "    libc.map_range* second = heap.map_bytes(17, 0);\n");
+            strbuf.append(&source, first[i]);
+            strbuf.append(&source, second[j]);
+            strbuf.append(&source, "    }\n    return 0;\n}\n");
+            entry_result checked = entry_verdict(strbuf.view(&source), GUARD, RESULT,
+                false, "linux");
+            assert(checked.line == 7 && !checked.in_wrapper);
+            if (i == 0 && j == 0) {
+                assert(checked.outcome == model.outcome.violation);
+                assert(checked.reason == model.reason.empty_source);
+            } else {
+                assert(checked.outcome == model.outcome.incomplete);
+                assert(checked.reason == model.reason.unsupported);
+            }
+        }
+    }
+}
+
+fn checks_choice_limit() void {
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    // Return on success to reach the choice limit before the step limit.
+    for (u32 mut i = 0; i < span.MAX_MAPPING_CHOICES; i += 1) {
+        strbuf.append(&source, "    if (heap.map_bytes(16, 0) != null) { return 1; }\n");
+    }
+    u64 boundary = source.len;
+    strbuf.append(&source, "    heap.map_bytes(15, 0);\n    return 0;\n}\n");
+    entry_result short = entry_verdict(strbuf.view(&source), GUARD, RESULT, false, "linux");
+    assert(short.outcome == model.outcome.proved && short.reason == model.reason.none);
+
+    source.len = boundary;
+    strbuf.append(&source, "    heap.map_bytes(16, 0);\n    return 0;\n}\n");
+    entry_result extra = entry_verdict(strbuf.view(&source), GUARD, RESULT, false, "linux");
+    assert(extra.outcome == model.outcome.incomplete && extra.reason == model.reason.limit);
+    assert(!extra.in_wrapper && extra.line == span.MAX_MAPPING_CHOICES + 3);
+}
+
+fn checks_shared_step_limit() void {
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    // Each path fits the choice limit. The step count includes each replay.
+    for (u32 mut count = 1; count <= 12; count += 1) {
+        strbuf.append(&source, "    heap.map_bytes(16, 0);\n");
+        if (count != 6 && count != 12) {
+            continue;
+        }
+        u64 prefix = source.len;
+        strbuf.append(&source, "    return 0;\n}\n");
+        entry_result checked = entry_verdict(strbuf.view(&source), GUARD, RESULT, false, "macos");
+        source.len = prefix;
+        assert(count < span.MAX_MAPPING_CHOICES);
+        if (count == 6) {
+            assert(checked.outcome == model.outcome.proved && checked.reason == model.reason.none);
+        } else {
+            assert(checked.outcome == model.outcome.incomplete);
+            assert(checked.reason == model.reason.limit);
+            assert(!checked.in_wrapper);
+        }
+    }
+}
+
+fn overwrite_entry(check_env.env mut* context, program.input mut* prepared, bool skip_delete) u64 {
+    strbuf.str_buf mut source = strbuf.create();
+    defer del(source.data);
+    strbuf.append(&source, "    i32 mut* own mut value = new(i32);\n");
+    strbuf.append(&source, "    if (heap.map_bytes(16, 0) == null) {\n");
+    strbuf.append(&source, "        del(value);\n        value = new(i32);\n");
+    strbuf.append(&source, "    } else {\n");
+    strbuf.append(&source, skip_delete ? "\n" : "        del(value);\n");
+    strbuf.append(&source, "        value = new(i32);\n    }\n    del(value);\n    return 0;\n}\n");
+
+    return prepare_entry(context, prepared, strbuf.view(&source), GUARD, RESULT, "macos");
+}
+
+fn checks_overwrite_publication(bool release, bool skip_delete) void {
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 entry = overwrite_entry(context, prepared, skip_delete);
+    fir.func* body = program.bodies(prepared)[entry];
+    u32 blocks = fir.block_count(body);
+    bool mut@ own checks = new(bool, blocks);
+    defer del(checks);
+    for (u32 mut b = 0; b < blocks; b += 1) {
+        checks[b] = true;
+    }
+    model.result verdict = proof.prove_mapping_checks(program.bodies(prepared), entry,
+        &prepared->rt, checks[..], mapping.select(&context->ck));
+    if (skip_delete) {
+        // The null branch has already checked two overwrites when the present branch fails.
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 9);
+    } else {
+        assert(verdict.outcome == model.outcome.proved);
+    }
+    u32 mut before = 0;
+    for (u32 mut b = 0; b < blocks; b += 1) {
+        bool overwrite = fir.block_at(body, b)->term.kind == fir.term_kind.tk_check_overwrite;
+        if (overwrite) {
+            before += 1;
+        }
+        assert(checks[b] == (!skip_delete && overwrite));
+    }
+    assert(before == 3);
+    model.result rewritten = program.build_mode(prepared, entry, release);
+    assert(rewritten.outcome == verdict.outcome && rewritten.reason == verdict.reason);
+    fir.func* updated = program.bodies(prepared)[entry];
+    fir_verify.violation mut issue = {};
+    assert(!fir_verify.find_violation(updated, &prepared->rt, &issue));
+    u32 mut after = 0;
+    for (u32 mut b = 0; b < fir.block_count(updated); b += 1) {
+        if (fir.block_at(updated, b)->term.kind == fir.term_kind.tk_check_overwrite) {
+            after += 1;
+        }
+    }
+    assert(after == (skip_delete ? before : 0));
 }
 
 fn reject_missing_and_unknown_abi() void {
@@ -145,9 +817,9 @@ fn reject_missing_and_unknown_abi() void {
         defer session.drop_made(move(settings));
         session.config_set(settings, "target_os", os);
         session.config_set(settings, "target_arch", os == "linux" ? "x86_64" : "aarch64");
-        assert(program.mapping_flags(settings) == 0);
+        assert(mapping.target_flags(settings) == 0);
         session.config_set(settings, "target_abi", "x32");
-        assert(program.mapping_flags(settings) == 0);
+        assert(mapping.target_flags(settings) == 0);
     }
 }
 
@@ -158,9 +830,33 @@ fn main(string@ args) i32 {
         check_wrapper("macos", "aarch64", "", args[1]);
         check_wrapper("linux", "x86_64", "", args[2]);
     } else {
+        standard_roots.assemble_both();
+        check_wrapper("macos", "aarch64", "", "std-darwin");
+        check_wrapper("linux", "x86_64", "", "std-linux");
         check_wrapper("macos", "aarch64", "4098", "");
         check_wrapper("linux", "x86_64", "34", "");
         check_wrapper("linux", "aarch64", "34", "");
+        checks_optional_result();
+        rejects_unproved_access();
+        check_forwarded_mapping("macos", false);
+        check_forwarded_mapping("macos", true);
+        check_forwarded_mapping("linux", false);
+        check_forwarded_mapping("linux", true);
+        checks_scalar_writes();
+        checks_scalar_write_alias();
+        rejects_unproved_scalar_writes();
+        rejects_changed_wrapper();
+        checks_both_exit_paths();
+        checks_scalar_extern_after_mapping();
+        checks_target_lengths();
+        checks_live_reservations();
+        checks_independent_results();
+        checks_choice_limit();
+        checks_shared_step_limit();
+        for (bool release : bool[2]{false, true}) {
+            checks_overwrite_publication(release, false);
+            checks_overwrite_publication(release, true);
+        }
     }
     println("reserved mapping relation ok");
     return 0;
