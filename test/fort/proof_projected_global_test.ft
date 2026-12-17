@@ -24,7 +24,7 @@ string[5] RUNTIME = {
     "fn args() string@ { string@ empty = {}; return empty; }",
     "fn shutdown() void {}",
     "fn alloc(u64 size, u64 count, char* file, u32 line, u32 col) void mut* { return null; }",
-    "fn release(void* p, char* file, u32 line, u32 col) void {}",
+    "fn release(void* p, char* f, u32 l, u32 c) void { if (p == null) { return; } }",
 };
 
 string ALLOC = "fn alloc(u64 size, u64 count, char* file, u32 line, u32 col) void mut*";
@@ -1385,7 +1385,8 @@ fn check_table_probe_work() void {
         .reason = model.reason.limit, .at = {.line = writes[174], .col = 20}});
 }
 
-// These fixtures supply scalar effects. The body probe supplies the abstract allocation.
+// These probes assume that heap calls return. They check which scalar facts survive each call.
+// The initial body proof checks the return instead. Neither result establishes wrapper startup.
 fn expect_runtime(string@ lines, string@ before, string on_alloc, string on_release,
     model.result mut expected, u32 line) void {
     strbuf.str_buf mut declarations = strbuf.create();
@@ -1409,7 +1410,8 @@ fn expect_runtime(string@ lines, string@ before, string on_alloc, string on_rele
     defer program.drop_made(move(prepared));
     u64 entry = checked_runtime(context, prepared, strbuf.view(&source), runtime[..]);
     expected.at.line = line;
-    expect_result(program.prove_initial_body(prepared, entry), expected);
+    expect_result(program.probe_initial_body(prepared, entry, span.heap_model.assume_return),
+        expected);
 }
 
 string[4] METADATA = {
@@ -1753,6 +1755,66 @@ fn expect_startup(string source, string@ runtime) void {
     assert(verdict.at.line == model.location(startup).line);
 }
 
+fn check_heap_premises() void {
+    string[10] runtime = {
+        METADATA[0],
+        METADATA[1],
+        RUNTIME[0],
+        RUNTIME[1],
+        RUNTIME[2],
+        RUNTIME[3],
+        "fn release(void* p, char* file, u32 line, u32 col) void {",
+        "    if (p == null) { return; }",
+        "    segments[1].bytes = 1;",
+        "}",
+    };
+    string[6] mut lines = {
+        "fn main() i32 {",
+        "    i32 mut* own item = null;",
+        "    del(item);",
+        "    if (rt.segments[1].bytes == 0) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    append_lines(&text, lines[..]);
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    u64 mut entry = checked_runtime(context, prepared, strbuf.view(&text), runtime[..]);
+    // The null branch preserves the projected zero. The general effect covers both branches.
+    model.result mut expected = EXITED;
+    expected.at.line = 5;
+    expect_result(program.prove_initial_body(prepared, entry), expected);
+    expected = UNKNOWN;
+    expected.at.line = 5;
+    expect_result(program.probe_initial_body(prepared, entry, span.heap_model.assume_return),
+        expected);
+
+    // A write after the call can replace the old fact. It cannot prove that the call returns.
+    check_env.env mut* own other = check_env.make();
+    defer check_env.drop_made(move(other));
+    lines[1] = "    i32 mut* own item = new(i32);";
+    lines[3] = "    rt.segments[1].bytes = 0; if (rt.segments[1].bytes == 0) { libc.exit(7); }";
+    strbuf.clear(&text);
+    append_lines(&text, lines[..]);
+    entry = checked_runtime(other, prepared, strbuf.view(&text), runtime[..]);
+    expected = EXITED;
+    expected.at.line = 5;
+    expect_result(program.probe_initial_body(prepared, entry, span.heap_model.assume_return),
+        expected);
+    expected = MISSING_EFFECT;
+    expected.at.line = 4;
+    expect_result(program.prove_initial_body(prepared, entry), expected);
+    model.result wrapper = program.prove_executable(prepared, entry);
+    assert(wrapper.outcome == model.outcome.incomplete);
+    assert(wrapper.reason == model.reason.missing_summary);
+    assert(wrapper.termination == model.termination.none);
+    assert(str.ends_with(wrapper.at.file, "std/rt.ft"));
+}
+
 fn check_store_after_runtime_call() void {
     string[14] mut lines = {
         "fn prepare() u64 {",
@@ -1882,9 +1944,13 @@ fn check_runtime_identity(string source) void {
     string[4] without_alloc = {RUNTIME[0], RUNTIME[1], RUNTIME[2], RUNTIME[4]};
     entry = checked_runtime(missing, prepared, source, without_alloc[..]);
     assert(program.runtime_symbol(&missing->ck, "std.rt.alloc") == null);
+    model.result mut missing_call = MISSING_EFFECT;
+    missing_call.at.line = 5;
+    expect_result(program.prove_initial_body(prepared, entry), missing_call);
     model.result mut unknown = UNKNOWN;
     unknown.at.line = 8;
-    expect_result(program.prove_initial_body(prepared, entry), unknown);
+    expect_result(program.probe_initial_body(prepared, entry, span.heap_model.assume_return),
+        unknown);
 
     // A same-name definition of the wrong Fort signature supplies no disjointness fact.
     check_env.env mut* own wrong = check_env.make();
@@ -1894,7 +1960,9 @@ fn check_runtime_identity(string source) void {
     ast.sym* wrong_alloc = program.runtime_symbol(&wrong->ck, "std.rt.alloc");
     assert(wrong_alloc != null && wrong_alloc->ty->params.len == 1);
     assert(program.find(prepared, wrong_alloc) < program.bodies(prepared).len);
-    expect_result(program.prove_initial_body(prepared, entry), unknown);
+    expect_result(program.prove_initial_body(prepared, entry), missing_call);
+    expect_result(program.probe_initial_body(prepared, entry, span.heap_model.assume_return),
+        unknown);
 }
 
 fn check_effect_work() void {
@@ -2003,6 +2071,7 @@ fn main() i32 {
     check_release_effect();
     check_runtime_aliases();
     check_startup_effect();
+    check_heap_premises();
     check_store_after_runtime_call();
     check_owner_after_effect();
     check_runtime_span_reads();

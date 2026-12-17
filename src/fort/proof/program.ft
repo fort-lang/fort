@@ -527,13 +527,20 @@ struct runtime_target {
     u32 position;
 }
 
+fn operation_id(input* prepared, types.table mut* layout, string emitted, string name,
+    ast.sym* symbol) u64 {
+    if (emitted != name) {
+        return bodies(prepared).len;
+    }
+    return checked_target(prepared, symbol, expected_operation_type(layout, name));
+}
+
 fn runtime_edge(input* prepared, check.checker mut* ck, runtime_target mut site, string name,
     ast.sym* symbol) runtime_target {
     u64 missing = bodies(prepared).len;
     u64 mut id = missing;
-    if (ck != null && prepared->initial.checked == cast(ck, check.checker*) && site.call == name) {
-        types.node* expected = expected_operation_type(&ck->types, name);
-        id = checked_target(prepared, symbol, expected);
+    if (ck != null && prepared->initial.checked == cast(ck, check.checker*)) {
+        id = operation_id(prepared, &ck->types, site.call, name, symbol);
     }
     site.binding = target{id == missing ? boundary.missing : boundary.fort_body, id};
     return site;
@@ -671,14 +678,29 @@ fn prove(input* prepared, u64 entry) model.result {
     return proof.prove(bodies(prepared), entry, &prepared->rt);
 }
 
-fn effect_body(input* prepared, types.table mut* types_at, string name) fir.func* {
-    ast.sym* symbol = runtime_symbol(prepared->initial.checked, name);
-    return body_at(prepared, checked_target(prepared, symbol,
-        expected_operation_type(types_at, name)));
+// The emitter uses one fixed target per implicit operation in the prepared module.
+fn effect_body(input* prepared, types.table mut* layout, string emitted, string name) fir.func* {
+    ast.sym* symbol = runtime_symbol(prepared->initial.checked, emitted);
+    fir.func* body = body_at(prepared, operation_id(prepared, layout, emitted, name, symbol));
+    failure mut why = {};
+    return body != null && inspect(body, &prepared->rt, &why) ? body : null;
 }
 
-/// Checks one body from process-initial storage under the abstract allocation model.
+fn heap_calls(input* prepared, types.table mut* layout) span.scalar_runtime {
+    return span.scalar_runtime{
+        effect_body(prepared, layout, fir_llvm.allocation_entry_name(), "std.rt.alloc"),
+        effect_body(prepared, layout, fir_llvm.release_entry_name(), "std.rt.release"),
+        span.heap_model.check_return,
+    };
+}
+
+/// Checks one body with the initial module data and the verified heap operations.
 fn prove_initial_body(input* prepared, u64 entry) model.result {
+    return probe_initial_body(prepared, entry, span.heap_model.check_return);
+}
+
+// A probe can assume that heap calls return. Its result cannot authorize executable emission.
+fn probe_initial_body(input* prepared, u64 entry, span.heap_model premise) model.result {
     if (prepared == null) {
         return model.missing(model.reason.body_identity, diag.loc{});
     }
@@ -701,8 +723,8 @@ fn prove_initial_body(input* prepared, u64 entry) model.result {
     }
     types.table mut* own layout = types.table_make();
     defer types.table_drop_made(move(layout));
-    span.scalar_runtime runtime = {effect_body(prepared, layout, fir_llvm.allocation_entry_name()),
-        effect_body(prepared, layout, fir_llvm.release_entry_name())};
+    span.scalar_runtime mut runtime = heap_calls(prepared, layout);
+    runtime.premise = premise;
     return span.walk_entry(refs, entry, &prepared->initial, &prepared->code, runtime);
 }
 
