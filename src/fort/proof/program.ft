@@ -17,6 +17,7 @@ import fort.proof.c_string;
 import fort.proof.data;
 import fort.proof.mapping;
 import fort.proof.model;
+import fort.proof.read_iteration;
 import fort.proof.span;
 import fort.proof.startup_count;
 import fort.scope;
@@ -381,6 +382,65 @@ fn reserved_mapping(input* prepared, check.checker* ck) mapping.relation {
     ast.sym* mapper = standard_symbol(modules.find(ck->set, "std.libc"), "mmap",
         ast.sym_kind.s_extern_fn);
     return mapping.validate(body_at(prepared, id), mapper, mapping_flags(ck->sess));
+}
+
+fn bind_iteration_call(input* prepared, fir_verify.runtime* rt,
+    read_iteration.obligation mut* required) bool {
+    model.operation_site site = required->missing.operation;
+    fir.statement* call = fir.block_statement(site.body, site.block, site.position);
+    ast.sym* selected = call->value.callee_sym;
+    u64 id = checked_target(prepared, selected, selected->ty);
+    fir.func* body = body_at(prepared, id);
+    failure mut why = {};
+    if (body == null || !inspect(body, rt, &why)) {
+        return false;
+    }
+    required->target = body;
+    return true;
+}
+
+/// Publishes a conditional relation for the selected, unchanged prepared bodies.
+/// Even a match returns incomplete at the first missing call proof.
+fn read_all_iteration(input* prepared, check.checker* ck, read_iteration.form mode,
+    read_iteration.relation mut* out) model.result {
+    *out = read_iteration.relation{};
+    if (prepared == null || !prepared->ready || ck == null ||
+        ck != prepared->initial.checked || ck->set == null) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    modules.module* io = modules.find(ck->set, "std.io");
+    modules.module* buffers = modules.find(ck->set, "std.strbuf");
+    ast.sym* wrapper = standard_symbol(io, "read_all", ast.sym_kind.s_fn);
+    ast.sym* record = standard_symbol(buffers, "str_buf", ast.sym_kind.s_struct);
+    ast.sym* reserve = standard_symbol(buffers, "reserve", ast.sym_kind.s_fn);
+    ast.sym* read = standard_symbol(io, "read", ast.sym_kind.s_fn);
+    if (!data.has_symbol(ck, wrapper) || !data.has_symbol(ck, record) ||
+        !data.has_symbol(ck, reserve) || !data.has_symbol(ck, read)) {
+        return model.missing(model.reason.body_identity, diag.loc{});
+    }
+    u64 id = checked_target(prepared, wrapper, wrapper->ty);
+    fir.func* body = body_at(prepared, id);
+    if (body == null) {
+        return model.missing(model.reason.body_identity, wrapper->decl);
+    }
+    fir_verify.runtime rt = fir_verify.unexcused(&prepared->rt);
+    failure mut why = {};
+    if (!inspect(body, &rt, &why)) {
+        return model.missing(model.reason.invalid_fir, why.at);
+    }
+    read_iteration.relation mut checked = {};
+    model.result pending = read_iteration.validate(body, record->ty, reserve, read, mode, &checked);
+    if (checked.body == null) {
+        return pending;
+    }
+    if (!bind_iteration_call(prepared, &rt, &checked.reserve)) {
+        return checked.reserve.missing;
+    }
+    if (!bind_iteration_call(prepared, &rt, &checked.read)) {
+        return checked.read.missing;
+    }
+    *out = checked;
+    return pending;
 }
 
 /// Checks the C-string view relation. Its caller must prove the argument conditions.

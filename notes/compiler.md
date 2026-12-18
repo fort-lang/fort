@@ -1834,6 +1834,13 @@ came here.
   The concrete transfer needs a caller-proved first NUL and live access through that byte.
   The result keeps the source identity and ends before the NUL.
   Startup replay still needs to establish the argument vector and C-string premises.
+  `proof.program.read_all_iteration` checks the FIR edges of `std.io.read_all`.
+  It keeps two missing effect proofs at the calls to `std.strbuf.reserve` and `std.io.read`.
+  A match still reports incomplete proof at the reserve call.
+  The scalar step requires `saved <= length <= capacity`.
+  It checks a positive count against the remaining capacity before addition in both modes.
+  A negative count restores only the saved length. A zero count keeps the current length.
+  The caller must prove the current buffer state and the effects of both calls.
   The input also retains selected module data with checked symbols, types, folded values,
   and initializer nodes. `proof.data` derives reference leaves at checked byte offsets and
   validates candidate initializer facts. Initial literal identities include their storage row
