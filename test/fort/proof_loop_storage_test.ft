@@ -1,0 +1,313 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| local storage on loop edges ok
+/// Checks current and ended local instances at verified loop edges.
+import fort.diag;
+import fort.fir;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.loops.transfer;
+import fort.proof.model;
+import proof_env;
+import proof_loop_env;
+
+fn make(string@ lines) proof_env.env mut* own {
+    string[1] names = {"main"};
+    return proof_env.make(lines, names[..]);
+}
+
+fn check_failure(model.result verdict, u32 line, u32 col, u32 end_line, u32 end_col) void {
+    if (verdict.outcome != model.outcome.violation || verdict.reason != model.reason.ended_source ||
+        verdict.at.line != line || verdict.related.line != end_line) {
+        eprintln(verdict.outcome, " ", verdict.reason, " at ", verdict.at.line, ":",
+            verdict.at.col, " related ", verdict.related.line, ":", verdict.related.col);
+    }
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.ended_source);
+    assert(verdict.at.line == line && verdict.at.col == col);
+    assert(verdict.related.line == end_line && verdict.related.col == end_col);
+    diag.sink mut* own reports = diag.make();
+    defer diag.drop_made(move(reports));
+    model.report(verdict, reports);
+    assert(diag.record_count(reports) == 2 && reports->errors == 1);
+    diag.record error = diag.record_at(reports, 0);
+    diag.record note = diag.record_at(reports, 1);
+    assert(error.severity == diag.severity.error && error.loc.file.len != 0);
+    assert(error.msg == "ownership proof found an ended source");
+    assert(error.loc.line == line && error.loc.col == col);
+    assert(note.severity == diag.severity.note && note.loc.file == error.loc.file);
+    assert(note.msg == "the source storage ended here");
+    assert(note.loc.line == end_line && note.loc.col == end_col);
+}
+
+fn direct(bool allocate, bool refresh) void {
+    string[15] lines = {
+        "fn main() i32 {",
+        allocate ? "    i32 mut* own control = new(i32); del(control);" : "",
+        "    bool mut first = true;",
+        "    i32* mut saved = null;",
+        "    while (true) {",
+        "        i32 local = 23;",
+        "        if (first) {",
+        "            saved = &local;",
+        "            first = false;",
+        "        } else {",
+        refresh ? "            saved = &local;" : "",
+        "            return *saved;",
+        "        }",
+        "    }",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    assert(loops.selected(body));
+    model.result verdict = proof_env.prove(context);
+    if (refresh) {
+        assert(verdict.outcome == model.outcome.proved);
+        assert(verdict.source.line == 6);
+    } else {
+        check_failure(verdict, 12, 20, 14, 5);
+    }
+}
+
+fn alias_chain(bool refresh, bool write) void {
+    string[18] lines = {
+        "fn main() i32 {",
+        "    bool mut first = true;",
+        "    i32 mut outside = 5;",
+        "    i32 mut* mut saved = &outside;",
+        "    while (true) {",
+        "        i32 mut local = 23;",
+        "        i32 mut* view = &local;",
+        "        if (first) {",
+        "            saved = view;",
+        "            local = 47;",
+        "            first = false;",
+        "            continue;",
+        "        }",
+        refresh ? "        saved = &outside;" : "",
+        write ? "        *saved = 13;" : "        i32* copy = saved;",
+        "        return *view;",
+        "    }",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (refresh) {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 6);
+    } else {
+        check_failure(verdict, 15, write ? 16 : 21, 12, 13);
+    }
+}
+
+fn independent_sources(bool release, bool heap_read) void {
+    string[20] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own owner = new(i32);",
+        "    i32* heap = owner;",
+        "    bool mut first = true;",
+        "    i32* mut saved = null;",
+        "    while (true) {",
+        "        i32 local = 23;",
+        "        if (first) {",
+        "            saved = &local;",
+        "            first = false;",
+        "            continue;",
+        "        }",
+        release ? "        del(owner);" : "",
+        "        i32* current = &local;",
+        "        i32 value = *current;",
+        heap_read ? "        i32 result = *heap;" : "        i32 result = *saved;",
+        release ? "" : "        del(owner);",
+        "        return result;",
+        "    }",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (!heap_read) {
+        check_failure(verdict, 16, 22, 11, 13);
+    } else if (release) {
+        assert(verdict.outcome == model.outcome.violation);
+        assert(verdict.reason == model.reason.released_source);
+        assert(verdict.at.line == 16 && verdict.related.line == 13 && verdict.source.line == 2);
+    } else {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 2);
+    }
+}
+
+fn oldest_end_survives_a_second_end() void {
+    string[18] lines = {
+        "fn main() i32 {",
+        "    bool mut first = true;",
+        "    bool mut second = false;",
+        "    i32* mut saved = null;",
+        "    while (true) {",
+        "        i32 local = 23;",
+        "        if (first) {",
+        "            saved = &local;",
+        "            first = false;",
+        "            second = true;",
+        "            continue;",
+        "        }",
+        "        if (!second) {",
+        "            return *saved;",
+        "        }",
+        "        second = false;",
+        "    }",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    check_failure(proof_env.prove(context), 14, 20, 11, 13);
+}
+
+fn repeating() proof_env.env mut* own {
+    string[8] lines = {
+        "fn main() i32 {",
+        "    i32* mut saved = null;",
+        "    while (true) {",
+        "        i32 local = 23;",
+        "        saved = &local;",
+        "        i32 value = *saved;",
+        "    }",
+        "}",
+    };
+    return make(lines[..]);
+}
+
+fn invalid(model.result verdict) void {
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.invalid_candidate);
+}
+
+fn check_invariant() void {
+    proof_env.env mut* own context = repeating();
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(proposed->failure.reason == model.reason.none);
+    assert(proposed->len > 2 && proposed->len < 10);
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    u32 mut header = proposed->len;
+    for (u32 mut i = 0; i < proposed->len; i += 1) {
+        state.entry* row = &proposed->entries[i];
+        fir.terminator term = fir.block_at(body, row->block)->term;
+        if (term.kind == fir.term_kind.tk_switch && term.loc.line == 3 &&
+            row->before.slots[1].source == state.source.ended) {
+            header = i;
+            break;
+        }
+    }
+    assert(header < proposed->len);
+    state.frame mut* before = &proposed->entries[header].before;
+    state.cell original = before->slots[1];
+    assert(original.origin == 2);
+    assert(fir.local_at(body, original.origin)->loc.line == 4);
+    assert(!before->slots[original.origin].active);
+    fir.statement* end = fir.block_statement(body, original.released_block,
+        original.released_position);
+    assert(end->kind == fir.stmt_kind.st_dead && end->local == original.origin);
+    assert(end->loc.line == 7);
+    before->slots[1].source = state.source.local;
+    assert(!state.coherent(body, before));
+    invalid(loops.validate(body, proposed, bounds));
+    before->slots[1] = original;
+    before->slots[1].origin = fir.local_count(body);
+    invalid(loops.validate(body, proposed, bounds));
+    before->slots[1] = original;
+    before->slots[1].released_block = fir.block_count(body);
+    invalid(loops.validate(body, proposed, bounds));
+    before->slots[1] = original;
+    before->slots[1].released_position = fir.block_statement_count(body, original.released_block);
+    invalid(loops.validate(body, proposed, bounds));
+    before->slots[1] = original;
+    before->slots[1].released_position = 0;
+    assert(state.coherent(body, before) && !loops.valid_anchors(body, before));
+    invalid(loops.validate(body, proposed, bounds));
+    before->slots[1] = original;
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    proof_loop_env.remove_alternative(proposed, header);
+    invalid(loops.validate(body, proposed, bounds));
+}
+
+fn limited(model.result verdict) void {
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+}
+
+fn check_bounds() void {
+    proof_env.env mut* own context = repeating();
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    state.limits mut bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    bounds.states = proposed->len;
+    u32 mut cost = 0;
+    for (u32 mut i = 0; i < proposed->len; i += 1) {
+        cost += 1 + fir.block_statement_count(body, proposed->entries[i].block);
+    }
+    bounds.work = cost;
+    assert(loops.validate(body, proposed, bounds).outcome == model.outcome.proved);
+    bounds.work -= 1;
+    limited(loops.validate(body, proposed, bounds));
+    state.candidate mut* own partial = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(partial));
+    limited(partial->failure);
+    bounds.work = cost;
+    bounds.states -= 1;
+    limited(loops.validate(body, proposed, bounds));
+    state.candidate mut* own short = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(short));
+    limited(short->failure);
+    invalid(loops.validate(body, short, state.default_limits()));
+}
+
+fn retirement_costs_one_row() void {
+    proof_env.env mut* own context = repeating();
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    u32 width = fir.local_count(body);
+    state.cell mut@ own slots = new(state.cell, width);
+    defer del(slots);
+    state.frame mut flow = {.slots = slots[..], .row_work = model.MAX_ROW_WORK - width};
+    slots[1] = state.cell{.active = true, .initialized = true,
+        .source = state.source.local, .origin = 2};
+    slots[2] = state.cell{.active = true, .initialized = true, .addressed = true};
+    assert(state.coherent(body, &flow));
+    diag.loc at = {.line = 7};
+    assert(transfer.retire_aliases(&flow, 2, 0, 0, at).outcome == model.outcome.proved);
+    assert(flow.row_work == model.MAX_ROW_WORK && slots[1].source == state.source.ended);
+    model.result exhausted = transfer.retire_aliases(&flow, 2, 0, 1, at);
+    limited(exhausted);
+    assert(exhausted.at.line == 7 && slots[1].released_position == 0);
+}
+
+fn main() i32 {
+    retirement_costs_one_row();
+    direct(false, false);
+    direct(false, true);
+    direct(true, false);
+    direct(true, true);
+    alias_chain(false, false);
+    alias_chain(false, true);
+    alias_chain(true, false);
+    alias_chain(true, true);
+    independent_sources(false, false);
+    independent_sources(true, false);
+    independent_sources(false, true);
+    independent_sources(true, true);
+    oldest_end_survives_a_second_end();
+    check_invariant();
+    check_bounds();
+    println("local storage on loop edges ok");
+    return 0;
+}

@@ -9,19 +9,21 @@ import fort.diag;
 import fort.fir;
 import fort.proof;
 import fort.proof.infer;
+import fort.proof.loops;
 import fort.proof.model;
 import fort.proof.raw;
 import fort.proof.summary;
 import proof_env;
 
-fn live() void {
-    string[13] lines = {
+fn live(string prefix) void {
+    string[14] lines = {
         "fn carry(i32* source) i32* {",
         "    return source;",
         "}",
         "",
         "fn main() i32 {",
         "    i32 mut result = 0;",
+        prefix,
         "    {",
         "        i32 local = 19;",
         "        i32* view = carry(&local);",
@@ -33,9 +35,16 @@ fn live() void {
     string[2] names = {"main", "carry"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
+    model.result direct = raw.walk_checks(context->closure[..], 0, model.overwrite_facts{});
+    assert(direct.outcome == model.outcome.proved);
     model.result verdict = proof_env.prove(context);
+    if (verdict.outcome != model.outcome.proved) {
+        eprintln(prefix, " loop ", loops.selected(context->closure[0]), " ", verdict.outcome,
+            " ", verdict.reason, " at ", verdict.at.line, ":", verdict.at.col);
+    }
     assert(verdict.outcome == model.outcome.proved);
-    assert(verdict.source.line == 8);
+    assert(!loops.selected(context->closure[0]));
+    assert(verdict.source.line == 9);
 }
 
 fn stale() void {
@@ -399,7 +408,8 @@ fn raw_replay_refuses_a_revisited_block() void {
     string[1] names = {"main"};
     proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
     defer proof_env.drop_made(move(context));
-    model.result verdict = proof_env.prove(context);
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    model.result verdict = raw.walk_checks(context->closure[..], 0, model.overwrite_facts{});
     assert(verdict.outcome == model.outcome.incomplete &&
         verdict.reason == model.reason.unsupported);
     assert(verdict.at.line == 4 && verdict.at.col == 5 && verdict.source.line == 2);
@@ -464,7 +474,10 @@ fn main() i32 {
     copying_a_retired_borrow_fails();
     candidates_cannot_select_another_local();
     a_restarted_slot_cannot_revive_its_old_source();
-    live();
+    live("");
+    live("    do {} while (false);");
+    live("    while (false) {}");
+    live("    if (true) {} else { while (true) {} }");
     stale();
     new_local();
     defer_live();
