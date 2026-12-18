@@ -1,0 +1,382 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| operands 33
+//| extra effects 42
+//| guarded 151
+//| operands 31
+//| extra effects 40
+//| release 140
+import check_env;
+import fort.ast;
+import fort.consts;
+import fort.diag;
+import fort.fir;
+import fort.fir_verify;
+import fort.prim;
+import fort.proof.model;
+import fort.proof.program;
+import fort.proof.read_iteration;
+import fort.types;
+import read_fixture;
+
+struct trial {
+    check_env.env* context;
+    program.input* prepared;
+    fir.func mut* body;
+    read_iteration.form mode;
+    u32 back;
+    u32 rejected;
+}
+
+fn matched(trial* run) read_iteration.relation {
+    read_iteration.relation mut checked = {};
+    model.result pending =
+        program.read_all_iteration(run->prepared, &run->context->ck, run->mode, &checked);
+    assert(pending.outcome == model.outcome.incomplete);
+    assert(pending.reason == model.reason.missing_summary);
+    assert(checked.body == cast(run->body, fir.func*) && checked.back == run->back);
+    assert(checked.reserve.target != null && checked.read.target != null);
+    return checked;
+}
+
+// Each change in this suite must pass the FIR verifier. Check the first unmatched operation.
+fn reject(trial mut* run, u32 block, u32 position) void {
+    fir.func* body = run->body;
+    fir_verify.verify(body, &run->prepared->rt);
+    read_iteration.relation mut checked = {.body = body};
+    model.result problem =
+        program.read_all_iteration(run->prepared, &run->context->ck, run->mode, &checked);
+    assert(problem.outcome == model.outcome.incomplete);
+    assert(problem.reason == model.reason.unsupported);
+    assert(problem.operation.body == body);
+    assert(problem.operation.block == block && problem.operation.position == position);
+    diag.loc at = position < fir.block_statement_count(body, block)
+        ? fir.block_statement(body, block, position)->loc : fir.block_at(body, block)->term.loc;
+    assert(read_fixture.same_location(problem.at, at));
+    assert(checked.body == null && checked.reserve.target == null && checked.read.target == null);
+    assert(read_iteration.apply(&checked, 0, 0, 4, 2).edge == read_iteration.edge.unknown);
+    run->rejected += 1;
+}
+
+fn reject_term(trial mut* run, u32 block) void {
+    reject(run, block, fir.block_statement_count(run->body, block));
+}
+
+fn replace_operand(trial mut* run, u32 block, u32 position, u32 index, fir.operand value) void {
+    fir.operand saved = run->body->ops.items[index];
+    run->body->ops.items[index] = value;
+    reject(run, block, position);
+    run->body->ops.items[index] = saved;
+}
+
+// Replace the suffix with the whole buffer. Change constants as well as copies.
+fn alternate(fir.func* body, fir.operand original) fir.operand {
+    types.node* ty = fir.operand_type(body, original);
+    if (ty->kind == types.type_kind.k_ptr) {
+        return fir.operand_const(fir.const_null(ty));
+    }
+    if (ty->kind == types.type_kind.k_span) {
+        fir.place buffer = fir.block_statement(body, 4, 0)->value.place;
+        assert(original.place.local == 4);
+        return fir.operand_copy(buffer);
+    }
+    if (types.is_prim(ty, prim.prim_kind.prim_bool)) {
+        bool yes = original.kind == fir.operand_kind.ok_const &&
+            consts.cv_eq(original.value.value, consts.cv_from_bool(true));
+        return fir.operand_const(fir.const_bool(!yes));
+    }
+    assert(types.type_is_int(ty));
+    return fir.operand_const(fir.const_int(ty, consts.cv_from_u64(1)));
+}
+
+fn change_operands(trial mut* run) void {
+    fir.func* body = run->body;
+    u32 before = run->rejected;
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        u32 count = fir.block_statement_count(body, block);
+        for (u32 mut i = 0; i < count; i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (stmt->kind != fir.stmt_kind.st_assign) {
+                continue;
+            }
+            fir.rvalue value = stmt->value;
+            for (u32 mut k = 0; k < value.ops_len; k += 1) {
+                u32 index = value.ops_first + k;
+                fir.operand replacement = alternate(body, fir.operand_at(body, index));
+                replace_operand(run, block, i, index, replacement);
+            }
+        }
+        fir.terminator term = fir.block_at(body, block)->term;
+        if (term.kind == fir.term_kind.tk_check) {
+            for (u32 mut k = 0; k < term.args_len; k += 1) {
+                u32 index = term.args_first + k;
+                fir.operand replacement = alternate(body, fir.operand_at(body, index));
+                replace_operand(run, block, count, index, replacement);
+            }
+        }
+    }
+    println("operands ", run->rejected - before);
+    matched(run);
+}
+
+fn replace_kind(trial mut* run, u32 block, u32 position, fir.rvalue_kind other) void {
+    fir.statement mut* stmt = &fir.block_mut(run->body, block)->statements.items[position];
+    fir.rvalue_kind saved = stmt->value.kind;
+    stmt->value.kind = other;
+    reject(run, block, position);
+    stmt->value.kind = saved;
+}
+
+fn change_predicates(trial mut* run) void {
+    replace_kind(run, 2, 3, fir.rvalue_kind.rv_ge);
+    replace_kind(run, 2, 4, fir.rvalue_kind.rv_lt);
+    replace_kind(run, 2, 5, fir.rvalue_kind.rv_and);
+    replace_kind(run, 4, 4, fir.rvalue_kind.rv_le);
+    replace_kind(run, 6, 0, fir.rvalue_kind.rv_ne);
+    if (run->back == 9) {
+        replace_kind(run, 8, 2, fir.rvalue_kind.rv_sub_overflows);
+    }
+    replace_kind(run, run->back, run->back == 9 ? 0 : 2, fir.rvalue_kind.rv_sub);
+    matched(run);
+}
+
+fn change_guard(trial mut* run, u32 block) void {
+    fir.terminator mut* term = &fir.block_mut(run->body, block)->term;
+    fir.terminator saved = *term;
+    assert(term->kind == fir.term_kind.tk_check);
+    term->cond = fir.operand_const(fir.const_bool(false));
+    reject_term(run, block);
+    term->cond = fir.operand_const(fir.const_bool(true));
+    reject_term(run, block);
+    *term = fir.term_goto(saved.target, saved.loc, saved.stmt);
+    reject_term(run, block);
+    *term = saved;
+    if (block == 2) {
+        fir.operand high = fir.operand_at(run->body, term->args_first + 1);
+        replace_operand(run, block, 8, term->args_first, high);
+        fir.operand low = fir.operand_at(run->body, term->args_first);
+        replace_operand(run, block, 8, term->args_first + 1, low);
+        replace_operand(run, block, 8, term->args_first + 2,
+            fir.operand_copy(fir.place_local(7)));
+    } else {
+        term->check = fir.check_kind.chk_div_zero;
+        reject_term(run, block);
+        *term = saved;
+    }
+    matched(run);
+}
+
+fn change_branch(trial mut* run, u32 block) void {
+    fir.terminator mut* term = &fir.block_mut(run->body, block)->term;
+    fir.terminator saved = *term;
+    assert(term->kind == fir.term_kind.tk_switch && term->arms_len == 1);
+    fir.arm mut* chosen = &run->body->arms.items[term->arms_first];
+    fir.arm original = *chosen;
+    // Preserve the feasible edge of the constant loop test.
+    if (block == 1) {
+        term->cond = fir.operand_const(fir.const_bool(false));
+        chosen->value = consts.cv_from_bool(false);
+        reject_term(run, block);
+        *chosen = original;
+        *term = saved;
+        term->otherwise = chosen->target;
+        reject_term(run, block);
+        *term = saved;
+    } else {
+        chosen->value = consts.cv_from_bool(false);
+        reject_term(run, block);
+        *chosen = original;
+        term->cond = fir.operand_const(fir.const_bool(false));
+        reject_term(run, block);
+        *term = saved;
+        chosen->target = saved.otherwise;
+        term->otherwise = original.target;
+        reject_term(run, block);
+        *chosen = original;
+        *term = saved;
+    }
+    matched(run);
+}
+
+fn change_edges(trial mut* run) void {
+    change_branch(run, 1);
+    change_branch(run, 4);
+    change_branch(run, 6);
+    change_guard(run, 2);
+    if (run->back == 9) {
+        change_guard(run, 8);
+    }
+    fir.terminator mut* entry = &fir.block_mut(run->body, 0)->term;
+    entry->target = 2;
+    reject_term(run, 0);
+    entry->target = 1;
+    fir.terminator mut* back = &fir.block_mut(run->body, run->back)->term;
+    back->target = 5;
+    reject_term(run, run->back);
+    back->target = 2;
+    reject_term(run, run->back);
+    back->target = 1;
+    u32[3] exits = {3, 5, 7};
+    for (u32 block : exits) {
+        fir.terminator mut* term = &fir.block_mut(run->body, block)->term;
+        fir.terminator saved = *term;
+        *term = fir.term_goto(1, saved.loc, saved.stmt);
+        reject_term(run, block);
+        *term = saved;
+    }
+    matched(run);
+}
+
+fn change_call(trial mut* run, u32 block, u32 position, string name) void {
+    fir.statement mut* call = &fir.block_mut(run->body, block)->statements.items[position];
+    ast.sym* original = call->value.callee_sym;
+    ast.sym* other = check_env.sym_main(run->context, name);
+    assert(original != other && original->ty == other->ty && original->name == other->name);
+    assert(program.find(run->prepared, other) < run->prepared->refs.len);
+    call->value.callee_sym = other;
+    reject(run, block, position);
+    call->value.callee_sym = original;
+    diag.loc saved = call->loc;
+    call->loc = diag.loc{};
+    reject(run, block, position);
+    call->loc = original->decl;
+    if (original->decl.file != saved.file) {
+        reject(run, block, position);
+    }
+    call->loc = saved;
+    matched(run);
+}
+
+fn change_destination(trial mut* run, u32 block, u32 position, fir.place replacement) void {
+    fir.statement mut* stmt = &fir.block_mut(run->body, block)->statements.items[position];
+    fir.place original = stmt->place;
+    stmt->place = replacement;
+    reject(run, block, position);
+    stmt->place = original;
+}
+
+fn change_places(trial mut* run) void {
+    fir.func* body = run->body;
+    fir.place saved = fir.place_local(3);
+    fir.place length = fir.rvalue_operand(body, fir.block_statement(body, 0, 1)->value, 0).place;
+    fir.place global = fir.place_global(check_env.sym_main(run->context, "touches"));
+    change_destination(run, 0, 1, length);
+    change_destination(run, 5, 0, saved);
+    change_destination(run, 5, 0, global);
+    change_destination(run, 5, 1, fir.place_local(14));
+    change_destination(run, 7, 0, fir.place_local(15));
+    u32 increment = run->back == 9 ? 0 : 2;
+    change_destination(run, run->back, increment, saved);
+    change_destination(run, run->back, increment, global);
+    fir.statement mut* slice = &fir.block_mut(run->body, 4)->statements.items[0];
+    fir.place buffer = slice->value.place;
+    slice->value.place = fir.place_local(4);
+    reject(run, 4, 0);
+    slice->value.place = buffer;
+    u32 index = slice->value.ops_first;
+    replace_operand(run, 4, 0, index, fir.operand_copy(saved));
+    replace_operand(run, 4, 0, index + 1, fir.operand_copy(length));
+    u32 restore = fir.block_statement(body, 5, 0)->value.ops_first;
+    replace_operand(run, 5, 0, restore, fir.operand_copy(length));
+    u32 before = fir.block_statement(body, 8, 0)->value.ops_first;
+    replace_operand(run, 8, 0, before, fir.operand_copy(saved));
+    u32 addition = fir.block_statement(body, run->back, increment)->value.ops_first;
+    replace_operand(run, run->back, increment, addition, fir.operand_copy(saved));
+    replace_operand(run, run->back, increment, addition + 1, fir.operand_copy(saved));
+    if (run->back == 9) {
+        u32 guard = fir.block_statement(body, 8, 2)->value.ops_first;
+        replace_operand(run, 8, 2, guard, fir.operand_copy(saved));
+        replace_operand(run, 8, 2, guard + 1, fir.operand_copy(saved));
+    }
+    matched(run);
+}
+
+fn remove_at(fir.func mut* body, u32 block, u32 position) void {
+    fir.statement_vec mut* list = &fir.block_mut(body, block)->statements;
+    for (u32 mut i = position; i + 1 < cast(list->len, u32); i += 1) {
+        list->items[i] = list->items[i + 1];
+    }
+    list->len -= 1;
+}
+
+fn change_scopes(trial mut* run) void {
+    u32 mut live = 0;
+    u32 mut dead = 0;
+    u32 mut borrows = 0;
+    for (u32 mut block = 0; block < fir.block_count(run->body); block += 1) {
+        u32 count = fir.block_statement_count(run->body, block);
+        for (u32 mut i = 0; i < count; i += 1) {
+            fir.statement original = *fir.block_statement(run->body, block, i);
+            if (original.kind == fir.stmt_kind.st_live) {
+                live += 1;
+            } else if (original.kind == fir.stmt_kind.st_dead) {
+                dead += 1;
+                if (original.local == 4) {
+                    borrows += 1;
+                }
+            } else {
+                continue;
+            }
+            remove_at(run->body, block, i);
+            reject(run, block, i);
+            fir.statement mut wrong = original;
+            wrong.local = original.local == 4 ? 5 : 4;
+            fir.block_insert(run->body, block, i, wrong);
+            reject(run, block, i);
+            fir.block_mut(run->body, block)->statements.items[i] = original;
+        }
+    }
+    assert(live == 3 && dead == 9 && borrows == 3);
+    matched(run);
+}
+
+fn extra_effects(trial mut* run) void {
+    ast.sym* global = check_env.sym_main(run->context, "touches");
+    fir.operand one = fir.operand_const(fir.const_int(global->ty, consts.cv_from_u64(1)));
+    fir.rvalue value = fir.rvalue_use(run->body, one);
+    u32 before = run->rejected;
+    for (u32 mut block = 0; block < fir.block_count(run->body); block += 1) {
+        fir.terminator term = fir.block_at(run->body, block)->term;
+        fir.statement write = fir.stmt_assign(fir.place_global(global), value, term.loc, term.stmt);
+        u32 count = fir.block_statement_count(run->body, block);
+        for (u32 mut i = 0; i <= count; i += 1) {
+            fir.block_insert(run->body, block, i, write);
+            reject(run, block, i);
+            remove_at(run->body, block, i);
+        }
+    }
+    println("extra effects ", run->rejected - before);
+    matched(run);
+}
+
+fn exercise(check_env.env mut* context, bool release) void {
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    read_fixture.collect(context, prepared);
+    read_fixture.rewrite(context, prepared, release);
+    ast.sym* wrapper = read_fixture.selected(context, "std.io", "read_all");
+    u64 id = program.find(prepared, wrapper);
+    trial mut run = {context, prepared, &prepared->code.funcs.items[id],
+        release ? read_iteration.form.release : read_iteration.form.debug, release ? 8 : 9, 0};
+    matched(&run);
+    change_operands(&run);
+    change_predicates(&run);
+    change_edges(&run);
+    change_call(&run, 2, 0, "reserve");
+    change_call(&run, 4, 2, "read");
+    change_places(&run);
+    change_scopes(&run);
+    extra_effects(&run);
+    println(release ? "release " : "guarded ", run.rejected);
+}
+
+fn main() i32 {
+    read_fixture.assemble("darwin", "std-darwin");
+    check_env.env mut* own context = check_env.make();
+    defer check_env.drop_made(move(context));
+    read_fixture.load(context, "macos", "aarch64", "std-darwin");
+    exercise(context, false);
+    exercise(context, true);
+    return 0;
+}
