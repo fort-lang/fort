@@ -1,0 +1,285 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| checked reader calls across storage ends ok
+/// Checks the local scope cases in test/ownership_model_scope_test.py against verified FIR.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.field.summary as field_summary;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.model;
+import fort.proof.summary;
+import proof_env;
+
+fn make(string@ lines) proof_env.env mut* own {
+    string[2] names = {"main", "read"};
+    return proof_env.make(lines, names[..]);
+}
+
+fn ended(model.result verdict, u32 use, u32 col, u32 end, u32 end_col) void {
+    if (verdict.outcome != model.outcome.violation || verdict.reason != model.reason.ended_source) {
+        eprintln(verdict.outcome, " ", verdict.reason, " at ", verdict.at.line, ":",
+            verdict.at.col);
+    }
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.ended_source);
+    assert(verdict.at.line == use && verdict.at.col == col);
+    assert(verdict.related.line == end && verdict.related.col == end_col);
+    assert(verdict.at.file.len > 0 && verdict.related.file == verdict.at.file);
+}
+
+fn counted(bool allocate, bool refresh, bool skip) void {
+    string[18] lines = {
+        "fn read(i32* view) i32 {",
+        "    return *view;",
+        "}",
+        "",
+        "fn main() i32 {",
+        allocate ? "    i32 mut* own extra = new(i32); del(extra);" : "",
+        "    i32* mut held = null;",
+        "    i32 mut value = 0;",
+        "    for (u64 mut i = 0; i < 2; i++) {",
+        "        i32 current = 23;",
+        "        if (i == 0) {",
+        "            held = &current;",
+        skip ? "            continue;" : "",
+        "        }",
+        refresh ? "        held = &current;" : "",
+        "        value = read(held);",
+        "    }",
+        "    return value; }",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    assert(loops.selected(body));
+    u32 mut starts = 0;
+    u32 mut ends = 0;
+    u32 mut skips = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            if ((stmt->kind == fir.stmt_kind.st_live || stmt->kind == fir.stmt_kind.st_dead) &&
+                fir.local_at(body, stmt->local)->loc.line == 10) {
+                if (stmt->kind == fir.stmt_kind.st_live) {
+                    starts += 1;
+                } else if (stmt->loc.line == 13) {
+                    assert(fir.block_at(body, b)->term.kind == fir.term_kind.tk_goto);
+                    skips += 1;
+                } else {
+                    assert(stmt->loc.line == 17);
+                    ends += 1;
+                }
+            }
+        }
+    }
+    assert(starts == 1 && ends == 1 && skips == (skip ? 1 : 0));
+    model.result verdict = proof_env.prove(context);
+    if (refresh) {
+        assert(verdict.outcome == model.outcome.proved && verdict.source.line == 10);
+    } else {
+        ended(verdict, 16, 22, skip ? 13 : 17, skip ? 13 : 5);
+    }
+}
+
+fn deferred(bool allocate, bool repeated) void {
+    string[13] lines = {
+        "fn read(i32* view) i32 { return *view; }",
+        "fn main() i32 {",
+        allocate ? "    i32 mut* own extra = new(i32); del(extra);" : "",
+        "    i32* mut held = null;",
+        "    i32 mut value = 0;",
+        repeated ? "    for (u64 mut i = 0; i < 2; i++) {" : "    {",
+        "        i32 current = 23;",
+        "        held = &current;",
+        "        defer { value = read(held); }",
+        repeated ? "        continue;" : "",
+        "    }",
+        "    return value;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    assert(loops.selected(body) == repeated);
+    u32 mut ordered = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        bool mut read = false;
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                assert(stmt->loc.line == 9);
+                read = true;
+            }
+            if (stmt->kind == fir.stmt_kind.st_dead &&
+                fir.local_at(body, stmt->local)->loc.line == 7) {
+                assert(read);
+                ordered += 1;
+            }
+        }
+    }
+    assert(ordered == 1);
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.proved && verdict.source.line == 7);
+}
+
+fn after_break(bool allocate, bool cycle) void {
+    string[12] lines = {
+        "fn read(i32* view) i32 { return *view; }",
+        "fn main() i32 {",
+        allocate ? "    i32 mut* own extra = new(i32); del(extra);" : "",
+        "    i32* mut held = null;",
+        cycle ? "    bool mut first = true;" : "",
+        "    while (true) {",
+        "        i32 current = 23;",
+        "        held = &current;",
+        cycle ? "        if (first) { first = false; continue; }" : "",
+        "        break;",
+        "    }",
+        "    return read(held); }",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    assert(loops.selected(context->closure[0]) == cycle);
+    ended(proof_env.prove(context), 12, 17, 10, 9);
+}
+
+fn unbounded(string reader) proof_env.env mut* own {
+    string[7] lines = {
+        reader,
+        "fn main() i32 {",
+        "    while (true) {",
+        "        i32 current = 23;",
+        "        i32 value = read(&current);",
+        "    }",
+        "}",
+    };
+    return make(lines[..]);
+}
+
+fn validate(fir.func* body, state.candidate* proposed, state.calls helpers, state.limits bounds)
+    model.result {
+    field_summary.relation@ none = {};
+    return loops.validate_checks(body, proposed, bounds, none, helpers, model.overwrite_facts{});
+}
+
+fn changing_the_reader_invalidates_the_proof() void {
+    proof_env.env mut* own context = unbounded("fn read(i32* item) i32 { return *item; }");
+    defer proof_env.drop_made(move(context));
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.func* body = context->closure[0];
+    fir.func mut* reader = &context->bodies[1];
+    field_summary.relation@ none = {};
+    summary.relation[1] known = {summary.relation{.body = reader}};
+    bool[1] mut replayed = {};
+    state.calls helpers = {known[..], replayed[..]};
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_calls(body, bounds, none, known[..]);
+    defer loops.drop_candidate(move(proposed));
+    assert(proposed->failure.reason == model.reason.none);
+    assert(proposed->len > 2 && proposed->len < 10);
+    assert(validate(body, proposed, helpers, bounds).outcome == model.outcome.proved);
+    assert(replayed[0]);
+    replayed[0] = false;
+    model.result absent = validate(body, proposed, state.calls{}, bounds);
+    assert(absent.outcome == model.outcome.incomplete);
+    assert(absent.reason == model.reason.missing_summary && absent.at.line == 5);
+    reader->blocks.items[0].term.kind = fir.term_kind.tk_trap;
+    assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+    model.result changed = validate(body, proposed, helpers, bounds);
+    assert(changed.outcome == model.outcome.incomplete && !replayed[0]);
+    assert(changed.at.line == 1 && changed.reason == model.reason.unsupported);
+    assert(proof_env.prove(context).outcome == model.outcome.incomplete);
+}
+
+fn more_than_a_read(string reader) void {
+    proof_env.env mut* own context = unbounded(reader);
+    defer proof_env.drop_made(move(context));
+    model.result missing = proof_env.prove(context);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.unsupported);
+}
+
+fn frame_bound() void {
+    proof_env.env mut* own context = unbounded("fn read(i32* item) i32 { return *item; }");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    fir.func mut* reader = &context->bodies[1];
+    u32 available = model.MAX_FRAME_SLOTS - fir.local_count(body);
+    while (fir.local_count(reader) < available) {
+        fir.local_add(reader, reader->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    }
+    assert(proof_env.prove(context).outcome == model.outcome.proved);
+    fir.local_add(reader, reader->ty->elem, fir.local_kind.lk_temp, null, diag.loc{});
+    model.result missing = proof_env.prove(context);
+    assert(missing.outcome == model.outcome.incomplete);
+    assert(missing.reason == model.reason.limit && missing.at.line == 5);
+}
+
+fn call_work() void {
+    proof_env.env mut* own context = unbounded("fn read(i32* item) i32 { return *item; }");
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    field_summary.relation@ none = {};
+    summary.relation[3] mut known = {};
+    known[2].body = context->closure[1];
+    bool[3] mut replayed = {};
+    state.calls helpers = {known[..], replayed[..]};
+    state.limits mut bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest_calls(body, bounds, none, known[..]);
+    defer loops.drop_candidate(move(proposed));
+    u32 mut work = 0;
+    u32 mut calls = 0;
+    for (u32 mut i = 0; i < proposed->len; i += 1) {
+        u32 block = proposed->entries[i].block;
+        work += 1 + fir.block_statement_count(body, block);
+        assert(proposed->entries[i].before.helpers.known.len == 0);
+        assert(proposed->entries[i].before.helpers.replayed.len == 0);
+        for (u32 mut j = 0; j < fir.block_statement_count(body, block); j += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, j);
+            if (stmt->kind == fir.stmt_kind.st_assign &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                // Three lookup visits, a load and a return.
+                work += 5;
+                calls += 1;
+            }
+        }
+    }
+    assert(calls >= 2);
+    bounds.work = work;
+    assert(validate(body, proposed, helpers, bounds).outcome == model.outcome.proved);
+    assert(!replayed[0] && !replayed[1] && replayed[2]);
+    bounds.work -= 1;
+    model.result missing = validate(body, proposed, helpers, bounds);
+    assert(missing.outcome == model.outcome.incomplete && missing.reason == model.reason.limit);
+    state.candidate mut* own partial = infer.suggest_calls(body, bounds, none, known[..]);
+    defer loops.drop_candidate(move(partial));
+    assert(partial->failure.outcome == model.outcome.incomplete);
+    assert(partial->failure.reason == model.reason.limit);
+}
+
+fn main() i32 {
+    for (u32 mut i = 0; i < 2; i += 1) {
+        bool allocation = i == 1;
+        counted(allocation, true, false);
+        counted(allocation, false, false);
+        counted(allocation, true, true);
+        counted(allocation, false, true);
+        deferred(allocation, true);
+        deferred(allocation, false);
+        after_break(allocation, true);
+        after_break(allocation, false);
+    }
+    changing_the_reader_invalidates_the_proof();
+    more_than_a_read("fn read(i32* item) i32 { return 7; }");
+    more_than_a_read("fn read(i32* item) i32 { i32 local = *item; return local; }");
+    more_than_a_read("fn read(i32* item) i32 { if (true) { return *item; } return 0; }");
+    frame_bound();
+    call_work();
+    println("checked reader calls across storage ends ok");
+    return 0;
+}

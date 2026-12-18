@@ -783,6 +783,12 @@ came here.
   The first address marks the local for an alias scan on storage end.
   Each copy keeps the slot. Storage end marks the current aliases with the exact FIR end marker.
   A later storage start leaves those aliases unchanged. A replacement reads no prior borrow.
+  The loop checker follows exact `u64` comparisons. It tracks addition and multiplication,
+  their overflow flags, and indirect stores through local borrows. A failing overflow guard
+  gives incomplete proof. The checker cannot use it to discard the release continuation.
+  A scalar reader must return one typed load through its only parameter.
+  The checker charges the body lookup and checks the load and return on each reached call.
+  Only a complete call in validation records the callee for the closure check.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied
   FIR closure and validates current summaries. It consumes the unchanged bodies before it returns.
   Returning foreign calls use their admitted declarations instead of fort summaries (D17.22).

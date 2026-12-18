@@ -1,0 +1,295 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| counted local storage and initializer calls ok
+/// Checks the exact counter facts that select local storage reads.
+import fort.diag;
+import fort.fir;
+import fort.proof;
+import fort.proof.loops;
+import fort.proof.loops.infer;
+import fort.proof.loops.state;
+import fort.proof.model;
+import proof_env;
+
+fn make(string@ lines) proof_env.env mut* own {
+    string[1] names = {"main"};
+    return proof_env.make(lines, names[..]);
+}
+
+fn proved(model.result verdict) void {
+    if (verdict.outcome != model.outcome.proved) {
+        eprintln(verdict.outcome, " ", verdict.reason, " at ", verdict.at.line, ":",
+            verdict.at.col);
+    }
+    assert(verdict.outcome == model.outcome.proved);
+}
+
+fn ended(model.result verdict, u32 line, u32 end) void {
+    if (verdict.outcome != model.outcome.violation || verdict.reason != model.reason.ended_source) {
+        eprintln(verdict.outcome, " ", verdict.reason, " at ", verdict.at.line, ":",
+            verdict.at.col);
+    }
+    assert(verdict.outcome == model.outcome.violation);
+    assert(verdict.reason == model.reason.ended_source);
+    assert(verdict.at.line == line && verdict.related.line == end);
+}
+
+// The integer declaration and initializer call from run/declarations/002_scalar_zero_bytes.ft.
+fn initializer(bool refresh, bool print) void {
+    string[13] lines = {
+        "fn peek(u64* p) u64 { return *p; }",
+        "fn integer() void {",
+        "    u64 mut keep = 5;",
+        "    u64* mut p = &keep;",
+        "    u64 mut sum = 0;",
+        "    for (u64 mut i = 0; i < 3; i++) {",
+        refresh ? "        p = &keep;" : "",
+        "        u64 x = peek(p) + 40;",
+        "        p = &x;",
+        "        sum = sum * 100 + x;",
+        "    }",
+        print ? "    println(sum, \" integer\");" : "",
+        "}",
+    };
+    string[2] names = {"integer", "peek"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    assert(loops.selected(body));
+    u32 mut ordered = 0;
+    for (u32 mut b = 0; b < fir.block_count(body); b += 1) {
+        bool mut active = false;
+        for (u32 mut i = 0; i < fir.block_statement_count(body, b); i += 1) {
+            fir.statement* stmt = fir.block_statement(body, b, i);
+            if (stmt->kind == fir.stmt_kind.st_live && stmt->loc.line == 8) {
+                active = true;
+            }
+            if (stmt->kind == fir.stmt_kind.st_assign && stmt->loc.line == 8 &&
+                stmt->value.kind == fir.rvalue_kind.rv_call) {
+                assert(active && stmt->value.callee_sym == context->closure[1]->sym);
+                ordered += 1;
+            }
+        }
+    }
+    assert(ordered == 1);
+    model.result verdict = proof_env.prove(context);
+    if (!refresh) {
+        ended(verdict, 8, 11);
+        assert(verdict.at.col == 22 && verdict.related.col == 5);
+        diag.sink mut* own reports = diag.make();
+        defer diag.drop_made(move(reports));
+        model.report(verdict, reports);
+        assert(diag.record_count(reports) == 2);
+        assert(diag.record_at(reports, 0).loc.line == 8);
+        assert(diag.record_at(reports, 1).loc.line == 11);
+    } else if (!print) {
+        proved(verdict);
+        assert(verdict.source.line == 3);
+    } else {
+        // The print calls have no checked bodies here.
+        assert(verdict.outcome == model.outcome.incomplete && verdict.at.line == 12);
+    }
+}
+
+fn finite(string bound, bool stale) void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    i32* mut saved = null;",
+        bound,
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        i32 current = 23;",
+        "        if (i > 3) { return *saved; }",
+        "        saved = &current;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (stale) {
+        ended(verdict, 6, 8);
+    } else {
+        proved(verdict);
+    }
+}
+
+fn counter_alternatives() void {
+    string[9] lines = {
+        "fn main() i32 {",
+        "    i32* mut saved = null;",
+        "    for (u64 mut i = 0; i < 4; i++) {",
+        "        i32 current = 23;",
+        "        saved = &current;",
+        "        i32 value = *saved;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    state.limits bounds = state.default_limits();
+    state.candidate mut* own proposed = infer.suggest(body, bounds);
+    defer loops.drop_candidate(move(proposed));
+    assert(proposed->failure.reason == model.reason.none);
+    proved(loops.validate(body, proposed, bounds));
+    u32 mut headers = 0;
+    for (u32 mut i = 0; i < proposed->len; i += 1) {
+        state.entry mut* row = &proposed->entries[i];
+        fir.terminator term = fir.block_at(body, row->block)->term;
+        if (term.kind != fir.term_kind.tk_switch || term.loc.line != 3) {
+            continue;
+        }
+        state.cell mut* counter = &row->before.slots[2];
+        assert(counter->exact && counter->number == cast(headers, u64));
+        if (headers == 3) {
+            counter->number = 4;
+            model.result changed = loops.validate(body, proposed, bounds);
+            assert(changed.outcome == model.outcome.incomplete);
+            assert(changed.reason == model.reason.invalid_candidate);
+            counter->number = 3;
+            counter->exact = false;
+            assert(loops.validate(body, proposed, bounds).reason == model.reason.invalid_candidate);
+            counter->exact = true;
+        }
+        headers += 1;
+    }
+    assert(headers == 5);
+    proved(loops.validate(body, proposed, bounds));
+}
+
+fn changed_through_alias(bool call, bool change) void {
+    string[13] lines = {
+        "fn read(u64* item) u64 { return *item; }",
+        "fn main() i32 {",
+        "    i32* mut saved = null;",
+        "    u64 mut n = 0;",
+        "    u64 mut* dest = &n;",
+        "    u64* input = &n;",
+        "    while (true) {",
+        "        i32 current = 23;",
+        call ? "        if (read(input) == 1) { return *saved; }" :
+               "        if (*input == 1) { return *saved; }",
+        "        saved = &current;",
+        change ? "        *dest = 1;" : "        *dest = 0;",
+        "    }",
+        "}",
+    };
+    string[2] names = {"main", "read"};
+    proof_env.env mut* own context = proof_env.make(lines[..], names[..(call ? 2 : 1)]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (change) {
+        ended(verdict, 9, 12);
+    } else {
+        proved(verdict);
+    }
+}
+
+fn arithmetic(string value, bool overflow) void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    u64 limit = 18446744073709551615;",
+        "    i32* mut saved = null;",
+        "    while (true) {",
+        "        i32 current = 23;",
+        value,
+        "        if (test == 0) { return 0; }",
+        "        saved = &current;",
+        "    }",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    if (overflow) {
+        assert(verdict.outcome == model.outcome.incomplete);
+        assert(verdict.reason == model.reason.unsupported && verdict.at.line == 6);
+    } else {
+        proved(verdict);
+    }
+}
+
+fn unavailable_counter() void {
+    string[10] lines = {
+        "fn main() i32 {",
+        "    u64 mut* own unknown = new(u64);",
+        "    u64 count = *unknown;",
+        "    del(unknown);",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        i32 current = 23;",
+        "        i32* saved = &current;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    model.result verdict = proof_env.prove(context);
+    assert(verdict.outcome == model.outcome.incomplete);
+    assert(verdict.reason == model.reason.unsupported && verdict.at.line == 5);
+}
+
+fn limit_keeps_overwrite_facts_private() void {
+    string[11] lines = {
+        "fn main() i32 {",
+        "    i32 mut* own mut owner = null;",
+        "    i32* mut saved = null;",
+        "    for (u64 mut i = 0; i < 1000; i++) {",
+        "        i32 local = 23;",
+        "        saved = &local;",
+        "        owner = new(i32);",
+        "        del(owner);",
+        "    }",
+        "    return *saved;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func* body = context->closure[0];
+    bool mut@ own checks = new(bool, fir.block_count(body));
+    defer del(checks);
+    u32 mut overwrites = 0;
+    for (u32 mut i = 0; i < fir.block_count(body); i += 1) {
+        checks[i] = true;
+        if (fir.block_at(body, i)->term.kind == fir.term_kind.tk_check_overwrite) {
+            overwrites += 1;
+        }
+    }
+    assert(overwrites != 0);
+    model.result verdict = proof.prove_checks(context->closure[..], 0, &context->lower->rt,
+        checks[..]);
+    assert(verdict.outcome == model.outcome.incomplete && verdict.reason == model.reason.limit);
+    for (bool selected : checks) {
+        assert(!selected);
+    }
+}
+
+fn main() i32 {
+    initializer(false, false);
+    initializer(false, true);
+    initializer(true, false);
+    initializer(true, true);
+    finite("    u64 count = 0;", false);
+    finite("    u64 count = 1;", false);
+    finite("    u64 count = 4;", false);
+    finite("    u64 count = 5;", true);
+    counter_alternatives();
+    changed_through_alias(false, false);
+    changed_through_alias(false, true);
+    changed_through_alias(true, false);
+    changed_through_alias(true, true);
+    arithmetic("        u64 test = limit + 0;", false);
+    arithmetic("        u64 test = limit + 1;", true);
+    arithmetic("        u64 test = limit * 0;", false);
+    arithmetic("        u64 test = limit * 1;", false);
+    arithmetic("        u64 test = limit * 2;", true);
+    arithmetic("        u64 test = limit +% 1;", false);
+    arithmetic("        u64 test = limit *% 2;", false);
+    unavailable_counter();
+    limit_keeps_overwrite_facts_private();
+    println("counted local storage and initializer calls ok");
+    return 0;
+}

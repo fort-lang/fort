@@ -4,6 +4,7 @@ import fort.fir;
 import fort.prim;
 import fort.proof.field.summary as field_summary;
 import fort.proof.model;
+import fort.proof.summary;
 import fort.types;
 
 u32 MAX_STATES = 512;
@@ -18,6 +19,8 @@ struct cell {
     bool bit;
     bool addressed;
     bool object;
+    bool exact;
+    u64 number;
     source source;
     // A local borrow keeps the declaration slot even after its instance ends.
     u32 origin;
@@ -25,7 +28,13 @@ struct cell {
     u32 released_position;
 }
 
+struct calls {
+    summary.relation@ known;
+    bool mut@ replayed;
+}
+
 struct frame {
+    calls helpers;
     cell mut@ slots;
     u32 row_work;
     // The active replay derives this slot from the root storage marker.
@@ -77,8 +86,8 @@ fn object_reference(types.node* ty) bool {
 
 fn same_cell(cell a, cell b) bool {
     return a.active == b.active && a.initialized == b.initialized && a.bit == b.bit &&
-        a.addressed == b.addressed && a.object == b.object && a.source == b.source &&
-        a.released_block == b.released_block &&
+        a.exact == b.exact && a.number == b.number && a.addressed == b.addressed &&
+        a.object == b.object && a.source == b.source && a.released_block == b.released_block &&
         a.released_position == b.released_position && a.origin == b.origin;
 }
 
@@ -87,6 +96,7 @@ fn snapshot(frame mut before, cell mut@ row) frame {
         row[slot] = before.slots[slot];
     }
     before.slots = row;
+    before.helpers = calls{};
     before.row_work = 0;
     before.container_slot = 0;
     return before;
@@ -162,6 +172,9 @@ fn coherent(fir.func* body, frame* before) bool {
         }
         if (item.source != source.empty && (!item.active || !item.initialized ||
             !model.reference(ty))) {
+            return false;
+        }
+        if (item.exact && (!item.active || !item.initialized || !types.is_u64(ty))) {
             return false;
         }
         if (item.addressed && (!item.active || !item.initialized || !model.scalar(ty))) {

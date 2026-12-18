@@ -80,7 +80,7 @@ fn supported(fir.func* body) model.result {
     if (fir.local_count(body) > model.MAX_FRAME_SLOTS) {
         return model.missing(model.reason.limit, model.location(body));
     }
-    if (body->ty->params.len != 0 || !model.scalar(body->ty->elem)) {
+    if (body->ty->params.len != 0 || !model.call_result(body->ty->elem)) {
         return model.missing(model.reason.unsupported, model.location(body));
     }
     u32 mut i = 0;
@@ -92,6 +92,12 @@ fn supported(fir.func* body) model.result {
             if (objects > 1 || fir.local_at(body, i)->kind != fir.local_kind.lk_named) {
                 return model.missing(model.reason.unsupported, fir.local_at(body, i)->loc);
             }
+        }
+        // A later, unreachable statement can use a non-owning temporary.
+        // Replay still checks each reached assignment and read.
+        if (fir.local_at(body, i)->kind == fir.local_kind.lk_temp && !fir.type_owning(ty)) {
+            i += 1;
+            continue;
         }
         if (!model.scalar(ty) && !model.reference(ty) && !state.boolean(ty) &&
             !state.structure(ty) && !state.object_reference(ty) &&
@@ -157,7 +163,7 @@ fn valid_anchors(fir.func* body, state.frame* before) bool {
 
 /// The caller supplies verified FIR. Candidate facts never supply verification evidence.
 fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bounds,
-    field_summary.relation@ known, model.overwrite_facts facts) model.result {
+    field_summary.relation@ known, state.calls helpers, model.overwrite_facts facts) model.result {
     diag.loc at = model.location(body);
     if (proposed->body != body) {
         return model.missing(model.reason.body_identity, at);
@@ -194,7 +200,7 @@ fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bound
     }
     state.cell mut@ own slots = new(state.cell, locals);
     defer del(slots);
-    state.frame mut flow = {.slots = slots[..], .row_work = locals};
+    state.frame mut flow = {.slots = slots[..], .row_work = locals, .helpers = helpers};
     u32 mut index = state.find(proposed, 0, &flow, locals);
     if (index == proposed->len) {
         return model.missing(model.reason.invalid_candidate, at);
@@ -252,20 +258,20 @@ fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bound
 }
 
 // The proof driver verifies the body and all closure summaries before this call.
-fn prove_checks(fir.func* body, field_summary.relation@ known, model.overwrite_facts facts)
-    model.result {
+fn prove_checks(fir.func* body, field_summary.relation@ known, state.calls helpers,
+    model.overwrite_facts facts) model.result {
     state.limits bounds = state.default_limits();
     model.result shape = supported(body);
     if (shape.outcome != model.outcome.proved) {
         return shape;
     }
-    state.candidate mut* own proposed = infer.suggest_with_fields(body, bounds, known);
+    state.candidate mut* own proposed = infer.suggest_calls(body, bounds, known, helpers.known);
     defer drop_candidate(move(proposed));
     if (proposed->failure.outcome == model.outcome.incomplete &&
         proposed->failure.reason != model.reason.none) {
         return proposed->failure;
     }
-    return validate_checks(body, proposed, bounds, known, facts);
+    return validate_checks(body, proposed, bounds, known, helpers, facts);
 }
 
 fn drop_candidate(state.candidate mut* own proposed) void {
@@ -281,5 +287,5 @@ fn validate(fir.func* body, state.candidate* proposed, state.limits bounds) mode
 
 fn validate_with_fields(fir.func* body, state.candidate* proposed, state.limits bounds,
     field_summary.relation@ known) model.result {
-    return validate_checks(body, proposed, bounds, known, model.overwrite_facts{});
+    return validate_checks(body, proposed, bounds, known, state.calls{}, model.overwrite_facts{});
 }
