@@ -6,6 +6,7 @@ import check_env;
 import fort.ast;
 import fort.fir;
 import fort.fir_verify;
+import fort.prim;
 import fort.proof.access;
 import fort.proof.model;
 import fort.proof.program;
@@ -64,6 +65,7 @@ fn expect(string@ lines, model.result expected, u32 line, u32 source_line) void 
     if (actual.outcome != expected.outcome || actual.reason != expected.reason ||
         actual.termination != expected.termination || actual.at.line != line ||
         (expected.at.col != 0 && actual.at.col != expected.at.col) ||
+        (expected.related.line != 0 && actual.related.line != expected.related.line) ||
         (source_line != 0 && actual.source.line != source_line)) {
         eprintln("got ", actual.outcome, " ", actual.reason, " ", actual.termination,
             " at ", actual.at.file, ":", actual.at.line, ":", actual.at.col,
@@ -107,6 +109,126 @@ fn check_calls() void {
         "fn main() i32 { libc.exit(read(&table[1], 1)); }",
     };
     expect(nested[..], exited, 8, 4);
+}
+
+fn check_field_values() void {
+    string[14] mut lines = {
+        "extern fn observe() i32;",
+        "struct buffer { i32 len; i32 other; }",
+        "buffer[2] mut table = {};",
+        "fn has_data(buffer mut* input) bool { return input->len != 0; }",
+        "fn main() i32 {",
+        "",
+        "",
+        "",
+        "    if (has_data(&table[1])) {",
+        "        i32 mut* own outstanding = new(i32);",
+        "        libc.exit(1);",
+        "    }",
+        "    libc.exit(7);",
+        "}",
+    };
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit, .at = {.col = 14}};
+    expect(lines[..], exited, 14, 4);
+    lines[5] = "    table[0].len = 1; table[1].other = 2;";
+    expect(lines[..], exited, 14, 4);
+    lines[6] = "    table[1].len = 1;";
+    expect(lines[..], model.result{.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation, .at = {.col = 18}, .related = {.line = 11}},
+        12, 4);
+    lines[7] = "    table[1].len = observe();";
+    expect(lines[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported, .at = {.col = 5}}, 10, 4);
+    lines[7] = "    table[1].len = 0;";
+    expect(lines[..], exited, 14, 4);
+}
+
+fn check_field_casts() void {
+    string[10] mut lines = {
+        "struct buffer { u32 len; }",
+        "buffer[2] mut table = {};",
+        "fn read(buffer* source) i32 {",
+        "    return cast(source->len, i32);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own outstanding = new(i32);",
+        "    table[1].len = 4294967295;",
+        "    libc.exit(read(&table[1]));",
+        "}",
+    };
+    model.result owner = {.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation, .at = {.col = 14}, .related = {.line = 8}};
+    expect(lines[..], owner, 10, 3);
+    lines[1] = "buffer[2] mut table = {{}, {.len = 1}};";
+    lines[7] = "";
+    expect(lines[..], owner, 10, 3);
+
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    lines[6] = "    table[1].len = 4294967295;";
+    expect(lines[..], exited, 10, 3);
+    lines[7] = "    if (read(&table[1]) == -1) { libc.exit(7); }";
+    lines[8] = "    libc.exit(2);";
+    expect(lines[..], exited, 9, 3);
+    lines[6] = "";
+    expect(lines[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported, .at = {.col = 5}}, 9, 3);
+
+    lines[6] = "    table[1].len = 2147483648;";
+    lines[7] = "    if (read(&table[1]) == -2147483648) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+    lines[6] = "    table[1].len = 2147483647;";
+    expect(lines[..], exited, 10, 3);
+    lines[0] = "struct buffer { u64 len; }";
+    lines[6] = "    table[1].len = 8589934591;";
+    lines[7] = "    if (cast(read(&table[1]), i64) == -1) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+    lines[2] = "fn read(buffer* source) i64 {";
+    lines[3] = "    return cast(source->len, i64);";
+    lines[6] = "    table[1].len = 9223372036854775808;";
+    lines[7] = "    if (read(&table[1]) == -9223372036854775808) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+}
+
+fn check_cast_ranges() void {
+    span.datum mut input = {.range = {.valid = true, .first = 1, .last = 127}};
+    span.datum mut result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(result.range.valid && result.range.first == 1 && result.range.last == 127);
+    input.range.last = 128;
+    result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(!result.range.valid && !result.known && result.negative == 0);
+
+    input = span.datum{.known = true, .integer = 128};
+    result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(!result.range.valid && !result.known && result.negative == -128);
+    result = span.cast_integer(result, prim.prim_kind.prim_u8);
+    assert(!result.range.valid && !result.known && result.negative == 0);
+}
+
+fn check_aliases() void {
+    string[18] lines = {
+        "struct buffer { u8 mark; i32[2] data; }",
+        "buffer[2] mut table = {};",
+        "buffer[2] mut backup = {};",
+        "fn pick() u64 { table[1].data[1] = 19; return 1; }",
+        "fn read(buffer* mut input, buffer* next) bool {",
+        "    if (input->data[pick()] != 19) { return false; }",
+        "    input = next;",
+        "    return input->data[1] == 31;",
+        "}",
+        "fn main() i32 {",
+        "    table[1].data[1] = 7;",
+        "    backup[1].data[1] = 31;",
+        "    buffer* selected = &table[1];",
+        "    if (read(selected, &backup[1])) {",
+        "        if (selected->data[1] == 19) { libc.exit(7); }",
+        "    }",
+        "    libc.exit(2);",
+        "}",
+    };
+    expect(lines[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 16, 3);
 }
 
 fn check_forwarding() void {
@@ -473,11 +595,25 @@ fn checked_element_window(fir.func* body, fir.statement* stmt, span.frame mut* c
     current->statement = stmt->stmt;
     defer { current->statement = 0; }
     access.fact mut element = {};
+    u32 start = flow->steps;
     assert(span.held_array_projection(body, item.place, base->elem, fir.operand_type(body, item),
         current, flow, stmt->loc, &element));
     assert(element.source == record.source && element.layout == record.layout);
     assert(element.offset == 52 && element.begin == 52 && element.end == 56);
     assert(element.alignment == 4);
+
+    // Leave enough work for the projection. The first scalar table probe must stop.
+    u32 after = flow->steps;
+    model.result saved = flow->result;
+    flow->steps = span.MAX_STEPS - (after - start);
+    span.datum mut unused = {};
+    assert(!span.read_operand(body, item, current, flow, stmt->loc, true, &unused));
+    assert(flow->result.outcome == model.outcome.incomplete);
+    assert(flow->result.reason == model.reason.limit);
+    assert(flow->result.at.line == stmt->loc.line && flow->result.at.col == stmt->loc.col);
+    assert(flow->result.source.line == flow->sources[record.source].created.line);
+    flow->steps = after;
+    flow->result = saved;
     return true;
 }
 
@@ -537,7 +673,9 @@ fn check_nested_holds(fir.func*@ bodies, u64 id, span.state mut* flow, access.fa
         fir.terminator term = fir.block_at(body, block)->term;
         if (term.kind == fir.term_kind.tk_return) {
             assert(count == 2 && loaded);
-            assert(span.available(current, flow, 0) && !span.read_slot(current, flow, 0).known);
+            assert(span.available(current, flow, 0));
+            span.datum selected = span.read_slot(current, flow, 0);
+            assert(selected.known && selected.integer == 0 && selected.negative == 0);
             return;
         }
         if (term.kind == fir.term_kind.tk_check) {
@@ -662,6 +800,9 @@ fn check_terminator_window() void {
     model.result unknown = {.outcome = model.outcome.incomplete,
         .reason = model.reason.unsupported};
     // The index reads second. The terminator reads table and restores its source.
+    expect(lines[..], model.result{.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit}, 11, 3);
+    lines[1] = "buffer mut table = {.flags = {true, true}};";
     expect(lines[..], unknown, 9, 3);
     lines[7] = "    assert(input->flags[pick()]);";
     expect(lines[..], unknown, 9, 3);
@@ -671,6 +812,10 @@ fn main() i32 {
     check_call_result_order();
     check_terminator_window();
     check_calls();
+    check_field_values();
+    check_field_casts();
+    check_cast_ranges();
+    check_aliases();
     check_forwarding();
     check_unknown_index();
     check_access_restrictions();

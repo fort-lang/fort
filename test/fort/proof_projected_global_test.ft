@@ -1681,6 +1681,39 @@ fn check_release_effect() void {
     expect_runtime(lines[..], METADATA[..], "", "drop();", EXITED, 10);
 }
 
+fn check_borrowed_effects() void {
+    string[3] declarations = {
+        "struct record { i32 fd; }",
+        "record[2] mut slots = {};",
+        "record mut other = {};",
+    };
+    string[10] mut lines = {
+        "fn read(rt.record* input) i32 { return input->fd; }",
+        "fn main() i32 {",
+        "    rt.record* selected = &rt.slots[1];",
+        "    rt.slots[1].fd = 7;",
+        "    i32 mut* own item = new(i32);",
+        "    del(item);",
+        "",
+        "    if (read(selected) == 7) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    string change = "slots[1].fd = 0;";
+    expect_runtime(lines[..], declarations[..], "other.fd = 0;", "", EXITED, 9);
+    expect_runtime(lines[..], declarations[..], change, "", UNKNOWN, 9);
+    expect_runtime(lines[..], declarations[..], "", change, UNKNOWN, 9);
+
+    // The saved address still names the same field after the runtime call.
+    lines[3] = "    rt.slots[1].fd = -1;";
+    lines[7] = "    if (read(selected) < 0) { libc.exit(7); }";
+    expect_runtime(lines[..], declarations[..], change, "", UNKNOWN, 9);
+    expect_runtime(lines[..], declarations[..], "", change, UNKNOWN, 9);
+    lines[6] = "    rt.slots[1].fd = 0;";
+    expect_runtime(lines[..], declarations[..], change, "", EXITED, 10);
+    expect_runtime(lines[..], declarations[..], "", change, EXITED, 10);
+}
+
 fn check_runtime_aliases() void {
     string[9] mut lines = {
         "struct record { u64 count; }",
@@ -2001,6 +2034,7 @@ fn main() i32 {
     check_table_probe_work();
     check_allocator_effect();
     check_release_effect();
+    check_borrowed_effects();
     check_runtime_aliases();
     check_startup_effect();
     check_store_after_runtime_call();
