@@ -1,0 +1,175 @@
+/// Compare the checked input operation with the FIR interpreter on actual startup calls.
+import check_env;
+import fort.fir;
+import fort.fir.interpreter;
+import fort.fir.shadow;
+import fort.proof.access;
+import fort.proof.c_string;
+import fort.proof.program;
+import fort.proof.startup_slot;
+import fort.types;
+
+fn word(interpreter.machine mut* it, u64 addr) u64 {
+    return interpreter.load(it, addr, interpreter.WORD);
+}
+
+fn local(interpreter.machine mut* it, u64 depth, u32 id) u64 {
+    types.node* mut ty = null;
+    u64 address = interpreter.place_address(it, depth, fir.place_local(id), &ty);
+    assert(types.type_sizeof(ty) == interpreter.WORD);
+    return word(it, address);
+}
+
+fn text(interpreter.machine mut* it, string value) u64 {
+    u64 address = interpreter.make_storage(it, interpreter.region_kind.rk_slot, value.len + 1);
+    interpreter.write_bytes(it, address, cast(value, u8@));
+    assert(interpreter.load(it, address + value.len, 1) == 0);
+    return address;
+}
+
+// Read the live region at the call. Do not use the expected string lengths to find the first NUL.
+fn converted(interpreter.machine mut* it, types.table mut* tt, startup_slot.relation slot,
+    u64 vector, u64 count, u64 index, u64 origin) c_string.view {
+    u64 selected = word(it, vector + interpreter.WORD * index);
+    assert(selected == local(it, 1, 1));
+    u64 outer = interpreter.find_region(it, vector, (count + 1) * interpreter.WORD);
+    u64 inner = interpreter.find_region(it, selected, 1);
+    assert(outer != interpreter.NONE && inner != interpreter.NONE && outer != inner);
+    interpreter.region* array = &it->regions.items[outer];
+    interpreter.region* chars = &it->regions.items[inner];
+    assert(array->kind == interpreter.region_kind.rk_slot && array->base == vector);
+    assert(chars->kind == interpreter.region_kind.rk_slot && chars->base == origin);
+    assert(array->size == (count + 1) * interpreter.WORD);
+    assert(chars->base <= selected && selected - chars->base < chars->size);
+
+    types.node* array_type = types.type_array(tt, slot.item, array->size / interpreter.WORD);
+    types.node* char_type = types.type_array(tt, slot.item->elem, chars->size);
+    access.object storage = {1, array_type, array->live};
+    access.object bytes = {2, char_type, chars->live};
+    access.fact mut window = access.initial(storage);
+    window.end -= interpreter.WORD;
+    c_string.argument mut input = {c_string.argument_kind.address, access.initial(bytes)};
+    input.reference.offset = selected - origin;
+    startup_slot.host_slot element = {storage.identity, index, input};
+    u64 mut end = input.reference.offset;
+    while (end < chars->size && chars->bytes[end] != 0) {
+        end += 1;
+    }
+    assert(end < chars->size);
+    c_string.first_nul nul = {bytes.identity, input.reference.offset, end};
+    c_string.view result = startup_slot.load(slot, cast(count, i32), index, storage, window,
+        element, bytes, nul);
+    assert(result.valid && result.value.reference.source == bytes.identity);
+    assert(result.value.reference.layout == char_type);
+    assert(result.value.reference.offset == input.reference.offset);
+    assert(result.value.reference.begin == input.reference.offset);
+    assert(result.value.reference.end == end);
+    assert(result.value.length == end - input.reference.offset);
+    return result;
+}
+
+fn check_prefix(interpreter.machine mut* it, u64 array, u64@ bases, c_string.view@ verified,
+    u64 count) void {
+    assert(array != 0 && count <= verified.len && count <= bases.len);
+    for (u64 mut i = 0; i < count; i++) {
+        u64 slot = array + i * interpreter.HEADER;
+        c_string.view result = verified[i];
+        assert(result.valid);
+        assert(word(it, slot) == bases[i] + result.value.reference.offset);
+        assert(word(it, slot + interpreter.WORD) == result.value.length);
+    }
+}
+
+fn observe(check_env.env mut* context, program.input* prepared, startup_slot.relation checked,
+    u64 count) void {
+    interpreter.machine mut* own it = interpreter.make(&context->ck, &prepared->code, true);
+    defer interpreter.drop_made(move(it));
+    u64 empty = text(it, "");
+    u64 shared = text(it, "shared");
+    u64[4] addresses = {empty, shared, shared, shared + 2};
+    u64[4] bases = {empty, shared, shared, shared};
+    c_string.view[4] mut predictions = {};
+    u64 mut destination = 0;
+    u64[4] lengths = {0, 6, 6, 4};
+    assert(count <= addresses.len);
+    u64 vector = interpreter.make_storage(it, interpreter.region_kind.rk_slot,
+        (count + 1) * interpreter.WORD);
+    for (u64 mut i = 0; i < count; i++) {
+        interpreter.store(it, vector + i * interpreter.WORD, interpreter.WORD, addresses[i]);
+    }
+    u64 sentinel = vector + count * interpreter.WORD;
+    assert(word(it, sentinel) == 0);
+    u64 owner = interpreter.global_address(it, checked.counts.owner);
+    assert(word(it, owner) == 0 && word(it, owner + interpreter.WORD) == 0);
+    u64 routine = interpreter.find_routine(it, it->args_init_entry);
+    assert(interpreter.push_frame(it, routine) == 0);
+    u64[2] values = {count, vector};
+    shadow.derivation@ none = {};
+    interpreter.write_values(it, 0, values[..], none);
+    u64 mut seen = 0;
+    for (u32 mut step = 0; step < 4096 && it->frames.len > 0; step++) {
+        if (interpreter.has_ended(it)) {
+            eprintln(it->end.what, " at ", it->end.at.line, ":", it->end.at.col);
+            panic("the interpreter stopped before startup returned");
+        }
+        if (it->frames.len == 2) {
+            interpreter.frame callee = it->frames.items[1];
+            if (callee.f == checked.conversion.body && callee.block == 0 && callee.next == 0) {
+                interpreter.frame caller = it->frames.items[0];
+                assert(caller.f == checked.load.body && caller.block == checked.load.block);
+                assert(caller.next == checked.load.position && seen < count);
+                assert(local(it, 0, checked.index) == seen);
+                u64 header = interpreter.local_address(it, 0, checked.view);
+                assert(word(it, header) == vector);
+                assert(word(it, header + interpreter.WORD) == count);
+                assert(local(it, 1, 1) == addresses[seen]);
+                assert(word(it, owner) == 0 && word(it, owner + interpreter.WORD) == 0);
+                predictions[seen] = converted(it, &context->ck.types, checked, vector,
+                    count, seen, bases[seen]);
+                fir.statement* stmt = fir.block_statement(caller.f, caller.block, caller.next);
+                types.node* mut ty = null;
+                u64 target = interpreter.place_address(it, 0, stmt->place, &ty);
+                assert(ty == checked.conversion.body->ty->elem);
+                if (seen == 0) {
+                    destination = target;
+                }
+                assert(target == destination + seen * interpreter.HEADER);
+                check_prefix(it, destination, bases[..], predictions[..], seen);
+                seen += 1;
+            }
+        }
+        interpreter.step(it);
+    }
+    assert(!interpreter.has_ended(it) && it->frames.len == 0 && seen == count);
+    u64 array = word(it, owner);
+    assert((array == 0) == (count == 0));
+    assert(destination == array);
+    if (count != 0) {
+        check_prefix(it, array, bases[..], predictions[..], count);
+    }
+    assert(word(it, owner + interpreter.WORD) == count);
+    for (u64 mut i = 0; i < count; i++) {
+        u64 element = array + i * interpreter.HEADER;
+        assert(word(it, element) == addresses[i]);
+        assert(word(it, element + interpreter.WORD) == lengths[i]);
+    }
+    u64 borrowed = interpreter.make_storage(it, interpreter.region_kind.rk_slot,
+        interpreter.HEADER);
+    interpreter.invoke(it, it->args_entry, values[..0], borrowed);
+    assert(!interpreter.has_ended(it));
+    assert(word(it, borrowed) == array && word(it, borrowed + interpreter.WORD) == count);
+    interpreter.invoke(it, it->shutdown_entry, values[..0], 0);
+    assert(!interpreter.has_ended(it));
+    assert(word(it, owner) == 0 && word(it, owner + interpreter.WORD) == 0);
+    assert(word(it, sentinel) == 0 && it->heap_live == 0);
+    assert(cast(interpreter.cstring_at(it, shared), string) == "shared");
+    for (u64 mut i = 0; i < count; i++) {
+        assert(word(it, vector + i * interpreter.WORD) == addresses[i]);
+    }
+}
+
+fn check(check_env.env mut* context, program.input* prepared, startup_slot.relation slot) void {
+    observe(context, prepared, slot, 0);
+    observe(context, prepared, slot, 1);
+    observe(context, prepared, slot, 4);
+}

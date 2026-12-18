@@ -62,16 +62,6 @@ fn empty_owner(data.table* initial, fir.module* code, ast.sym* owner) bool {
         data.validate(initial, code, initial->leaves[..initial->len], &why);
 }
 
-fn assign(fir.func* body, fir.statement* stmt, fir.rvalue_kind kind, u32 operands) bool {
-    return stmt->kind == fir.stmt_kind.st_assign && model.direct(body, stmt->place) &&
-        stmt->value.kind == kind && stmt->value.ops_len == operands;
-}
-
-fn assign_temp(fir.func* body, fir.statement* stmt, fir.rvalue_kind kind, u32 operands) bool {
-    return assign(body, stmt, kind, operands) &&
-        fir.local_at(body, stmt->place.local)->kind == fir.local_kind.lk_temp;
-}
-
 fn use_local(fir.func* body, fir.operand item, u32 local) bool {
     return item.kind == fir.operand_kind.ok_copy && model.direct(body, item.place) &&
         item.place.local == local;
@@ -82,7 +72,7 @@ fn first_from(fir.func* body, fir.statement* stmt, u32 local) bool {
 }
 
 fn cast_from(fir.func* body, fir.statement* stmt, u32 local, prim.prim_kind to) bool {
-    return assign_temp(body, stmt, fir.rvalue_kind.rv_cast, 1) &&
+    return model.assign_temp(body, stmt, fir.rvalue_kind.rv_cast, 1) &&
         types.is_prim(stmt->value.ty, to) && first_from(body, stmt, local);
 }
 
@@ -107,7 +97,7 @@ fn release_returns_on_null(fir.func* body) bool {
         return false;
     }
     fir.statement* cmp = fir.block_statement(body, 0, 0);
-    if (!assign_temp(body, cmp, fir.rvalue_kind.rv_eq, 2) || !first_from(body, cmp, 1)) {
+    if (!model.assign_temp(body, cmp, fir.rvalue_kind.rv_eq, 2) || !first_from(body, cmp, 1)) {
         return false;
     }
     fir.operand other = fir.rvalue_operand(body, cmp->value, 1);
@@ -119,7 +109,8 @@ fn release_returns_on_null(fir.func* body) bool {
 }
 
 fn zeroes_owner_local(fir.func* body, fir.statement* stmt, types.node* ty) bool {
-    if (!assign(body, stmt, fir.rvalue_kind.rv_use, 1) || fir.place_type(body, stmt->place) != ty) {
+    if (!model.local_assignment(body, stmt, fir.rvalue_kind.rv_use, 1) ||
+        fir.place_type(body, stmt->place) != ty) {
         return false;
     }
     // Entry clears the named owner. The positive path activates it later.
@@ -136,7 +127,7 @@ fn releases_owner(fir.statement* stmt, ast.sym* owner) bool {
 }
 
 fn tests_count(fir.func* body, fir.statement* stmt) bool {
-    if (!assign_temp(body, stmt, fir.rvalue_kind.rv_le, 2) || !first_from(body, stmt, 1) ||
+    if (!model.assign_temp(body, stmt, fir.rvalue_kind.rv_le, 2) || !first_from(body, stmt, 1) ||
         !types.is_prim(fir.local_at(body, 1)->ty, prim.prim_kind.prim_i32)) {
         return false;
     }
@@ -164,7 +155,7 @@ fn request_mismatch(fir.func* body, u32 block, u32 owner_local, types.node* elem
         return widened;
     }
     fir.statement* count = request_step(body, block, 2);
-    if (count == null || !assign(body, count, fir.rvalue_kind.rv_use, 1) ||
+    if (count == null || !model.local_assignment(body, count, fir.rvalue_kind.rv_use, 1) ||
         count->place.local != live_count->local ||
         !first_from(body, count, widened->place.local)) {
         return count;
@@ -184,7 +175,7 @@ fn request_mismatch(fir.func* body, u32 block, u32 owner_local, types.node* elem
         return unsigned;
     }
     fir.statement* alloc = request_step(body, block, 6);
-    if (alloc == null || !assign_temp(body, alloc, fir.rvalue_kind.rv_alloc, 1) ||
+    if (alloc == null || !model.assign_temp(body, alloc, fir.rvalue_kind.rv_alloc, 1) ||
         alloc->value.ty != element ||
         !first_from(body, alloc, unsigned->place.local)) {
         return alloc;

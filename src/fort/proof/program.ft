@@ -20,6 +20,7 @@ import fort.proof.model;
 import fort.proof.read_iteration;
 import fort.proof.span;
 import fort.proof.startup_count;
+import fort.proof.startup_slot;
 import fort.scope;
 import fort.session;
 import fort.types;
@@ -284,6 +285,12 @@ fn expected_operation_type(types.table mut* tt, string name) types.node* {
         return types.type_fn(tt, types.type_voidptr(tt, false, true), params[..], false);
     }
     types.node* nothing = types.type_void(tt);
+    if (name == "std.rt.fail_bounds") {
+        params[0] = types.type_prim(tt, prim.prim_kind.prim_i64);
+        params[1] = types.type_prim(tt, prim.prim_kind.prim_u64);
+        location_params(tt, params[2..]);
+        return types.type_fn(tt, nothing, params[..], true);
+    }
     if (name == "std.rt.release") {
         params[0] = types.type_voidptr(tt, false, false);
         location_params(tt, params[1..4]);
@@ -462,7 +469,12 @@ fn c_string_view(input* prepared, check.checker* ck) c_string.relation {
         return c_string.relation{.verdict = model.missing(model.reason.body_identity,
             wrapper->decl)};
     }
-    return c_string.validate(body_at(prepared, id), strlen);
+    fir.func* body = body_at(prepared, id);
+    failure mut why = {};
+    if (!inspect(body, &prepared->rt, &why)) {
+        return c_string.relation{.verdict = model.missing(model.reason.invalid_fir, why.at)};
+    }
+    return c_string.validate(body, strlen);
 }
 
 /// Resolves the emitted wrapper from a checked executable set. A library has no entry module.
@@ -563,7 +575,7 @@ fn statement_runtime(input* prepared, check.checker mut* ck, u64 body, u32 block
 
 /// Checks only process start through the argument allocation request or empty return.
 fn startup_count_request(input* prepared, check.checker mut* ck) startup_count.relation {
-    if (ck == null || ck->set == null) {
+    if (prepared == null || ck == null || ck->set == null) {
         return startup_count.refuse(model.reason.body_identity, diag.loc{});
     }
     executable_entry wrapper = bind_executable(prepared, ck, ck->set);
@@ -614,6 +626,54 @@ fn startup_count_request(input* prepared, check.checker mut* ck) startup_count.r
     }
     checked.allocator = target;
     return checked;
+}
+
+/// Checks the guarded argument load under the positive allocation continuation.
+fn startup_argument_slot(input* prepared, check.checker mut* ck) startup_slot.relation {
+    startup_count.relation counts = startup_count_request(prepared, ck);
+    if (counts.verdict.outcome != model.outcome.proved) {
+        return startup_slot.relation{.verdict = counts.verdict};
+    }
+    // Both modes retain the two bounds failures. Bind their shared runtime entry.
+    string name = fir_llvm.check_entry_name(fir.check_kind.chk_bounds);
+    ast.sym* entry = prepared->rt.entry[cast(fir.check_kind.chk_bounds, u64)];
+    bool retained = entry != null && entry == runtime_symbol(ck, name) &&
+        checked_target(prepared, entry, expected_operation_type(&ck->types, name)) <
+            bodies(prepared).len;
+    startup_slot.relation mut selected = {};
+    fir.terminator* mut alternate = null;
+    model.result load = startup_slot.validate_load(counts, retained, &selected, &alternate);
+    if (load.outcome != model.outcome.proved) {
+        return startup_slot.relation{.verdict = load};
+    }
+    model.operation_site site = selected.load;
+    fir.statement* call = fir.block_statement(site.body, site.block, site.position);
+    if (call->value.callee_sym != standard_symbol(modules.find(ck->set, "std.str"), "from_cstr",
+        ast.sym_kind.s_fn)) {
+        return startup_slot.relation{.verdict = startup_slot.refuse(call->loc)};
+    }
+    c_string.relation mut conversion = c_string_view(prepared, ck);
+    if (conversion.verdict.outcome != model.outcome.proved) {
+        if (conversion.verdict.at.file.len == 0 || conversion.verdict.at.line == 0) {
+            conversion.verdict.at = call->loc;
+        }
+        return startup_slot.relation{.verdict = conversion.verdict};
+    }
+    target binding = resolve(prepared, find(prepared, site.body->sym), site.block, site.position);
+    if (binding.kind != boundary.fort_body || body_at(prepared, binding.body) != conversion.body ||
+        !types.type_equal(selected.item, conversion.body->ty->params[0])) {
+        return startup_slot.relation{.verdict = startup_slot.refuse(call->loc)};
+    }
+    if (fir.block_statement_count(site.body, site.block) > 1) {
+        return startup_slot.relation{.verdict =
+            startup_slot.refuse(fir.block_statement(site.body, site.block, 1)->loc)};
+    }
+    if (alternate != null) {
+        return startup_slot.relation{.verdict = startup_slot.refuse(alternate->loc)};
+    }
+    selected.conversion = conversion;
+    selected.verdict = load;
+    return selected;
 }
 
 /// Resolves retained overflow failures. The terminator follows the block's statements.

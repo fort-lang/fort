@@ -1830,10 +1830,22 @@ came here.
   the checked extent. The relation supplies no page access or owner.
   `proof.program.c_string_view` binds the selected `std.str.from_cstr` body and `std.libc.strlen`.
   It checks both returns and the exact pointer and bounds of the slice.
+  The null test, saved pointer, length and slice need temporary storage.
   A proved null argument gives the empty string.
   The concrete transfer needs a caller-proved first NUL and live access through that byte.
   The result keeps the source identity and ends before the NUL.
-  Startup replay still needs to establish the argument vector and C-string premises.
+  `proof.program.startup_argument_slot` checks one guarded input on the successful allocation path.
+  The source window excludes the C sentinel. Both bounds checks use the same iteration index.
+  Both modes require the checked `std.rt.fail_bounds` entry. Each intermediate result without
+  a named lifetime start needs a temporary. Check the caller in order through the argument load
+  before checking the conversion body. Report a wrong slot at the argument.
+  Check the conversion before reporting a later back edge. Use the call location if a missing
+  conversion binding gives no location.
+  The load supplies the exact operand of the selected conversion. The host premise must identify
+  the vector, the slot index, the pointer stored there and the first NUL in live storage.
+  Two slots can supply the same pointer. The result borrows the bytes independently of the vector.
+  The caller must establish allocation success and preserve the view and count on each back edge.
+  This relation does not establish array initialization or a complete executable proof.
   `proof.program.read_all_iteration` checks the FIR edges of `std.io.read_all`.
   FIR projections use the local type. Two checkers can give different layouts the same
   declaration handle. Compare the type nodes of the bound locals by identity.
