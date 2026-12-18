@@ -143,6 +143,85 @@ fn check_record(fixture* test, check_env.env* other) void {
     assert(bound(test).body == test->checked.body);
 }
 
+// Numeric declaration handles repeat across checkers. A substituted local can select a
+// different field offset even when both the signature check and the FIR verifier accept it.
+fn check_projection(fixture* test, check_env.env* other) void {
+    fir.func* wrapper = test->checked.body;
+    u64 id = program.find(test->prepared, wrapper->sym);
+    fir.func mut* body = &test->prepared->code.funcs.items[id];
+    types.node* pointer = wrapper->ty->params[1];
+    types.node* alternate = read_fixture.selected(other, "std.io", "read_all")->ty->params[1];
+    assert(pointer != alternate && pointer->elem != alternate->elem);
+    assert(pointer->elem->decl == alternate->elem->decl);
+    assert(types.type_equal(pointer, alternate));
+    types.layout mut* different = types.layout_of(alternate->elem);
+    assert(different->fields[1].at == 16);
+    different->fields[1].at = 8;
+
+    fir.local mut* record = fir.local_mut(body, 2);
+    assert(record->ty == pointer);
+    record->ty = alternate;
+    fir.rvalue save = fir.block_statement(body, 0, 1)->value;
+    fir.place source = fir.rvalue_operand(body, save, 0).place;
+    assert(fir.base_type(body, source) == alternate);
+    assert(fir.base_type(body, source)->elem->layout->fields[1].at == 8);
+    assert(pointer->elem->layout->fields[1].at == 16);
+    program.failure mut why = {};
+    assert(program.inspect(body, &test->prepared->rt, &why));
+    read_iteration.relation mut output = {};
+    model.result problem =
+        program.read_all_iteration(test->prepared, &test->context->ck, test->mode, &output);
+    assert(output.body == null);
+    assert(problem.outcome == model.outcome.incomplete);
+    assert(problem.reason == model.reason.unsupported);
+
+    record->ty = pointer;
+    different->fields[1].at = 16;
+    assert(bound(test).body == wrapper);
+}
+
+fn check_local_types(fixture* test, fir.func* selected, fir.func* other, u32 count) void {
+    u64 id = program.find(test->prepared, selected->sym);
+    fir.func mut* body = &test->prepared->code.funcs.items[id];
+    assert(fir.local_count(body) >= count && fir.local_count(other) >= count);
+    for (u32 mut i = 0; i < count; i += 1) {
+        fir.local mut* current = fir.local_mut(body, i);
+        types.node* original = current->ty;
+        types.node* alternate = fir.local_at(other, i)->ty;
+        assert(original != alternate && types.type_equal(original, alternate));
+        current->ty = alternate;
+        program.failure mut why = {};
+        assert(program.inspect(body, &test->prepared->rt, &why));
+        if (selected == test->checked.body) {
+            reject(test, model.reason.unsupported);
+        } else {
+            model.result pending = reject(test, model.reason.missing_summary);
+            if (selected == test->checked.reserve.target) {
+                check_pending(pending, test->checked.reserve);
+            } else {
+                assert(selected == test->checked.read.target);
+                check_pending(pending, test->checked.read);
+            }
+        }
+        current->ty = original;
+        assert(bound(test).body == test->checked.body);
+    }
+}
+
+fn check_other_checker(fixture* test, check_env.env mut* other) void {
+    check_projection(test, other);
+    program.input mut* own prepared = program.make();
+    defer program.drop_made(move(prepared));
+    read_fixture.collect(other, prepared);
+    fixture mut second = {.context = other, .prepared = prepared,
+        .mode = read_iteration.form.lower};
+    second.checked = bound(&second);
+    assert(fir.local_count(test->checked.body) == 19);
+    check_local_types(test, test->checked.body, second.checked.body, 19);
+    check_local_types(test, test->checked.reserve.target, second.checked.reserve.target, 3);
+    check_local_types(test, test->checked.read.target, second.checked.read.target, 3);
+}
+
 fn check_locals(fixture* test) void {
     u64 id = program.find(test->prepared, test->checked.body->sym);
     fir.func mut* body = &test->prepared->code.funcs.items[id];
@@ -384,6 +463,7 @@ fn main() i32 {
     check_module(&test, "std.io");
     check_module(&test, "std.strbuf");
     check_record(&test, other);
+    check_other_checker(&test, other);
     check_locals(&test);
     check_clone(&test, test.checked.reserve);
     check_clone(&test, test.checked.read);
