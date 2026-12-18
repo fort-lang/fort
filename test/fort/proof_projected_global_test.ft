@@ -1425,6 +1425,91 @@ model.result UNKNOWN = {.outcome = model.outcome.incomplete, .reason = model.rea
 model.result MISSING_EFFECT = {.outcome = model.outcome.incomplete,
     .reason = model.reason.missing_summary};
 
+fn check_signed_slots() void {
+    string[15] mut lines = {
+        "struct record { i64 value; i32* own owner; }",
+        "record[2] mut slots = {};",
+        "fn write(i64 value) void { slots[1].value = value; }",
+        "fn read() i64 { return slots[1].value; }",
+        "fn main() i32 {",
+        "    slots[1].value = -1;",
+        "    if (slots[1].value >= 0 || read() != -1) { libc.exit(1); }",
+        "    slots[1].value = 0;",
+        "    if (slots[1].value != 0 || read() < 0) { libc.exit(2); }",
+        "    slots[1].value = -9223372036854775808;",
+        "    if (slots[1].value >= -1) { libc.exit(3); }",
+        "    if (read() != -9223372036854775808) { libc.exit(4); }",
+        "    if (slots[0].value != 0) { libc.exit(5); }",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(lines[..], EXITED, 15);
+    lines[5] = "    write(-1);";
+    lines[7] = "    write(0);";
+    lines[9] = "    write(-9223372036854775808);";
+    expect(lines[..], EXITED, 15);
+}
+
+fn check_signed_replacement() void {
+    string[11] mut lines = {
+        "i32[2] mut slots = {};",
+        "fn replace(i32@ values) void { slots[1] = values[0]; }",
+        "fn main() i32 {",
+        "    i32 mut@ own values = new(i32, 1);",
+        "    slots[1] = -1;",
+        "    replace(values);",
+        "    del(values);",
+        "    if (slots[0] < 0) { libc.exit(1); }",
+        "    if (slots[1] < 0) { libc.exit(7); }",
+        "    libc.exit(2);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 10);
+    lines[5] = "    slots[1] = 0;";
+    expect(lines[..], EXITED, 11);
+    lines[5] = "    replace(values); slots[1] = -1;";
+    expect(lines[..], EXITED, 10);
+}
+
+fn check_signed_limits() void {
+    string[7] mut lines = {
+        "i64[1] mut words = {};",
+        "fn main() i32 {",
+        "    words[0] = -1;",
+        "    if (words[0] != -1) { libc.exit(1); }",
+        "    if (words[cast(words[0], u64)] == 0) { libc.exit(2); }",
+        "    libc.exit(7);",
+        "}",
+    };
+    expect(lines[..], UNKNOWN, 6);
+    lines[4] = "    i32 mut@ own values = new(i32, cast(words[0], u64)); del(values);";
+    expect(lines[..], UNKNOWN, 6);
+}
+
+fn check_signed_effects() void {
+    string[3] declarations = {
+        "struct record { i32 fd; }",
+        "record[2] mut slots = {};",
+        "record mut other = {};",
+    };
+    string[8] mut lines = {
+        "fn main() i32 {",
+        "    rt.slots[1].fd = -1;",
+        "    i32 mut* own item = new(i32);",
+        "    del(item);",
+        "",
+        "    if (rt.slots[1].fd < 0) { libc.exit(7); }",
+        "    libc.exit(1);",
+        "}",
+    };
+    expect_runtime(lines[..], declarations[..], "other.fd = 0;", "", EXITED, 7);
+    expect_runtime(lines[..], declarations[..], "slots[1].fd = 0;", "", UNKNOWN, 7);
+    expect_runtime(lines[..], declarations[..], "", "slots[1].fd = 0;", UNKNOWN, 7);
+    lines[4] = "    rt.slots[1].fd = -1;";
+    expect_runtime(lines[..], declarations[..], "slots[1].fd = 0;", "", EXITED, 7);
+    expect_runtime(lines[..], declarations[..], "", "slots[1].fd = 0;", EXITED, 7);
+}
+
 string[4] SPAN_OWNERS = {
     "i32 mut@ own mut active = {};",
     "i32 mut@ own mut parked = {};",
@@ -1865,6 +1950,12 @@ fn check_effect_work() void {
     direct[5] = "    config[1].ready = true;";
     expect_runtime(direct[..], definitions[..], "visit_14();", "", EXITED, 8);
 
+    lines[0] = "struct record { i32 count; }";
+    lines[3] = "    other.count = -1;";
+    lines[5] = "";
+    lines[6] = "    bool selected = other.count < 0;";
+    expect_runtime(lines[..], definitions[..], "visit_14();", "", limited, 8);
+
     strbuf.append(&before, "bool mut ready = true;\n");
     string[1] whole_boolean = {strbuf.view(&before)};
     direct[3] = "    rt.ready = true;";
@@ -1897,6 +1988,10 @@ fn main() i32 {
     check_explicit_addresses();
     check_final_store_window();
     check_reads();
+    check_signed_slots();
+    check_signed_replacement();
+    check_signed_limits();
+    check_signed_effects();
     check_nested_identity();
     check_unknown_replacement();
     check_initializers();

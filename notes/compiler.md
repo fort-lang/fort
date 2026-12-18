@@ -1872,6 +1872,8 @@ came here.
   Each nested call allocates its argument row by verified arity and releases it on return.
   A projected read checks the same layout and selects an exact typed scalar slot.
   A write replaces the scalar fact at that global identity and offset, including across calls.
+  An exact negative value uses `negative` with `known` clear. Replay checks runtime writes
+  before it reuses either an exact negative value or a known nonnegative value.
   An unknown write replaces the old fact and prevents use of the initializer.
   An unwritten slot gives zero if the checked emitter validates an all-zero initializer.
   Replay keeps up to 256 written scalar slots. It charges each table probe to replay work.

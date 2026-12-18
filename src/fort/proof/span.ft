@@ -78,6 +78,7 @@ struct projected_scalar {
     types.node* ty;
     bool known;
     u64 integer;
+    i64 negative;
     u32 epoch;
 }
 
@@ -585,7 +586,7 @@ fn preserves_root(state mut* flow, ast.sym* global, u32 epoch, diag.loc at) bool
 
 fn validate_scalar_effects(state mut* flow, ast.sym* global, u32 epoch, diag.loc at,
     datum mut* value) bool {
-    if (value->known && !preserves_root(flow, global, epoch, at)) {
+    if ((value->known || value->negative != 0) && !preserves_root(flow, global, epoch, at)) {
         *value = datum{};
     }
     return flow->result.reason != model.reason.limit;
@@ -617,7 +618,8 @@ fn read_projected_scalar(fir.func* body, fir.place place_at, types.node* target,
     if (prior.source == 0) {
         *result = datum{.known = flow->sources[selected.source].initial_zero};
     } else {
-        *result = datum{.known = prior.known, .integer = prior.integer};
+        *result = datum{.known = prior.known, .integer = prior.integer,
+            .negative = prior.negative};
     }
     return validate_scalar_effects(flow, place_at.global, prior.epoch, at, result);
 }
@@ -640,7 +642,7 @@ fn store_projected_scalar(state mut* flow, access.fact selected, types.node* tar
     // An unknown write occupies a row. A later read cannot use the initial value.
     flow->projected_scalars[row] = projected_scalar{
         selected.source, selected.offset, target, value.known, value.known ? value.integer : 0,
-        flow->scalar_epoch};
+        value.negative, flow->scalar_epoch};
     return true;
 }
 
