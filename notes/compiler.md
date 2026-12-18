@@ -771,6 +771,8 @@ came here.
   candidates cannot supply a violation witness. Limits and unsupported operations give incomplete proof.
   A cyclic entry with Boolean state and an allocation selects loop replay after FIR verification.
   A cyclic entry that takes the address of an integer local also selects loop replay.
+  The cycle walk follows only the selected edge of a constant switch.
+  An impossible back edge cannot displace raw replay.
   It validates the direct callee certificates before loop inference and checking.
   Scalar direct-call closures keep summary validation and replay. Both paths return `model.result`.
   The field loop path checks the same finite state after each checked void call and at each loop edge.
@@ -786,7 +788,9 @@ came here.
   The loop checker follows exact `u64` comparisons. It tracks addition and multiplication,
   their overflow flags, and indirect stores through local borrows. A failing overflow guard
   gives incomplete proof. The checker cannot use it to discard the release continuation.
+  Check the integer payload before converting a counter or an allocation count.
   A scalar reader must return one typed load through its only parameter.
+  Check the borrow copy against the signature before finding the reader body.
   The checker charges the body lookup and checks the load and return on each reached call.
   Only a complete call in validation records the callee for the closure check.
 - **Direct-call proof consumes an unchanged closure** (D17.22). `proof.prove` checks its supplied

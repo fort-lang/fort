@@ -3,6 +3,7 @@
 //! stdout:
 //| counted local storage and initializer calls ok
 /// Checks the exact counter facts that select local storage reads.
+import fort.consts;
 import fort.diag;
 import fort.fir;
 import fort.proof;
@@ -267,7 +268,60 @@ fn limit_keeps_overwrite_facts_private() void {
     }
 }
 
+// The verifier checks the operand type but can accept a different payload kind.
+fn malformed_count(bool allocation) void {
+    string[9] lines = {
+        "fn main() i32 {",
+        allocation ? "    i32 mut* own extra = new(i32); del(extra);" : "",
+        "    u64 count = 2;",
+        "    for (u64 mut i = 0; i < count; i++) {",
+        "        i32 local = 23;",
+        "        i32* saved = &local;",
+        "    }",
+        "    return 0;",
+        "}",
+    };
+    proof_env.env mut* own context = make(lines[..]);
+    defer proof_env.drop_made(move(context));
+    fir.func mut* body = &context->bodies[0];
+    proved(proof_env.prove(context));
+    u32 mut changed = 0;
+    for (u32 mut i = 0; i < fir.block_statement_count(body, 0); i += 1) {
+        fir.statement* stmt = fir.block_statement(body, 0, i);
+        if (stmt->kind != fir.stmt_kind.st_assign ||
+            stmt->loc.line != (allocation ? 2 : 3) ||
+            stmt->value.kind != (allocation ? fir.rvalue_kind.rv_alloc : fir.rvalue_kind.rv_use)) {
+            continue;
+        }
+        fir.operand mut* input = &body->ops.items[stmt->value.ops_first];
+        assert(input->kind == fir.operand_kind.ok_const);
+        assert(input->value.kind == fir.const_kind.ck_int);
+        consts.cval original = input->value.value;
+        consts.cval[5] malformed = {
+            consts.cv_from_char(1),
+            consts.cv_from_bool(true),
+            consts.cval{.kind = consts.cval_kind.cv_int, .neg = true},
+            consts.cval{.kind = consts.cval_kind.cv_int, .mag = 1, .fbits = 1},
+            consts.cval{.kind = consts.cval_kind.cv_int, .mag = 1, .str = "x"},
+        };
+        for (consts.cval payload : malformed) {
+            input->value.value = payload;
+            assert(proof.verify(context->closure[..], 0, &context->lower->rt).valid);
+            model.result refused = proof_env.prove(context);
+            assert(refused.outcome == model.outcome.incomplete);
+            assert(refused.reason == model.reason.unsupported);
+            assert(refused.at.line == stmt->loc.line && refused.at.col == stmt->loc.col);
+            changed += 1;
+        }
+        input->value.value = original;
+    }
+    assert(changed == 5);
+    proved(proof_env.prove(context));
+}
+
 fn main() i32 {
+    malformed_count(false);
+    malformed_count(true);
     initializer(false, false);
     initializer(false, true);
     initializer(true, false);
