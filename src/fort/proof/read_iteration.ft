@@ -78,29 +78,42 @@ fn has_signature(types.node* ty) bool {
     return ty->kind == types.type_kind.k_fn && !ty->is_noreturn && ty->params.len == 2;
 }
 
+// Different checkers can assign the same declaration handle to different layouts.
+// The local that supplies a projection must use the checked type node itself.
+fn has_signature_locals(fir.func* body) bool {
+    return has_signature(body->ty) && fir.local_count(body) >= 3 &&
+        fir.local_at(body, 0)->ty == body->ty->elem &&
+        fir.local_at(body, 1)->ty == body->ty->params[0] &&
+        fir.local_at(body, 2)->ty == body->ty->params[1];
+}
+
 fn bindings(fir.func* body, types.node* record, types.node* reserve, types.node* read) bool {
     types.node* wrapper = body->ty;
-    if (!has_signature(wrapper) || !has_signature(reserve) || !has_signature(read) ||
+    if (!has_signature_locals(body) || !has_signature(reserve) || !has_signature(read) ||
         !has_layout(record) || fir.local_count(body) != 19) {
         return false;
     }
-    for (u32 mut i = 6; i < fir.local_count(body); i += 1) {
-        if (fir.local_at(body, i)->kind != fir.local_kind.lk_temp) {
+    types.node* pointer = wrapper->params[1];
+    types.node* room = read->params[1];
+    types.node* length = reserve->params[1];
+    types.node* count = read->elem;
+    types.node* flag = wrapper->elem;
+    // Follow slot order from saved through overflow, including the unused release flag.
+    types.node*[16] expected = {length, room, count, reserve->elem, length, flag, flag, flag,
+        count, count, count, flag, flag, length, length, flag};
+    for (u32 mut i = 3; i < fir.local_count(body); i += 1) {
+        fir.local* item = fir.local_at(body, i);
+        if (item->ty != expected[i - 3] || (i >= 6 && item->kind != fir.local_kind.lk_temp)) {
             return false;
         }
     }
-    types.node* pointer = wrapper->params[1];
-    types.node* room = fir.local_at(body, cast(slot.suffix, u32))->ty;
-    types.node* flag = fir.local_at(body, cast(slot.overflow, u32))->ty;
     return types.is_prim(flag, prim.prim_kind.prim_bool) &&
-        types.is_prim(wrapper->elem, prim.prim_kind.prim_bool) &&
         types.is_prim(wrapper->params[0], prim.prim_kind.prim_i32) &&
         pointer->kind == types.type_kind.k_ptr && pointer->is_mut && !pointer->is_own &&
         pointer->elem == record && reserve->params[0] == pointer &&
-        types.is_prim(reserve->params[1], prim.prim_kind.prim_u64) &&
+        types.is_prim(length, prim.prim_kind.prim_u64) &&
         reserve->elem->kind == types.type_kind.k_void && read->params[0] == wrapper->params[0] &&
-        is_buffer(room, false) && read->params[1] == room &&
-        types.is_prim(read->elem, prim.prim_kind.prim_i64);
+        is_buffer(room, false) && types.is_prim(count, prim.prim_kind.prim_i64);
 }
 
 fn matches_place(fir.func* body, fir.place at, slot expected) bool {

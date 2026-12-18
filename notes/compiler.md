@@ -1835,7 +1835,9 @@ came here.
   The result keeps the source identity and ends before the NUL.
   Startup replay still needs to establish the argument vector and C-string premises.
   `proof.program.read_all_iteration` checks the FIR edges of `std.io.read_all`.
-  It keeps two missing effect proofs at the calls to `std.strbuf.reserve` and `std.io.read`.
+  FIR projections use the local type. Two checkers can give different layouts the same
+  declaration handle. Compare the type nodes of the bound locals by identity.
+  The relation keeps both missing effect proofs at `std.strbuf.reserve` and `std.io.read`.
   A match still reports incomplete proof at the reserve call.
   The scalar step requires `saved <= length <= capacity`.
   It checks a positive count against the remaining capacity before addition in both modes.
