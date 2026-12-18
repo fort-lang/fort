@@ -56,6 +56,8 @@ struct frame {
     u64 body_index;
     u32 statement;
     cell mut@ slots;
+    u32 entry_issued;
+    u32 entry_writes;
 }
 
 struct source {
@@ -87,6 +89,13 @@ struct scalar_runtime {
     fir.func* release;
 }
 
+struct loop_validation {
+    fir.func* body;
+    u32 head;
+    induction.checked_path path;
+    bool mut@ own assigned;
+}
+
 struct state {
     source[MAX_STORAGE + 1] sources;
     projected_scalar[MAX_PROJECTED_SCALARS] projected_scalars;
@@ -103,6 +112,9 @@ struct state {
     u32 row_work;
     u32 issued;
     u32 steps;
+    bool concrete_loop;
+    loop_validation last_loop;
+    counted_paths mut@ own counted;
     u32 writes;
     data.table* globals;
     fir.func*@ bodies;
@@ -176,11 +188,27 @@ fn fail(state mut* flow, model.reason why, diag.loc at, bool definite) bool {
     return false;
 }
 
-fn charge(state mut* flow, diag.loc at) bool {
-    if (flow->steps == MAX_STEPS) {
+fn charge_work(state mut* flow, u32 count, diag.loc at) bool {
+    if (count > MAX_STEPS - flow->steps) {
         return fail(flow, model.reason.limit, at, false);
     }
-    flow->steps += 1;
+    flow->steps += count;
+    return true;
+}
+
+fn charge(state mut* flow, diag.loc at) bool {
+    return charge_work(flow, 1, at);
+}
+
+fn charge_concrete(state mut* flow, u32 count, diag.loc at) bool {
+    return !flow->concrete_loop || charge_work(flow, count, at);
+}
+
+fn charge_rows(state mut* flow, u64 growth, diag.loc at) bool {
+    if (growth > cast(MAX_STEPS - flow->steps, u64)) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    flow->steps += cast(growth, u32);
     return true;
 }
 
@@ -223,6 +251,9 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
         return fail(flow, model.reason.unsupported, at, false);
     }
     for (u32 mut i = 1; i <= flow->issued; i += 1) {
+        if (!charge_concrete(flow, 1, at)) {
+            return false;
+        }
         if (flow->sources[i].global == symbol) {
             *identity = i;
             return true;
@@ -230,7 +261,7 @@ fn bind_global(state mut* flow, fir.place place_at, bool aggregate_slot, bool wr
     }
     u64 mut row_index = 0;
     while (row_index < flow->globals->rows.len) {
-        if (aggregate_slot && !charge(flow, at)) {
+        if ((aggregate_slot || flow->concrete_loop) && !charge(flow, at)) {
             return false;
         }
         data.storage row = flow->globals->rows[row_index];
@@ -1239,12 +1270,16 @@ fn call(fir.func*@ bodies, fir.func* body, fir.rvalue value, frame mut* current,
     }
     u64 mut index = 0;
     while (index < bodies.len && bodies[index]->sym != value.callee_sym) {
+        if (!charge_concrete(flow, 1, at)) {
+            return false;
+        }
         index += 1;
     }
     if (index == bodies.len || cast(value.ops_len, u64) != bodies[index]->ty->params.len) {
         return fail(flow, model.reason.missing_summary, at, false);
     }
-    if (!charge_arguments(flow, value.ops_len, at)) {
+    if (!charge_arguments(flow, value.ops_len, at) ||
+        !charge_concrete(flow, 1 + 3 * value.ops_len, at)) {
         return false;
     }
     // Each frame also needs a result slot. Check the reads even when no frame can fit.
@@ -1865,50 +1900,8 @@ fn loop_lap(fir.func*@ bodies, fir.func* body, u32 head, u32 enters, frame mut* 
     return true;
 }
 
-fn repeat_exact(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
-    frame mut* current, state mut* flow, u64 start, u64 count) bool {
-    fir.statement* compare = fir.block_statement(body, head, 0);
-    fir.terminator* branch = &fir.block_at(body, head)->term;
-    fir.operand counter = fir.rvalue_operand(body, compare->value, 0);
-    fir.operand bound = fir.rvalue_operand(body, compare->value, 1);
-    for (u64 mut index = start; index < count; index += 1) {
-        if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
-            return false;
-        }
-        if (flow->result.termination != model.termination.none) {
-            return true;
-        }
-        datum mut step = {};
-        datum mut limit = {};
-        if (!operand(body, counter, current, flow, branch->loc, &step) ||
-            !operand(body, bound, current, flow, branch->loc, &limit)) {
-            return false;
-        }
-        // The current index is below count, so its expected successor fits.
-        if (!step.known || step.integer != index + 1 || !limit.known || limit.integer != count) {
-            return fail(flow, model.reason.unsupported, branch->loc, false);
-        }
-        if (step.integer == count) {
-            return true;
-        }
-        if (!charge(flow, compare->loc) || !apply(bodies, body, compare, current, flow) ||
-            !charge(flow, branch->loc)) {
-            return false;
-        }
-        datum mut condition = {};
-        if (!operand(body, branch->cond, current, flow, branch->loc, &condition)) {
-            return false;
-        }
-        if (!condition.known ||
-            boolean_target(body, branch, condition.integer != 0) != plan.enters) {
-            return fail(flow, model.reason.unsupported, branch->loc, false);
-        }
-    }
-    return true;
-}
-
 fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
-    bool exact, bool@ assigned, frame mut* current, state mut* flow) bool {
+    bool@ assigned, frame mut* current, state mut* flow) bool {
     diag.loc at = fir.block_at(body, head)->term.loc;
     u32 storage = current->slots[plan.index].storage;
     datum start = read_slot(current, flow, plan.index);
@@ -1918,9 +1911,6 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
     }
     if (!start.known || !count.known || start.integer >= count.integer) {
         return fail(flow, model.reason.unsupported, at, false);
-    }
-    if (exact) {
-        return repeat_exact(bodies, body, head, plan, current, flow, start.integer, count.integer);
     }
     if (!loop_lap(bodies, body, head, plan.enters, current, flow, true)) {
         return false;
@@ -1937,6 +1927,9 @@ fn repeat_loop(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate 
         return true;
     }
     // Only the index and stable inputs keep numeric facts at the inductive head.
+    if (!charge_concrete(flow, fir.local_count(body), at)) {
+        return false;
+    }
     for (u32 mut local = 0; local < fir.local_count(body); local += 1) {
         if (assigned[local]) {
             flow->sources[current->slots[local].storage].value = datum{};
@@ -1966,6 +1959,489 @@ fn boolean_target(fir.func* body, fir.terminator* term, bool yes) u32 {
     return term->otherwise;
 }
 
+fn known_edge(fir.func* body, fir.terminator* term, frame mut* current,
+    state mut* flow, u32 mut* next) bool {
+    if (!types.is_prim(fir.operand_type(body, term->cond), prim.prim_kind.prim_bool)) {
+        return fail(flow, model.reason.unsupported, term->loc, false);
+    }
+    current->statement = term->stmt;
+    defer { current->statement = 0; }
+    datum mut condition = {};
+    if (!operand(body, term->cond, current, flow, term->loc, &condition)) {
+        return false;
+    }
+    if (!condition.known) {
+        return fail(flow, model.reason.unsupported, term->loc, false);
+    }
+    *next = boolean_target(body, term, condition.integer != 0);
+    return true;
+}
+
+fn check_continuation(fir.func* body, u32 block, fir.terminator* term, frame mut* current,
+    state mut* flow) bool {
+    if (term->kind == fir.term_kind.tk_check_overwrite) {
+        u32 mut identity = 0;
+        if (term->place.base == fir.base_kind.bk_global) {
+            if (!global_slot(flow, term->place, term->loc, &identity)) {
+                return false;
+            }
+        } else if (model.direct(body, term->place) && available(current, flow, term->place.local)) {
+            identity = current->slots[term->place.local].storage;
+        } else if (flow->globals == null) {
+            return fail(flow, model.reason.unsupported, term->loc, false);
+        } else if (!select_slot(body, term->place, current, flow, term->loc, &identity)) {
+            return false;
+        }
+        if (!check_global_owner(flow, identity, term->loc)) {
+            return false;
+        }
+        if (flow->sources[identity].value.header.reference.source != 0) {
+            return fail(flow, model.reason.owner_obligation, term->loc, true);
+        }
+        model.record_overwrite(flow->overwrites, body, block);
+        return true;
+    }
+    if (term->kind == fir.term_kind.tk_check) {
+        datum mut condition = {};
+        if (!check_operands(body, term, current, flow, &condition)) {
+            return false;
+        }
+        if (!condition.known) {
+            return fail(flow, model.reason.unsupported, term->loc, false);
+        }
+        bool failed = term->check == fir.check_kind.chk_user ? condition.integer == 0 :
+            condition.integer != 0;
+        return !failed || failed_check(flow, term->loc);
+    }
+    return term->kind == fir.term_kind.tk_goto ||
+        fail(flow, model.reason.unsupported, term->loc, false);
+}
+
+// The simple loop test has the body and exit blocks that lowering reserves first.
+fn lowered_loop(u32 head, induction.candidate plan) bool {
+    // Lowering gives a loop its own head after the entry block.
+    if (head == 0) {
+        return false;
+    }
+    if (plan.enters + 1 == head) {
+        return plan.exits == head + 1;
+    }
+    return plan.enters == head + 1 && (plan.exits == head + 2 || plan.exits == head + 3);
+}
+
+fn same_loop_site(fir.terminator* edge, fir.terminator* test) bool {
+    return edge->stmt != 0 && edge->stmt == test->stmt &&
+        edge->loc.line == test->loc.line && edge->loc.col == test->loc.col &&
+        edge->loc.file == test->loc.file;
+}
+
+// An ordinary comparison can have the block numbers of a loop. Check the incoming edge first.
+fn loop_entry(fir.func* body, u32 head, u32 enters, visits.trace* path) bool {
+    if (path->len < 2) {
+        return false;
+    }
+    u32 previous = path->blocks[path->len - 2];
+    fir.terminator* edge = &fir.block_at(body, previous)->term;
+    if (edge->kind != fir.term_kind.tk_goto || edge->target != head) {
+        return false;
+    }
+    // A do loop can reach its test through a continue in the first iteration.
+    return path->marks[enters] || same_loop_site(edge, &fir.block_at(body, head)->term);
+}
+
+fn counted_back_edge(fir.func* body, u32 block, u32 head, u32 counter, bool linear) bool {
+    fir.terminator* term = &fir.block_at(body, block)->term;
+    fir.terminator* test = &fir.block_at(body, head)->term;
+    u32 count = fir.block_statement_count(body, block);
+    if (term->kind != fir.term_kind.tk_goto || term->target != head || count == 0) {
+        return false;
+    }
+    // A validated linear path can end in an explicit continue.
+    if (!linear && !same_loop_site(term, test)) {
+        return false;
+    }
+    fir.statement* last = fir.block_statement(body, block, count - 1);
+    return last->kind == fir.stmt_kind.st_assign && model.direct(body, last->place) &&
+        last->place.local == counter && induction.successor(body, last->value);
+}
+
+struct counted_paths {
+    cell mut@ own slots;
+    u64 body_index;
+    bool mut@ own heads;
+    visits.table lap;
+}
+
+fn drop_counted_paths(counted_paths mut paths) void {
+    del(paths.slots);
+    del(paths.heads);
+    visits.drop_table(move(paths.lap));
+}
+
+fn make_state() state mut* own {
+    types.table mut* own layouts = types.table_make();
+    state mut* own flow = new(state);
+    flow->layouts = move(layouts);
+    return move(flow);
+}
+
+// Direct record tests can start with an empty state and no layout table.
+fn drop_state(state mut* own flow) void {
+    counted_paths mut@ own counted = move(flow->counted);
+    types.table mut* own layouts = move(flow->layouts);
+    bool mut@ own assigned = move(flow->last_loop.assigned);
+    del(flow);
+    del(assigned);
+    del(counted, drop_counted_paths);
+    if (layouts != null) {
+        types.table_drop_made(move(layouts));
+    }
+}
+
+// Each suspended caller keeps its lap trace. A body cannot call itself during replay.
+fn counted_slot(state mut* flow, u64 bodies, u64 id, diag.loc at) counted_paths mut* {
+    u64 count = bodies < model.MAX_FRAMES ? bodies : model.MAX_FRAMES;
+    if (id >= bodies || flow->depth == 0 || flow->depth > count) {
+        fail(flow, model.reason.invalid_candidate, at, false);
+        return null;
+    }
+    if (flow->counted.len == 0) {
+        if (!charge_rows(flow, count, at)) {
+            return null;
+        }
+        counted_paths mut@ own prior = move(flow->counted);
+        flow->counted = new(counted_paths, count);
+        del(prior, drop_counted_paths);
+    }
+    if (flow->counted.len != count) {
+        fail(flow, model.reason.invalid_candidate, at, false);
+        return null;
+    }
+    counted_paths mut* paths = &flow->counted[flow->depth - 1];
+    // The cleared trace can serve another body. The loop heads belong to one body.
+    if (paths->body_index != id) {
+        del(paths->heads);
+        paths->body_index = id;
+    }
+    return paths;
+}
+
+// Reuse only the allocation at this depth. The entry scan resets each cell.
+fn frame_slots(state mut* flow, u64 bodies, u64 id, u32 locals, diag.loc at) cell mut@ {
+    cell mut@ empty = {};
+    if (locals == 0) {
+        fail(flow, model.reason.invalid_candidate, at, false);
+        return empty;
+    }
+    counted_paths mut* paths = counted_slot(flow, bodies, id, at);
+    if (paths == null || !charge_work(flow, locals, at)) {
+        return empty;
+    }
+    if (paths->slots.len < cast(locals, u64)) {
+        if (!charge_work(flow, locals, at)) {
+            return empty;
+        }
+        del(paths->slots);
+        paths->slots = new(cell, locals);
+    }
+    return paths->slots[..locals];
+}
+
+fn index_counted_heads(fir.func* body, state mut* flow, counted_paths mut* paths,
+    diag.loc at) bool {
+    if (paths->heads.len != 0) {
+        return true;
+    }
+    u32 count = fir.block_count(body);
+    if (!charge_work(flow, count, at)) {
+        return false;
+    }
+    del(paths->heads);
+    paths->heads = new(bool, count);
+    for (u32 mut block = 0; block < count; block += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        fir.terminator* edge = &fir.block_at(body, block)->term;
+        if (edge->kind == fir.term_kind.tk_goto) {
+            induction.candidate plan = induction.suggest(body, edge->target);
+            if (plan.valid && lowered_loop(edge->target, plan) &&
+                counted_back_edge(body, block, edge->target, plan.index, false)) {
+                paths->heads[edge->target] = true;
+            }
+        }
+    }
+    return true;
+}
+
+// Check that a candidate increment is reachable from the entered arm before the next header.
+fn reachable_increment(fir.func* body, u32 head, induction.candidate plan, state mut* flow,
+    visits.trace mut* path, diag.loc at, bool mut* found) bool {
+    defer visits.clear_trace(path);
+    visits.mark(path, plan.enters);
+    for (u32 mut next = 0; next < path->len; next += 1) {
+        if (!charge(flow, at)) {
+            return false;
+        }
+        u32 block = path->blocks[next];
+        if (counted_back_edge(body, block, head, plan.index, false)) {
+            *found = true;
+            return true;
+        }
+        fir.terminator* term = &fir.block_at(body, block)->term;
+        u32 mut target = 0;
+        for (u32 mut i = 0; fir.term_targets(body, term, i, &target); i += 1) {
+            if (!charge(flow, at)) {
+                return false;
+            }
+            if (target != head && target != plan.exits && !path->marks[target]) {
+                visits.mark(path, target);
+            }
+        }
+    }
+    return true;
+}
+
+struct exact_count {
+    u32 index_storage;
+    u32 bound_storage;
+    u64 index;
+    u64 bound;
+    bool linear;
+}
+
+fn exact_slot(frame* current, state* flow, u32 local, u32 storage, u64 expected) bool {
+    if (current->slots[local].storage != storage || !available(current, flow, local)) {
+        return false;
+    }
+    datum actual = read_slot(current, flow, local);
+    return actual.known && actual.integer == expected;
+}
+
+fn finish_frame(fir.func* body, frame mut* current, state mut* flow, diag.loc at,
+    datum mut* returned) bool {
+    if (body->ty->elem->kind != types.type_kind.k_void) {
+        if (!available(current, flow, 0)) {
+            return fail(flow, model.reason.unavailable, at, false);
+        }
+        *returned = read_slot(current, flow, 0);
+    }
+    if (!charge_concrete(flow, fir.local_count(body) + current->entry_issued, at)) {
+        return false;
+    }
+    u32 mut i = 0;
+    while (i < fir.local_count(body)) {
+        u32 identity = current->slots[i].storage;
+        if (identity != 0) {
+            if (fir.local_at(body, i)->ty->is_own &&
+                flow->sources[identity].value.header.reference.source != 0) {
+                return fail(flow, model.reason.owner_obligation, at, true);
+            }
+            flow->sources[identity].storage.live = false;
+            flow->sources[identity].retired = at;
+        }
+        i += 1;
+    }
+    if (!use_value(flow, *returned, at)) {
+        return false;
+    }
+    // A call cannot retain a borrow into its ending frame.
+    u32 mut identity = 1;
+    while (identity <= current->entry_issued) {
+        source retained = flow->sources[identity];
+        if (retained.storage.live && retained.initialized &&
+            retained.written > current->entry_writes &&
+            !use_value(flow, retained.value, at)) {
+            return false;
+        }
+        identity += 1;
+    }
+    return true;
+}
+
+// The lap trace stays separate from the outer path and the completed do-while iteration.
+fn exact_lap(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
+    exact_count saved, frame mut* current, state mut* flow, visits.trace mut* visited) bool {
+    defer visits.clear_trace(visited);
+    u32 mut block = plan.enters;
+    bool mut ended = false;
+    while (!visited->marks[block]) {
+        visits.mark(visited, block);
+        fir.terminator* term = &fir.block_at(body, block)->term;
+        bool back = counted_back_edge(body, block, head, plan.index, saved.linear);
+        u32 count = fir.block_statement_count(body, block);
+        for (u32 mut i = 0; i < count; i += 1) {
+            fir.statement* stmt = fir.block_statement(body, block, i);
+            if (!charge(flow, stmt->loc) || !apply(bodies, body, stmt, current, flow)) {
+                return false;
+            }
+            if (flow->result.termination != model.termination.none) {
+                flow->result.termination = model.termination.none;
+                return fail(flow, model.reason.unsupported, flow->result.at, false);
+            }
+            u64 expected = back && i + 1 == count ? saved.index + 1 : saved.index;
+            if (stmt->kind == fir.stmt_kind.st_dead &&
+                (stmt->local == plan.index ||
+                 (saved.bound_storage != 0 && stmt->local == plan.bound.place.local))) {
+                // Finish the exit unwind. These slots cannot establish another lap.
+                ended = true;
+            }
+            if (!ended &&
+                (!exact_slot(current, flow, plan.index, saved.index_storage, expected) ||
+                 (saved.bound_storage != 0 &&
+                  !exact_slot(current, flow, plan.bound.place.local, saved.bound_storage,
+                      saved.bound)))) {
+                return fail(flow, model.reason.unsupported, stmt->loc, false);
+            }
+        }
+        if (!charge(flow, term->loc)) {
+            return false;
+        }
+        if (term->kind == fir.term_kind.tk_return) {
+            datum mut returned = {};
+            return finish_frame(body, current, flow, term->loc, &returned) &&
+                fail(flow, model.reason.unsupported, term->loc, false);
+        }
+        u32 mut next = term->target;
+        if (term->kind == fir.term_kind.tk_switch) {
+            if (!known_edge(body, term, current, flow, &next)) {
+                return false;
+            }
+        } else if (!check_continuation(body, block, term, current, flow)) {
+            return false;
+        }
+        if (flow->result.termination != model.termination.none) {
+            return true;
+        }
+        if (next == head) {
+            return (back && !ended) || fail(flow, model.reason.unsupported, term->loc, false);
+        }
+        if (next == plan.exits || visited->marks[next]) {
+            return fail(flow, model.reason.unsupported, term->loc, false);
+        }
+        block = next;
+    }
+    return fail(flow, model.reason.unsupported, fir.block_at(body, block)->term.loc, false);
+}
+
+fn try_exact_counted(fir.func*@ bodies, fir.func* body, u32 head, induction.candidate plan,
+    frame mut* current, state mut* flow, u64 id, bool linear, bool mut* ran) bool {
+    if (plan.enters == head || plan.exits == head || plan.enters == plan.exits ||
+        (!linear && !lowered_loop(head, plan))) {
+        return true;
+    }
+    fir.terminator* test = &fir.block_at(body, head)->term;
+    counted_paths mut* paths = counted_slot(flow, bodies.len, id, test->loc);
+    if (paths == null) {
+        return false;
+    }
+    if (!linear) {
+        if (!index_counted_heads(body, flow, paths, test->loc) || !charge(flow, test->loc)) {
+            return false;
+        }
+        if (!paths->heads[head]) {
+            return true;
+        }
+    }
+    // The verified body certificate bounds both rows of this trace.
+    if (!charge_rows(flow, visits.trace_growth(&paths->lap, body), test->loc)) {
+        return false;
+    }
+    visits.trace mut lap = visits.table_trace(&paths->lap, body);
+    *ran = linear;
+    if (!linear && !reachable_increment(body, head, plan, flow, &lap, test->loc, ran)) {
+        return false;
+    }
+    if (!*ran) {
+        return true;
+    }
+    if (!available(current, flow, plan.index)) {
+        return fail(flow, model.reason.unavailable, test->loc, false);
+    }
+    datum index = read_slot(current, flow, plan.index);
+    datum mut bound = {};
+    if (!operand(body, plan.bound, current, flow, test->loc, &bound)) {
+        return false;
+    }
+    if (!index.known || !bound.known || index.integer >= bound.integer) {
+        return fail(flow, model.reason.unsupported, test->loc, false);
+    }
+    u32 bound_storage = plan.bound.kind == fir.operand_kind.ok_copy ?
+        current->slots[plan.bound.place.local].storage : 0;
+    exact_count mut saved = {current->slots[plan.index].storage, bound_storage,
+        index.integer, bound.integer, linear};
+    bool previous = flow->concrete_loop;
+    flow->concrete_loop = true;
+    defer { flow->concrete_loop = previous; }
+    fir.statement* compare = fir.block_statement(body, head, 0);
+    for (; saved.index < saved.bound; saved.index += 1) {
+        if (!exact_lap(bodies, body, head, plan, saved, current, flow, &lap)) {
+            return false;
+        }
+        if (flow->result.termination != model.termination.none) {
+            return true;
+        }
+        if (!charge(flow, compare->loc) || !apply(bodies, body, compare, current, flow) ||
+            !charge(flow, test->loc)) {
+            return false;
+        }
+        u32 mut next = 0;
+        if (!known_edge(body, test, current, flow, &next)) {
+            return false;
+        }
+        u32 expected = saved.index + 1 == saved.bound ? plan.exits : plan.enters;
+        if (next != expected) {
+            return fail(flow, model.reason.unsupported, test->loc, false);
+        }
+    }
+    return true;
+}
+
+// The verified FIR stays fixed during replay. Only the path shape survives a new call.
+fn validate_loop(fir.func* body, u32 head, induction.candidate plan, state mut* flow,
+    diag.loc at) bool {
+    loop_validation mut* saved = &flow->last_loop;
+    visits.table mut* scratch = &flow->visits->induction;
+    if (!charge_concrete(flow, 1, at)) {
+        return false;
+    }
+    if (flow->concrete_loop && saved->body == body && saved->head == head) {
+        return true;
+    }
+    saved->body = null;
+    u32 locals = fir.local_count(body);
+    if (!model.charge_rows(&flow->row_work, locals)) {
+        return fail(flow, model.reason.limit, at, false);
+    }
+    if (!charge_concrete(flow, locals, at)) {
+        return false;
+    }
+    if (saved->assigned.len < cast(locals, u64)) {
+        if (!charge_concrete(flow, locals, at)) {
+            return false;
+        }
+        del(saved->assigned);
+        saved->assigned = new(bool, locals);
+    }
+    bool mut@ assigned = saved->assigned[..locals];
+    if (!flow->concrete_loop) {
+        saved->path = induction.validate_with_marks(body, head, plan, scratch, assigned);
+        return true;
+    }
+    if (!charge_rows(flow, visits.marks_growth(scratch, body), at)) {
+        return false;
+    }
+    model.summary_budget mut work = {.left = cast(MAX_STEPS - flow->steps, u64)};
+    saved->path = induction.validate_limited(body, head, plan, scratch, assigned, &work);
+    flow->steps = MAX_STEPS - cast(work.left, u32);
+    if (work.exhausted) {
+        return fail(flow, model.reason.limit, work.at, false);
+    }
+    saved->body = body;
+    saved->head = head;
+    return true;
+}
+
 fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     datum mut* returned, diag.loc at) bool {
     fir.func* body = bodies[index];
@@ -1988,13 +2464,25 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
     defer { flow->depth -= 1; }
     flow->visiting[index] = true;
     flow->checked[index] = true;
-    u32 boundary = flow->issued;
-    u32 writes = flow->writes;
-    cell mut@ own slots = new(cell, locals);
+
+    cell mut@ own mut slots = {};
     defer del(slots);
-    frame mut current = {.slots = slots[..], .body_index = index};
+    frame mut current = {.body_index = index, .entry_issued = flow->issued,
+        .entry_writes = flow->writes};
+    if (flow->concrete_loop) {
+        current.slots = frame_slots(flow, bodies.len, index, locals, model.location(body));
+        if (current.slots.len == 0) {
+            return false;
+        }
+    } else {
+        slots = new(cell, locals);
+        current.slots = slots[..];
+    }
     u32 mut i = 0;
-    while (i < fir.local_count(body)) {
+    while (i < locals) {
+        if (flow->concrete_loop) {
+            current.slots[i] = cell{};
+        }
         fir.local* local_at = fir.local_at(body, i);
         bool supported = slot_type(flow, local_at->ty);
         if (!supported && local_at->kind != fir.local_kind.lk_temp) {
@@ -2015,7 +2503,12 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
         }
         i += 1;
     }
-    visits.trace mut visited = visits.acquire_trace(flow->visits, flow->depth - 1, body);
+    visits.table mut* trace_slot = visits.frame(flow->visits, flow->depth - 1);
+    if (flow->concrete_loop &&
+        !charge_rows(flow, visits.trace_growth(trace_slot, body), model.location(body))) {
+        return false;
+    }
+    visits.trace mut visited = visits.table_trace(trace_slot, body);
     defer visits.clear_trace(&visited);
     u32 mut block = 0;
     while (!visited.marks[block]) {
@@ -2037,68 +2530,24 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
             return false;
         }
         if (term.kind == fir.term_kind.tk_return) {
-            if (body->ty->elem->kind != types.type_kind.k_void) {
-                if (!available(&current, flow, 0)) {
-                    return fail(flow, model.reason.unavailable, term.loc, false);
-                }
-                *returned = read_slot(&current, flow, 0);
-            }
-            i = 0;
-            while (i < fir.local_count(body)) {
-                u32 identity = current.slots[i].storage;
-                if (identity != 0) {
-                    if (fir.local_at(body, i)->ty->is_own &&
-                        flow->sources[identity].value.header.reference.source != 0) {
-                        return fail(flow, model.reason.owner_obligation, term.loc, true);
-                    }
-                    flow->sources[identity].storage.live = false;
-                    flow->sources[identity].retired = term.loc;
-                }
-                i += 1;
-            }
-            if (!use_value(flow, *returned, term.loc)) {
-                return false;
-            }
-            // A call cannot retain a borrow into its ending frame.
-            u32 mut identity = 1;
-            while (identity <= boundary) {
-                source retained = flow->sources[identity];
-                if (retained.storage.live && retained.initialized && retained.written > writes &&
-                    !use_value(flow, retained.value, term.loc)) {
-                    return false;
-                }
-                identity += 1;
-            }
+            bool valid = finish_frame(body, &current, flow, term.loc, returned);
             flow->visiting[index] = false;
-            return true;
+            return valid;
         }
         if (term.kind == fir.term_kind.tk_switch) {
-            datum mut condition = {};
-            if (!types.is_prim(fir.operand_type(body, term.cond), prim.prim_kind.prim_bool)) {
-                return fail(flow, model.reason.unsupported, term.loc, false);
-            }
-            current.statement = term.stmt;
-            bool loaded = operand(body, term.cond, &current, flow, term.loc, &condition);
-            current.statement = 0;
-            if (!loaded) {
+            u32 mut next = 0;
+            if (!known_edge(body, &term, &current, flow, &next)) {
                 return false;
             }
-            if (!condition.known) {
-                return fail(flow, model.reason.unsupported, term.loc, false);
-            }
-            u32 next = boolean_target(body, &term, condition.integer != 0);
             induction.candidate plan = induction.suggest(body, block);
-            if (plan.valid && next == plan.enters) {
-                if (!model.charge_rows(&flow->row_work, locals)) {
-                    return fail(flow, model.reason.limit, term.loc, false);
+            if (plan.valid && next == plan.enters && loop_entry(body, block, next, &visited)) {
+                if (!validate_loop(body, block, plan, flow, term.loc)) {
+                    return false;
                 }
-                bool mut@ own assigned = new(bool, locals);
-                defer del(assigned);
-                induction.checked_path path = induction.validate_with_marks(body, block, plan,
-                    &flow->visits->induction, assigned[..]);
-                if (path.valid) {
-                    if (!repeat_loop(bodies, body, block, plan, path.exact, assigned[..],
-                        &current, flow)) {
+                induction.checked_path* path = &flow->last_loop.path;
+                if (path->valid && !path->exact) {
+                    bool@ assigned = flow->last_loop.assigned[..locals];
+                    if (!repeat_loop(bodies, body, block, plan, assigned, &current, flow)) {
                         return false;
                     }
                     if (flow->result.termination != model.termination.none) {
@@ -2109,47 +2558,30 @@ fn execute(fir.func*@ bodies, u64 index, datum@ arguments, state mut* flow,
                     visits.clear_last(&visited);
                     continue;
                 }
+                if (path->valid || flow->globals != null) {
+                    bool mut ran = false;
+                    if (!try_exact_counted(bodies, body, block, plan, &current, flow, index,
+                        path->valid, &ran)) {
+                        return false;
+                    }
+                    if (flow->result.termination != model.termination.none) {
+                        flow->visiting[index] = false;
+                        return true;
+                    }
+                    if (ran) {
+                        next = plan.exits;
+                    }
+                }
             }
             block = next;
             continue;
         }
-        if (term.kind == fir.term_kind.tk_check_overwrite) {
-            u32 mut identity = 0;
-            if (term.place.base == fir.base_kind.bk_global) {
-                if (!global_slot(flow, term.place, term.loc, &identity)) {
-                    return false;
-                }
-            } else if (model.direct(body, term.place) &&
-                available(&current, flow, term.place.local)) {
-                identity = current.slots[term.place.local].storage;
-            } else if (flow->globals == null) {
-                return fail(flow, model.reason.unsupported, term.loc, false);
-            } else if (!select_slot(body, term.place, &current, flow, term.loc, &identity)) {
-                return false;
-            }
-            if (!check_global_owner(flow, identity, term.loc)) {
-                return false;
-            }
-            if (flow->sources[identity].value.header.reference.source != 0) {
-                return fail(flow, model.reason.owner_obligation, term.loc, true);
-            }
-            model.record_overwrite(flow->overwrites, body, block);
-        } else if (term.kind == fir.term_kind.tk_check) {
-            datum mut condition = {};
-            if (!check_operands(body, &term, &current, flow, &condition)) {
-                return false;
-            }
-            if (!condition.known) {
-                return fail(flow, model.reason.unsupported, term.loc, false);
-            }
-            bool failed = term.check == fir.check_kind.chk_user ? condition.integer == 0 :
-                condition.integer != 0;
-            if (failed) {
-                flow->visiting[index] = false;
-                return failed_check(flow, term.loc);
-            }
-        } else if (term.kind != fir.term_kind.tk_goto) {
-            return fail(flow, model.reason.unsupported, term.loc, false);
+        if (!check_continuation(body, block, &term, &current, flow)) {
+            return false;
+        }
+        if (flow->result.termination != model.termination.none) {
+            flow->visiting[index] = false;
+            return true;
         }
         block = term.target;
     }
@@ -2192,8 +2624,8 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
             return model.missing(model.reason.invalid_candidate, why.at);
         }
     }
-    state mut* own flow = new(state);
-    defer del(flow);
+    state mut* own flow = make_state();
+    defer drop_state(move(flow));
     bool mut@ own visiting = new(bool, bodies.len);
     defer del(visiting);
     bool mut@ own checked = new(bool, bodies.len);
@@ -2213,10 +2645,6 @@ fn walk_entry_checks(fir.func*@ bodies, u64 entry, data.table* globals, fir.modu
     if (globals != null) {
         flow->status_accessor = thread_status.accessor(globals->checked);
     }
-    types.table mut* own layouts = types.table_make();
-    del(flow->layouts);
-    flow->layouts = move(layouts);
-    defer types.table_drop_made(move(flow->layouts));
     datum@ arguments = {};
     datum mut returned = {};
     if (!execute(bodies, entry, arguments, flow, &returned, model.location(bodies[entry]))) {

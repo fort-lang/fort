@@ -23,6 +23,33 @@ fn find_head(fir.func* body) u32 {
     panic("expected a counted span loop");
 }
 
+fn check_validation_budget(fir.func* body, u32 head, induction.candidate plan,
+    visits.table mut* scratch, bool mut@ assigned) void {
+    model.summary_budget mut work = {.left = model.MAX_SUMMARY_WORK};
+    assert(induction.validate_limited(body, head, plan, scratch, assigned, &work).valid);
+    u64 cost = model.MAX_SUMMARY_WORK - work.left;
+    assert(!work.exhausted && cost > 1);
+
+    // An empty budget stops at the first terminator. Its continuation needs a separate charge.
+    fir.terminator* term = &fir.block_at(body, plan.enters)->term;
+    work = model.summary_budget{};
+    assert(!induction.validate_limited(body, head, plan, scratch, assigned, &work).valid);
+    assert(work.exhausted && work.at.line == term->loc.line && work.at.col == term->loc.col);
+    assert(!scratch->marks[plan.enters]);
+
+    // A partial walk clears its entire prefix before another validation uses the marks.
+    work = model.summary_budget{.left = cost - 1};
+    assert(!induction.validate_limited(body, head, plan, scratch, assigned, &work).valid);
+    assert(work.exhausted && work.at.line != 0);
+    for (u32 mut block = 0; block < fir.block_count(body); block += 1) {
+        assert(!scratch->marks[block]);
+    }
+
+    work = model.summary_budget{.left = cost};
+    assert(induction.validate_limited(body, head, plan, scratch, assigned, &work).valid);
+    assert(!work.exhausted && work.left == 0);
+}
+
 fn check_candidate(fir.func mut* body) void {
     u32 head = find_head(body);
     induction.candidate plan = induction.suggest(body, head);
@@ -51,6 +78,7 @@ fn check_candidate(fir.func mut* body) void {
     defer del(assigned);
     assert(!induction.validate_with_marks(body, head, plan, &scratch, assigned[..]).valid);
     first->term = saved;
+    check_validation_budget(body, head, plan, &scratch, assigned[..]);
     assert(!induction.validate_with_marks(body, head, plan, &scratch,
         assigned[..assigned.len - 1]).valid);
     induction.checked_path path =
