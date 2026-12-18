@@ -1,4 +1,4 @@
-/// Keeps current and retired sources separate across repeated allocation instances.
+/// Keeps current and retired sources separate across loop edges.
 import fort.diag;
 import fort.fir;
 import fort.prim;
@@ -10,14 +10,17 @@ u32 MAX_STATES = 512;
 u32 MAX_SNAPSHOT_CELLS = 131072;
 u32 MAX_WORK = 65536;
 
-enum source { empty, current, retired }
+enum source { empty, current, retired, local, ended }
 
 struct cell {
     bool active;
     bool initialized;
     bool bit;
+    bool addressed;
     bool object;
     source source;
+    // A local borrow keeps the declaration slot even after its instance ends.
+    u32 origin;
     u32 released_block;
     u32 released_position;
 }
@@ -29,6 +32,7 @@ struct frame {
     u32 container_slot;
     bool live;
     bool read_source;
+    u32 read_local;
     cell field;
     bool object_ended;
     u32 ended_block;
@@ -73,8 +77,9 @@ fn object_reference(types.node* ty) bool {
 
 fn same_cell(cell a, cell b) bool {
     return a.active == b.active && a.initialized == b.initialized && a.bit == b.bit &&
-        a.object == b.object && a.source == b.source && a.released_block == b.released_block &&
-        a.released_position == b.released_position;
+        a.addressed == b.addressed && a.object == b.object && a.source == b.source &&
+        a.released_block == b.released_block &&
+        a.released_position == b.released_position && a.origin == b.origin;
 }
 
 fn snapshot(frame mut before, cell mut@ row) frame {
@@ -90,6 +95,7 @@ fn snapshot(frame mut before, cell mut@ row) frame {
 fn equal(frame* left, frame* right, u32 locals) bool {
     if (left->slots.len != cast(locals, u64) || right->slots.len != cast(locals, u64) ||
         left->live != right->live || left->read_source != right->read_source ||
+        left->read_local != right->read_local ||
         !same_cell(left->field, right->field) || left->object_ended != right->object_ended ||
         left->ended_block != right->ended_block || left->ended_position != right->ended_position) {
         return false;
@@ -116,6 +122,18 @@ fn find(candidate* proposed, u32 block, frame* before, u32 locals) u32 {
     return proposed->len;
 }
 
+fn valid_origin(fir.func* body, frame* before, cell item, types.node* element) bool {
+    if (item.source != source.local && item.source != source.ended) {
+        return item.origin == 0;
+    }
+    if (item.origin >= fir.local_count(body)) {
+        return false;
+    }
+    fir.local* root = fir.local_at(body, item.origin);
+    return root->kind == fir.local_kind.lk_named && types.type_equal(root->ty, element) &&
+        (item.source == source.ended || before->slots[item.origin].addressed);
+}
+
 fn coherent(fir.func* body, frame* before) bool {
     if (before->slots.len != cast(fir.local_count(body), u64) ||
         before->field.object || before->field.bit ||
@@ -134,7 +152,8 @@ fn coherent(fir.func* body, frame* before) bool {
         if (structure(ty)) {
             objects += 1;
             if (item.active != before->field.active ||
-                item.initialized != before->field.initialized) {
+                item.initialized != before->field.initialized ||
+                !valid_origin(body, before, before->field, fir.struct_field_type(ty, 0)->elem)) {
                 return false;
             }
         }
@@ -143,6 +162,13 @@ fn coherent(fir.func* body, frame* before) bool {
         }
         if (item.source != source.empty && (!item.active || !item.initialized ||
             !model.reference(ty))) {
+            return false;
+        }
+        if (item.addressed && (!item.active || !item.initialized || !model.scalar(ty))) {
+            return false;
+        }
+        if (!valid_origin(body, before, item, ty->elem) ||
+            (ty->is_own && item.origin != 0)) {
             return false;
         }
         if (item.source == source.current && !before->live) {
@@ -179,10 +205,17 @@ fn check_source(fir.func* body, cell item, frame* flow, diag.loc at) model.resul
     if (item.source == source.empty) {
         return failure(model.reason.empty_source, at);
     }
-    if (item.source == source.retired) {
+    if (item.source == source.local) {
+        return model.result{.outcome = model.outcome.proved};
+    }
+    if (item.source == source.ended || item.source == source.retired) {
         model.result mut failed = failure(model.reason.released_source, at);
         failed.related = fir.block_statement(body, item.released_block,
             item.released_position)->loc;
+        if (item.source == source.ended) {
+            failed.reason = model.reason.ended_source;
+            return failed;
+        }
         u32 mut block = 0;
         while (block < fir.block_count(body)) {
             u32 mut position = 0;

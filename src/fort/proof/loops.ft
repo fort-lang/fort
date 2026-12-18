@@ -49,6 +49,7 @@ fn cycle(fir.func* body) bool {
 fn selected(fir.func* body) bool {
     bool mut has_boolean = false;
     bool mut has_allocation = false;
+    bool mut takes_address = false;
     u32 mut i = 0;
     while (i < fir.local_count(body)) {
         has_boolean = has_boolean || state.boolean(fir.local_at(body, i)->ty);
@@ -59,14 +60,17 @@ fn selected(fir.func* body) bool {
         i = 0;
         while (i < fir.block_statement_count(body, block)) {
             fir.statement* stmt = fir.block_statement(body, block, i);
-            has_allocation = has_allocation ||
-                (stmt->kind == fir.stmt_kind.st_assign &&
-                 stmt->value.kind == fir.rvalue_kind.rv_alloc);
+            if (stmt->kind == fir.stmt_kind.st_assign) {
+                has_allocation = has_allocation || stmt->value.kind == fir.rvalue_kind.rv_alloc;
+                takes_address = takes_address || (stmt->value.kind == fir.rvalue_kind.rv_addr &&
+                    model.direct(body, stmt->value.place) &&
+                    model.scalar(fir.place_type(body, stmt->value.place)));
+            }
             i += 1;
         }
         block += 1;
     }
-    if (!has_boolean || !has_allocation) {
+    if (!takes_address && (!has_boolean || !has_allocation)) {
         return false;
     }
     return cycle(body);
@@ -117,11 +121,16 @@ fn supported(fir.func* body) model.result {
 }
 
 fn release_anchor(fir.func* body, state.cell item) bool {
-    return item.source != state.source.retired ||
-        (item.released_block < fir.block_count(body) &&
-         item.released_position < fir.block_statement_count(body, item.released_block) &&
-         fir.block_statement(body, item.released_block,
-             item.released_position)->kind == fir.stmt_kind.st_del);
+    if (item.source != state.source.retired && item.source != state.source.ended) {
+        return true;
+    }
+    if (item.released_block >= fir.block_count(body) ||
+        item.released_position >= fir.block_statement_count(body, item.released_block)) {
+        return false;
+    }
+    fir.statement* stmt = fir.block_statement(body, item.released_block, item.released_position);
+    return item.source == state.source.retired ? stmt->kind == fir.stmt_kind.st_del :
+        stmt->kind == fir.stmt_kind.st_dead && stmt->local == item.origin;
 }
 
 fn valid_anchors(fir.func* body, state.frame* before) bool {
@@ -222,7 +231,9 @@ fn validate_checks(fir.func* body, state.candidate* proposed, state.limits bound
         return model.missing(model.reason.invalid_candidate, at);
     }
     model.result mut verdict = transfer.success();
-    if (flow.read_source) {
+    if (flow.read_local != 0) {
+        verdict.source = fir.local_at(body, flow.read_local)->loc;
+    } else if (flow.read_source) {
         u32 mut block = 0;
         while (block < fir.block_count(body)) {
             i = 0;

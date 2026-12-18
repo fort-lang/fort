@@ -99,12 +99,26 @@ fn scalar(fir.func* body, fir.rvalue value, state.frame mut* flow, diag.loc at) 
     model.result checked = access(body, item.place, flow, at);
     if (checked.outcome == model.outcome.proved) {
         flow->read_source = true;
+        flow->read_local = field.selects(body, item.place) ? flow->field.origin :
+            flow->slots[item.place.local].origin;
     }
     return checked;
 }
 
 fn reference(fir.func* body, fir.rvalue value, types.node* target, state.frame mut* flow,
     diag.loc at, state.cell mut* output) model.result {
+    if (value.kind == fir.rvalue_kind.rv_addr && !target->is_own &&
+        model.direct(body, value.place) &&
+        fir.local_at(body, value.place.local)->kind == fir.local_kind.lk_named &&
+        types.type_equal(target->elem, fir.place_type(body, value.place))) {
+        if (!readable(flow, value.place.local)) {
+            return model.missing(model.reason.unavailable, at);
+        }
+        flow->slots[value.place.local].addressed = true;
+        output->source = state.source.local;
+        output->origin = value.place.local;
+        return success();
+    }
     if (value.kind == fir.rvalue_kind.rv_alloc && target->is_own && model.scalar(value.ty) &&
         value.ops_len == 1) {
         fir.operand count = fir.rvalue_operand(body, value, 0);
@@ -152,6 +166,29 @@ fn reference(fir.func* body, fir.rvalue value, types.node* target, state.frame m
         return model.missing(model.reason.unsupported, at);
     }
     output->source = original.source;
+    output->origin = original.origin;
+    return success();
+}
+
+// End only the current instance. A later live must leave earlier end markers intact.
+fn retire(state.cell mut* item, u32 slot, u32 block, u32 position) void {
+    if ((slot == 0 && item->source == state.source.current) ||
+        (slot != 0 && item->source == state.source.local && item->origin == slot)) {
+        item->source = slot == 0 ? state.source.retired : state.source.ended;
+        item->released_block = block;
+        item->released_position = position;
+    }
+}
+
+fn retire_aliases(state.frame mut* flow, u32 slot, u32 block, u32 position, diag.loc at)
+    model.result {
+    if (!model.charge_rows(&flow->row_work, cast(flow->slots.len, u32))) {
+        return model.missing(model.reason.limit, at);
+    }
+    for (u64 mut i = 0; i < flow->slots.len; i += 1) {
+        retire(&flow->slots[i], slot, block, position);
+    }
+    retire(&flow->field, slot, block, position);
     return success();
 }
 
@@ -179,8 +216,12 @@ fn storage(fir.func* body, fir.statement* stmt, state.frame mut* flow, u32 block
             flow->ended_position = position;
         }
     }
+    bool addressed = flow->slots[slot].addressed;
     bool initialized = starts && flow->slots[slot].initialized;
     flow->slots[slot] = state.cell{.active = starts, .initialized = initialized};
+    if (!starts && addressed) {
+        return retire_aliases(flow, slot, block, position, stmt->loc);
+    }
     return success();
 }
 
@@ -245,7 +286,8 @@ fn assign(fir.func* body, fir.statement* stmt, state.frame mut* flow,
         flow->slots[selected.local].initialized = true;
         return success();
     }
-    state.cell mut next = state.cell{.active = true, .initialized = true};
+    state.cell mut next = state.cell{.active = true, .initialized = true,
+        .addressed = flow->slots[selected.local].addressed};
     model.result mut checked = success();
     if (model.reference(ty)) {
         checked = reference(body, stmt->value, ty, flow, stmt->loc, &next);
@@ -293,21 +335,7 @@ fn release(fir.func* body, fir.statement* stmt, state.frame mut* flow, u32 block
     }
     flow->slots[stmt->place.local].source = state.source.empty;
     flow->live = false;
-    u32 mut i = 0;
-    while (i < fir.local_count(body)) {
-        if (flow->slots[i].source == state.source.current) {
-            flow->slots[i].source = state.source.retired;
-            flow->slots[i].released_block = block;
-            flow->slots[i].released_position = position;
-        }
-        i += 1;
-    }
-    if (flow->field.source == state.source.current) {
-        flow->field.source = state.source.retired;
-        flow->field.released_block = block;
-        flow->field.released_position = position;
-    }
-    return success();
+    return retire_aliases(flow, 0, block, position, stmt->loc);
 }
 
 fn block_with_fields(fir.func* body, u32 cursor, state.frame mut* flow, u32 mut* work,
