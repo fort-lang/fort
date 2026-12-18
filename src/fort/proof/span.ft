@@ -310,6 +310,31 @@ fn numeric(induction.interval input) datum {
     return datum{.range = input};
 }
 
+fn exact_integer(datum input) consts.cval {
+    return input.known ? consts.cv_from_u64(input.integer) : consts.cv_from_i64(input.negative);
+}
+
+fn cast_integer(datum input, prim.prim_kind target) datum {
+    if (!input.known && input.negative == 0) {
+        // The cast preserves the entire nonnegative interval if its upper bound fits.
+        return input.range.valid && consts.cv_fits(consts.cv_from_u64(input.range.last), target) ?
+            input : datum{};
+    }
+    consts.cval mut converted = {};
+    if (!consts.cv_cast(exact_integer(input), target, &converted)) {
+        return datum{};
+    }
+    datum mut result = {};
+    if (consts.cv_is_neg(converted)) {
+        consts.cv_to_i64(converted, &result.negative);
+    } else if (input.known) {
+        // A negative input supplies no new index range.
+        result.known = true;
+        result.integer = converted.mag;
+    }
+    return result;
+}
+
 fn compare(fir.rvalue_kind kind, types.node* operand_type, datum left, datum right) datum {
     if (left.negative == 0 && right.negative == 0) {
         return numeric(induction.compare(kind, scalar_range(left), scalar_range(right)));
@@ -317,10 +342,8 @@ fn compare(fir.rvalue_kind kind, types.node* operand_type, datum left, datum rig
     if ((!left.known && left.negative == 0) || (!right.known && right.negative == 0)) {
         return datum{};
     }
-    consts.cval a = left.known ? consts.cv_from_u64(left.integer) :
-        consts.cv_from_i64(left.negative);
-    consts.cval b = right.known ? consts.cv_from_u64(right.integer) :
-        consts.cv_from_i64(right.negative);
+    consts.cval a = exact_integer(left);
+    consts.cval b = exact_integer(right);
     if (!model.scalar(operand_type) || !consts.cv_fits(a, operand_type->prim) ||
         !consts.cv_fits(b, operand_type->prim)) {
         return datum{};
@@ -1449,25 +1472,10 @@ fn non_call_value(fir.func* body, fir.rvalue expression, types.node* target,
             return false;
         }
         if (expression.kind == fir.rvalue_kind.rv_cast) {
-            result->negative = 0;
             if (!model.scalar(target)) {
                 return fail(flow, model.reason.unsupported, at, false);
             }
-            if (result->known) {
-                consts.cval mut converted = {};
-                if (!consts.cv_cast(consts.cv_from_u64(result->integer), target->prim,
-                    &converted) || !consts.cv_to_u64(converted, &result->integer)) {
-                    return fail(flow, model.reason.unsupported, at, false);
-                }
-            } else if (result->range.valid) {
-                consts.cval mut converted = {};
-                u64 mut last = 0;
-                if (!consts.cv_cast(consts.cv_from_u64(result->range.last), target->prim,
-                    &converted) || !consts.cv_to_u64(converted, &last) ||
-                    last != result->range.last) {
-                    return fail(flow, model.reason.unsupported, at, false);
-                }
-            }
+            *result = cast_integer(*result, target->prim);
         }
         return true;
     }

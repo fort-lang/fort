@@ -2123,7 +2123,9 @@ came here.
   Standalone scalar proposals and validation charge reached operations and relation probes.
   They share the same budget size. Validation reports exhaustion at the first uncharged operation.
   Span replay preserves an exact negative integer through copies and checked calls.
-  It uses that fact only to compare exact operands. A cast discards the fact.
+  An integer cast can also give an exact negative result for comparison.
+  A negative input supplies no nonnegative range through a cast.
+  Replay keeps a nonnegative interval only if its upper bound fits the target type.
   A counted span path check uses a work limit before it supplies a widened index.
   A counted path with global scalar stores replays each iteration with its exact index.
   It checks the successor and the unchanged bound on each back edge.

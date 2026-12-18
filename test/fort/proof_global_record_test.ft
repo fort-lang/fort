@@ -6,6 +6,7 @@ import check_env;
 import fort.ast;
 import fort.fir;
 import fort.fir_verify;
+import fort.prim;
 import fort.proof.access;
 import fort.proof.model;
 import fort.proof.program;
@@ -141,6 +142,68 @@ fn check_field_values() void {
         .reason = model.reason.unsupported, .at = {.col = 5}}, 10, 4);
     lines[7] = "    table[1].len = 0;";
     expect(lines[..], exited, 14, 4);
+}
+
+fn check_field_casts() void {
+    string[10] mut lines = {
+        "struct buffer { u32 len; }",
+        "buffer[2] mut table = {};",
+        "fn read(buffer* source) i32 {",
+        "    return cast(source->len, i32);",
+        "}",
+        "fn main() i32 {",
+        "    i32 mut* own outstanding = new(i32);",
+        "    table[1].len = 4294967295;",
+        "    libc.exit(read(&table[1]));",
+        "}",
+    };
+    model.result owner = {.outcome = model.outcome.violation,
+        .reason = model.reason.owner_obligation, .at = {.col = 14}, .related = {.line = 8}};
+    expect(lines[..], owner, 10, 3);
+    lines[1] = "buffer[2] mut table = {{}, {.len = 1}};";
+    lines[7] = "";
+    expect(lines[..], owner, 10, 3);
+
+    model.result exited = {.outcome = model.outcome.proved,
+        .termination = model.termination.process_exit};
+    lines[6] = "    table[1].len = 4294967295;";
+    expect(lines[..], exited, 10, 3);
+    lines[7] = "    if (read(&table[1]) == -1) { libc.exit(7); }";
+    lines[8] = "    libc.exit(2);";
+    expect(lines[..], exited, 9, 3);
+    lines[6] = "";
+    expect(lines[..], model.result{.outcome = model.outcome.incomplete,
+        .reason = model.reason.unsupported, .at = {.col = 5}}, 9, 3);
+
+    lines[6] = "    table[1].len = 2147483648;";
+    lines[7] = "    if (read(&table[1]) == -2147483648) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+    lines[6] = "    table[1].len = 2147483647;";
+    expect(lines[..], exited, 10, 3);
+    lines[0] = "struct buffer { u64 len; }";
+    lines[6] = "    table[1].len = 8589934591;";
+    lines[7] = "    if (cast(read(&table[1]), i64) == -1) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+    lines[2] = "fn read(buffer* source) i64 {";
+    lines[3] = "    return cast(source->len, i64);";
+    lines[6] = "    table[1].len = 9223372036854775808;";
+    lines[7] = "    if (read(&table[1]) == -9223372036854775808) { libc.exit(7); }";
+    expect(lines[..], exited, 9, 3);
+}
+
+fn check_cast_ranges() void {
+    span.datum mut input = {.range = {.valid = true, .first = 1, .last = 127}};
+    span.datum mut result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(result.range.valid && result.range.first == 1 && result.range.last == 127);
+    input.range.last = 128;
+    result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(!result.range.valid && !result.known && result.negative == 0);
+
+    input = span.datum{.known = true, .integer = 128};
+    result = span.cast_integer(input, prim.prim_kind.prim_i8);
+    assert(!result.range.valid && !result.known && result.negative == -128);
+    result = span.cast_integer(result, prim.prim_kind.prim_u8);
+    assert(!result.range.valid && !result.known && result.negative == 0);
 }
 
 fn check_aliases() void {
@@ -750,6 +813,8 @@ fn main() i32 {
     check_terminator_window();
     check_calls();
     check_field_values();
+    check_field_casts();
+    check_cast_ranges();
     check_aliases();
     check_forwarding();
     check_unknown_index();
