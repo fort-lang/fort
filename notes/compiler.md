@@ -2111,7 +2111,9 @@ came here.
   The frame and live slot limits apply after the reads and before replay checks callee locals.
   An executable record borrow names one inline record in a checked global.
   The callee's parameter slot keeps the source and byte window of that record.
-  Replay checks the scalar field inside the record and gives the load an unknown value.
+  Replay checks the scalar field inside the record, including elements of nested arrays.
+  It reads the same scalar slot as a direct read at that global identity and byte offset.
+  The runtime effect check uses the original global even when the callee reads through a parameter.
   A diagnostic uses the actual's source location when the lowerer records it.
   Span replay checks the result slot type at the call after it checks the frame limit.
   Replay checks support for a temporary type when it reaches the operation that needs the type.

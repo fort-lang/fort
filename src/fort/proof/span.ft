@@ -606,22 +606,22 @@ fn check_global_owner(state mut* flow, u32 slot, diag.loc at) bool {
     return true;
 }
 
-fn read_projected_scalar(fir.func* body, fir.place place_at, types.node* target, frame* current,
-    state mut* flow, diag.loc at, datum mut* result) bool {
-    access.fact mut selected = {};
+// Direct and borrowed reads use the same checked slot in the original global.
+fn load_projected_scalar(state mut* flow, access.fact selected, types.node* target,
+    diag.loc at, datum mut* result) bool {
     u32 mut row = 0;
-    if (!global_projection(body, place_at, target, current, flow, at, false, &selected) ||
-        !find_projected_scalar(flow, selected, target, at, &row)) {
+    if (!find_projected_scalar(flow, selected, target, at, &row)) {
         return false;
     }
+    source* root = &flow->sources[selected.source];
     projected_scalar prior = flow->projected_scalars[row];
     if (prior.source == 0) {
-        *result = datum{.known = flow->sources[selected.source].initial_zero};
+        *result = datum{.known = root->initial_zero};
     } else {
         *result = datum{.known = prior.known, .integer = prior.integer,
             .negative = prior.negative};
     }
-    return validate_scalar_effects(flow, place_at.global, prior.epoch, at, result);
+    return validate_scalar_effects(flow, root->global, prior.epoch, at, result);
 }
 
 /// Records the final write to a checked projection after right-side replay.
@@ -997,7 +997,9 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
         if (item.kind != fir.operand_kind.ok_copy) {
             return fail(flow, model.reason.unsupported, at, false);
         }
-        return read_projected_scalar(body, item.place, ty, current, flow, at, result);
+        access.fact mut selected = {};
+        return global_projection(body, item.place, ty, current, flow, at, false, &selected) &&
+            load_projected_scalar(flow, selected, ty, at, result);
     }
     bool direct = model.direct(body, item.place);
     if (direct || item.place.base == fir.base_kind.bk_global) {
@@ -1040,17 +1042,15 @@ fn read_operand(fir.func* body, fir.operand item, frame mut* current, state mut*
     if (flow->globals != null && item.kind == fir.operand_kind.ok_copy &&
         item.place.base == fir.base_kind.bk_local && item.place.proj_len > 1 && is_scalar(ty)) {
         types.node* base = fir.local_at(body, item.place.local)->ty;
-        if (record_borrow(base)) {
+        bool record = record_borrow(base);
+        if (record || array_address(base)) {
             access.fact mut selected = {};
-            *result = datum{};
-            return record_projection(body, item.place, base, ty, current, flow, at, &selected) &&
-                checked_access(flow, selected, ty, at, false);
-        }
-        if (array_address(base)) {
-            access.fact mut selected = {};
-            *result = datum{};
-            return held_array_projection(body, item.place, base->elem, ty, current, flow, at,
-                &selected) && checked_access(flow, selected, ty, at, false);
+            bool narrowed = record ?
+                record_projection(body, item.place, base, ty, current, flow, at, &selected) :
+                held_array_projection(body, item.place, base->elem, ty, current, flow, at,
+                    &selected);
+            return narrowed && checked_access(flow, selected, ty, at, false) &&
+                load_projected_scalar(flow, selected, ty, at, result);
         }
     }
     if (item.kind != fir.operand_kind.ok_copy || item.place.proj_len != 1 ||
