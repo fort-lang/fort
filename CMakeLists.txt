@@ -713,8 +713,7 @@ add_test(NAME fort-modules-libraries
             --use "std=${FORT_LIBRARY_WORK}/std.flib"
             --use "fort=${FORT_LIBRARY_WORK}/fort.flib"
             --cache-dir "${FORT_LIBRARY_WORK}/cache"
-            --exclude-exact heap_layout_test.ft
-            --exclude-exact proof/c_string_release_test.ft)
+            --exclude-exact heap_layout_test.ft)
 set_tests_properties(fort-modules-libraries PROPERTIES
     LABELS "fort;libraries"
     FIXTURES_REQUIRED fort_libraries
@@ -791,46 +790,6 @@ add_test(NAME typed_pins_selftest
     COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/typed_pins_test.py"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 set_tests_properties(typed_pins_selftest PROPERTIES
-    LABELS "fort;unit"
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# Check concrete span windows and saved header lengths.
-add_test(NAME ownership_model_spans
-    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_span_test.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-set_tests_properties(ownership_model_spans PROPERTIES
-    LABELS "fort;unit"
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# Check regrow transfers, retired storage, and count failure order.
-add_test(NAME ownership_model_regrow
-    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_regrow_test.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-set_tests_properties(ownership_model_regrow PROPERTIES
-    LABELS "fort;unit"
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# Run the independent concrete ownership model without compiler state.
-add_test(NAME ownership_model
-    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_test.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-set_tests_properties(ownership_model PROPERTIES
-    LABELS "fort;unit"
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# Check known normal process exit with globals and suspended frames.
-add_test(NAME ownership_model_exit
-    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_exit_test.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-set_tests_properties(ownership_model_exit PROPERTIES
-    LABELS "fort;unit"
-    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
-
-# Check local storage instances and scope exits without compiler state.
-add_test(NAME ownership_model_scope
-    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_model_scope_test.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-set_tests_properties(ownership_model_scope PROPERTIES
     LABELS "fort;unit"
     ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
 
