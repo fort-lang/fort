@@ -8,20 +8,17 @@ Status: implemented. Written 2026-09-28 as a design (T-209); T-213 to T-255 impl
 since T-255 (2026-09-30) the translator writes every function of a build. Section 16 gives the
 migration, which T-255 ended, and section 17 gives the open questions and their rulings.
 
-**The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined."
-This document states the end state of that ruling at six points. The `check` terminator has the
-kind `null` (section 8). The build-mode pass removes no `check` of the kinds `bounds`, `span` and
-`null` (section 11, D10.6). A pointer that outlives its storage points at dead storage (D10.9). A
-local that an `&` names is in frame storage, and each `live` of it starts new storage (section 7,
-D10.1). Each byte of the storage of a local holds 0 when its `live` runs, and a `move` or a `del`
-leaves 0 in each byte of the place that it empties (sections 6 and 7, D10.1). A
-store of an aggregate reads the whole source before it changes the destination (section 6, D6.3,
-D19.3). The compiler implements the first four in later changes. The translator gives the
-fifth: it writes the zero value at each `live` and into each place that a `move` or a `del`
-empties (section 12.2), and the interpreter clears the same bytes. The translator gives the
-sixth also (section 12.1). Until the fourth point is there, a local that an `&` names has one
-storage for the whole function, and each `live` of it writes the zero value into that storage.
-No other part of FIR changes.
+**The state since 2026-12-21.** A fort program has no undefined behavior (D10.7). The unified
+modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`,
+`src/fort/fir/summary.ft`; D17.11, D19.8) runs on concrete FIR before the build-mode pass in every
+mode (`--check`, checked, and `--release`) with zero `'a` lifetime annotations, zero report-only
+flags, and zero heuristic work cutoffs. The `check` terminator has kind `null` (section 8) and
+carries a `proved_safe` flag so `fir_passes` elides proved-safe `bounds`, `span`, and `null` checks
+to `goto` (section 11). No option removes an unproved check (D10.6). Dead storage (`D10.9`) stays
+active as a transitional runtime bridge until unified static enforcement replaces Wave 2 in default
+builds and dead storage retires. The translator zeroes locals at `live` and emptied places at
+`move`/`del` (section 12.2, D10.1), and uses `llvm.memmove` for aggregate stores (section 12.1,
+D6.3, D19.3). No other part of the FIR core changes.
 
 ## 1. Why FIR exists
 
@@ -101,15 +98,23 @@ Each term has one meaning in this document.
 
 For each module in the order of D9.10, and for each function in source order:
 
-1. The checker has checked the whole closure (`toolchain.md` 2, step 3).
+1. The checker has checked the whole closure (`toolchain.md` 2, step 3), including front-end unused
+   level-0 `mut` and constant index/span checks (D5.1, D6.8, D6.9).
 2. The lowering makes the FIR function from the checked tree (section 9).
 3. The verifier tests it (section 10). A violation is an internal error: the compiler calls
    `panic` with the rule, the function and the block (D13.3).
-4. The flow analyses read it (section 14). They see every runtime check, in every build mode.
-5. The emptiness pass proves each overwrite check (section 11, D17.11). It runs in every build
-   mode and under `--check`. An unproved check is a compile error.
-6. The build-mode pass rewrites it for the selected mode (section 11). The verifier runs again.
-7. The translator writes its LLVM text into the module (section 12).
+4. The unified modular FIR static analysis runs on concrete FIR before the build-mode pass in every
+   mode (`--check`, checked, and `--release`; sections 11 and 14, D19.8):
+   - the ownership, borrow-origin, and null pass (`src/fort/fir/owner.ft`, D17.11);
+   - the sparse relational OOB and constant-trap pass (`src/fort/fir/bounds.ft`, D6.8, D6.9);
+   - modular bottom-up Tarjan SCC summaries (`src/fort/fir/summary.ft`, D9.11, D17.10).
+
+   Any unproved obligation is a compile error. Proved-safe `bounds`, `span`, and `null` checks are
+   marked `proved_safe`.
+5. The build-mode pass rewrites the function for the selected mode and replaces proved `overwrite`
+   checks and `proved_safe` `bounds`, `span`, and `null` checks with `goto` (section 11). The
+   verifier runs again.
+6. The translator writes its LLVM text into the module (section 12).
 
 The module-level parts of the module stay where `toolchain.md` 6 puts them: the header, the named
 types, the globals, the private data, the declarations and the attribute groups. The translator
@@ -447,9 +452,9 @@ Rules:
   the exception: its operand is the argument of the source `assert`, and it is true on success
   (D12.2).
 - `check(overwrite: p) -> bb` says that the owning value at `p` is null, and it continues at `bb`
-  (D17.11, item 18). It is a compile-time check: the emptiness pass proves it or reports the error
-  of D17.11, and the build-mode pass replaces it by `goto` in every mode (section 11). It has no
-  runtime entry. It names the place, because its condition is the null test of the place itself.
+  (D17.11, item 18). It is a compile-time check: the FIR ownership pass proves it or reports the
+  error of D17.11, and the build-mode pass replaces it by `goto` in every mode (section 11). It has
+  no runtime entry. It names the place, because its condition is the null test of the place itself.
 - `fail(kind, args)` aborts with the runtime entry of `kind` (items 14, 19).
 - `trap` is the trap of D8.5 (item 20).
 - `unreachable` ends a body that the checker proved cannot fall off its end (D8.4, item 10).
@@ -467,7 +472,7 @@ the check. No option removes a check (D10.6):
 | `span` | `fail_span` | `lo` and `hi` as `i64`, the length as `u64` | nothing |
 | `null` | `fail_null` | the operation as `bool`: true for a call | nothing |
 | `alloc_count` | `fail_alloc_count` | the count as `i64` | nothing |
-| `overwrite` | none | none | every mode, after the emptiness pass proves it |
+| `overwrite` | none | none | every mode, after the FIR ownership pass proves it |
 | `enum` | `fail_enum` | the value as `i64`, the enum name as `bytes` | nothing |
 | `user` | `assert_fail` | the source text of the argument as `bytes` | nothing |
 | `panic` | `panic` | the message, a place of type `string` | nothing |
@@ -485,8 +490,11 @@ place take it too, also when they read no storage. Its condition is `eq` of the 
 `null` is the zero value, whose length is 0, so its `bounds` check fails. A `del` of `null` takes
 none, because it has no effect (D17.9).
 
-Until 2026-11-11 the table had no kind `null`, and `--no-bounds-check` removed the kinds `bounds`
-and `span`. The compiler adds the kind and removes the option in later changes (D10.6, D14.1).
+Each `check` terminator carries a `proved_safe` flag (default false). The FIR ownership pass sets
+`proved_safe` on `null` checks proved `NonNull` (D10.5), and the FIR bounds pass sets `proved_safe`
+on `bounds` and `span` checks proved safe (D6.8, D6.9). The build-mode pass elides every check
+marked `proved_safe` to `goto` in both build modes (section 11, D19.8). No command-line option
+removes an unproved check (D10.6).
 
 A `switch` on an enum without a `default` clause names as `otherwise` a block that holds only
 `fail(enum, ...)` (D7.7). `fail(panic, ...)` is the lowering of the builtin `panic`. Every other
@@ -941,729 +949,96 @@ source (open question 2).
 
 ## 11. Passes
 
-A pass reads one FIR function. A reporting pass writes diagnostics or a table. A rewriting pass
-changes the function, and the verifier runs after it. The passes run in this order:
+A pass reads one FIR function (or one SCC of functions for modular summaries). A reporting pass
+writes diagnostics or marks checks `proved_safe`. A rewriting pass changes the function, and the
+verifier runs after it. The passes run in this order:
 
-1. The verifier (section 10).
-2. The flow analyses (section 14), which report and never rewrite.
-3. **The emptiness pass**, a reporting pass (D17.11). The modules `owner.place`, `owner.prover`
-   and `owner.report` (`src/fort/owner/`) hold it (`spec/ownership-design.md` 4.1). It runs in
-   every build mode, under `--check` and under `--fir` (`toolchain.md` 1). It proves each store
-   that needs a proof (**Stores**) and each `check(overwrite: p)`, and it reports the error of
-   D17.11 for each one that it cannot prove. A function with an error reaches no later pass, and
-   the run writes no module and no FIR.
-   The leak rule of D17.20 uses the facts of this pass at each `dead` marker, at each `return`,
-   and at each `del` and `own` cast of a pointer to owners. The pass proves part 1 of the rule
-   (**Exits**) and reports the error of D17.20 for each exit that it cannot prove, in every build
-   mode, under `--check` and under `--fir`, as for a store. It proves part 2 too (**Inner
-   owners**), as a report first: `--leak-report` lists each site of part 2 that the pass cannot
-   prove, and such a site is no error, so no build and no `--check` changes its verdict. Part 1
-   adds no line to the report. The pass also proves part 1 for each owner below a local of an
-   owning aggregate type (**Aggregates**), and it reports the error of D17.20 for each such exit
-   that it cannot prove, as for an owner local. It proves each store of a whole value of an owning
-   aggregate of D17.11 (**Whole stores**), as a report until the migration of those stores ends:
-   `--whole-store-report` lists each such store that the pass cannot prove, and such a store is no
-   error.
-   Rule (b) of D17.21, a use after `move` or `del`, reads the places of this pass, its tests against
-   null and its borrows, and adds a state of its own (**Uses**). The pass reports the error of
-   D17.21 for each use that it cannot prove, in every build mode, under `--check` and under
-   `--fir`, as for a store.
-   `--fir-verify-report` and the pass `build-mode` of a FIR test run it too, for its proof, and
-   report nothing.
-   The pass is the forward must-empty analysis of D17.11, and it reads FIR this way:
-   - **Facts.** A fact says that a tracked place holds the zero value. A tracked place is a local
-     `_n` or a global, followed by `field` and keyed `index` projections. It is also a local `_p` of
-     pointer type that is not memory, a parameter included, followed by one `deref` and then `field`
-     and keyed `index` projections. The fact is keyed by the base, the projections and the keys of
-     the indexes. A tracked place below `p` starts with `p` and continues with `field` projections
-     and `index` projections on fixed arrays only. A local `_n` is memory when an `addr`, or a
-     `slice` of a fixed array, in the function names a place whose base is `_n` and that contains no
-     `deref` and no `index` on a span or a `string`: a place that designates fixed storage of `_n`
-     (5.5). Any other address names no byte of `_n`. The return place `_0` of an aggregate type is
-     memory too, because its storage is the destination of the caller (5.3). A place reached through
-     memory is a tracked place of a memory local or of a global, or a tracked place that contains a
-     `deref` or an `index` on a span or a `string`.
-   - **Keys.** The lowering copies each index into a temporary (5.5), so FIR names an element
-     `p[_t]`, and two uses of one source index name two temporaries. The pass maps `_t` to a key.
-     The key is the local `_k` when exactly one assignment writes `_t`, that assignment is
-     `_t = copy _k` or `_t = cast<u64>(copy _k)`, `_k` is a local that is not memory, and no
-     statement stores into `_k` on a path from that assignment to the use of `_t`. The key is
-     the constant `c` when the one assignment of `_t` is `_t = const c`, with `c` an integer
-     constant of any integer type, or `_t = cast<u64>(const c)`. Two constant keys are equal when
-     their values are equal. A temporary that is memory has no key. An index that is itself a
-     named local or a parameter that is not memory is its own key; the return place `_0` is no
-     key. An `index` whose local has no key makes its place untracked.
-   - **Separate.** Two places with one base are separate when neither has a `deref` or an `index`
-     on a span or a `string` after its first projection, and, at the first projection where they
-     differ, both projections are `field` projections. After such a projection a place can name
-     any storage: `(*(*_1).1).0` (`p->next->g`) and `(*_1).0` (`p->g`) are not separate. This is
-     not the "disjoint" of 5.5. Two `index` projections differ when their keys differ, and an
-     `index` with no key differs from every `index`.
-   - **Fresh.** A pointer local `_n` is fresh at a point when, on each path to that point, the
-     last store into `_n` writes a fresh `new`, and after that store no `copy` or `move` operand
-     whose place is `_n` itself reads it and no `addr` or `slice` names a place whose base is
-     `_n`, but the `addr` of a held address (**Held address**) and of the address of a whole store
-     (**Whole stores**). Each store through the address of a whole store ends the freshness of the
-     local of the place of its `addr`, after the test of the store and before its kill rules
-     (**Order**). The analysis computes freshness with the facts, by the same join. A place through
-     a fresh `_n` is `(*_n)` followed by `field` projections and `index` projections on fixed arrays
-     only. A pointer to dead storage reaches that dead storage only, and no later `new` takes it
-     (D10.9), so the rule needs no assumption on such a pointer (D17.11).
-   - **Held address.** When the right side of `lv = e` has a writer, the lowering holds
-     `_a = addr mut(p)` and writes `(*_a)` in place of `p` (9.3). The pass reads the place
-     `(*_a)` of that `check(overwrite: (*_a))` and of that store as `p`, for the fact, the kill
-     rules and the gen rules. This holds when `_a` is a temporary that exactly one assignment
-     writes, `p` designates no fixed storage, `_a` is no memory, and only that check and that
-     store read `_a`. That `addr` makes no local memory and ends no freshness. An `addr mut` of
-     fixed storage is no held address: it makes its local memory, so a store through `*&x`
-     needs a fact of that place, which no gen rule gives (D17.11). Two kinds of statement make
-     `_a` stale until its own store. The first is a store into a local that the address of `p`
-     reads, its base or an index local, as a store into the source of an index temporary is
-     (**Keys**). The second is a statement that can write memory: a `call` rvalue, a store
-     through a pointer, or a store straight into a place of a memory local or of a global
-     (**Kill**). An `index` on a span or a `string` reads the header of the span or the
-     `string`, and that header can be in memory, so such a statement can change the place that
-     `p` names with no store into a local. The second kind makes each held address stale, also
-     one whose place reads no header in memory. A `del` and a `move` operand make no held
-     address stale. A `move` of a header writes the zero value, whose length is 0, so each later
-     `index` through it is out of bounds until a store or a call writes the header again. A `del`
-     of a header also frees the storage that `_a` names, so the store through `(*_a)` changes
-     only dead storage (D10.9). A `move` of field 0 of a header leaves `null` with the length.
-     Only FIR text holds such a `move`: no fort source moves the `.ptr` of a span or of a
-     `string` (D3.5, D17.6). An index out of bounds is a runtime error in each build (D10.6). So
-     each of these cases has a defined result in a fort program, and D17.11 needs no assumption
-     for them. A stale `_a` gives no tracked
-     place, so the pass proves no check of `(*_a)`, and no item gives `(*_a)` a fact. The store
-     through it kills as a store through a pointer and keeps no fact through a fresh pointer
-     local, because the `addr` ended no freshness.
-   - **Values.** A store writes a fresh `new` when its rvalue is `alloc<T>(c)`, or `move _t`
-     where `_t` is a temporary that exactly one assignment writes, with an `alloc`, and that only
-     this `move` reads. An operand is a zero value when it is `const zero T` or `null T`, or `move
-     _t` where `_t` is a temporary that is no memory, that exactly one assignment writes and that
-     only this `move` reads, and that assignment writes the zero value. A store writes the zero
-     value when its rvalue is a `use`, an `aggregate` or an `aggregate zeroed` whose operands are
-     each a zero value, so a nested literal, which the lowering puts into a temporary, is one at
-     any depth. `_t` holds the value of its assignment at the `move`: no pointer names its storage,
-     no call writes it, and V13 puts the assignment before the read on each path from `bb0`. The
-     pass marks each temporary once, and a temporary that the walk of its own assignment reaches
-     again holds no zero value; such a chain stands only in a block that no edge reaches. A store
-     writes a literal when its rvalue is an `aggregate`, `zeroed` or not, or `move _t` of such a
-     temporary whose assignment writes an `aggregate`.
-   - **Gen.** The store `_n = const zero T` of the entry block (9.2) and every other store of
-     the zero value into `p` make `p` and each tracked place below `p` empty. A store of a literal
-     into `p` that is no zero value makes each tracked place below `p` empty whose member the
-     literal writes with a zero value (gen rule 7 of D17.11): the path of the place after `p` takes
-     the operand of a `field` step or of an `index` step on a fixed array with a constant key, and
-     the place is empty when that operand is a zero value, or when it is the `move` of a temporary
-     that writes a literal and the next step of the path finds a zero value in that literal. An
-     `aggregate zeroed` gives each field that a designated literal leaves out `const zero` (9.4).
-     A store through the address `_a` of a whole store reads its place as a place through `_a`
-     (**Whole stores**), so its literal makes no place below `p` empty.
-     `del(move p)` makes `p` empty. Each `move p` operand makes `p` and each tracked place below `p`
-     empty when it reads `p`. A store of a fresh `new` into `_n` makes each tracked place through
-     `_n` empty. A test against null makes its place empty on one edge (**Tests**).
-   - **Tests.** A test against null gives facts on one edge, gen rule 6 of D17.11 (refinement R7 of
-     `spec/ownership-design.md` 7). A flag is a whole temporary of type `bool` that is not memory.
-     A named local or a parameter is no flag, because gen rule 6 names a branch on the test itself
-     and the lowering keeps the value of a test in a temporary (9.4). A block `S` tests the place
-     `p` against null when it ends in `switch(copy _c)` on a flag `_c`, and the last statement of
-     `S` that stores into `_c` is one of these:
-     - `_c = eq(copy p, k)`, `_c = eq(k, copy p)`, `_c = ne(copy p, k)` or `_c = ne(k, copy p)`,
-       where `k` is `const null T` or `const zero T` and the type of `p` is a pointer type. This
-       statement is the test statement, and it reads `p`. `_c` is true exactly when `p` held the
-       zero value at that read, and false for `ne`;
-     - `_c = copy _d` or `_c = not(copy _d)`, where `_d` is a flag and the last statement of `S`
-       before it that stores into `_d` is one of these forms in turn. `copy` keeps the value of
-       `_d`, and `not` gives the other value.
-     The lowering writes these forms for `==`, `!=` and `!`, and for the left operand of `&&` and
-     `||` (9.4). Let `v` be the value of `_c` when `p` held the zero value. The edge of the test
-     goes from `S` to the block `X` that the `switch` names for `v`: the arm of `v`, or `otherwise`
-     when no arm has `v`. When the block of the other value is `X` too, `S` has no edge of a test.
-     The pass finds the facts of the edge with a walk of `S`. The walk starts with the stale set and
-     the fresh set of the entry of `S` and with no fact. Right before the test statement, it adds
-     the fact of each tracked place that is the same as `p`, and it reads `p` with the stale set
-     before that statement. It then applies each statement from the test statement to the end of
-     `S`, with its reads, kills and gens of **Order**. Each fact that remains holds on the edge, on
-     top of the facts at the end of `S`. For a whole scratch local `p`, the edge also holds the bit
-     of `p` when no store into `p` from the test statement to the end of `S` clears it
-     (**Scratch**). No other edge, no `check` and no `switch` on any other operand gives a fact of a
-     test. So the edge of `&&` and `||` into the right operand holds the fact of the left operand,
-     and the edges of the `switch` that reads the value of `&&` or `||` hold none: that `switch`
-     stands alone in the block where the two operands join, and no store into its flag stands there.
-     A test adds no fact to the facts of the pass: it makes the facts of the checks, the stores, the
-     exits and the inner owners hold on its edge. The walk of `S` that gives its gen and kill sets
-     fills the edge set too, with a third set beside its two probes, so the counts of the work do
-     not change.
-     **Proof of the tests**, in the form of `spec/ownership-design.md` 5. The lemma of the facts
-     says that at each point that a run reaches, the place of each fact of the pass at that point
-     holds the zero value. The proof of D17.11 gives it for each gen rule and each kill rule, under
-     the assumptions of D17.11 and of `spec/ownership-design.md` 5.1. Take the edge of a test of
-     `p` from `S` to `X`, and a run that takes it.
-     1. `_c` holds `v` at the `switch`. Rule V4 gives each arm of a `switch` on a `bool` the value
-        `true` or `false`, and no two arms one value, and a value with no arm goes to `otherwise`
-        (section 8). So the block of each value is the one that the pass names. `eq`, `ne`, `not`
-        and a `copy` of a flag give `true` or `false`. The block of the other value is not `X`, so
-        the run goes to `X` only when `_c` holds `v`.
-     2. `_c` holds the value of its last store in `S`. The run executes the statements of `S` in
-        order, and no statement after that store and before the `switch` stores into `_c`. `_c` is
-        no memory, so no pointer names its storage (**Facts**). A call writes only memory, rule V5
-        lets no `move` and no `del` take a `bool`, and no write goes through a forged pointer
-        (D3.14, `spec/ownership-design.md` 5.1, A8). Each flag `_d` of the chain holds the value of
-        its last store at the statement that reads it, for the same reasons.
-     3. So `p` held the zero value at the read of the test statement. `eq` is true and `ne` is
-        false exactly when the two pointers are equal, a pointer is null exactly when it holds the
-        zero value of its type (D17.1, A3), and each `not` of the chain gives the other value.
-     4. Each fact that the walk adds names, right before the test statement, the place that `p`
-        names at its read, because the walk reads `p` with the stale set there (**Keys**, **Held
-        address**). So each such fact holds at that point. Each later statement of `S` applies its
-        rules to the set of the walk as the pass applies them to its facts, and by the lemma those
-        rules keep each fact that holds. A fact that a statement of `S` makes holds after it on
-        each run. So each fact of the edge holds at the end of `S` on the run, and at the start of
-        `X` on that edge. The bit of a scratch local takes the same steps: only the statements of
-        **Scratch** change it, and the walk applies each of them.
-     5. A block starts with the intersection over the edges into it (**Join**), and each edge holds
-        its own facts on each run that takes it, so the lemma holds at the start of `X`.
-     A test of a flag that is memory, a test whose value a named local holds, a test in another
-     block than its `switch`, and a `check` give no fact, so no step of the proof covers them.
-   - **Kill.** A store into a place `d` whose base is a local or a global kills the fact of each
-     tracked place with that base that is not separate from `d`, so a store into `_p` kills each
-     fact through `_p`. A store into a local that is a key kills each fact whose place has that key.
-     A store into a place through a fresh pointer local kills nothing more. Every other store whose
-     destination contains a `deref`, or an `index` on a span or a `string` (5.5), is a store through
-     a pointer. It kills each fact about a place reached through memory. Three facts survive it: a
-     fact about a place through a fresh pointer local, a fact about a place with the base of the
-     destination that is separate from it, and a fact about a place in fixed storage of a memory
-     local whose frame is an origin when the destination cannot be a place of that local
-     (**Alias**). A destination with a `deref` or an `index` on a span or a `string` after its first
-     projection is separate from no place, so such a store kills each fact reached through memory
-     except the facts through a fresh pointer local and such facts of a memory local. A store
-     straight into a place of a memory local or of a global, whose destination contains no `deref`
-     and no `index` on a span or a `string`, kills each fact about a place that contains a `deref`
-     or an `index` on a span or a `string`, with two exceptions: a fact about a place through a
-     fresh pointer local, and, for a store into a memory local `_x` whose frame is an origin, a fact
-     about a place that cannot be a place of `_x` (**Alias**). A pointer can hold the address of
-     that local or global. It writes no byte of another local or another global, so it keeps their
-     facts. A `call` rvalue kills each fact except the facts about a local that is not memory and
-     about its places that are not reached through memory, and the facts about a place through a
-     fresh pointer local. The reads of its operands come before its kill (**Order**), so an
-     operand that copies or moves `_n` ends the freshness of `_n` first. No pointer but `_n` names
-     the object of a fresh `_n`, but a held address and the address of a whole store, temporaries
-     that are no memory and that only their check and their stores read. So the callee reaches no
-     byte of the object (D10.7). `alloc`, `regrow` and `del` are no calls (D12.2).
-     The kill at a vacate: a `move p` operand and `del(move p)` vacate `p`, because the owner that
-     `p` held belongs to the destination or is released. Each kills before its gen rule. This kill
-     holds the sentence of D17.11 that a right-hand side that can change the storage that the
-     lvalue names makes the store an error. A fact holds only while each owner on the path of its
-     place owns the storage that the path goes through, and after the vacate `p` owns its storage
-     no more. The kill ends the fact of each tracked place `q` in which a `deref`, or an `index` on
-     a span or a `string`, stands right after a place `b` that the vacate can write. When `b` has
-     the base of `p`, the vacate can write `b` in each case but three. The first is that `b` and
-     `p` are separate. In the other two, `p` starts with each projection of `b`, and a `deref`, or
-     an `index` on a span or a `string`, follows them in `p`, so `p` lies in storage that the
-     reference in `b` names. When a `field` follows them in `p`, `p` is a field of the header of
-     the span or the `string` in `b`, and the vacate writes `b`. The second is that `b` is not
-     reached through memory: a vacate through a reference writes no byte of such a place. The
-     third is that `p` has no `deref` and no `index` on a span or a `string` after the one that
-     follows `b`: `p` then lies in the fixed storage of the object that `b` names. The kill reads
-     that object as other storage than the storage that holds `b`. So it proves that the vacate
-     does not write `b` when no owner owns the storage that holds it. A store through a view can
-     put an owner into the storage that it owns. The vacate of that owner can then write `b`, and
-     its `regrow` or its `del` releases the object. The kill keeps the fact, and the store into
-     `q` is then an access to dead storage through the view, whose result D10.9 gives. After a
-     second such projection `p` can name any storage, the storage of `b` also, so the vacate can
-     write `b`. When `b` has another base, the vacate can write `b` when `b` and `p` are both
-     reached through memory. Two `index` projections with two keys can name one element, so they
-     do not make two places separate here. A view has no owner on its path, so the kill keeps a
-     fact through it when the object that it names is released: that read is a read of dead
-     storage (D10.9). A `field` projection and an `index` on a fixed array stay in the storage
-     of `p`, so the kill keeps the facts of those places, and the gen rule of the `move` makes them
-     empty. Two stores are errors by this kill. For a `top` whose element holds an `own` reference
-     `sub`, `top[0].sub = regrow(move(top), 2)` is an error at `top[0].sub`, also after
-     `move(top[0].sub)`: D6.3 computes the address of the element before the `move`, and the
-     `regrow` can release that storage. `p->next = move(p)` is an error at `p->next` for the same
-     reason. `v->items = regrow(move(v->items), n)` passes, because its destination is the place
-     that the `move` vacates. In FIR, `_3 = addr mut((*_1)[_2].0)`, then
-     `_5 = regrow<T>(move _1, n)`, then `check(overwrite: (*_3))` leaves the check unproved: the
-     `move` of `_1` kills the fact of `_1[_2].0`, which the held address names (**Held address**).
-     The pass reads `p = regrow<T>(move s, n)` as the `move` of `s`, with this kill and the gen
-     rule that makes the place of `s` empty, and as a store of a value that is not zero into `p`.
-     It has no other rule for a `regrow`. A `regrow` writes no fresh `new`: the Values rule names
-     `alloc` alone.
-   - **Alias.** The borrows of refinement R6 of `spec/ownership-design.md` 7 (D17.11, Borrows),
-     which the module `owner.alias` holds. A borrow local is a local that is not memory. An origin
-     is the frame of a memory local, but of `_0` of an aggregate type, or `exposed`. The state at a
-     point holds one bit for each borrow local and each origin, the origins of the local, and one
-     bit for each memory local whose frame is an origin, its exposure. The rvalue of `p = rvalue`
-     borrows these origins:
-     - `copy q` and `move q`: none when the type of `q` is `T* own` or `void* own`, with each mark;
-       else the origins of `_v` when `q` designates fixed storage of the borrow local `_v`; else
-       `exposed`;
-     - `addr(q)`, and `slice(q, lo, hi)` of a fixed array: the frame of `_x` when `q` designates
-       fixed storage of a memory local `_x`, and none for an aggregate `_0`; none when `q` has a
-       global base and no `deref` and no `index` on a span or a `string`; else the origins of `copy`
-       of the place before the last such projection of `q`, and none when the pointer there is
-       `own`: the type before a `deref`, or the span or `string` before an `index`, marks it `own`.
-       `slice(q, lo, hi)` of a span or a `string` borrows the origins of `copy q`. Each also borrows
-       the origins of `copy _i` for each index local `_i` of `q`, and a `slice` the origins of `lo`
-       and `hi`;
-     - `call`: `exposed`. `alloc` and a `const` operand: none. Each other rvalue, a `regrow`
-       included: the origins of each of its operands.
-     A `call` exposes each memory local whose frame one of its operands borrows, the callee operand
-     of a call through a value included. After its gen rule, the store gives the origins of its
-     rvalue to `_v` when `p` is the whole borrow local `_v`, adds them to `_v` when `p` designates
-     fixed storage of `_v` with projections, and else exposes each memory local whose frame they
-     hold (**Order**). `del`, `live`, `dead` and the terminators change no bit. The sets join by
-     union, and each block starts with no bit before the first iteration, `bb0` at the entry too.
-     The pointer that the last load of a place reads is the place before its last `deref`, or the
-     pointer field of the span or `string` before its last `index` on a span or a `string`. A place
-     with such a projection can be a place in fixed storage of a memory local `_x` whose frame is an
-     origin in two cases: that pointer is fixed storage of a borrow local whose origins hold the
-     frame of `_x`, or hold `exposed` while `_x` is exposed; or it is any other place, while `_x` is
-     exposed. When that pointer is `own`, the place is a place of no such local. It can still be
-     each other place reached through memory: each place of an aggregate `_0` and of a global, and
-     each place with a `deref` or an `index` on a span or a `string`. Each kill rule of **Kill**
-     reads this relation with the state after the exposures of the `call` of its statement, and
-     before its borrows. A held address `(*_a)` reads its place for the relation as it reads it for
-     the facts (**Held address**), and a stale one reads the pointer `_a`.
-     The bits of the state are the borrow locals times 1 more than the memory locals whose frames
-     are origins, plus those memory locals. The fixpoint takes each block in the order of its
-     number, and then each successor of a block whose state at its end changed, first in first
-     out, as `fir_flow` does. Each transfer of a block charges its statements and its terminator
-     times the bits. When the charges pass 16777216 (2^24), and so before any transfer when the
-     statements and terminators of the function times the bits pass it, the relation answers that
-     each place with a `deref` or an `index` on a span or a `string` can be a place of each memory
-     local, the reading of **Kill** before R6. A function with no memory local whose frame is an
-     origin, or with no fact, takes no fixpoint and no charge. The work of **Proof**, the leak work
-     and the inner work do not change.
-     **Proof of the alias**, in the form of `spec/ownership-design.md` 5, with A8 (D10.7). Lemma
-     (vi): at each point of a run of F, for each memory local `_x` whose frame is an origin and each
-     value `w` in storage that derives from an address of `_x` that this run took, (a) when `w` is
-     in fixed storage of a borrow local `_v`, the origins of `_v` hold the frame of `_x`, or hold
-     `exposed` while `_x` is exposed, and (b) when `w` is in any other storage, `_x` is exposed. The
-     proof is an induction over the steps of the run.
-     1. At the entry, the run has taken no address, so no value derives from one (D10.7), and (vi)
-        holds with no bit.
-     2. The borrows of `copy q` or `move q` hold, for each `_x` whose address the value derives
-        from, the frame of `_x` or `exposed` while `_x` is exposed. For fixed storage of a borrow
-        local, (a) gives it. An `own` pointer holds the start of an allocation or `null` (D17.1,
-        A3), and no cast adds `own` (D3.14), so its value derives from no address of a local; no
-        rule lets a store forge an owner slot (D3.14, D17.13; `spec/ownership-design.md` 5.1,
-        A8). For any
-        other place, (b) makes `_x` exposed, and the operand borrows `exposed`. An `addr` or a
-        `slice` derives from the address of its base: `_x` itself, a global, which is no local, or
-        the pointer that the last load reads and the index locals, whose borrows this step gives.
-     3. A `call`: after its exposures, each `_x` whose address an operand derives from is exposed,
-        by step 2. The callee reaches the storage of F only through a value that derives from an
-        address of a local of F (D10.7), so only the storage of an exposed memory local, and it
-        reaches no borrow local, whose address the run never took. So each value that the callee
-        writes or returns derives from addresses of exposed locals only: (b) holds after the call,
-        and the result, which borrows `exposed`, keeps (a).
-     4. Any other store `p = rvalue`: by D10.7 the value derives from what its operands derive
-        from, an `alloc` and a constant from nothing, and an `addr` or a `slice` from its base, so
-        the borrows of the rvalue hold what step 2 gives for each operand. A store into a whole
-        borrow local replaces its value and its origins; a store into a part adds to its origins and
-        keeps its other values. A store into any other place exposes each frame that its value
-        borrows, and a value that borrows only `exposed` derives from addresses of exposed locals
-        only. No store through a pointer writes a borrow local, whose address the run never took.
-     5. `del`, `move`, `live` and `dead` write only the zero value, which derives from no address,
-        or free storage, and a terminator writes nothing. `alloc` and `del` call `std.rt.alloc` and
-        `std.rt.release` (12.2), which keep no operand and write no storage of F, so they expose
-        nothing. A `regrow` calls `std.rt.regrow`, `std.rt.regrow_move` and `std.rt.release`
-        (12.2), which keep no operand and write the old and the new allocation only, and it writes
-        the zero value into the place of its span as a `move` does. So the calls of a `regrow`
-        expose nothing, and step 4 gives the borrows of its store. A block starts with the union
-        over its edges, and each edge holds (vi) on each run that takes it.
-     So a store through a pointer writes the storage of `_x` only through a pointer that derives
-     from an address of `_x` (D10.7): the pointer that the last load of its destination reads. By
-     (vi) and step 2, that pointer is a borrow local whose origins hold the frame of `_x` or hold
-     `exposed` while `_x` is exposed, or a place in other storage while `_x` is exposed, and an
-     `own` pointer designates no frame. So a store that the relation keeps apart from `_x` writes no
-     byte of `_x`, and each fact of `_x` holds after it (kill rule 3). A fact through a pointer
-     local `_p` names the storage that the value of `_p` designates, and a store into `_p` kills the
-     fact (kill rule 1), so that storage stays one while the fact lives; when the relation keeps the
-     place apart from `_x`, that storage is no storage of `_x`, and a store straight into `_x` keeps
-     the fact (kill rule 4). An aggregate `_0` is the storage of the caller, which no address that
-     this run took names, so the lemma says nothing of it, and each kill rule reads each place
-     through a pointer as a possible place of it, as before R6. Past the limit, the relation keeps
-     nothing apart, and the proof of D17.11 holds as before. No step of the proof needs the end of
-     an exposure, and none ends one.
-   - **Examples.** For a parameter `_1` of type `int_buf mut*`, the source `del(b->items);
-     b->items = new(i32, 8);` lowers to `del(move (*_1).0)`, then `_3 = addr mut((*_1).0)`, the
-     `new` into `_5`, `check(overwrite: (*_3))` and `(*_3) = move _5`. The pass reads `(*_3)` as
-     `(*_1).0`, whose fact the `del` made, so the check is proved; without the `del`, it is
-     unproved, because `bb0` starts with no fact of a place through a parameter. For parameters `_2`
-     and `_4`, a store into `(*_2).0` keeps the fact of `(*_2).1`, and a later store `(*_4).0 =
-     const i32 0` kills it, because `_4` can hold the value of `_2`. For a parameter `_1` of type
-     `node_vec mut*` and the local `_5` (`k`), the source `u64 k = v->len; del(v->items[k]);
-     v->items[k] = move(n);` gives `_6 = copy _5` and `del(move (*_1).0[_6])`, then `_8 = copy _5`,
-     `_9 = addr mut((*_1).0[_8])` and `check(overwrite: (*_9))`. The pass reads `(*_9)` as
-     `(*_1).0[_8]`, and `_6` and `_8` both have the key `_5`, so the check is proved. For a
-     parameter `_1` of type `list mut*`, the source `node mut* own n = new(node); n->next =
-     move(l->head); l->head = move(n);` passes: the held address of `n->next` ends no freshness, so
-     the store into `n->next` keeps the fact of `(*_1).0` (`l->head`) that the `move` made.
-   - **Order.** Within a statement, the pass applies the reads of its operands first, in operand
-     order, and each `move` operand and each `del` kills (**Kill**, the kill at a vacate) before
-     its gen rule. Then come the exposures and the kill of a `call`, then the test of a store
-     that needs a proof
-     (**Proof**) or of a whole store (**Whole stores**), then the end of the freshness that a store
-     through the address of a whole store gives (**Fresh**), then the kill rules of the store, then
-     its gen rule, and last the borrows of the store (**Alias**). `live` and `dead` change no fact.
-   - **Join.** A block starts with the intersection of the facts at the end of its predecessors,
-     where the facts at the end of a block on the edge of its test also hold the facts of that edge
-     (**Tests**).
-     `bb0` starts with the fact of each tracked place in fixed storage of a temporary, or of `_0`
-     when its type is no aggregate, and with no other fact. That storage holds no allocation before
-     its first store (`spec/ownership-design.md` 4.4). An aggregate `_0` starts with no fact: it is
-     memory (**Facts**), and the caller can give it storage that holds an allocation. Every other
-     block starts with all facts before the first iteration, so a block that no edge reaches
-     passes, as in V13. The pass follows every edge, the edge that V9 prunes on a constant `switch`
-     included, and it iterates to a fixpoint.
-   - **Scratch.** A scratch local is a temporary, or `_0`, of an `own` reference type that is not
-     memory. The pass keeps one bit for each scratch local, and the bit says that the whole local
-     holds the zero value. `bb0` starts with each bit set, and the bits join as the facts join. A
-     `move` operand whose place is the whole local, and a `del` of the whole local, set its bit
-     with the reads of **Order**. A store of the zero value into the whole local sets its bit, and
-     each other store into fixed storage of the local clears it, after the test of **Order**. No
-     other statement changes the bit: no pointer names the storage of a local that is not memory,
-     and no `call` writes it. A store into a whole scratch local takes its bit and no fact.
-   - **Stores.** A store needs a proof when it is an assignment into a place of an `own` reference
-     type, a store into a temporary or into `_0` included, with two exceptions that no check stands
-     right before. A check stands right before a store when the store is the first statement of the
-     continuation block of the check and the place of the store is the place of the check: one
-     base and equal projections, index locals included. The first exception is a store into fixed
-     storage of an aggregate `_0`, the destination of the caller (5.3). No lvalue of the source
-     names `_0`, and the lowering stores into it once on each path to `return`. FIR text that stores
-     into an aggregate `_0` over an allocation is the first of two shapes outside the guarantee of
-     the pass; **Proof** gives the second. An entry fact for an aggregate `_0` would reject fort
-     source: the storage of an `own` span or `string` result is memory, and each `call` before its
-     store kills its fact. The second exception is the entry zeroing of 9.2: a store of the zero
-     value into a whole named local in `bb0`, when no statement of `bb0` before it writes a place of
-     that local or takes the address of one. No edge enters `bb0` (V2), so the local holds no
-     allocation of the call there. Each other store needs a proof, with a check or with none.
-   - **Proof.** A store that needs a proof is proved when its destination is a tracked place and its
-     fact holds after the reads of its operands and the kill of its `call`, before the kill rules of
-     the store (**Order**). That is the test of D17.11: the fact after the right-hand side and
-     before the kill rules of the store. A store into a whole scratch local is proved when its bit
-     holds at that point (**Scratch**). The pass reads the destination with the stale set before
-     the statement. A `check(overwrite: p)` guards each store into `p` that a path from the start of
-     its continuation block reaches before any other store into `p`. A store into `p` is an
-     assignment whose place is `p` by the test of **Stores**, and the path follows every edge. The
-     check is proved when `p` is a tracked place, its fact holds at the end of its block, and each
-     store that it guards needs a proof and is proved: a store of an exception gives the check no
-     fact. So a statement, a call or a `goto` between a check and its store applies its kill rules
-     before the test of the store, and the check takes the verdict of the store. For example,
-     `(*_1).0 = call fn f(copy _1)` after `check(overwrite: (*_1).0)`, and `_2 = const u64 1` and
-     then `_1[_2] = move _3` after `check(overwrite: _1[_2])`, leave the check unproved. The
-     lowering writes the right-hand side before the check and `p = move _t` first in the
-     continuation block (9.3). The store then has the fact of the end of the block of the check: V11
-     gives the continuation block one predecessor, and `move _t` makes no fact of `p` empty. So the
-     store and its check have one verdict. The work of a function is the sum of three counts. The
-     first is its statements and terminators times its `check(overwrite: p)` terminators and its
-     stores that need a proof, that no check stands right before and that write no whole scratch
-     local. The second is its blocks times its locals, and it bounds the dataflows of the fresh
-     pointer locals and of the scratch locals. The third is, for each local `_k` that is not memory,
-     the assignments whose place has the base `_k` times the temporaries `_t` that are not memory
-     and that exactly one assignment writes, with the rvalue `copy _k` or `cast<u64>(copy _k)`. The
-     third count includes such a `_t` whether or not an `index` reads it. The lowering stores into a
-     temporary with no check. The second count takes such a store when the temporary is a scratch
-     local, and the first count takes it otherwise (D17.11). The pass measures the work before any
-     dataflow. When it passes 1048576 (2^20), the pass proves no check and no store of the function
-     (D17.11). A store into a whole scratch local is then no error: no lvalue names it, and D17.8
-     keeps the lowering from a store over a live one. So FIR text past the limit that stores over a
-     live scratch local is the second shape outside the guarantee. The lowered FIR past the limit
-     stays sound by D17.8. A scratch dataflow past the limit would not help: its sets are the second
-     count, which alone puts `big` of `fail/ownership/060` past the limit. The first error of the
-     function takes the second note of D17.11. A function with no check and no store that needs a
-     proof has no work. The pass reports each check and each store that it does not prove, once for
-     each location, in block order and the stores of a block before its check. It reports at the
-     location of the item, which is the `=` of an assignment or the declared name of a declaration
-     (9.3), so a check and its store of the lowering share one error. The message and its note name
-     the source text of the lvalue, or the FIR place when the source is not there (D17.11).
-   - **Exits.** An owner local is a named local, a parameter or a temporary whose type is an `own`
-     reference. `_0` passes its value to the caller. A local of an owning aggregate type has the
-     exits of **Aggregates** (D17.20). An exit has the obligation that its owner local holds the
-     zero value, which its fact proves, or, for a scratch local, its bit (**Scratch**). The exits
-     are these:
-     - each `dead(_n)` of a named owner local, at the closing brace, at the last token of a `case`
-       clause, or at the `return`, `break` or `continue` that leaves its scope (9.5). A `dead` in
-       an abort block has none: a runtime error runs no deferred code (D7.8, D11.4), so a leak
-       there is a defined leak (D10.7). A `dead` that no run reaches keeps its obligation
-       (**Join**);
-     - each `return`, for each parameter and each temporary that is an owner local;
-     - each `return`, for each named owner local whose scope can be open there. A fifth dataflow, an
-       intersection, gives one bit for each named owner local: its scope has ended. `bb0` starts
-       with each bit set, because the frame of a call holds no allocation of the call. `dead(_n)`
-       sets the bit of `_n`. A store into fixed storage of `_n` that writes no zero value by
-       **Values**, whatever value it writes, and an `addr` or a `slice` of that storage, clear it. A
-       later store through a pointer goes through such an address, or through an address from before
-       the `dead`, which points at dead storage (D10.9). The lowering writes the `dead` of each
-       named local of
-       each scope that a `return` leaves (9.5), so only FIR text has such an exit with its bit
-       clear.
-     The fact of an exit is the fact of the whole local, a tracked place; it joins the facts of
-     **Facts**. A `dead` changes no fact, and a `return` reads `_0`, so each exit tests the fact or
-     the bit after the statements before it in its block. The leak work of a function adds its
-     statements and terminators times its owner locals that are no scratch local, the most facts
-     that the exits add, to the work of **Proof**, and the fifth dataflow has the sets of the second
-     count. The work of D17.11 does not change: a function with no check and no store that needs a
-     proof keeps no work. When the leak work passes 1048576, the pass proves no exit but an exit of
-     a scratch local, and a named local has no exit at a `return`; the overwrite proof keeps its own
-     limit. So FIR text past that limit that returns with a live scratch local, or with a live named
-     local that no `dead` ends, is outside the guarantee of the leak rule; the lowered FIR stays
-     sound by D17.8 and by 9.5. The pass reports the error of D17.20 and its note at each exit that
-     it does not prove, once for each location and owner local, at the location of the `dead` or of
-     the `return`. The errors of a function stand in the order of its exits, after its errors of
-     D17.11. Past the limit the first error takes the second note of D17.20, the note of the limit
-     of the leak work, which names no limit of D17.11. The message names the declared name of a
-     named local or a parameter, and the source text of the expression of a temporary, from its
-     first token to its last; FIR text with no tree gives the FIR place.
-   - **Inner owners.** An inner owner of a type `T` is an `own` reference in the fixed storage of
-     `T` (5.5): `T` itself when it is an `own` reference, else each inner owner of each field of a
-     struct and of each element of a fixed array. A pointer that does not own, a span and a
-     `string` hold no inner owner, and the walk does not go through them. The inner owners of `T`
-     are numbered in this order: the fields in the order of their declarations and the elements
-     from the first, each with its own inner owners before those of the next. A site of part 2 of
-     D17.20 is a `del(move p)` where the type of `p` is `T* own` and `T` holds an inner owner, or
-     an assignment `_t = cast<U>(a)` where `U` is `V* own` or `void* own`, `a` is a `copy` or
-     `move` operand of such a place `p`, and `V` is another type than `T`, with its marks. A cast
-     to a pointer to `T` keeps each owner, so it has no obligation, and a `const` operand is null.
-     The obligation of a site is the fact of each inner owner of `*p` right before the statement,
-     after the statements before it in its block (**Order**). The fact of an inner owner is the
-     fact of its path: `(*_p)`, then a `field` step for a field and an `index` step with a constant
-     key for an element. The path is a tracked place when `p` is a whole local `_p` that is no
-     memory (**Facts**). Else no place through `p` is tracked, and only the fact of `p` itself can
-     prove the site: a `del` of a field, of an element, of a global or of `(*_a)` of a held address,
-     and of a memory local. A site is also proved when the fact of `p` holds right before the
-     statement, or for a whole scratch local `p` its bit (**Scratch**): `p` holds the zero value,
-     so the `del` frees no object (D17.9), and the `cast` gives the zero value and hides no owner.
-     The fact of `p` is the fact of its path, read with the stale set before the statement, and it
-     takes a fact of its own, as an inner owner does. A `del` of a place that a `move` or a `del`
-     emptied, and of a place that a test against null finds null (**Tests**), is so proved. The
-     proof: by the lemma of the facts (**Tests**), `p` holds the zero value at the statement on each
-     run that reaches it, and a `del` of the zero value frees nothing, so no `leak` event comes
-     from it; a `cast` of the zero value gives the zero value, whose later `del` frees nothing too.
-     A `del` of a span or of a `string`, and of a pointer to an object with no inner owner, is no
-     site. A span whose elements hold owners ends through `del(s, d)`, whose drain the lowering
-     writes (9.4), so the pass adds no fact for it (D17.9, D17.20). A site in an
-     abort block keeps its obligation, because D17.20 gives part 2 no exception. A deferred `del`
-     expands at each exit with one location, and the pass proves each expansion. After a `cast`,
-     no obligation tests the object through a pointer to a type with no inner owner, so a store
-     through a view of the object after the `cast` can give it an owner that the `del` of the new
-     pointer frees with it. The view can come from the old pointer before the `cast` or from the
-     new pointer after it. The pass accepts this case, and the run gives a `leak` event at that
-     `del`. That is an event of an error kind in a program that the compiler accepts, so it is a
-     defect against the gate of D17.11, and a later change closes it (`ownership-design.md` 17,
-     case 1). The facts of the inner
-     owners join the facts of **Facts**, and no gen rule or kill rule changes for them. Each inner
-     owner of each site takes a fact of its own, with no search for an earlier fact of its place:
-     no rule reads the number of a fact, so two facts of one place hold the same value, and one
-     walk of `T` gives the path of each inner owner.
-     The inner work of a function adds its statements and terminators times the steps of the paths
-     of the inner owners of its sites to the leak work of **Exits**. The steps of a site are its
-     inner owners times 1 more than the most steps from `T` to one of them, the deref of each path
-     included, plus 1 more than the steps of the path of `p` for the fact of `p`: its projections,
-     or those of the place of the `addr mut` of a held address `(*_a)` when they are more. The
-     layout of each struct keeps its count of inner owners and that depth, so no count walks a
-     struct twice. Each path takes that many steps of memory, and each walk of the
-     facts reads them, so the count bounds both. A count of steps stops at 2^32 (4294967296), so
-     the product stays in a `u64`. When the inner work passes 1048576, the pass proves no site of
-     part 2; the leak work and the work of **Proof** keep their own limits, so the verdicts of
-     D17.11 and of part 1 do not change. `--leak-report` writes two lines for each location of a
-     site that the pass does not prove, in the order of the sites, at the `del` keyword or at the
-     `cast`: `<file>:<line>:<col>: leak: cannot prove '<place>' is empty before this del`, or
-     `before this cast`, and `<file>:<line>:<col>: note: move '<place>' into a local and del it
-     first`. `<place>` names the first inner owner that the pass does not prove. It is the source
-     text of `p`, without a `move( )` around it, at a `cast` or at a `del`, and in a parenthesis
-     unless it is a name, a call, a `cast`, an index, a field, `new` or `sizeof`. Then `->` and the
-     name of a first field, `.` and the name of each later field, and `[n]` for element `n`, with
-     `(*p)[n]` for a first step that is an element and `*p` for an object that is itself the owner.
-     The text of `p` in `del(move(q))` is `q`. So `del(q)` of a `q` whose `a` holds an allocation
-     names `q->a`, and `del(n->left)` names
-     `n->left->left` for a `node` whose first field is `left`. FIR text with no tree gives
-     `(*<the FIR place of p>)` and `.<field number>` and `[n]`: `(*_1).1[1]`. Past the limit the
-     first line of a function takes a third line, the note of the leak limit of **Exits**.
-   - **Aggregates.** A local of an owning aggregate type (D17.7) is a named local, a parameter or a
-     temporary whose type is a struct or a fixed array that holds an owner in its fixed storage.
-     `_0` passes its value to the caller. Its exits are those of an owner local in **Exits**: each
-     `dead` outside an abort block, each `return` for a parameter and a temporary, and each
-     `return` where the scope of a named local can be open, by the fifth dataflow, whose entry
-     holds each named local of an owning aggregate type too. The obligation of an exit is the fact
-     of each owner below the local, the tracked places in its fixed storage: the fields and the
-     elements at each constant index of a fixed array, in the order of the inner owners of **Inner
-     owners**. Each owner of each local with an exit takes a fact of its own, which each exit of
-     the local shares, and the facts join the facts of **Facts**; no gen rule and no kill rule
-     changes. Each call kills the fact of each owner of a memory local (D17.11), also a call that
-     frees them. The aggregate work adds the statements and terminators times the steps of the
-     owners of each such local, 1 more than the most steps from its type to an owner for each
-     owner, to the inner work. When it passes 1048576, the pass proves no such exit; the work of
-     D17.11, the leak work and the inner work keep their own limits, so no other verdict changes.
-     The pass reports the error and the note of D17.20 at each such exit that it does not prove,
-     once for each location and local, in the order of the exits, after the errors of the owner
-     locals of the function. `<place>` names the first owner that the pass does not prove: the
-     text of the local as for an owner local, then `.` and the name of each field and `[n]` for
-     element `n`, with the text of a temporary in a parenthesis unless it is a name, a call, a
-     `cast`, an index, a field, `new` or `sizeof`; FIR text with no tree gives the FIR place of a
-     temporary and the number of each field (`_3.1.1`). The first such error of a function past
-     the aggregate work limit takes a second note, `the function exceeds the aggregate work limit;
-     split it`, which names no other limit. Before part 1 covered these locals, the option
-     `--aggregate-report` listed each such exit with the cause where the proof failed
-     (`spec/ownership-design.md` 6.3).
-   - **Whole stores.** A whole store is an assignment whose place has an owning aggregate type
-     (D17.7), but a store into fixed storage of an aggregate `_0`, which no lvalue names
-     (**Stores**). D17.11 checks it, and until the migration of the whole stores ends it only
-     reports, so no build and no `--check` changes its verdict. The obligation of a whole store is
-     the fact of each owner below its destination: the tracked places below it whose type is an
-     `own` reference, in the order of the inner owners of **Inner owners**, with each field and each
-     element at each constant index of a fixed array. The test stands where the test of a store into
-     an `own` reference stands (**Order**): after the reads of its operands and the kill of its
-     `call`, before the kill rules of the store. Each owner of each whole store takes a fact of its
-     own, the path of the owner after the path of the destination, read with the stale set before
-     the store. The facts join the facts of **Facts**, and no gen rule and no kill rule changes. A
-     destination that is no tracked place takes no fact, so only the scope bit below can prove its
-     store.
-     When the right side has a writer, the lowering holds `_a = addr mut(p)` before it and stores
-     into `(*_a)` (9.3), with no check. `_a` is the address of a whole store when it is a temporary
-     that exactly one assignment writes, `p` designates no fixed storage and has an owning aggregate
-     type, `_a` is no memory, and only stores into `(*_a)` read `_a`, one or more, with no check:
-     the two arms of a conditional, `*p = c ? a : b`, store through one `_a`. The test of each store
-     reads `(*_a)` as `p` while `_a` is not stale, and a stale `_a` gives no tracked place. A store
-     through `(*_a)` writes memory, so `_a` is stale at each later store on a path from it. `_a`
-     turns stale as a held address does (**Held address**), and the stale dataflow keeps its bit.
-     Only the test reads such an address as `p`: the kill rules and the gen rule of the store and
-     the memory locals read `(*_a)` as a place through `_a`, as before. The `addr` of `_a` ends no
-     freshness, and each store through `(*_a)` ends the freshness of the local of the place of the
-     `addr`, before its kill rules (**Fresh**). So those kill rules kill each fact through that
-     local, as when the `addr` ended the freshness, and the call of the right side keeps them (kill
-     rule 5 of D17.11). The pass marks such an address in each function, also past the whole-store
-     work, so the freshness and each verdict but those of the whole stores do not depend on that
-     limit; only within it does the stale dataflow keep the bit of `_a`. The reading holds for the
-     reason of **Held address**: while `_a` is not stale, no statement since the `addr` stored into
-     a local that the address of `p` reads or wrote memory, so `p` names the storage that `_a`
-     points to. A `call` of the right side can write memory after the `addr`, but its kill comes
-     before the test. It keeps the fact of an owner below `p` only when `p` is a place through a
-     fresh pointer local `_n`: no callee reaches the object of `_n`, `_n` is no memory, and each key
-     of `p` is a constant or a local that is no memory, so the call does not change the storage that
-     `p` names. Each other owner below `p` is reached through memory, because `p` is a place of a
-     global or has a `deref` or an `index` on a span or a `string`, so the kill ends its fact.
-     A whole store into fixed storage of a named local is also proved when the bit of the local in
-     the fifth dataflow of **Exits** holds right before the store: on each path, no store into its
-     fixed storage that writes no zero value by **Values**, and no `addr` or `slice` of that
-     storage, stands after the entry or after its last `dead`. The bit reads the form of the rvalue
-     and not its value, so `_1 = aggregate counted(const i32 0, const false, const zero box)` clears
-     it. The frame of a call holds no allocation of the call, and a value that the local holds at
-     its `dead` is the leak of that exit, which **Aggregates** reports (D17.20). A pointer to the
-     local from before the `dead` or from an earlier entry of its block points at dead storage, so
-     a store through it changes only dead storage (D10.9), and the rule needs no assumption. So
-     the pass proves a declaration: the
-     lowering writes `live(_x)` and then the store (9.3), and each exit of the scope writes
-     `dead(_x)` (9.5). A later store into the local after a store of another value takes the facts.
-     The fifth dataflow runs in each function with a named local of an owning aggregate type within
-     the leak limit, and the local of such a store is one. Past the leak limit, the whole-store
-     work, which holds the leak work, passes its limit too.
-     The whole-store work adds the statements and terminators times the steps of the owners of each
-     whole store to the aggregate work: for each owner, 1 more than the most steps from the type of
-     the destination to an owner, plus the projections of the destination, or of the place of the
-     `addr` of `_a` when they are more. When it passes 1048576, the pass proves no whole store of
-     the function. The work of D17.11, the leak work, the inner work and the aggregate work keep
-     their own limits, so no other verdict changes.
-     `--whole-store-report` writes three lines for each position of a whole store that the pass does
-     not prove, in the order of the stores, for the first store at that position:
-     `<file>:<line>:<col>: overwriting owned value: cannot prove '<place>' is empty here`,
-     `<file>:<line>:<col>: note: del or move '<place>' before this store` and `<file>:<line>:<col>:
-     note: cause <n>: <text>`. The position is the `=` of the assignment whose right side holds the
-     node at the location of the store (9.3), or else the location of the store. So a deferred store
-     that expands at two exits, and the stores of the two arms of a conditional, give their lines
-     once. `<place>` names the first owner that the pass does not prove: the source text of the
-     target of the assignment, in a parenthesis unless it is a name, a call, a `cast`, an index, a
-     field, `new` or `sizeof`, then `.` and the name of each field and `[n]` for element `n`. With
-     no such assignment, it starts with the declared name of a whole named local or parameter, or
-     else the FIR place of the destination with the number of each field (`(*_3).0`). The cause
-     tells where the proof fails, and it changes no verdict. Cause 1: an index of the destination
-     has no key. Cause 2: the destination is no tracked place for another reason, such as a `deref`
-     after the first projection, a `deref` of a memory local, or a stale address of a whole store.
-     Cause 3: the fact of each owner held after the reads of the right side, and the kill of its
-     `call` ended one. Cause 4: each other store that the facts do not prove. Cause 5: the function
-     passed the whole-store work limit.
-   - **Uses.** Rule (b) of D17.21 runs after the facts, apart from them, so it changes no fact of
-     D17.11 or of D17.20. It runs for each function with a local whose type holds an owner (D17.20),
-     `_0` included. A walk of each block, with the stale set of **Keys**, turns its items into acts
-     in the order of section 7: the read of each place that can read an owner, the pointers of each
-     access path first; each `move` operand, right after its read, and each `del`, after the reads
-     of its access path, which vacate each owner that their place can overlap; for a `call`, when a
-     memory local holds an owner, its exposures of **Alias** and then the vacating of each memory
-     owner; after the right side the pointers of the destination; the end of the state of each owner
-     below a tracked destination in fixed storage, with the count of its local keys; a store into a
-     local, which can be a key; the borrows; and after the test statement of a block with a test
-     against null, the end of the state of the place that it compares, or of the span or `string`
-     whose `.ptr` it compares, on the edge where the test finds another value. The read of the
-     operand of a `move` or a `del`, of a `.len` in fixed storage and of a comparison with a zero
-     constant is no act. The owners are the owners in the type of each local that a read with no
-     local key reads, and for each read with a local key the owners below it and the owner of which
-     it is a part, such as `b[k]` for a read of `b[k].ptr`, once each. The state holds
-     for each owner the first rank of a `move`, `del` or call that can vacate it on a path with no
-     event that ends the state, and one more entry for each local key of its place: the rank whose
-     end a store into that key can undo. The rank orders the operations by their source positions,
-     and the acts for one position in their order. A block starts with the least entry over its
-     predecessors, or over the edge of the test of a predecessor, a forward union. A worklist in the
-     order of `fir_flow` gives the fixpoint, and a last walk judges each read: the use is proved
-     when no owner that it reads has an operation. `proof.uses` holds one use for each item and
-     local, with the first read that the pass does not prove, its owner and its operation.
-     `has_error` holds when a use is not proved. The charge of the limit of D17.21 counts each walk
-     of a block, the statements, the terminator and the acts times the entries of the state, twice
-     for a block with a test; the pass charges the first pass before it makes the state, and past
-     `prover.USE_LIMIT` (2^24) it proves no use. A function with no act of an operation takes no
-     charge. The pass reuses the stale dataflow, the tests and the map of **Alias** of the facts,
-     and makes the map only when an act goes through a pointer. The pass reports the error of D17.21
-     and its note for each use that it does not prove, once for each location and local, in the
-     order of the uses and after the errors of D17.11 and D17.20 of the function: `use after move or
-     del: '<place>' can be vacated here` at the first token of the expression whose read is the use,
-     and the note `'<op>' is moved here` or `'<op>' is deleted here` at the `move` or the `del`, or
-     at the `return` of the implicit `move` of `return x`, or `'<place>' can change in this call` at
-     the first token of the call. `<op>` is the source text of the operand of the `move` or the
-     `del`, or of the `x` of `return x`: a `return x` of an aggregate type whose function runs
-     deferred code first moves `x` into a temporary at the first token of `x` (9.6). Past the
-     limit no note names an operation, and the first error takes the note of the limit of D17.21.
-   - **Rewrite.** The pass rewrites nothing, so the verifier does not run after it.
-4. **The build-mode pass**, which rewrites for the selected mode (D11.1, D10.6, D17.11):
-   - In every mode, it replaces each `check(overwrite: p)` that the emptiness pass proved by
-     `goto`. A check that the pass did not prove stays. No build reaches the pass with one (item
-     3), and the translator refuses one (12.4).
-   - Under `--release`, it replaces `check(_, overflow)` by `goto`. It
-     replaces `check(_, shift, _n, ...) -> bb` by `_m = and(copy _n, const i64 W - 1)` and
-     `goto bb`, which is the mask of item 15. `_m` takes the statement index of the check. When
-     the count `_n` is a whole temporary, the pass replaces each read of `_n` that the mask
-     reaches by `copy _m`. The mask reaches a read when, on every path from `bb0` to the read,
-     the mask stands after the last assignment of `_n`. The mask keeps its own read of `_n`, and
-     a second mask of the same count ends the first. A count that is no whole temporary, such as
-     a constant, a parameter, a named local or a field, keeps every read, and its mask goes as
-     dead (T-247).
-   - It keeps each `check` of the kinds `bounds`, `span` and `null` in every mode (D10.6). The
-     compiler has no option that removes these checks.
-   - It then removes each assignment `_t = rvalue` where `_t` is a temporary of the lowering,
-     the rvalue is an operand, an arithmetic, overflow, bitwise, shift, comparison or `cast`
-     rvalue, or `addr`, the rvalue contains no `move` operand, and no statement or terminator
-     reads `_t`. It repeats until nothing changes, so the `add_overflows` that fed a removed
-     check goes too. It never removes a `call`, an `alloc`, a `regrow`, a `del`, an assignment
-     into a named local, or an assignment into a place with projections. It removes no `let`, so
-     a temporary whose assignments go keeps its number, and the translator gives it no storage
+1. **The verifier** (section 10).
+2. **The unified modular FIR static analysis** (D17.11, D19.8), running on concrete FIR before the
+   build-mode pass in every mode (`--check`, checked, `--release`, and `--fir`) with identical
+   verdicts, zero `'a` lifetime annotations, zero report-only flags (retiring `--leak-report`,
+   `--whole-store-report`, and `--span-del-report`), and zero heuristic work cutoffs. A function
+   with an error reaches no later pass, and the build writes no IR module. It has three modular
+   passes:
+   - **Ownership, borrow-origin, and null pass (`src/fort/fir/owner.ft`, D5.9, D6.7, D10.5, D17.9,
+     D17.11, D17.20, D17.21).** Runs a finite monotone lattice over `fir_flow`:
+     - **Recency abstraction.** Each `alloc<T>` site `a` tracks `Current(a)` (strictly `Singleton`,
+       allowing strong field updates and strong kills) and `Prior(a)` (strictly `Summary`,
+       requiring weak updates and weak `MaybeFreed` kills). Executing `alloc` at site `a` folds
+       `Current(a)` into `Prior(a)` and initializes a fresh `Live` `Current(a)`. This accepts
+       `new`/`del` loops and strong clears on fresh allocations while soundly rejecting
+       loop-escaping use-after-free and sibling reads on loop-allocated heap graphs.
+     - **Domains.** Values track origin sets over `{Static, Current(a), Prior(a), Local(x),
+       Param(k), ParamField(k, path), Global(sym), Foreign, Forged}`. Owner slots track `{Empty,
+       Live, Moved, Freed, MaybeFreed}`. Local frames track `{Live, Ended}`. Pointers and function
+       pointers track nullability `{Null, NonNull, MaybeNull}`.
+     - **Shallow view invalidation.** Non-owning scalar and view aliasing stays legal (D5.9). Only
+       owner-destructive operations (`del`, `regrow`, vacating or replacing an owning slot, or
+       ending a frame) invalidate views borrowing that origin. To avoid false rejects, the pass
+       reports UAF at use sites rather than pinning at `del`, applies callee non-escape summaries,
+       and separates container spine fields from owned element allocations.
+     - **Obligations.** Reports compile errors for overwrite and whole-store non-emptiness
+       (O-store), local scope-end and return leaks (O-end), shallow-`del` and `own`-`cast`
+       inner-owner leaks and 1-arg span-of-owners `del` (O-del), `del` on `{Foreign}` origins
+       (D17.9), use-after-move/del and double-`del` (O-use), view/frame UAF including `return
+       &local` and `defer` order (O-borrow), and reachable definite-`Null` dereferences and
+       indirect calls (O-null). Sets `proved_safe` on `null` checks proved `NonNull`.
+   - **Sparse relational OOB and constant-trap pass (`src/fort/fir/bounds.ft`, D6.8, D6.9, D10.6,
+     D19.8).** Combines non-relational `i128` intervals for all integer locals (`O(V)`) with a
+     sparse tracked-length difference domain (`x - y <= c`) capped at `K <= 64` index/control
+     variables and `L <= 16` lengths, using 1-hop propagation and 2-step widening. Worst-case time
+     is `O(B * (S_b + K * L))` with zero `O(V^3)` closure and zero heuristic work cutoffs.
+     - Refines on `switch` edges and non-removable checks (`bounds`, `span`, `alloc_count`,
+       `div_zero`; never `overflow` or `shift`).
+     - **Two-rule definite-OOB separation (zero false rejects).** *Rule C1 (Dominated OOB)* rejects
+       a reachable `bounds` or `span` check only when the block state entails failure on 100% of
+       reaching paths. *Rule C2 (Unguarded `i <= len` loop)* runs one abstract body trace at
+       `i == len` on canonical counted loops (`0 <= i_0 <= len`, `i += 1`, guard `i <= len`,
+       invariant `len`) and rejects only when no prior-iteration early exit (`break`, `return`, or
+       abort) can bypass `s[i]` and `i == len` unconditionally reaches the check.
+     - Sets `proved_safe` on proved-safe `bounds` and `span` checks, checks constant `lo <= hi` on
+       `slice_ptr`, and rejects path-constant `div_zero`, `div_overflow`, `shift`, `overflow`, and
+       `enum` traps identically in checked and `--release` modes.
+   - **Modular bottom-up SCC summaries (`src/fort/fir/summary.ft`, D9.11, D17.10, D17.11).**
+     Computes Tarjan SCC summaries once per function (`ret_origins`, `out_param_origins`,
+     `param_field_effects`, `global_effects`, `may_abort_only`, plus release-only status for
+     D17.9) and persists them in `summaries/ownership` (accepting `.type.n<K>...` concrete symbol
+     names). Generalizes D17.10 range-loop checks (permitting spine-preserving fort calls and
+     rejecting spine-invalidating calls and `regrow`), rejects aliased owner-destructive calls,
+     and applies conservative union summaries to D3.10 indirect calls.
+
+   `--fir-verify-report` and the pass `build-mode` of a FIR test run the static passes for their
+   proofs and `proved_safe` flags without printing source diagnostics.
+3. **The build-mode pass** (`src/fort/fir_passes.ft`), which rewrites for the selected mode
+   (D11.1, D10.6, D17.11, D19.8):
+   - In every mode, replaces each proved `check(overwrite: p)` and each `bounds`, `span`, or `null`
+     check marked `proved_safe` by `goto`. An unproved `check(overwrite: p)` stays; no build
+     reaches the pass with one (step 2), and the translator refuses one (12.4).
+   - Under `--release`, replaces `check(_, overflow)` by `goto`, and replaces
+     `check(_, shift, _n, ...) -> bb` by `_m = and(copy _n, const i64 W - 1)` and `goto bb` (item
+     15). `_m` takes the statement index of the check. When the count `_n` is a whole temporary,
+     the pass replaces each read of `_n` that the mask reaches by `copy _m` (when on every path
+     from `bb0` to the read, the mask stands after the last assignment of `_n`). The mask keeps its
+     own read of `_n`, and a second mask of the same count ends the first. A count that is no whole
+     temporary keeps every read, and its mask goes as dead.
+   - Keeps every unproved `bounds`, `span`, and `null` check in every mode (D10.6). No option
+     removes unproved checks.
+   - Removes each assignment `_t = rvalue` where `_t` is a temporary of the lowering, the rvalue is
+     an operand, arithmetic, overflow, bitwise, shift, comparison, `cast`, or `addr` with no `move`
+     operand, and nothing reads `_t`. Repeats until fixpoint so dead overflow computations go too.
+     Never removes `call`, `alloc`, `regrow`, `del`, or assignments to named locals or projected
+     places. Keeps every `let`, and the translator gives unreferenced temporaries no storage
      (12.1).
    - Where a removed `check(overwrite: p)` stood between `_t = rvalue` and `p = move _t`, and
-     nothing else reads `_t`, it rewrites the two statements to `p = rvalue`, which is the direct
-     store that the direct path wrote in release mode. This fold applies in every mode.
-   - It then merges the continuation block of each removed check, the shift check included, into
-     the block of the check: rule V11 says that block has no other predecessor. It renumbers the
-     blocks in ascending order and rewrites every target of every terminator.
-   - It never touches `div_zero`, `div_overflow`, `alloc_count`, `enum`, `user` or `panic`.
-5. The verifier again.
-6. The translator (section 12).
+     nothing else reads `_t`, folds the two statements to `p = rvalue` in every mode.
+   - Merges the continuation block of each removed check into the block of the check (rule V11
+     gives that block one predecessor), renumbers blocks in ascending order, and rewrites targets.
+   - Never removes `div_zero`, `div_overflow`, `alloc_count`, `enum`, `user`, or `panic`.
+4. **The verifier again.**
+5. **The translator** (section 12).
 
-FIR changes at two points of this order, and `--fir-after=<pass>` (D14.1) names them: `lower`
-is the output of the lowering (section 9), and `build-mode` is the output of step 4.
-
-A **check elimination** pass can come later and needs no change to FIR: it proves a `check`
-false and replaces it by `goto`, such as the bounds check of `a[i]` inside
-`for (i = 0; i < 4; i++)`. It runs after the build-mode pass, because a fact learned on the
-continuation edge of a check holds only in the modes that keep that check (section 14).
+FIR changes at two points of this order, and `--fir-after=<pass>` (D14.1) names them: `lower` is
+the output of the lowering (section 9), and `build-mode` is the output of step 3.
 
 The **interpreter** `fir.interpreter` (`src/fort/fir/interpreter.ft`) runs FIR and changes none
 of it. It is the reference semantics of the ownership checks (`spec/ownership-design.md` 3), and
@@ -1788,7 +1163,8 @@ does not read the tree and it does not read the build mode.
   each aggregate operand into a `%tmp` slot (section 6).
 - `move p` reads the value into a register or a `%tmp` slot and zeroes `p` with `store ptr null`
   or `llvm.memset`. The translator writes a destination that can overlap `p` after the zeroing
-  (item 18, `notes/compiler.md` 6). A whole argument temporary can hold a move from disjoint storage.
+  (item 18, `notes/compiler.md` 6). A whole argument temporary can hold a move from disjoint
+  storage.
   An argument slot can serve more than one call. Each parameter's storage ends at its return
   (section 7).
   The translator writes a reused slot early only when it proves both conditions.
@@ -2135,29 +1511,23 @@ place. A place is **escaped** at a point of the function when one of these is tr
 - it contains a `deref`, or an index on a span or a `string`: it is storage that a pointer reaches.
 
 At a `call`, at every assignment or `del` whose place may overlap an escaped place, and at every
-`move` operand whose place may overlap an escaped place (5.5), an analysis must treat every escaped
-place that may overlap it as changed to an unknown state; a `call` changes every escaped place. A
-`del` also frees the storage its value designates, so it changes every escaped place that contains a
-`deref` or an index on a span or a `string`, as a `call` does. A use after free reads or writes dead
-storage, with the results of D10.9. D17.14 leaves use after free outside
-the ownership rules; an analysis that tracks views (T-190) needs this rule. The escape of a place is
-permanent for the rest of the function: FIR has no rule that ends it. That is a deliberate loss of
-precision, not an oversight: an address can be stored anywhere, and nothing in FIR says when the
-last copy of it dies. An analysis that tracks the state of an escaped place, such as the escaped
-state of the linear ownership analysis (T-182), takes that state from this definition. A place that
-is not escaped changes only through the statements that name it, which is what makes an analysis of
-locals exact.
+`move` operand whose place may overlap an escaped place (5.5), a conservative analysis treats
+overlapping escaped places according to its origin sets and callee summaries. A `del` or `regrow`
+retires its allocation origin and invalidates views borrowing that origin under the shallow view
+versus owner-destructive model (D5.9, D17.11, D17.14). A place that is not escaped changes only
+through the statements that name it, which makes intraprocedural tracking of non-escaped locals
+exact.
 
 An analysis must not derive a fact from the continuation edge of a `check` that a build mode
-removes (`overflow`, `shift`): the fact holds only in the modes that keep that check.
-Both modes keep `bounds` and `span` (D10.6).
-The emptiness pass proves each overwrite check in every mode (D17.11). The continuation
-edge of every other kind, and every edge of a `switch`, carries a fact that holds in every mode.
+removes (`overflow`, `shift`): the fact holds only in the modes that keep that check. Both modes
+keep `bounds`, `span`, `null`, `alloc_count`, `div_zero`, `div_overflow`, and `enum` (D10.6,
+D11.1). The continuation edge of those checks, and every edge of a `switch`, carries a fact that
+holds in every mode.
 
-The linear ownership analysis, the refinement of null states and the analysis of local views
-(T-182, T-188, T-190) are analyses of this kind. Each supplies a state for each place and a
-transfer function for each statement. The first analysis that needs a framework for the join at
-each block and the fixpoint of each loop builds it. FIR itself does not hold one.
+The unified modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`, and
+`src/fort/fir/summary.ft`, section 11) implements ownership, borrow-origin, nullability, sparse
+relational bounds, constant-trap detection, and Tarjan SCC summaries over `fir_flow` on concrete
+FIR before the build-mode pass (D19.8).
 
 ## 15. Extending the language
 

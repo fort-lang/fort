@@ -1,8 +1,16 @@
 # Ownership checks: a coarse and sound design
 
-Status: a design. The user ruled on its questions on 2026-10-23, and on assumption A8 on 2026-10-26
-(section 12). It adds no rule to fort. `decisions.md` and `grammar.md` win over it (D1.2). A rule of
-section 6 enters the language only through a decision of its own, in the order of section 11.
+**Status: Superseded (2026-12-21).** This Wave 2 design is superseded by the unified modular FIR
+static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`, `src/fort/fir/summary.ft`).
+The active rules live in `spec/decisions.md` (D5.1, D5.9, D6.7 to D6.9, D10.5 to D10.7, D17.9 to
+D17.14, D17.20 to D17.22, D19.8), `spec/memory-model.md`, `spec/type-system.md`, `spec/fir.md`,
+and `spec/toolchain.md`. The historical text below stays as a record only (including the historical
+A7 foreign-contract phrasing cited by D9.8 and D10.7).
+
+Status before 2026-12-21: a design. The user ruled on its questions on 2026-10-23, and on
+assumption A8 on 2026-10-26 (section 12). It adds no rule to fort. `decisions.md` and `grammar.md`
+win over it (D1.2). A rule of section 6 enters the language only through a decision of its own, in
+the order of section 11.
 
 **The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined." The
 ruling "no annotation" on Q2 stands (section 12). The decisions hold the rules (D10.6, D10.7, D10.9,
@@ -36,6 +44,7 @@ the language. It has five points, and this design applies each of them:
    - R11: a call keeps the empty facts through a pointer local that holds a `new` of this
      function, while no other pointer names the object and no call or store took a copy of the
      pointer: a fresh pointer local of D17.11.
+
    Amended 2026-11-07: the user ruled "Narrow premise 1". Before, the point had no exception, and a
    call killed each fact through a pointer, through a fresh pointer local too.
 2. A borrow of an owner that goes anywhere other than a view local pins the owner. That covers a

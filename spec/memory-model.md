@@ -8,14 +8,16 @@ disagrees with `decisions.md` or `grammar.md`, they win and this document has a 
 mutability are specified in `type-system.md`; build modes and the runtime in
 `toolchain.md`.
 
-**The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined."
-This document states the end state of that ruling: dead storage and frame storage (D10.9), the
-zero bytes of a local, of a global, of an emptied place and of an element of `regrow` (D10.1), the
-runtime errors `null dereference`, `null call` and `invalid
-release` (D10.6), the allocator of the runtime (D10.3), `regrow` (D12.2), and no option that removes
-a check (D10.6). The compiler writes the zero bytes of a local on the stack now (`fir.md` 7). The
-runtime implements its allocator, the dead storage of an allocation and the `invalid release` of
-a `del`. The compiler and the runtime implement the other rules in later changes.
+**The state since 2026-12-21.** A fort program has no undefined behavior (D10.7). The unified
+modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`,
+`src/fort/fir/summary.ft`; D17.11, D19.8) enforces ownership, shallow-view lifetime safety, frame
+escape, definite-`Null` rejection, `{Foreign}` `del` rejection, and sparse relational bounds checks
+at compile time with zero `'a` lifetime annotations, zero report-only flags, and zero heuristic
+work cutoffs, giving identical verdicts in `--check`, checked, and `--release` modes. Dead storage
+(`std.heap`, D10.9) stays active as a transitional zero-UB runtime bridge until the unified static
+analysis replaces Wave 2 enforcement in default builds, after which dead storage retires. The zero
+bytes of locals, globals, emptied places, and `regrow` elements (D10.1), runtime checks for
+dynamic OOB and `MaybeNull` sites (D10.6), and `regrow` (D12.2) remain in force.
 
 ## 1. Memory regions
 
@@ -154,13 +156,15 @@ indirection (`*p`, `p->f`, `s[i]`) needs that level to be mutable, because the s
 to everyone else who holds the pointer or span (D17.6). A zero operand is a no-op, so
 `del(buf); del(buf);` frees once (D17.9). On an rvalue operand `del` only frees.
 
-The storage of the allocation is dead after the `del` (D10.9, section 8). A use of a local owner
-after its `del` is a compile error (D17.21). A use of an owner that is no local owner after its
-`del` reads the zero value, so a dereference of it is the runtime error `null dereference` and an
-index of it is the index error (D10.6). A `del` of a pointer that is not `null` and is no start of a
-live allocation of the runtime is the runtime error `invalid release` (D10.9). Such a pointer is an
-interior pointer, a pointer to dead storage, or an address that C gave. So a second `del` of one
-allocation through a copy of its owner is this error.
+The storage of the allocation ends at `del`. A use of a tracked owner after its `del` or `move`,
+a double `del` on an already freed allocation origin, or a use of a view that borrows the freed
+allocation is a compile error (D17.11, D17.14, D17.21). A `del` of a pointer whose origin set
+contains `{Foreign}` (for example, an `own` result of an `extern fn` such as `malloc`) is a
+compile error (D17.9, D17.13). While D10.9 dead storage remains active as a transitional runtime
+bridge, the runtime also rejects any non-null pointer that starts no live allocation with
+`invalid release` (D10.9). For a non-local owner whose vacated state is not proved statically, a
+read observes the zero value: definite-`Null` dereference is a compile error (D10.5), `MaybeNull`
+dereference is `null dereference` (D10.6), and an index fails bounds because `.len` is 0.
 
 | Operand                                            | Effect                                      |
 |----------------------------------------------------|---------------------------------------------|
@@ -172,7 +176,8 @@ allocation through a copy of its owner is this error.
 | an `own` rvalue: a call result, `move(x)`, a cast  | frees; there is nothing to empty            |
 | `null` (the literal adopts `void* own`)            | no-op (D17.9)                               |
 | a zero span or string                              | no-op                                       |
-| an operand, not zero, that starts no allocation    | runtime error: `invalid release` (D10.9)    |
+| an operand carrying `{Foreign}` origin (`extern` `own`) | compile error (D17.9, D17.13)          |
+| an operand, not zero, that starts no allocation    | `invalid release` (transitional, D10.9)     |
 | `T*`, `T@`, `string`, `void*` without `own`        | error: a view, not an `own` type            |
 | a sub-span `s[lo..hi]` or `s[..]`, a `.ptr`        | error: taking a span and `.ptr` yield views |
 | `&local`, a literal                                | error: not an `own` type                    |
@@ -231,7 +236,7 @@ extern fn free(void* own p) void;
 void mut* own blob = malloc(16);     // not zeroed: C did not clear it
 free(move(blob));                    // C releases what C gave; blob == null afterwards
 void mut* own other = malloc(16);
-del(other);                          // runtime error: invalid release (D10.9)
+del(other);                          // compile error: del on {Foreign} origin (D17.9)
 node mut* own q = new(node);
 free(cast(move(q), void* own));      // the trusted premise: free gets storage of new (D10.7)
 ```
@@ -307,11 +312,11 @@ fn take(node* own@ view, node* own mut@ slots, node mut* own mut@ all) void {
 
 A range `for` lends its collection storage for the whole loop (D7.5, D17.10).
 The loop reads a span or string header once at entry, including its pointer and length.
-The checker refuses `del`, assignment, and `move` of the collection or containing storage inside
-its body. This rule also applies through aliases. The checker permits a fort call or another
-ownership operation only when it proves that the operation preserves the collection storage.
-Element writes remain legal if they do not invalidate the collection storage.
-A loop that changes its collection storage uses `while`.
+The unified FIR ownership and SCC summary passes refuse `del`, `regrow`, assignment, and `move` of
+the collection or containing storage inside its body, including through aliases. A fort call is
+permitted when its SCC summary proves that it preserves the collection spine, and refused when it
+can invalidate that spine (D17.10). Element writes remain legal if they do not invalidate the
+collection storage. A loop that changes its collection storage uses `while`.
 
 Structs and fixed arrays that contain an `own` reference by value are owning aggregates: they
 are moved like `own` references, returned from a local by an implicit move, and never `del`ed,
@@ -515,58 +520,31 @@ three things for ownership, and it checks two more at compile time, with the use
   zero span, which gives the result of `new(T, n)`, or its `.ptr` is the start of a live allocation
   of the runtime. Each other operand is the runtime error `invalid release` (D10.9). A count `n`
   below `s.len` is a runtime error in both build modes.
-- **The overwrite check.** Every store into an lvalue of `own` reference type, a declaration
-  included, is legal only when the compiler proves, inside the function, that the lvalue holds the
-  zero value at the store (D17.11). The compiler tests the store after the right-hand side.
-  Otherwise the store is a compile error at the assignment's `=`, or at the declared name of a
-  declaration: `overwriting owned value: cannot prove '<place>' is empty here`, with the note
-  `del or move '<place>' before this store`. The previous allocation would otherwise leak.
-  Checked and release builds give the same verdict, and no build emits a runtime check for it.
-  The proof is the forward must-empty analysis of D17.11 over the FIR of the function
-  (`fir.md` 11). It tracks locals, globals, their fixed field paths, field paths through a
-  pointer local whose address the function does not take, parameters included, and elements
-  whose index is a constant or such a local. A store of an `own` reference into any other place
-  is always an error. An `own` field through a parameter needs
-  `del` or `move` first, because its entry value is unknown. `del` and `move` leave zero behind,
-  so for locals `v`, `a` and `b`, `del(v.data); v.data = new(...)`, `a = move(b)` after
-  `move(a)`, and a store into a local that holds `{}` or `null` all pass. A test against `null`
-  makes the place that it tests empty on the edge where it finds `null`, until a kill rule of
-  D17.11 applies, so `if (l->head == null) { l->head = new(node); }` passes (gen rule 6). The slot
-  of an owning local is zeroed once on entry, so a declaration in a loop whose body does not `del`
-  or `move` the local is an error: the back edge brings a live value to the declaration.
-  A store of a whole value of an owning aggregate is legal only when the compiler proves that each
-  `own` reference in the fixed storage of its destination holds the zero value at the store, with
-  the same facts. A declaration passes, because the storage of a local whose scope starts holds no
-  allocation. The compiler first reports each such store that it cannot prove and accepts the
-  program; a later change makes each such store a compile error (D17.11).
-- **The leak rule (D17.20).** A named local of `own` reference type at the end of its scope, and
-  such a parameter or temporary at a `return`, must hold the zero value. So must each owner in the
-  fixed storage of such a local of an owning aggregate type (D17.7), and the error names the first
-  owner that the compiler does not prove, such as `b.data` or `v[0]`. The compiler proves it
-  with the facts of the overwrite check. Otherwise the exit is a compile error, because the
-  allocation can leak: `leak: cannot prove '<place>' is empty at this exit`, with the note
-  `del or move '<place>' before this exit`. The error stands at the closing brace, or at the
-  `return`, `break` or `continue` that leaves the scope. `del(p)` of a `T* own`, where `T` holds
-  owners in its fixed storage, needs each owner of `*p` proved empty:
-  `leak: cannot prove '<place>' is empty before this del`, at the `del` keyword, with the note
-  `move '<place>' into a local and del it first`. A `cast` that carries `own` from
-  `T* own` to another pointee type needs the same proof, and its error ends `before this cast`.
-  `<place>` is source text, such as `p->items`, and never names a FIR local. The owners of `*p`
-  are tracked only through a pointer local that is not memory (D17.11), so such a `del` or `cast`
-  of any other operand is an error, unless the compiler proves `p` itself empty: a `del` or such a
-  `cast` of the zero value frees nothing, so it needs no proof of the owners of `*p`, as after
-  `move(p)`, after `del(p)` and in the arm where a test finds `p` null (D17.20). `del` fixes a leak
-  at an exit, and it does nothing on an empty owner (D17.9). For a `del(p)` whose `*p` can hold
-  live owners, the fix moves each inner owner into a local first. A span whose elements hold
-  owners ends through `del(s, d)` (D17.9): the compiler moves each element into the drop `d`, a
-  release-only fort function, and then frees the storage, so the leak rule needs no proof for the
-  owners of the elements. A `del(s)` of such a span with one operand needs no proof either, and it
-  leaks what the elements hold; `--span-del-report` lists it until it is an error. A `cast` of
-  such a span to another element type is an error. A span local of `own` type still needs the
-  zero value at an exit. An
-  exit that the compiler cannot prove is a compile error. The compiler first reports each `del` and
-  each `cast` that it cannot prove and accepts the program; a later change makes each such site a
-  compile error (D17.20).
+- **The overwrite check (O-store, D17.11).** Every store into an `own` reference lvalue or whole
+  store of an owning aggregate, declarations included, is legal only when the FIR ownership pass
+  proves that every owner slot in the destination holds `Empty` after right-hand side effects
+  (D6.3). Otherwise the store is a compile error at `=` (or at the declared name): `overwriting
+  owned value: cannot prove '<place>' is empty here`, with the note `del or move '<place>' before
+  this store`. Checked, `--release`, and `--check` give the same verdict, with zero report-only
+  flags and no runtime overwrite check.
+- **The leak rule (O-end and O-del, D17.20, D17.9).** Every named local at scope end (`dead`) and
+  every parameter or temporary at `return` must hold `Empty` in all its fixed-storage owner slots
+  (O-end), or exit fails with `leak: cannot prove '<place>' is empty at this exit`. Every `del(p)`
+  or `own` `cast` of a `T* own` where `T` contains inner owners must prove each inner owner `Empty`
+  or `p` itself `Empty` (O-del), or fail with `leak: cannot prove '<place>' is empty before this
+  del` (or `before this cast`). A span of owners ends through `del(s, d)` where `d` is release-only
+  (D17.9); 1-arg `del(s)` on a span of owners and `del` on a `{Foreign}` origin are compile errors
+  with zero report-only flags. Cycles of owners, owning globals, and allocations held on `exit`,
+  `panic`, failed `assert`, or runtime-error paths remain defined leaks (D10.7).
+- **Use after move or del, borrow lifetime, and nullability (O-use, O-borrow, O-null).** Reading a
+  vacated owner slot or executing double `del` is a compile error (D17.21). Under the shallow view
+  model (D5.9), non-owning scalar and view aliasing stays legal with zero `'a` lifetime annotations;
+  only owner-destructive operations (`del`, `regrow`, vacating or replacing an owning slot, or
+  ending a frame) invalidate views borrowing that origin (D6.7, D17.11, D17.14). Using a view after
+  such an operation, returning `&local` or a local-array span, or making an aliased
+  owner-destructive call (such as `strbuf.append(&b, strbuf.view(&b))`) is a compile error.
+  Reachable definite-`Null` dereferences and indirect calls are compile errors (D10.5); `MaybeNull`
+  sites keep runtime `chk_null` checks (D10.6), and `NonNull` checks elide (D19.8).
 
 ```fort
 u8 mut@ own mut buf = new(u8, 4);
@@ -577,27 +555,33 @@ u8 mut@ own other = move(buf);       // buf is {null, 0} again
 buf = move(other);                   // fine
 list mut l = {};
 l.head = new(node);                  // fine: zero-initialized field
-l = list{};                          // reported, later an error: l.head can hold a node (D17.11)
+l = list{};                          // error: l.head can hold a node (D17.11)
 ```
 
-What the compiler does not track (D10.7, D17.14): a view, or a copy of an `own` value made before a
-`move` or `del`, that is used after the allocation was freed; and an `own` value that is never freed
-(a leak), outside the leak rule of D17.20. Each has a defined result. The first reads or writes dead
-storage (D10.9, section 8). The second is a defined leak (D10.7). A `del` of an `extern` result that
-is not the start of an allocation of the runtime is the runtime error `invalid release` (D10.9). The
-compile-time (linear) check that would make the other leaks and the other uses after `move` errors
-is deferred (D15). `move` and `del` zero what they take. So a use of an owner that is no local owner
-after its `move` or `del` reads the zero value, and a dereference of it is the runtime error `null
-dereference` (D10.6). The use rule of D17.21 covers a use of a local owner after its `move` or
-`del`: a use of such a local owner that a `move`, a `del` or a call can have vacated is a compile
-error.
+### 2.6 Static ownership, borrow, and bounds analysis
 
-### 2.6 Static ownership proof
+D17.22 and `spec/ownership-proof.md` are superseded (`fc0587c05`). Static memory and bounds safety
+are enforced by three modular FIR passes before the build-mode pass (`fir.md` 11, D19.8), with
+zero `'a` lifetime annotations, zero report-only flags, zero heuristic work cutoffs, and identical
+verdicts in `--check`, checked, and `--release` modes:
 
-D17.22 defines the target for static ownership enforcement.
-[`ownership-proof.md`](ownership-proof.md) specifies the operations and their proof obligations.
-The proof follows references through calls, fields, arrays, and aliases. It uses no lifetime
-annotations. Until default enforcement lands, unselected builds retain the existing owner rules.
+- **Ownership, borrow-origin, and null pass (`src/fort/fir/owner.ft`, D17.11).** Runs a finite
+  monotone lattice over `fir_flow` using recency abstraction per `alloc<T>` site `a`: `Current(a)`
+  (singleton, strong updates and strong kills) and `Prior(a)` (summary, weak updates and weak
+  `MaybeFreed` kills). Tracks origin sets `{Static, Current(a), Prior(a), Local(x), Param(k),
+  ParamField(k, path), Global(sym), Foreign, Forged}`, owner-slot states `{Empty, Live, Moved,
+  Freed, MaybeFreed}`, frame states `{Live, Ended}`, and nullability `{Null, NonNull, MaybeNull}`.
+  Reports UAF at use sites (never `del`-site pinning), applies callee non-escape summaries, and
+  separates container spine fields from owned element allocations.
+- **Sparse relational OOB and constant-trap pass (`src/fort/fir/bounds.ft`, D6.8, D6.9, D19.8).**
+  Combines non-relational `i128` intervals with a sparse tracked-length difference domain
+  (`x - y <= c`, `K <= 64`, `L <= 16`, 1-hop propagation, 2-step widening). Enforces Rules C1
+  (dominated OOB) and C2 (unguarded `i <= len` counted loop), sets `proved_safe` for check elision,
+  and rejects path-constant `div_zero`, `div_overflow`, `shift`, `overflow`, and `enum` traps.
+- **Modular bottom-up SCC summaries (`src/fort/fir/summary.ft`, D17.11, D9.11).** Computes Tarjan
+  SCC summaries (`ret_origins`, `out_param_origins`, `param_field_effects`, `global_effects`,
+  `may_abort_only`), persists them in `summaries/ownership`, generalizes D17.10 range-loop checks,
+  rejects aliased owner-destructive calls, and takes conservative unions for D3.10 indirect calls.
 
 ## 3. Pointers
 
@@ -650,14 +634,16 @@ del(w);                              // error: cannot del 'w': not an own type (
 del(o);                              // o == null; w points at dead storage (D10.9)
 ```
 
-`null` is the zero pointer and function-pointer value (D10.5). A dereference of `null` is the
-runtime error `null dereference`, and a call of a null function pointer is the runtime error `null
-call`, each in both build modes (D10.5, D10.6). Each evaluation of a place that goes through a null
-pointer is `null dereference`: a load, a store, an `&`, a span expression, a `move` and a `del` of
-such a place, also when the operation reads no storage, as `&p->f`. A pointer that outlives its
-storage points at dead storage. A read through it gives the value that the storage held last, a
-write through it changes only dead storage, and each can stop the program with a memory fault.
-Neither reads or changes a live object (D10.9, section 8).
+`null` is the zero pointer and function-pointer value (D10.5). A reachable dereference or indirect
+call through a definite-`Null` value is a compile error in all build modes (D10.5). A dereference
+through a `MaybeNull` pointer is the runtime error `null dereference`, and a call through a
+`MaybeNull` function pointer is the runtime error `null call`, each in both build modes (D10.6);
+checks proved `NonNull` elide (D19.8). Each evaluation of a place that goes through a null pointer
+is `null dereference`: a load, a store, an `&`, a span expression, a `move` and a `del` of such a
+place, also when the operation reads no storage, as `&p->f`. Using a pointer after its allocation
+or frame ends is a compile error in checked fort code (D6.7, D17.11); while D10.9 dead storage
+remains active as a transitional runtime bridge, an unrejected dead-storage access keeps the defined
+results of section 8.2.
 
 A `cast` gives a pointer only from another pointer (D3.14). No cast takes an integer to a pointer
 or a `void*`, no cast takes a `void*` to a typed pointer, and no cast makes the pointee larger.
@@ -1023,15 +1009,21 @@ the offending values of the failing check, written as signed decimals.
 Notes:
 
 - Index and span checks compare unsigned: a signed index is sign-extended and a negative value
-  becomes a huge unsigned number that fails the single comparison (D6.8). A constant index out of
-  range for a fixed array is a compile error instead (D6.8). `p[lo..hi]` on a pointer is never
-  checked. D6.9 lists its allowed uses.
+  becomes a huge unsigned number that fails the single comparison (D6.8). Constant out-of-range
+  indices and separate constant `lo`/`hi` bounds (`0 <= lo <= hi <= len`) on fixed arrays, string
+  literals, `{}`, and constant `new(T, K)` are compile errors (D6.8, D6.9). The FIR sparse
+  relational bounds pass rejects reachable definite out-of-bounds accesses (Rule C1 dominated OOB
+  and Rule C2 unguarded `i <= len` counted loop) and path-constant `div_zero`, `div_overflow`,
+  `shift`, `overflow`, and `enum` traps as compile errors identically in `--check`, checked, and
+  `--release`, and marks proved-safe `bounds` and `span` checks `proved_safe` for elision (D19.8).
+  `p[lo..hi]` on a pointer is never checked; D6.9 lists its allowed uses.
 - The check of `null` stands before each evaluation of a place that goes through a pointer, and
-  before each call through a function value (D10.5, D10.6; `fir.md` 8). A load, a store, an `&`, a
-  span expression, a `move` and a `del` of such a place take it, also when the operation reads no
-  storage, as `&p->f`. An index of a span or a string takes no check of `null`: a header whose
-  pointer is `null` is the zero value, whose length is 0, so its index check fails. A `del` of
-  `null` has no effect and is no error (D17.9).
+  before each call through a function value (D10.5, D10.6; `fir.md` 8). Reachable definite-`Null`
+  sites are compile errors (D10.5); `NonNull` checks elide (D19.8); `MaybeNull` sites trap at run
+  time. A load, a store, an `&`, a span expression, a `move` and a `del` of such a place take it,
+  also when the operation reads no storage, as `&p->f`. An index of a span or a string takes no
+  check of `null`: a header whose pointer is `null` is the zero value, whose length is 0, so its
+  index check fails. A `del` of `null` has no effect and is no error (D17.9).
 - The runtime makes four groups of tests inside its entries, with no branch in the caller (D19.6):
   the size and the storage of a `new`, the five tests of a `regrow` (D12.2), the storage of the
   frame storage of a run, and the `invalid release` of a `del`. The test of `invalid release` is
@@ -1047,9 +1039,9 @@ Notes:
 - Division checks apply at every width and in both modes (D6.13, D11.3).
 - `assert` is active in both modes; its message carries the source text of the argument (D12.2).
 - The overwrite check guards every store into an lvalue of `own` reference type, a declaration
-  included, and every store of a whole value of an owning aggregate, which it reports and does not
-  refuse until a later change (D17.11, section 2.5). `move` and `del` have no overwrite check. It
-  is a compile-time check in every build mode, and no build emits a runtime check for it.
+  included, and every whole store of an owning aggregate (D17.11, section 2.5). `move` and `del`
+  have no overwrite check. Every ownership obligation is a compile-time error in every build mode,
+  with zero report-only flags and no runtime check for stores.
 - The `noreturn` guard is `call void @llvm.trap()` followed by `unreachable`, emitted after the
   body of a `noreturn` function and after every call to one (D8.5, D19.7). It is reachable only
   when an `extern` declared `noreturn` returns anyway. Linux x86-64 raises SIGILL.
@@ -1145,37 +1137,53 @@ error (section 7), the trap of a `noreturn` function (section 6), one of the res
 for an access to dead storage, or the memory fault of D10.8 when the stack cannot hold a frame. One
 premise stays outside the guarantee: the trusted premise (section 8.3).
 
-### 8.1 The defined results
+### 8.1 The defined results and static-versus-runtime boundaries
 
 An earlier text of this section listed cases of undefined behavior. Each case has a defined result
+(D10.7). The table below specifies the exact boundary between static compile-time enforcement,
+conservative static rejection, runtime checks, and the FFI trust boundary (D5.1, D5.9, D6.7 to
+D6.9, D10.5 to D10.7, D17.9 to D17.14, D17.20, D17.21, D19.8):
+
+| Error category / sub-case                    | Enforcement       | Mechanism / Rule              |
+|----------------------------------------------|-------------------|-------------------------------|
+| UAF: use-after-`del`/move, double-`del`      | Static (error)    | `fir/owner.ft` (D17.21)       |
+| UAF: view after `del`/`regrow`/owner-replace | Static (error)    | `owner.ft`, `summary.ft`      |
+| UAF: escaping `&local`, local span, `defer`  | Static (error)    | `fir/owner.ft` (D6.7, D7.8)   |
+| UAF: dynamic-index pool (`pool[i]`/`[j]`)    | Static (conserv.) | `fir/owner.ft` (D17.14)       |
+| UAF: loop-allocated graph (`Prior(a)`)       | Static (conserv.) | Recency `Prior(a)` (D17.11)   |
+| UAF: runtime-selected indirect call          | Static (conserv.) | `D3.10` summary union (D17.14)|
+| UAF: opaque C/FFI or C-forged `own` pointer  | Trust boundary    | `import extern;` (D9.8, D10.7)|
+| `del` on `{Foreign}` origin (`extern` `own`) | Static (error)    | `fir/owner.ft` (D17.9, D17.13)|
+| Mutability: write via non-`mut` / `T*` / `T@`| Static (error)    | `check.ft` (D5.1 to D5.9)     |
+| Mutability: unused level-0 `mut` (`$if`)     | Static (error)    | `check.ft`, `check_stmt.ft`   |
+| Mutability: range-loop / aliased owner call  | Static (error)    | `owner.ft`, `summary.ft`      |
+| Leaks: overwrite, whole-store, scope, shallow| Static (error)    | `fir/owner.ft` (D17.11,D17.20)|
+| Leaks: 1-arg span-of-owners `del`            | Static (error)    | `fir/owner.ft` (D17.9)        |
+| Leaks: cycles, globals, `exit`/abort paths   | Defined leak      | Retained until exit (D10.7)   |
+| OOB: const index/span (`T[N]`,`"s"`,`{}`,new)| Static (error)    | `check.ft` (D6.8, D6.9)       |
+| OOB: dominated (C1) and `i <= len` loop (C2) | Static (error)    | `fir/bounds.ft` (D6.8, D19.8) |
+| OOB: dynamic-input, heap, non-linear index   | Runtime (trap)    | `chk_bounds`, `chk_span`      |
+| Null: definite-`Null` deref or indirect call | Static (error)    | `fir/owner.ft` (D10.5)        |
+| Null: `MaybeNull` deref or indirect call     | Runtime (trap)    | `chk_null` (D10.5, D10.6)     |
+| Arith/Enum: path-constant trap               | Static (error)    | `fir/bounds.ft` (D10.6, D19.8)|
+| Arith/Enum: dynamic `/0`, overflow, shift    | Runtime (by mode) | `chk_div_*`, `chk_overflow`   |
+| Alloc: dynamic `regrow`, OOM, stack overflow | Runtime           | `rt.regrow`, `probe-stack`    |
+| Assertions, panics, runtime library contracts| Runtime           | `assert`, `panic`, `from_cbuf`|
+
+Why runtime-only boundaries remain runtime checks: deciding dynamic-input, heap-stored, or
+non-linear OOB indices, `MaybeNull` dereferences, dynamic arithmetic/enum traps, dynamic `regrow`
+counts, host memory/stack limits, and `assert`/`panic` predicates reduces to the Halting Problem
+or depends on runtime data outside program state (Rice's Theorem). Conservative static rejection
+eliminates runtime UB on undecidable alias shapes (dynamic-index pools, loop-allocated `Prior(a)`
+graphs, and indirect calls) without adding `'a` lifetime annotations; use arenas or integer indices
+where pool disambiguation is required. Non-owning scalar and view aliasing stays legal (D5.9).
+
+For an owner in non-local storage whose vacated state is not proved statically (such as a global,
+`p->next`, or `kids[i]`), `move` and `del` leave the zero value (D17.6). Each use has one result
 (D10.7):
 
-| Case                                                            | Defined result      | Rule   |
-|-----------------------------------------------------------------|---------------------|--------|
-| a view or a copy, used after the `del` of its allocation        | dead storage        | D10.9  |
-| a pointer to a local, used after its scope or after its run     | dead storage        | D10.9  |
-| a dereference of `null`                                         | `null dereference`  | D10.6  |
-| a call of a null function pointer                               | `null call`         | D10.6  |
-| an owner that is no local owner, used after its `move` or `del` | the zero value      | D17.6  |
-| a `del` or a `regrow` of no start of a live allocation          | `invalid release`   | D10.9  |
-| a data race                                                     | cannot occur        | D9.8   |
-| an index or a span expression out of range                      | a runtime error     | D10.6  |
-| `p[lo..hi]` beyond the object                                   | the trusted premise | D6.9   |
-| a store over an owner that is not empty, a whole store          | a compile error     | D17.11 |
-| a leak of a local owner, a shallow `del`                        | a compile error     | D17.20 |
-| a `del` of a span of owners with one operand                    | a compile error     | D17.9  |
-| a local owner, used after its `move` or `del`                   | a compile error     | D17.21 |
-
-The first row is a use of a view, or of a copy made before a `move` or `del`, after the `del` of the
-allocation or after the `regrow` that released it (D12.2, D17.14). A span of a local array that a
-function returns or stores is the span form of the second row (section 4.3). Each entry of the block
-that declares a named local starts a new local, so a pointer to the local of an earlier entry points
-at dead storage. An owner that is no local owner is an owner in a global, a place through a pointer
-such as `p->next`, or an element of a span such as `kids[i]` (D17.21). After its `move` or its `del`
-the place holds the zero value (D17.6), and each use reads that value. Each use has one result
-(D10.7):
-
-- a dereference of it is the runtime error `null dereference` (D10.6);
+- a dereference of it is a compile error when proved definite `Null` (D10.5), or the runtime error
+  `null dereference` when `MaybeNull` (D10.6);
 - an index of it is the index error, and a span expression of it with a bound above 0 is the span
   error, because its `.len` is 0 (D10.6);
 - its `.len` is 0, and its `.ptr` is `null`;
@@ -1186,10 +1194,9 @@ the place holds the zero value (D17.6), and each use reads that value. Each use 
 
 No owner is a function pointer (D17.1), so no call goes through an owner. A `move` of an owning
 aggregate leaves the zero value in each field (D17.6), so a call through a function-pointer field of
-that aggregate is the runtime error `null call` (D10.6). A second `del` through one reference has no
-effect (D17.9), and a second `del` through a copy is `invalid release` (D10.9). `del` of a view, a
-sub-span, a `.ptr`, the address of a local or a literal is a compile error (D17.9), and no cast adds
-`own` to such a value (D3.14).
+that aggregate is a compile error when definite `Null` (D10.5) or `null call` when `MaybeNull`
+(D10.6). `del` of a view, a sub-span, a `.ptr`, the address of a local, a literal, or a `{Foreign}`
+origin pointer is a compile error (D17.9), and no cast adds `own` to such a value (D3.14).
 
 A fort program has one thread: no trusted module declares a C function that starts a thread, and the
 lint of D9.8 reports a declaration of `pthread_create`, `clone`, `clone3`, `thrd_create` or `vfork`.
@@ -1199,39 +1206,48 @@ time to its caller, or it ends the process. No row makes a declaration of `setjm
 `sigsetjmp`, `__sigsetjmp`, `getcontext`, `longjmp`, `_longjmp`, `siglongjmp`, `setcontext` or
 `swapcontext` legal. The lint of D9.8 reports each one (D9.8, "Calls from C"). Only `str.from_cstr`
 and `rt.args_init` can write `p[lo..hi]` (D6.9), and only a trusted module calls them, with a call
-row (D9.8), so a span beyond the object is a case of the trusted premise. The compile errors are the
-four obligations of D17.11, which the type of a place selects: what the compiler cannot prove is an
-error. The compiler has no option that removes a check (D10.6).
+row (D9.8), so a span beyond the object is a case of the trusted premise. The compiler has no option
+that removes an unproved check (D10.6), while proved-safe `bounds`, `span`, and `null` checks elide
+in `fir_passes` (D19.8).
 
 ```fort
 i32 mut@ own a = new(i32, 4);
 i32@ v = a;                          // a view
 del(a);
-i32 x = v[0];                        // reads dead storage, or stops with a memory fault
-node* q = null;
-i32 y = q->value;                    // runtime error: null dereference
-fn () void f = null;
-f();                                 // runtime error: null call
+i32 x = v[0];                        // compile error: view used after del (D17.11)
+node* q = find(k);                   // MaybeNull at run time
+i32 y = q->value;                    // runtime error if null: null dereference (D10.6)
+node* z = null;
+i32 w = z->value;                    // compile error: definite-Null dereference (D10.5)
 ```
 
-### 8.2 Dead storage
+### 8.2 Dead storage (transitional)
 
-The storage of an allocation is dead after its `del` (D10.3) and after its `regrow` (D12.2). The
-storage of a local in frame storage is dead after the end of the scope of the local, and each frame
-storage of a run is dead after the run returns (section 1). Each entry of the block that declares a
-named local starts a new local, with new storage. The storage of a global and the storage of a
-string literal are never dead. Storage of C is no dead storage: it is storage that a call of C gave
-and that the runtime does not hold as an allocation or as frame storage. No rule of this section
-gives the result of an access to storage of C after C, the system or another process released it.
-A function of a trusted module gives fort code no pointer, no span and no string to storage of C
-that one of the three can release or change while fort code holds the value, or its row says why
-none of them does (D9.8). The rule holds at any depth: it covers each pointer, each span and each
-string to storage of C that fort code loads through the value. So an access of fort code to
-storage of C that one of the three released shows a row that is wrong or absent, which is case 1
-of the trusted premise (section 8.3). A function of a trusted module gives its caller no function
-pointer that C gave, and no value through which fort code can load one, at any depth. The rule holds
-also for a function pointer that C stores, or gives to a fort function, in a call that the function
-makes. No row makes such a value legal (D9.8). Six rules hold for dead storage (D10.9):
+D10.9 dead storage (`std.heap`) is a **transitional** zero-UB runtime bridge while the unified
+modular FIR static analysis replaces Wave 2 enforcement in default builds. Once static UAF and
+frame-escape enforcement land in default builds, dead storage is scheduled for retirement in favor
+of standard `libc` allocation with `std.rt.live_bytes()` accounting.
+
+While this bridge remains active, the storage of an allocation is dead after its `del` (D10.3) and
+after its `regrow` (D12.2). The storage of a local in frame storage is dead after the end of the
+scope of the local, and each frame storage of a run is dead after the run returns (section 1). Each
+entry of the block that declares a named local starts a new local, with new storage. The storage of
+a global and the storage of a string literal are never dead.
+
+**Storage of C.** Storage of C is no dead storage: it is storage that a call of C gave and that the
+runtime does not hold as an allocation or as frame storage. No rule of this section gives the
+result of an access to storage of C after C, the system or another process released it. Three rules
+govern storage of C in a trusted module (D9.8). First, a function of a trusted module gives fort
+code no pointer, no span, and no string to storage of C that C, the system, or another process can
+release or change while fort code holds the value, unless its audit row states why none of them
+does. Second, this rule holds at any depth: it covers every pointer, span, and string to storage of
+C that fort code loads through the value. An access of fort code to released storage of C shows a
+wrong or absent row, which is case 1 of the trusted premise (section 8.3). Third, a function of a
+trusted module gives its caller no function pointer that C gave, and no value through which fort
+code can load one, at any depth, including a function pointer that C stores or passes to a fort
+function during a call. No row makes such a value legal (D9.8).
+
+While D10.9 remains active, six rules hold for dead storage (D10.9):
 
 1. The runtime never gives dead storage to another object. No later allocation, frame storage,
    global or allocation of C takes an address of it: the runtime keeps the address range reserved.
@@ -1282,16 +1298,16 @@ view of an allocation, used after the `del`:
 node mut* own n = new(node);
 node* v = n;            // a view
 del(n);
-i32 x = v->value;       // reads dead storage, or stops with a memory fault.
-                        // It never reads or changes a live object.
+i32 x = v->value;       // compile error (D17.11); transitional bridge reads dead storage
 ```
 
-A pointer to a local, used after the run returns:
+A pointer to a local, used after the run returns (compile error under D6.7; dead storage during the
+transitional bridge):
 
 ```fort
 fn bad() i32* {
     i32 x = 5;
-    return &x;          // `x` is in frame storage; the result points at dead storage
+    return &x;          // compile error (D6.7); transitional bridge points at dead storage
 }
 ```
 

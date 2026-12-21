@@ -1,7 +1,13 @@
 # Static ownership proof
 
-D17.22 gives the rule. This document specifies the inputs and obligations of the proof.
-It does not specify a language extension or a new runtime representation.
+**Status: Superseded (2026-12-21).** D17.22 and this document are superseded after the un-wired
+Wave 3 proof engine was reverted (`fc0587c05`). The active static analysis specification lives in
+`spec/decisions.md` (D5.1, D5.9, D6.7 to D6.9, D10.5 to D10.7, D17.9 to D17.14, D17.20 to D17.22,
+D19.8), `spec/memory-model.md`, `spec/type-system.md`, `spec/fir.md`, and `spec/toolchain.md`.
+The historical text below stays as a record only.
+
+D17.22 gave the superseded rule. This document specified the inputs and obligations of the proof.
+It did not specify a language extension or a new runtime representation.
 
 ## 1. State
 
@@ -101,8 +107,9 @@ the owner in transit is subject to the same obligation as an owning slot.
 At normal process exit, after runtime cleanup, check the executable's globals and active fort
 frames. The emitted entry and `std.rt.exit` call `std.rt.shutdown` at their normal exit boundary.
 Shutdown flushes output, then releases the runtime's owning argument header. No remaining fort
-allocation can require release. Proved abort ends the path without a cleanup obligation. A possible normal exit still requires cleanup when the call cannot return to
-its caller. An unresolved outcome supplies no evidence that a continuation is unreachable.
+allocation can require release. Proved abort ends the path without a cleanup obligation. A
+possible normal exit still requires cleanup when the call cannot return to its caller. An
+unresolved outcome supplies no evidence that a continuation is unreachable.
 
 A library summary describes its global state at each call. It can retain owners after a call.
 Its explicit cleanup must empty the owning globals from the supported library states. A foreign
