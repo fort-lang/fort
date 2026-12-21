@@ -5,22 +5,18 @@ diagnostics, runtime, code generation contract and test conventions for v1. It i
 together with D9.10, D9.11, D10, D11, D12, D18 and the run-time side of D17. Where it disagrees with
 `decisions.md` or `grammar.md`, those files win (D1.2).
 
-**The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined." A
-fort program has no undefined behavior (D10.7). Sections 1 to 3 state the end state of that ruling:
-the compiler has no option that removes a check (D10.6, D14.1).
-Bootstrap-0 is frozen, and it keeps its option (D10.6). Sections 5 and
-6 describe the runtime and the IR of that date. Later changes of the compiler and the runtime bring
-three points to them: the check of `null` (D10.6), frame storage (D10.9, D19.4) and the
-release-only bit in `summaries/` (D9.11). Sections 2.2, 5.1 and 5.2, and item 10 of section 6,
-name each point where it applies. The allocator of the runtime (D10.3, D10.9) and the entry of
-`regrow` (D12.2) are implemented: sections 5, 5.1 and 5.2, item 17 of section 6 and `spec/fir.md`
-12.2 describe them. The compiler gives `llvm.memmove` for each copy of an aggregate (D6.3, D19.3):
-items 3 and 8 of section 6 state it. The compiler writes the zero bytes of a local on the stack
-(D10.1, item 10 of section 6); the same bytes in frame storage come with frame storage. D10.1
-gives also the zero bytes of a global, of a place that a `move` or a `del` empties, and of an
-element of `regrow`. The run tests `run/structs/028_store_padding` to `030_store_padding_o2` hold
-a global and a place that a `move` empties. A later change measures each other lowering against
-that rule.
+**The state since 2026-12-21.** A fort program has no undefined behavior (D10.7). The unified
+modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`,
+`src/fort/fir/summary.ft`; D17.11, D19.8) runs identically in `--check`, checked, and `--release`
+modes with zero `'a` lifetime annotations, zero report-only flags (retiring `--leak-report`,
+`--whole-store-report`, and `--span-del-report`), and zero heuristic work cutoffs. Proved-safe
+`bounds`, `span`, and `null` checks elide in `fir_passes` (`proved_safe`, `NonNull`), and
+`summaries/ownership` persists Tarjan SCC summaries for precompiled libraries (D9.11). No option
+removes an unproved check (D10.6). Bootstrap-0 stays frozen and keeps `--no-bounds-check` (D10.6).
+Dead storage (`std.heap`, D10.9) remains active as a transitional zero-UB runtime bridge until the
+unified static analysis replaces Wave 2 enforcement in default builds and dead storage retires.
+The compiler writes `llvm.memmove` for aggregate copies (D6.3, D19.3) and zeroes locals, globals,
+emptied places, and `regrow` elements (D10.1, D12.2).
 
 Sections: 1 Command line; 2 Build pipeline; 3 Build modes; 4 Diagnostics; 5 The runtime;
 6 Code generation contract; 7 Testing; 8 Compiler architecture sketch; 9 Not in v1.
@@ -279,19 +275,15 @@ file: `fort [options] --lib <name> <root>`.
   the location is the name of the function. It exits 0 whatever it found. A function that the
   lowering does not support writes nothing. `--fir-after` does not change the report
   (`spec/fir.md` 16.5).
-- A build writes each function through FIR: the lowering, the verifier, the emptiness pass, the
-  build-mode pass and the translator (`spec/fir.md` 3). Each of five cases is a compile error with
-  exit 1 and no module. The first is a function that the lowering does not support (`spec/fir.md`
-  9.8). The second is a function that needs a print function, `str_eq` or the entry of a check kind
-  of `std.rt` that the closure lacks or declares in another form (`spec/fir.md` 9.8). The third is a
-  function with an overwrite check that the emptiness pass does not prove, which is the error of
-  D17.11 (`spec/fir.md` 11). The fourth is a function with an exit of an owner local or of a
-  local of an owning aggregate type that the emptiness pass does not prove, which is the error of
-  part 1 of D17.20 (`spec/fir.md` 11). The fifth is a function with a use after `move` or `del`
-  that the emptiness pass does not prove, which is the error of D17.21 (`spec/fir.md` 11). For a
-  print function or `str_eq`, another form is another signature (`spec/fir.md` 9.8). For the entry
-  of a check kind, another form is other parameters than rule V7 requires. A check that the
-  selected mode removes needs no entry.
+- A build writes each function through FIR: the lowering, the verifier, the unified FIR static
+  analysis (`fir/owner`, `fir/bounds`, `fir/summary`), the build-mode pass, and the translator
+  (`spec/fir.md` 3, D19.8). Every ownership, borrow-origin, nullability, definite-OOB, and
+  path-constant trap failure is a compile error with exit 1 and no module, with zero report-only
+  flags and identical verdicts in `--check`, checked, and `--release`. Unsupported lowering
+  constructs and missing or mismatched `std.rt` entries for retained checks are also compile errors
+  (`spec/fir.md` 9.8). For a print function or `str_eq`, another form is another signature
+  (`spec/fir.md` 9.8). For the entry of a check kind, another form is other parameters than rule V7
+  requires. A check that the selected mode removes or elides needs no entry.
   The compiler assumes the other `std.rt` functions that it calls (`alloc`, `free`, `args_init`,
   `args`, `shutdown`) and does not test them.
   `--fir-stats` then writes one line to stdout after the module is written, `lowered N of M`: N
@@ -481,11 +473,12 @@ Section 2.1 gives the steps of a library build (D9.11).
    closure is complete. Reject cycles and duplicate identities (exit 1). `std.rt` is a root of the
    closure beside the entry file. The compiler loads it whether or not anything imports it (D9.10,
    D21.2, D21.3, section 5).
-3. Check every module in dependency order, imported modules first (exit 1).
-   In every build mode, lower and verify each fort body of the closure, and run the emptiness
-   pass of `fir.md` 11 on it (D17.11). An overwrite check that the pass cannot prove is a source
-   error (exit 1), and so are an exit of an owner local or of a local of an owning aggregate type
-   (D17.20) and a use after `move` or `del` (D17.21) that the pass cannot prove.
+3. Check every module in dependency order, imported modules first (exit 1), including front-end
+   unused level-0 `mut` and constant index/span checks (D5.1, D6.8, D6.9).
+   In every build mode, lower and verify each fort body of the closure, and run the unified FIR
+   static analysis passes of `fir.md` 11 (`fir/owner`, `fir/bounds`, `fir/summary`; D17.11, D19.8).
+   Every unproved ownership, borrow-origin, definite-`Null`, `{Foreign}` `del`, definite-OOB, or
+   path-constant trap obligation is a source error (exit 1), with zero report-only flags.
 4. Emit one LLVM IR module for the closure to `<tmp>/<entry>.ll` (D19.1), or to the `-S` output
    and stop.
 5. Run `<cc>` over that module once: it compiles and links in one invocation (D14.3), exit 2 on
@@ -513,9 +506,9 @@ Section 2.1 gives the steps of a library build (D9.11).
 `--check` stops after step 3 (D20.1): it emits no module, creates no temporary directory, runs no
 `--cc`, and does not apply the entry-point rule of D8.6, since the file it is given is a module
 under inspection rather than a program.
-`--check` runs the emptiness pass of step 3 too, so it reports each overwrite error, each leak
-error and each error of a use after `move` or `del` that a build reports (D17.11, D17.20,
-D17.21).
+`--check` runs the unified FIR static analysis of step 3 too, so it reports every ownership,
+borrow-origin, definite-`Null`, `{Foreign}` `del`, definite-OOB, and path-constant trap error that
+a checked or `--release` build reports (D17.11, D19.8).
 
 - The temporary directory comes from `mkdtemp` under `$TMPDIR` (default `/tmp`) and is removed
   whether or not `--cc` succeeded.
@@ -564,9 +557,9 @@ these steps:
    artifact (section 2.2), write the `--cache-stats` line and exit 0.
 4. Parse each root and each newly reached module, as in step 2 of section 2, with the roots and
    the resolution of `module-system.md` 10.2. Check, lower and verify every module, and run the
-   emptiness pass, as in step 3 of section 2 (exit 1). Compute the ownership summary of each
-   function that the pass proves (`spec/ownership-design.md` 8.1). Check the extern declarations
-   of the used libraries (`module-system.md` 10.4).
+   unified FIR static analysis passes, as in step 3 of section 2 (exit 1). Compute the modular
+   Tarjan SCC ownership summaries of each function (`fir.md` 11, D17.11). Check the extern
+   declarations of the used libraries (`module-system.md` 10.4).
 5. Write the interface file and the summary file. Under `--emit-interface`, write the interface
    file to stdout and stop. Under `--emit-summaries`, write the summary file to stdout and stop.
 6. Emit the IR module of the unit to `<tmp>/<name>.ll`, or to the `-S` output and stop.
@@ -606,9 +599,9 @@ A build with `--use` and without `--lib` has these steps:
    source hash and the key of the entry unit and look up its cache entry. On a hit, go to step 7
    with the object of the entry.
 4. Check, lower and verify every module of the closure, interface modules included, and run the
-   emptiness pass, as in step 3 of section 2 (exit 1). Compute the ownership summaries of the
-   entry unit as in step 4 of a `--lib` build; they stay in the process. Check the extern
-   declarations of the used libraries. `--check` stops here.
+   unified FIR static analysis passes, as in step 3 of section 2 (exit 1). Compute the modular
+   Tarjan SCC ownership summaries of the entry unit as in step 4 of a `--lib` build; they stay in
+   the process. Check the extern declarations of the used libraries. `--check` stops here.
 5. Emit the IR module of the entry unit to `<tmp>/<entry>.ll`, or to the `-S` output and stop.
 6. Run the compile line of a `--lib` build over it, with the output `<tmp>/<entry>.o`. Read the
    object once and write those bytes to the cache entry, except under `--fir-stats`, which uses
@@ -700,34 +693,14 @@ between them. A hash is 64 lowercase hex digits. The lines come in this order:
   either, such as `PATH`, `CCC_OVERRIDE_OPTIONS` or `SDKROOT`: a change there that changes the
   object keeps the key, so the build then needs a new cache directory.
 
-**The summary file.** `summaries/ownership` holds the ownership summaries of the library
-(`spec/ownership-design.md` 8). It is text. `name` is the name of the library, `symbol` a dotted
-symbol of D9.7, and `nl` one newline byte:
-
-```ebnf
-file     = "fort-summaries 1" nl "library " name nl { function } ;
-function = "fn " symbol nl item nl { item nl } ;
-item     = "empty " path | "kept " path | "result " token | "keep " token ;
-token    = "_" digits | path ;
-path     = "(*_" digits ")" { "." digits | "[" digits "]" } ;
-digits   = "0" | nonzero { digit } ;
-```
-
-`digit` is a byte `0` to `9` and `nonzero` a byte `1` to `9`, so a number has no leading zero.
-The `fn` lines come in byte order of the symbol, and each function has at least one item. The
-items of a function come in the order of the `item` rule, and the items of one kind in byte order
-of the bytes after the word; no item stands twice. No other byte stands in the file. The bytes of
-the file are a function of the inputs of `interface.ft` and of the summary files of the used
-libraries, in every build mode. While no refinement of `spec/ownership-design.md` 7 gives a kind
-of line, the file holds its two header lines and the lines of the functions of a component past
-the limit of `spec/ownership-design.md` 8.1, which have the safe value: `result _k` and `keep _k`
-for each parameter `k`. The reader holds the form of each line and not its meaning (8.2 there): a
-refinement that reads a line checks it against the declaration of its function.
-
-The file also holds the release-only bit of each function of the library (D17.9), the one fact of
-another function that the ownership analysis reads (D9.11, D17.11). The compiler implements the bit
-in a later change. That change adds the line of the bit to the grammar above and sets the next
-version of `summaries/`; until then the version is 2 and the grammar has no such line.
+**The summary file.** `summaries/ownership` holds the modular Tarjan SCC ownership summaries of the
+library (`fir.md` 11, D17.11, D19.8; superseding `spec/ownership-design.md` 8). It is deterministic
+text whose bytes are a function of `interface.ft` and the summary files of the used libraries,
+identical in every build mode. Each summarized function records its `ret_origins`,
+`out_param_origins`, `param_field_effects`, `global_effects`, `may_abort_only`, and release-only
+status (D17.9). The parser accepts dotted symbol names of D9.7, including `.type.n<K>...` concrete
+instantiation names. Summary updates bump the `summaries` format version in `manifest`; the
+current transitional layout uses `summaries 2` until the new SCC summary format lands.
 
 **Write protocol.** The compiler writes an artifact or a cache entry `D` in this order. It makes
 `D` when it does not exist. It removes `D/manifest`. For a library, it makes `D/summaries` when it
@@ -803,9 +776,11 @@ in dependency order and then for the program, and the cache decides what each ru
 
 ## 3. Build modes
 
-Two modes (D11.1). No option removes a check of the table below (D10.6). The compiler itself
-optimizes nothing in v1 and emits the same shape of IR in both modes; the only difference besides
-the checks below is that `--cc` compiles the module with `-O2` instead of `-O1` (D14.3).
+Two modes (D11.1). No option removes an unproved check of the table below (D10.6); FIR static
+passes elide proved-safe `bounds`, `span`, and `null` checks in both modes (`fir.md` 11, D19.8).
+Static compile errors are identical in `--check`, checked, and `--release` modes. The compiler
+emits the same shape of IR in both modes; `--cc` compiles with `-O2` under `--release` instead of
+`-O1` (D14.3).
 
 | Check                                                           | checked       | `--release`   |
 |-----------------------------------------------------------------|---------------|---------------|
@@ -814,32 +789,31 @@ the checks below is that `--cc` compiles the module with `-O2` instead of `-O1` 
 | `+% -% *%`, `+%= -%= *%=` (D11.2)                               | wrap          | wrap          |
 | shift count negative or `>=` width (D11.1)                      | trap          | masked        |
 | `/ %` by zero, `MIN / -1`, `MIN % -1` (D6.13)                   | trap          | trap          |
-| index out of range (D6.8)                                       | trap          | trap          |
-| span bounds `0 <= lo <= hi <= len` (D6.9)                       | trap          | trap          |
-| a place through a null pointer: `*p`, `p->f` (D10.5, D10.6)     | trap          | trap          |
-| a call of a null function pointer (D3.10, D10.6)                | trap          | trap          |
+| path-constant `/0`, `MIN/-1`, shift, overflow, `enum` (D19.8)   | compile error | compile error |
+| constant fold out of range (D4.4)                               | compile error | compile error |
+| constant or FIR-proved definite OOB index or span (D6.8, D6.9)  | compile error | compile error |
+| dynamic index or span out of range (`proved_safe` elided, D10.6)| trap          | trap          |
+| definite-`Null` dereference or indirect call (D10.5)            | compile error | compile error |
+| `MaybeNull` place or function-pointer call (`NonNull` elided)   | trap          | trap          |
 | `new`: negative count, size overflow, no memory (D10.2)         | trap          | trap          |
 | `regrow`: the errors of `new`, a count below the length (D12.2) | trap          | trap          |
-| `del` and `regrow`: `invalid release` (D10.9, D12.2)            | trap          | trap          |
-| no memory for the frame storage of a run (D10.9)                | trap          | trap          |
-| `own` store not proved empty (D17.11)                           | compile error | compile error |
+| `del` on `{Foreign}` origin pointer (D17.9, D17.13)             | compile error | compile error |
+| `del`/`regrow`: `invalid release` (transitional, D10.9, D12.2)  | trap          | trap          |
+| no memory for frame storage (transitional, D10.9)               | trap          | trap          |
+| ownership, borrow/frame UAF, leaks, unused `mut` (D5.1, D17.11) | compile error | compile error |
 | `assert(cond)` (D12.2)                                          | trap          | trap          |
 | `panic(msg)`                                                    | trap          | trap          |
-| constant index or fold out of range (D4.4, D6.8)                | compile error | compile error |
 | `cast` (D3.14)                                                  | no trap       | no trap       |
 
 "Trap" is the runtime error contract of D11.4: flush, one line on stderr, `abort()`. "Wrap" is
 two's complement; "masked" means `count & (width - 1)`. No build mode emits a runtime check for a
-store into an `own` place: the emptiness pass proves each one at compile time (D17.11).
-Programs must not rely on wrapping or
-trapping for correctness (D11.1); the wrapping operators exist for code that needs wrap-around in
-both modes. `p[lo..hi]` on a raw pointer is never checked (D6.9): a range beyond the object is a
-case of the trusted premise (D10.7). An access to dead storage has the results of D10.9 in both
-modes, and a memory fault is no trap of this table: it writes no line (D11.4). The compiler and the
-runtime implement three rows in later changes: the two rows of `null` and the row of frame
-storage. The rows of `del` and of `regrow` are implemented. The row of `invalid release` covers a
-`del` and a `regrow` whose operand is not zero and starts no live allocation of the runtime
-(D10.9, D12.2).
+store into an `own` place: the FIR ownership pass proves each one at compile time with zero
+report-only flags (D17.11). Programs must not rely on wrapping or trapping for correctness (D11.1);
+the wrapping operators exist for code that needs wrap-around in both modes. `p[lo..hi]` on a raw
+pointer is never checked (D6.9): a range beyond the object is a case of the trusted premise
+(D10.7). D10.9 dead storage (`invalid release` and frame storage) stays active as a transitional
+runtime bridge until the unified FIR static analysis replaces Wave 2 enforcement and dead storage
+retires (`memory-model.md` 8.1 and 8.2).
 
 ## 4. Diagnostics
 
@@ -2547,18 +2521,18 @@ implementable; the design is to be planned in the implementation phase.
 - **Checker.** Two-phase top-level resolution per D7.10: phase one enters every module-level
   name; phase two resolves types, signatures, constant values and struct sizes lazily with cycle
   detection, so declaration order never matters; then each body is checked against D3 to D8 and
-  D17 and the AST is annotated with types, constant values, lvalue mutability, resolved symbols
-  and, on each assignment, whether the target is an `own` lvalue that needs the overwrite check.
+  D17 (including unused level-0 `mut` across `$if` branches and constant index/span checks on
+  fixed arrays, string literals, `{}`, and constant `new(T, K)`) and the AST is annotated with
+  types, constant values, lvalue mutability, resolved symbols and overwrite targets.
 - **Codegen.** For each function, the lowering makes FIR from the annotated AST and expands the
   deferred statements statically at each exit (D7.8, D19.8); the verifier tests the FIR, the
-  emptiness pass proves each overwrite check (D17.11), each exit of an owner local and of a local
-  of an owning aggregate type (D17.20) and each use after `move` or `del` (D17.21), the build-mode
-  pass applies the selected mode, and the
-  verifier tests it again; the translator then
-  appends the text of section 6 to a single LLVM IR module (D19.1), with no libLLVM and no register
-  allocation: locals are `alloca`s in the entry block and intermediates are SSA temporaries or
-  `%tmp` slots (`fir.md` 3, 11, 12). A function that the lowering does not support is a compile
-  error (`fir.md` 9.8).
+  unified FIR static analysis (`fir/owner`, `fir/bounds`, `fir/summary`) enforces ownership,
+  borrow/frame UAF, nullability, definite OOB, and path-constant traps and marks `proved_safe` /
+  `NonNull` checks (D17.11, D19.8), the build-mode pass applies the selected mode and elides
+  proved-safe checks, and the verifier tests it again; the translator then appends the text of
+  section 6 to a single LLVM IR module (D19.1), with no libLLVM and no register allocation: locals
+  are `alloca`s in the entry block and intermediates are SSA temporaries or `%tmp` slots (`fir.md`
+  3, 11, 12). A function that the lowering does not support is a compile error (`fir.md` 9.8).
 - **Memory.** Arenas per compilation; nothing is freed before exit.
 
 ## 9. Editor support

@@ -535,13 +535,17 @@ node* own k = m;                     // error: node* own is not node*, and no ca
 
 Everything is immutable unless marked `mut`: variables, parameters, the targets of pointers and
 the elements of spans (D5.1). Struct fields and array elements share the mutability of the value
-that contains them.
+that contains them. A level-0 `mut` binding (a local variable, a parameter, or a non-exported
+global) that no operation mutates across all parsed `$if` branches is a compile error (D5.1,
+D21.2). This check honors D17.6 (`move` and `del` on an immutable `own` binding require no level-0
+`mut`) and exempts exported `--lib` globals (D9.11).
 
 ```fort
 i32 x = 1;
 x = 2;                               // error: x is immutable
 i32 mut y = 1;
 y = 2;
+i32 mut unused = 3;                  // error: unused level-0 mut (D5.1)
 ```
 
 ### 7.2 Storage levels
@@ -818,7 +822,10 @@ i32* r = &(1 + 2);                   // error: & requires an lvalue
 ### 7.9 The shallow model
 
 Immutability of a variable never propagates through a pointer or span it contains; the levels
-behind an indirection are fixed by the type alone (D5.9).
+behind an indirection are fixed by the type alone (D5.9). Non-owning scalar and view aliasing stays
+legal: fort enforces no exclusive-mutable-borrow ban on views and uses zero `'a` lifetime
+annotations (D5.9, D17.14). Only owner-destructive operations (`del`, `regrow`, vacating or
+replacing an owning slot, or ending a frame) invalidate views that borrow that origin (D17.11).
 
 ```fort
 struct node {
@@ -845,18 +852,18 @@ that C gave (D10.3). It changes nothing at run time: an `own`
 type has the size, alignment, layout, zero value and calling convention of the unqualified type, and
 the mark is erased in generated code. It is part of type identity (section 6): `node* own` and
 `node*` are different types, and so are `fn (node* own) void` and `fn (node*) void`. `own` on a
-scalar, a struct, a fixed array or a function-pointer type is an error; a struct or array that
-contains an `own` reference is an owning aggregate instead (section 8.5). Ownership is a typing
-discipline, not a linear check: a use after `move` is diagnosed only by D17.21, for a local owner
-(D17.14, D15). A use of each other owner after its `move` or `del` reads the zero value, so a
-dereference of it is the runtime error `null dereference` (D10.6). A leak is diagnosed only by
-D17.20. It covers a named local of `own` reference type
-or of an owning aggregate type (section 8.5) at the end of its scope, or such a parameter or
-temporary at a `return`, that can hold an allocation in itself or in an owner of its fixed storage.
-It also covers a `del` or an `own` cast that frees an object whose owners can hold
-allocations. An exit of such a local, parameter or temporary that the compiler cannot prove is a
-compile error. The compiler first reports each such `del` and `cast` that it cannot prove and
-accepts the program; a later change makes each of them a compile error.
+scalar, a struct, a fixed array or a function-pointer type is an error; a struct or array
+that contains an `own` reference is an owning aggregate instead (section 8.5). Ownership adds zero
+`'a` lifetime annotations (D17.14). The unified modular FIR ownership pass (`fir.md` 11, D17.11)
+enforces all ownership obligations as compile errors with zero report-only flags and zero heuristic
+work cutoffs: overwrite and whole-store emptiness (D17.11), local scope-end and return leaks
+(D17.20), shallow-`del` and `own`-`cast` inner-owner leaks (D17.20), 1-arg span-of-owners `del` and
+`{Foreign}` `del` rejection (D17.9), use-after-move or `del` and double `del` (D17.21), view
+use-after-free and frame escape under the shallow owner-destructive model (D5.9, D6.7, D17.14), and
+definite-`Null` dereference and call errors (D10.5). For a non-local owner whose vacated state is
+not proved statically, a read observes the zero value (D17.6), so a `MaybeNull` dereference is the
+runtime error `null dereference` (D10.6). Cycles of owners, owning globals, and allocations on
+`exit` or abort paths remain defined leaks (D10.7).
 
 ```fort
 node mut* own n = new(node);         // an owned node
@@ -1031,10 +1038,10 @@ struct frees its own fields, one `del` per `own` field, and a container exposes 
 function that does so (D13.5). Functions therefore take an owning struct by pointer, `vec*` or
 `vec mut*`, and a range `for` over owning elements is an error (`core-language.md` 6.4).
 A store of a whole owning aggregate needs each `own` reference in the fixed storage of its
-destination empty. The compiler reports such a store that it cannot prove, and a later change
-makes it a compile error (D17.11). The leak rule of D17.20 checks each owner in the fixed storage
-of an owning aggregate local at each exit of its scope: an owner that the compiler cannot prove
-empty there is a compile error that names it, such as `p.a`.
+destination proved `Empty`; an unproved whole store is a compile error with zero report-only flags
+(D17.11). The leak rule of D17.20 checks each owner in the fixed storage of an owning aggregate
+local at each exit of its scope: an owner that the compiler cannot prove empty there is a compile
+error that names it, such as `p.a`.
 
 ```fort
 struct vec { i32 mut@ own data; u64 len; }
