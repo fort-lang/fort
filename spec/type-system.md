@@ -530,11 +530,15 @@ node* own k = m;                     // error: node* own is not node*, and no ca
 
 Everything is immutable unless marked `mut`: variables, parameters, the targets of pointers and
 the elements of spans (D5.1). Struct fields and array elements share the mutability of the value
-that contains them. An unused level-0 `mut` on a selected local, parameter or non-exported
-global is a compile error (D5.1). A write or a writable address or span of its fixed storage
-counts. Writing through a pointer does not use the binding's level-0 `mut`. Neither `move` nor
-`del` alone needs it (D17.6). Include possible uses from inactive syntax only under D21.2.
-Exported `--lib` globals are exempt (D9.11).
+that contains them. Reject unused level-0 `mut` on selected locals and parameters of fort
+function definitions, including library bodies (D5.1). Skip declarations without bodies.
+Check selected global definitions across the whole program, in the entry unit with
+`--use`, and in standalone `--check` with or without `main`. D9.6 visibility does not
+exempt a definition. Exempt `--lib` globals and imported interface declarations (D9.11).
+
+A write or a writable address or span of the binding's fixed storage counts. Writing
+through a pointer does not use the binding's level-0 `mut`. Neither `move` nor `del` alone
+needs it (D17.6). Include possible uses from inactive syntax only under D21.2.
 
 ```fort
 i32 x = 1;

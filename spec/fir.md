@@ -102,7 +102,9 @@ Process the unit in module order (D9.10, D9.11) and each module in source order.
    `panic` with the rule, function and block (D13.3).
 4. Solve the call graph for the unit. Use stable summaries for ownership, borrow, null and
    bounds checks (sections 11 and 14). Check program return for an executable (D17.20).
-   Report errors and mark proved checks before any mode rewrite. Stop here for `--check`.
+   Report errors and mark proved checks before any mode rewrite. With those proofs and
+   the selected mode, validate the runtime entries for retained checks and failures
+   (section 9.8). Stop here for `--check`.
 5. The build-mode pass rewrites the function for the selected mode and replaces proved `overwrite`
    checks and `proved_safe` `bounds`, `span`, and `null` checks with `goto` (section 11). The
    verifier runs again.
@@ -451,8 +453,8 @@ Rules:
 - `trap` is the trap of D8.5 (item 20).
 - `unreachable` ends a body that the checker proved cannot fall off its end (D8.4, item 10).
 
-The kinds, the runtime entry each calls, the operands it reports, and the build mode that removes
-the check. No option removes a check (D10.6):
+The table gives the runtime entry, reported operands and mode rule for each kind
+(D10.6, D11.1). Static proof can also remove a check as specified below.
 
 | kind | entry | operands reported | removed by |
 |---|---|---|---|
@@ -486,7 +488,7 @@ Each `check` terminator carries a `proved_safe` flag (default false). The FIR ow
 `proved_safe` on `null` checks proved `NonNull` (D10.5), and the FIR bounds pass sets `proved_safe`
 on `bounds` and `span` checks proved safe (D6.8, D6.9). The build-mode pass elides every check
 marked `proved_safe` to `goto` in both build modes (section 11, D19.8). No command-line option
-removes an unproved check (D10.6).
+removes an unproved `bounds`, `span` or `null` check (D10.6).
 
 A `switch` on an enum without a `default` clause names as `otherwise` a block that holds only
 `fail(enum, ...)` (D7.7). `fail(panic, ...)` is the lowering of the builtin `panic`. Every other
@@ -827,16 +829,15 @@ signature in each of these cases:
 
 The result of a print function that returns does not count.
 
-A function whose `check` or `fail` names a runtime entry that the closure lacks, or declares with
-other parameters than rule V7 requires, is a compile error too, at the name of the function:
-``the runtime `std.rt` has no entry `<name>` with the parameters that `<f>` needs``. A
-`check(overwrite: p)` names no runtime entry. Only a `check` that the build-mode pass of the
-selected mode keeps (section 11) needs its entry: before the pass, the verifier excuses a missing
-entry of such a check of a kind that the mode removes, and the pass removes those checks. After
-the pass, the verifier excuses no kind. A `fail` always needs its entry. Only a stub `std.rt` of
-a test or an old `--std-dir` meets either error of a runtime entry. The compiler tests the entries
-of these errors alone: the print functions, `str_eq` and the entry of each check kind. It assumes
-the other `std.rt` functions that the translator calls, such as `alloc`, `free`, `regrow`,
+After the static passes, determine which checks the build-mode pass will keep (section 11).
+Require a matching runtime entry for each such check and each `fail`, including in `--check`.
+A `check(overwrite: p)` has no entry. A check that proof or mode selection removes needs
+none. Compare each required declaration in the closure with the parameters of section 8,
+including the location. Report a missing or mismatched entry at the function name with
+``the runtime `std.rt` has no entry `<name>` with the parameters that `<f>` needs``.
+These errors can occur with a test stub of `std.rt` or an old `--std-dir`. The compiler
+checks the print functions, `str_eq` and the required failure entries. It assumes the
+other `std.rt` functions that the translator calls, such as `alloc`, `free`, `regrow`,
 `regrow_move`, `args_init`, `args` and `shutdown`.
 
 ## 10. The verifier
@@ -898,11 +899,11 @@ statement index.
   of `eq`, an argument for a parameter that does not own, and an operand of a terminator.
 - **V7**: every `call` has the argument count of its callee's fort type, or at least that count
   for a variadic extern, and every argument agrees with its parameter as V4 defines agreement
-  (items 7, 8). The reported operands of a `check` and a `fail` agree with the parameters of the
-  runtime entry of its kind, the location parameters excluded. Before the build-mode pass of a
-  build, a `check` of a kind that the mode removes needs no fitting entry, and a
-  `check(overwrite: p)` needs none at any point; after the pass, no `check(overwrite: p)` remains,
-  and every check needs its entry (9.8).
+  (items 7, 8). Verify the count and types of reported operands of each `check` and `fail`
+  against section 8, excluding location parameters. This first verification requires no
+  runtime declaration for these operations. Section 9.8 checks the required declarations
+  after proof. After the rewrite, verify each remaining check and failure against its
+  checked declaration. No `check(overwrite: p)` remains.
 - **V8**: a `call` of a `noreturn` function is the last statement of its block, and the block
   ends in `trap` (D8.5).
 - **V9**: no path from `bb0` reaches a block that ends in `unreachable` (D8.4). On a `switch`
@@ -934,9 +935,8 @@ in a terminating statement, and that no `break` targets. T-210 added the last co
 it, a `break` inside such a clause left the `switch`, the body fell off its end, and V9 reported
 it. The implementation must measure V9 over the corpus before it trusts the rule (section 16).
 
-V7 closes the gap of T-072. The lowering takes the fort type of a runtime entry from the
-declaration in `std/rt.ft` that the checker checked. The declaration and each call then have one
-source (open question 2).
+Use the checked declaration in `std/rt.ft` as the source of the fort type of each
+runtime call (open question 2).
 
 ## 11. Passes
 
@@ -976,6 +976,8 @@ verifier runs after it. The passes run in this order:
 
    `--fir-verify-report` and the pass `build-mode` of a FIR test run the static passes for their
    proofs and `proved_safe` flags without printing source diagnostics.
+   For a source build or `--check`, validate the runtime entries now (section 9.8).
+   A missing required entry is a source error. It does not trigger a verifier panic.
 3. **The build-mode pass** (`src/fort/fir_passes.ft`), which rewrites for the selected mode
    (D11.1, D10.6, D17.11, D19.8):
    - In every mode, replaces each proved `check(overwrite: p)` and each `bounds`, `span`, or `null`
@@ -988,8 +990,7 @@ verifier runs after it. The passes run in this order:
      from `bb0` to the read, the mask stands after the last assignment of `_n`). The mask keeps its
      own read of `_n`, and a second mask of the same count ends the first. A count that is no whole
      temporary keeps every read, and its mask goes as dead.
-   - Keeps every unproved `bounds`, `span`, and `null` check in every mode (D10.6). No option
-     removes unproved checks.
+   - Keeps every unproved `bounds`, `span` and `null` check in every mode (D10.6).
    - Removes each assignment `_t = rvalue` where `_t` is a temporary of the lowering, the rvalue is
      an operand, arithmetic, overflow, bitwise, shift, comparison, `cast`, or `addr` with no `move`
      operand, and nothing reads `_t`. Repeats until fixpoint so dead overflow computations go too.
@@ -1011,7 +1012,8 @@ the output of the lowering (section 9), and `build-mode` is the output of step 3
 
 Use a finite domain over `fir_flow`. Unreachable input contributes no facts. Iterate loops to
 a fixed point. At joins take the union of possible values, origins, histories and effects.
-Keep a must fact only when each reachable input proves it.
+Keep a must fact only when each reachable input proves it. For a conditional fact, check
+each input on which its condition can hold.
 
 | Fact                     | Alternatives and join                                               |
 |--------------------------|---------------------------------------------------------------------|
@@ -1059,12 +1061,37 @@ A dereference follows the stored origins. Distinct fields can contain aliases.
   computed before evaluation of the right side (D6.3). Null and bounds checks still apply.
   Track escapes separately. An unused alias alone does not block transfer or release.
 
+**Lifetime of the current value.** For each tracked reference path `p` and each possible
+nonzero origin `o` of its current value, record whether the following guarantee holds.
+If `p` names an object of `o`, that object is live. This covers each concrete referent
+the pair can represent.
+It does not require every object of `o` to be live. This finite relation also covers
+temporaries, nested values and views. Zero has no pair. Keep the null and bounds rules.
+
+- Establish the guarantee from a live target or an input requirement. A copy, loan or
+  transfer carries the guarantee to the new value. Track a saved value on its own path.
+  A possible release or scope end invalidates each pair that can designate the affected
+  object. Keep a pair only with proof that its referent survives whenever the pair holds.
+- At a join, include each possible pair. Keep its guarantee only if each input that can
+  supply that pair proves it. An absent pair on one input supplies no counterexample.
+  Apply this rule to loop inputs until stable. When paths or origins merge, require the
+  guarantee for each contributing pair. An unknown source cannot supply the guarantee.
+- A full store to a single destination installs the facts of the stored value. For a
+  weak update, join the alternatives that write and those that leave the path unchanged.
+  Include the releases and scope ends of each alternative before this join. Do not take
+  an unchanged value from before a possible release without proof of survival.
+- At a use, prove liveness for each possible nonzero referent of the value at that path.
+  A pair guarantee suffices even if the origin alone has state `MaybeFreed` or
+  `MaybeEnded`. It proves nothing about another path with the same origin. An unproved
+  lifetime is an error.
+
 **Recency.** At each allocation site `a`, `Current(a)` represents at most one object per
 execution state. `Prior(a)` summarizes older instances. Before creating a new current object,
 rename the old current to prior throughout the state. Include pointer copies, saved
 temporaries, nested fields, aliases in globals, outstanding loans and call results. Join
-its facts into prior. Never rebind an old alias to the new object. Only then create a live
-singleton. Apply the same rule at a fresh result of `regrow`, at calls (section 11.2) and at
+its facts into prior. Rename the pairs too and join the guarantees for coincident pairs.
+Never rebind an old alias to the new object. Only then create a live singleton.
+Apply the same rule at a fresh result of `regrow`, at calls (section 11.2) and at
 each new instance of `Local(x)`, including loop entries and recursive calls.
 
 A possible release in a summary preserves possible death (`MaybeFreed`). A possible scope
@@ -1101,6 +1128,8 @@ Include the following information in the summary.
   fresh objects, zero and foreign storage. Record where an input can escape, including
   through another argument. Distinguish a returned owner from a view. Keep shared origins
   for outputs that refer to the same object. Include the case of an unchanged output.
+  Record the lifetime guarantee of section 11.1 for each output path and nonzero origin
+  on normal return. Include the input requirements on which that proof depends.
   If a retained view can outlive its target, reject the escape (D6.7, D17.11).
 - **Control.** Distinguish possible normal return, abort and divergence. Only proof of no
   normal return removes the continuation. Compute the release-only bit by D17.9.
@@ -1112,6 +1141,7 @@ of all members until their summaries stop changing. Include loops and recursive 
 the same function. Use finite symbolic site and path sets. Start possible effects and
 requirements at the empty set and grow them by union. Include a possible normal return as
 soon as a finite return path exists. Intersect guarantees over possible normal returns.
+For each conditional guarantee, intersect over returns that can supply the pair (11.1).
 A path that never returns supplies no guarantee for a caller that continues.
 A recursive cycle alone proves neither preservation nor cleanup.
 Check the fixed point against each body. When
@@ -1139,10 +1169,32 @@ including in loops. Never expand a recursive call chain into unbounded site name
 repeated or indistinguishable instances into a summary unless uniqueness is proved.
 A call that can return either its input or fresh storage retains both alternatives.
 
+Use the entry values to substitute actual paths and origins in the output pairs. Discharge
+their requirements with the caller's input facts. Apply possible releases to saved values.
+Then install the proved facts for each output after the call. These facts include releases
+within the call. Join pairs that coincide after substitution, including those from different
+targets. For a weak update include all unchanged alternatives under section 11.1. An
+unknown effect or unresolved overlap that can break the relation removes the guarantee.
+Never mark an entry origin live solely because an output pair has that guarantee.
+
+For example, `strbuf.reserve` can keep allocation A in `b->data` or free A and install B.
+On the first return, the pair for `b->data` and A designates live storage. On the second
+return, only B is possible there and B is live. Both pairs keep their guarantee at the
+join. A view saved before the call can still name A on the second return. Its pair for A
+loses the guarantee. A new view of `b->data` is valid on either return. The same proof
+applies after each reserve in the loop of `std.io.read_all` (`memory-model.md` 2.6).
+
 **Callback inputs.** A callback can come from a parameter or a field of an input object.
 Keep such a call symbolic when the body has no closed set of targets. Infer the requirements
 that make the surrounding body safe. Record the callback path, signature, actual argument
 paths, possible invocation order and repetition, and dependencies on results and effects.
+Use a finite graph. Identify an invocation by the concrete function, its FIR call site
+and the mapping over the finite paths, origins and targets. Include entry and exit nodes.
+Edges give possible control flow between nodes, including paths that skip a call. Keep
+effects and result dependencies in execution order. Use cycles for loops and recursive
+calls. Reuse nodes for equal mappings. Merge unresolved mappings conservatively. Never
+enumerate invocation histories or extend a site name with an unbounded call chain.
+Iterate facts on cyclic edges to the same conservative fixed point as for direct calls.
 Preserve the distinction between paths in the caller and storage local to the invocation.
 For example, a sort comparator can receive two element addresses. It must preserve the array
 for later accesses and cannot retain an address beyond its lifetime. A lookup callback

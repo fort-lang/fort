@@ -955,8 +955,13 @@ Sections:
 ### D5.1 Immutable by default
 - owner: `core-language.md` (Declarations and mutability), `type-system.md` (Mutability levels).
 - rule: Everything is immutable unless marked `mut`. This applies to variables, parameters, the
-  targets of pointers and the elements of spans. Reject an unused level-0 `mut` on a selected
-  local, parameter or non-exported global. Exempt exported `--lib` globals (D9.11).
+  targets of pointers and the elements of spans. Reject an unused level-0 `mut` on each
+  selected local or parameter in a fort function definition, including in a library.
+  Skip parameters of declarations without bodies, including externs and imported functions.
+  Check selected global definitions in a whole program, an entry unit with `--use` and a
+  standalone `--check` even without `main`. Export under D9.6 gives no exemption.
+  Count uses across the unit. Exempt global definitions in a `--lib` build and global
+  declarations from imported interfaces (D9.11).
   Count a write, including compound assignment, `++` or `--`, to the binding or its fixed
   storage. Count taking a writable address or a writable span of that storage. Initialization
   alone does not count. Neither do `move` and `del` alone (D17.6). A write through a pointer
@@ -967,6 +972,8 @@ Sections:
   exported `--lib` globals.
   Amended 2026-12-21: the earlier text did not separate selected bindings from evidence
   of a possible write in inactive syntax.
+  Amended 2026-12-21: the earlier test for a non-exported global excluded all globals under
+  D9.6. It also left the treatment of declarations without bodies unclear.
 
 ### D5.2 Storage levels
 - owner: `core-language.md` (Declarations and mutability), `type-system.md` (Mutability levels).
@@ -1382,12 +1389,11 @@ Sections:
 ### D7.7 An exhaustive enum switch
 - owner: `core-language.md` (Statements).
 - rule: A `switch` over an enum with no `default` must list every member; otherwise it is a compile
-  error. Listing every member is not covering every value: D3.9 zeroes an enum to 0 whether or not 0
-  is a member and leaves int-to-enum unchecked, so a value outside the member set is reachable in a
-  program with no error in it. The compiler therefore gives such a switch a `default` of its own
-  that reports a runtime error naming the enum and the value, and does not return. D10.7 leaves no
-  third option: a fort program has no undefined behavior, so the case is defined or diagnosed,
-  and it cannot be diagnosed at compile time. No option of the compiler removes the check (D10.6).
+  error. Zero initialization and unchecked integer casts can give an enum a value outside
+  its members (D3.9). With no explicit `default`, the compiler supplies one. Reject a
+  reachable path-constant failure there in all modes (D10.6, D19.8). For a dynamic failure,
+  report the enum and the value at run time and abort in both modes (D11.4).
+  An explicit `default` handles unmatched values itself.
 - rationale: adding a member then finds every switch that needs updating.
 - history: Amended 2026-09-11: the rule said which switches compile and not what the ones it admits
   do with a value no clause names; T-020's review found the emitter naming the continuation as the
@@ -1397,6 +1403,8 @@ Sections:
   D10.7, and that `--no-bounds-check` did not remove the check. The user ruled on 2026-11-11:
   "I don't want anything undefined." D10.7 has no such list now, and the compiler has no option
   that removes a check (D10.6).
+  Amended 2026-12-21: the earlier rule excluded a compile error for a path-constant failure
+  at the implicit default.
 
 ### D7.8 The defer statement
 - owner: `core-language.md` (Statements).
@@ -2302,8 +2310,9 @@ Sections:
   used library, the key, the interface hash, the archive hash and the summaries version.
   `summaries/ownership` has version 3. It records initial global facts and a summary for each
   concrete fort function. The compiler derives these from checked bodies, initializers and
-  validated imports (D17.11, D19.8). The summary includes the release-only bit (D17.9)
-  and symbolic callback requirements and effects for substitution across units.
+  validated imports (D17.11, D19.8). Include the release-only bit (D17.9), the lifetime
+  guarantee for each output path and origin, and the finite graph of symbolic callback
+  invocations with its requirements and effects. Preserve these facts across units.
   A used library must pass the version, hash and content checks of `toolchain.md` 2.2.
   A missing summary or an older version supplies no proof and makes the artifact invalid.
 
@@ -2360,11 +2369,11 @@ Sections:
   <dir>`, `--cache-stats` (write one line about the cache to stdout, with the cause of each
   miss) and `--ar <path>` (default
   `ar`). The manifest of a used library must name `<name>`. Its compiler identity, target, build
-  mode, bounds mode and configuration map must equal the ones of the build. The compiler has no
-  option that removes a check (D10.6), so the bounds mode of each build is `on`; the manifest
-  keeps the field. The command line must
-  name with `--use` each library that its manifest uses, with the interface hash that the manifest
-  records. The used libraries must not form a cycle. A failure of one of these rules is an error
+  mode, bounds mode and configuration map must equal the ones of the build.
+  The bounds mode of each build is `on` (D10.6). The manifest keeps the field.
+  The command line must name with `--use` each library that its manifest uses.
+  Give the interface hash that the manifest records.
+  The used libraries must not form a cycle. A failure of one of these rules is an error
   with status 2. `toolchain.md` 1 gives the combinations of options and the messages. One
   invocation builds one unit. It does not build a used library, so a build tool runs one
   invocation for each library, dependencies first.
@@ -2435,6 +2444,8 @@ Sections:
   builds (D10.7).
   Amended 2026-12-21: version 2 could not carry the body effects and initial global facts.
   Version 3 also carries the effects of callback inputs across units.
+  Amended 2026-12-21: the summary must preserve conditional lifetime facts and callback cycles.
+  The bounds mode concerns the index and span checks.
 
 ## D10 Memory and runtime checks
 
@@ -2598,9 +2609,10 @@ Sections:
   (D10.5), and path-constant `div_zero`, `div_overflow`, `shift`, `overflow`, and `enum` traps are
   compile errors identically in `--check`, checked, and `--release` modes (D19.8). Proved-safe
   `bounds`, `span`, and `null` checks elide to `goto` in `fir_passes` without changing observable
-  behavior. The compiler has no option that removes an unproved check. Bootstrap-0 is frozen, and it
-  keeps its option `--no-bounds-check`. A vacated non-local slot holds zero until the next
-  store (D17.6, D17.21). The same null and bounds rules apply. A `del` of zero has no effect.
+  behavior. No option removes an unproved `bounds`, `span` or `null` check. D11.1 governs
+  dynamic overflow and shift counts. Bootstrap-0 is frozen and keeps `--no-bounds-check`.
+  A vacated non-local slot holds zero until the next store (D17.6, D17.21).
+  The same null and bounds rules apply. A `del` of zero has no effect.
 - history: Amended 2026-11-11: the title was "Bounds checks", and the rule said: "Bounds checks are
   performed on every index and span operation, in every build mode; `--no-bounds-check` disables
   them for benchmarking and is documented as unsafe." The user ruled on 2026-11-11: "I don't want
@@ -2611,6 +2623,8 @@ Sections:
   path-constant traps, and `{Foreign}` `del`, allowed `proved_safe` and `NonNull` check elision in
   FIR passes, and marked D10.9 `invalid release` and frame-storage checks transitional.
   Amended 2026-12-21: the earlier text confused an unknown value with a failed check.
+  Amended 2026-12-21: the earlier text could also require overflow and shift checks in
+  release mode, contrary to D11.1.
 
 ### D10.7 Undefined behavior in v1
 - owner: `memory-model.md`.
@@ -2720,10 +2734,9 @@ Sections:
   operations of a run. A call of C that fort code makes returns one time to its caller, or it ends
   the process (D9.8, "Calls from C"). So the code after a call in a fort function runs at most one
   time for each run of the call. Control leaves a block only on one of the paths of D7.8, or the
-  process ends. The compiler has no option that removes an unproved check (D10.6). D6.9 gives the
-  bodies that can write `p[lo..hi]`. A span beyond the object is case 3 of the trusted premise. The
-  compiler rejects unproved ownership and lifetime obligations (D17.11). Unknown bounds
-  and nullability keep runtime checks (D10.6).
+  process ends. D6.9 gives the bodies that can write `p[lo..hi]`. A span beyond the object
+  is case 3 of the trusted premise. The compiler rejects unproved ownership and lifetime
+  obligations (D17.11). Unknown bounds and nullability keep runtime checks (D10.6).
   There is no strict-aliasing rule:
   reading an object through a pointer to another type of the same size or a smaller one (`*cast(&x,
   u64*)` for an `f64 x`) is defined and yields the bit pattern. A load of a `bool` place gives the
@@ -2885,6 +2898,8 @@ Sections:
   errors, while D10.9 dead storage stays active as a transitional bridge until retired.
   Amended 2026-12-21: the earlier list allowed globals to retain allocations on normal return.
   The earlier view rule also invalidated views on transfer and omitted the zero observations.
+  Amended 2026-12-21: D10.6 protects the dynamic bounds and null checks. D11.1 governs
+  overflow and shift counts.
 
 ### D10.8 Stack probes
 - owner: `memory-model.md`.
@@ -4299,6 +4314,14 @@ says ownership is "by convention", this section supersedes it.
     ended or possibly ended. Values have finite sets of possible origins. Nullability is
     `Null`, `NonNull` or `MaybeNull` (D10.5). At a join, combine possible facts by union.
     Keep a definite fact only if all reachable inputs support it.
+  - For each reference path and possible nonzero origin, track a conditional guarantee.
+    It states that the referent is live whenever the current value names that origin.
+    Require proof on all inputs where the pair is possible. Include each concrete target
+    of a merged origin. An unknown target gives no proof. This guarantee for one value
+    cannot prove survival for a saved alias or for the origin as a whole.
+    Preserve the relation through copies, weak updates, joins, recency and loop fixed
+    points (`fir.md` 11.1). A possible release or scope end removes the guarantee for
+    each affected value. Check a later store with the facts of the value it installs.
   - A move transfers the value and its origins, including child allocations. It empties the
     source. A deletion empties its lvalue and ends the designated allocation. A `regrow`
     ends the old element storage and transfers the elements into fresh storage (D12.2).
@@ -4318,12 +4341,16 @@ says ownership is "by convention", this section supersedes it.
   Apply facts to actual paths, including aliases, nested results, out-parameters, global
   effects, escapes and fresh allocations. For a callback input, infer symbolic requirements
   and effects at each invocation. Carry them through a wrapper or library boundary until
-  the caller supplies the targets. Substitute actual targets and their effects, including
-  calls back into a recursive group. Check requirements on every possible target.
+  the caller supplies the targets. Use a finite graph of invocation sites. Represent
+  repetition and recursion with cycles. Substitute actual targets and their effects,
+  including calls back into a recursive group. Check requirements on every possible target.
   A remaining unknown permits no unproved guarantee (`fir.md` 11.2).
   Join possible effects by union. Keep only guarantees common to all normal returns.
-  A possible release defeats a proof of survival. An unproved guarantee never permits an
-  overwrite, escape or later use. The detailed transfer rules are in `fir.md` 11.
+  A possible release defeats a proof of survival for the old value. Substitute the
+  conditional lifetime facts for each result, out-parameter and global path on return.
+  A buffer can keep its live storage or replace it with live storage. A new view of the
+  output can therefore be valid when a saved view is unsafe. An unproved guarantee never
+  permits an overwrite, escape or later use. See `fir.md` 11.
 
   Overwrite check. A store into an `own` reference-typed lvalue or a whole store of an owning
   aggregate (D17.7) is legal only when the FIR ownership analysis proves that every owner slot in
@@ -4458,6 +4485,8 @@ says ownership is "by convention", this section supersedes it.
   Amended 2026-12-21: the earlier single state confused occupancy, use history and lifetime.
   It treated transfer as release and specified one visit for recursive calls. It omitted
   the symbolic effects of callback inputs.
+  Amended 2026-12-21: separate sets of origins and lifetimes lost the proof for a new view
+  after conditional replacement. A finite graph represents repeated callback invocations.
 
 ### D17.12 Owned strings
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -4970,7 +4999,7 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   That path does not enter the emitted IR text.
   A self-hosted compiler reaches a fixpoint when stage2 and stage3 emit byte-identical modules
   for the same sources and selected target in both build modes: checked and `--release` (D11.1).
-  No option removes a check (D10.6), so each stage binary holds the checks.
+  Each stage binary keeps all unproved `bounds`, `span` and `null` checks (D10.6).
   The toolchain must make two comparisons in each of the two modes. It must compare with `cmp` the
   `-S` output that two distinct stages emit for one input, with `diff` as the debugging output, and
   it must compare two stage binaries byte for byte.
@@ -5067,6 +5096,8 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   without `--no-bounds-check` (D10.6)". The user ruled on 2026-11-11: "I don't want anything
   undefined." The compiler loses the option (D10.6), so the fixpoint has the two build modes, and
   each stage binary holds the checks. The fixpoint script implements this rule in a later change.
+  Amended 2026-12-21: the earlier text did not distinguish memory checks from the checks
+  that release mode removes (D11.1).
 
 ### D19.6 Checks and failure blocks
 - owner: `toolchain.md` (6, the IR contract).
@@ -5080,7 +5111,8 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   carry `cold noreturn nounwind` on their definitions, in the group `#8` of `toolchain.md` 6 item
   14: `noreturn` is truthful, since every one of them is `fn noreturn` in `std.rt` (D8.5, D13.1) and
   aborts, and `cold` lays the block out of line, which is what the out-of-line failure stubs used to
-  do. No option removes a check (D10.6).
+  do. Emit failure blocks for checks that remain after static proof and mode selection
+  (D10.6, D11.1, D19.8).
   A test that the runtime makes inside one of its entries is no check of this rule and has no
   failure block. `alloc` makes the tests of the size and of `out of memory`. The entry that releases
   makes the test of `invalid release` (D10.9). The entry of `regrow` makes its five tests (D12.2).
@@ -5097,6 +5129,7 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   The rule did not say where the runtime makes its own tests. It now says that `alloc`, the entry
   that releases and the entry of `regrow` make their tests inside the runtime (D10.9, D12.2). The
   compiler and the runtime implement this rule in a later change.
+  Amended 2026-12-21: the earlier text did not account for static proof or D11.1.
 
 ### D19.7 The trap after a noreturn body
 - owner: `toolchain.md` (6, the IR contract).
@@ -5144,9 +5177,10 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   read the build mode. A
   feature of the language that is not in the core of FIR lowers into it, so the translator and the
   analyses do not change for it; a feature that needs a new projection or constant extends the
-  core once. A function that the
-  lowering does not support, or that needs a `std.rt` entry that the closure lacks for a check
-  that the selected mode keeps, is a compile error (`fir.md` 9.8).
+  core once. Unsupported lowering is a compile error. First verify the operand types
+  of checks and failures. After static proof, require matching `std.rt` entries only for
+  failures and for checks that the selected mode will keep. A missing or mismatched
+  required entry is a compile error (`fir.md` 9.8).
 - rationale: two passes derived one fact from the tree four times, and each time nothing compared
   the two answers: the parameter types of a runtime entry (T-072), lvalue-ness (T-193), whether a
   body can fall off its end, and the expansion of deferred statements. One lowering derives each
@@ -5165,6 +5199,8 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   static analysis passes (`fir/owner.ft`, `fir/bounds.ft`, `fir/summary.ft`) and `proved_safe` /
   `NonNull` check elision in `fir_passes.ft`, running before the build-mode pass in every mode.
   Amended 2026-12-21: the earlier order checked callers before it computed callee summaries.
+  Amended 2026-12-21: the first verification precedes proof. A check that the proof removes
+  needs no runtime entry.
 
 ## D20 Editor support
 

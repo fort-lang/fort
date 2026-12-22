@@ -275,9 +275,10 @@ file: `fort [options] --lib <name> <root>`.
   null, definite bounds or path-constant trap failure is a compile error. The compiler exits 1
   and writes no module in `--check`, checked and `--release` modes. Unsupported lowering
   constructs and missing or mismatched `std.rt` entries for retained checks are also compile errors
-  (`spec/fir.md` 9.8). For a print function or `str_eq`, another form is another signature
-  (`spec/fir.md` 9.8). For the entry of a check kind, another form is other parameters than rule V7
-  requires. A check that the selected mode removes or elides needs no entry.
+  (`spec/fir.md` 9.8). For a print function or `str_eq`, check the signature in that section.
+  V7 first checks the reported operands against `spec/fir.md` 8. Compare the required
+  entries with the checked declarations after proof and before the mode rewrite.
+  A check that the selected mode removes or static proof elides needs no entry.
   The translator assumes the signatures of the other `std.rt` functions that it calls.
   The analysis still uses their effects (D17.20).
   `--fir-stats` then writes one line to stdout after the module is written, `lowered N of M`: N
@@ -469,14 +470,19 @@ Section 2.1 gives the steps of a library build (D9.11).
    D21.2, D21.3, section 5).
 3. Check every module in dependency order, imported modules first (exit 1), including front-end
    unused level-0 `mut` and constant index/span checks (D5.1, D6.8, D6.9).
-   Only D5.1 uses possible writes and writable views in inactive syntax (D21.2).
+   Apply D5.1 to selected locals and parameters of fort function definitions. Skip
+   declarations without bodies. Check selected global definitions across the unit,
+   including in standalone `--check` and the entry unit with `--use`. Exempt `--lib`
+   globals and imported declarations. Only D5.1 uses possible writes and writable views
+   in inactive syntax (D21.2).
    This scan performs no semantic lookup and issues no diagnostic in an inactive branch.
    Lower and verify the bodies of the unit. Solve requirements and effects by recursive group
    before final diagnostics (`fir.md` 11.2). Then check ownership, lifetime, nullability, bounds
    and path-constant traps. For a program, check normal executable return after startup, entry
    and shutdown (D17.20). Unproved ownership or lifetime, a definite null use, a definite
    bounds failure or a path-constant trap is a source error (exit 1). Unknown null or bounds
-   cases keep runtime checks (D10.6). Apply the build-mode pass only after these checks.
+   cases keep runtime checks (D10.6). Check required runtime entries for failures and
+   retained checks now (`fir.md` 9.8). Apply the build-mode pass only after these checks.
 4. Emit one LLVM IR module for the closure to `<tmp>/<entry>.ll` (D19.1), or to the `-S` output
    and stop.
 5. Run `<cc>` over that module once: it compiles and links in one invocation (D14.3), exit 2 on
@@ -665,8 +671,8 @@ between them. A hash is 64 lowercase hex digits. The lines come in this order:
 | `summaries 3`       | `--lib` | the version of `summaries/`                             |
 | `object <hash>`     | entry   | the SHA-256 of `object.o` (section 2.3)                 |
 
-- The `bounds` line is `bounds on` in each build, because the compiler has no option that removes a
-  check (D10.6). The manifest keeps the field (D9.11).
+- The `bounds` line is `bounds on` in each build. No option removes an unproved index
+  or span check (D10.6). The manifest keeps the field (D9.11).
   The reader rejects an older artifact with `bounds off`.
 - The `cfg` lines hold the whole configuration map, the three target keys included, in byte
   order of the key. The `xcc` lines keep the command-line order. The `use` lines are in byte
@@ -709,8 +715,15 @@ or compiler addresses. The compiler identity fixes the encoding within this vers
 - A `fn` record includes requirements, possible and guaranteed effects, nested result and
   out-parameter origins, parameter and global effects, aliases, escapes, fresh sites, control
   outcomes and the release-only bit (D17.9). Include effects that reach other libraries.
-  Preserve symbolic callback paths, signatures, argument mappings, invocation conditions,
-  order, repetition, requirements and effects. Carry dependencies on callback results.
+  For each result, out-parameter and global path, pair each possible nonzero origin with
+  its conditional lifetime guarantee or an explicit lack of proof (`fir.md` 11.1).
+  Include the requirements for each guarantee. An unknown origin gives no guarantee.
+  Preserve the pairs through import and substitution. An origin set alone cannot show
+  that a new view after conditional replacement is valid.
+  Encode the finite callback graph of `fir.md` 11.2. Order nodes by function, site and
+  canonical input mapping. Use stable identifiers for entry and exit. Order edges by
+  their endpoints and labels. Include cycles, invocation conditions, symbolic callback
+  paths, signatures, argument mappings, requirements, effects and dependencies on results.
   A caller substitutes actual targets across units before proving its obligations
   (`fir.md` 11.2). A declaration alone supplies no callback guarantee.
   Encode an empty set explicitly. Absence of a required field never means preservation.
@@ -754,7 +767,11 @@ writer replaces after the check never reaches the build.
    with the manifest. Check complete, unique coverage against the interface and its concrete
    symbols. Reject unknown records, duplicate or missing facts, invalid names, impossible
    paths, incompatible types, invalid parameter or site references and inconsistent effects.
+   Check complete coverage of output pairs against the path and origin sets. Reject
+   a guarantee for an unknown origin or a reference to an absent requirement.
    Check callback paths, signatures and argument mappings against their declared types.
+   Check node identities, entry and exit nodes, site references and edge endpoints.
+   Cycles in the callback graph are valid.
    Check references into dependencies against the validated interfaces and summaries of
    those dependencies. A changed dependency hash invalidates the recorded use (D9.11).
    Another directory entry in `summaries/` breaks no rule.
@@ -797,8 +814,10 @@ in dependency order and then for the program, and the cache decides what each ru
 
 ## 3. Build modes
 
-Two modes (D11.1). No option removes an unproved check of the table below (D10.6); FIR static
-passes elide proved-safe `bounds`, `span`, and `null` checks in both modes (`fir.md` 11, D19.8).
+Both modes keep unproved `bounds`, `span` and `null` checks (D10.6). The build-mode pass
+removes these checks after proof (`fir.md` 11, D19.8). Release mode also removes dynamic
+overflow and shift checks. Addition, subtraction and multiplication wrap. Shift counts
+use a mask (D11.1).
 Static compile errors are identical in `--check`, checked, and `--release` modes. The compiler
 emits the same shape of IR in both modes; `--cc` compiles with `-O2` under `--release` instead of
 `-O1` (D14.3).
@@ -811,6 +830,7 @@ emits the same shape of IR in both modes; `--cc` compiles with `-O2` under `--re
 | shift count negative or `>=` width (D11.1)                      | trap          | masked        |
 | `/ %` by zero, `MIN / -1`, `MIN % -1` (D6.13)                   | trap          | trap          |
 | path-constant `/0`, `MIN/-1`, shift, overflow, `enum` (D19.8)   | compile error | compile error |
+| dynamic failure at an implicit enum default (D7.7)              | trap          | trap          |
 | constant fold out of range (D4.4)                               | compile error | compile error |
 | constant or FIR-proved definite OOB index or span (D6.8, D6.9)  | compile error | compile error |
 | dynamic index or span out of range (`proved_safe` elided, D10.6)| trap          | trap          |
@@ -1097,12 +1117,11 @@ element. The compiled code calls `regrow`, then `regrow_move`, then `release` wi
 and the position of the `regrow` (`spec/fir.md` 12.2). `regrow` makes the five tests in full. Its
 test of the operand is the test of a `del` with no release, `heap.is_start` (`stdlib.md` 2.16): a
 zero span passes, and a null pointer with a length that is not 0, or a pointer that is not `null`
-and starts no live allocation of the runtime, is `invalid release`. A view of dead storage gives no
-such pointer: after `s = regrow(move(s), 2)`, a view `q` of an old element names dead storage, and
-its owner slot `q->data` holds the zero value that `regrow` stored (D12.2). So
-`regrow(move(q->data), 3)` reads the zero span there and gets new storage. The sentence of D12.2 "a
-`move` through a view of an old element gives the zero value or a memory fault" holds, as the
-results of D10.9 for a `del` do. Only an owner that a trusted module forges gives `regrow` an
+and starts no live allocation of the runtime, is `invalid release`. After
+`s = regrow(move(s), 2)`, a view `q` of an old element names dead storage. The compiler
+rejects `regrow(move(q->data), 3)` (D12.2, D17.11). If this code reaches the runtime
+during the transition under D10.9, the read can fault. If it succeeds, it reads the
+zero span that `regrow` stored. Only an owner that a trusted module forges gives `regrow` an
 operand that starts no live allocation (`test/lang/run/errors/068`). The change that adds an entry
 adds its signature to the list below.
 
@@ -2334,15 +2353,16 @@ path (D11.4):
 
 ```fort
 //! run
+//! args: abcde
 //! abort
 //! stderr: runtime error: index 5 out of range for length 3
 //! stdout:
 //| before
-fn main() i32 {
+fn main(string@ args) i32 {
     i32 mut@ own xs = new(i32, 3);
     defer del(xs);
     println("before");
-    xs[5] = 1;
+    xs[args[1].len] = 1;
     return 0;
 }
 ```
@@ -2391,17 +2411,19 @@ fn inc(i32 x) i32 {
 }
 ```
 
-A release-mode test under `test/lang/run/modes/`, whose checked-mode twin uses `//! abort` and
-`//! stderr: runtime error: integer overflow` instead:
+A release-mode test under `test/lang/run/modes/` uses the length of a program argument.
+Its checked-mode twin keeps the argument. It replaces the flag and expected stdout with
+`//! abort` and `//! stderr: runtime error: integer overflow`.
 
 ```fort
 //! run
+//! args: x
 //! flags: --release
 //! stdout:
 //| -2147483648
-fn main() i32 {
+fn main(string@ args) i32 {
     i32 mut x = 2147483647;
-    x += 1;
+    x += cast(args[1].len, i32);
     println(x);
     return 0;
 }

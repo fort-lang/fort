@@ -412,9 +412,10 @@ push(&l, n);                             // error: passing an own lvalue require
 free_list(&l);
 ```
 
-**Freeing a tree.** A node whose children are `node mut* own mut@ own` frees each child, then the
-slots, then itself; the element level is reached through a mutable path, so `move` out of the
-span is allowed (D17.6):
+**Freeing a tree.** The element type of `kids` is `tree mut* own`. The drop `free_tree`
+takes exactly this type, returns `void` and accepts a null child. Its only call is the
+recursive drop. It stores no nonconstant owner through memory. The recursive group is
+therefore release-only (D17.9).
 
 ```fort
 struct tree {
@@ -424,11 +425,8 @@ struct tree {
 
 fn free_tree(tree mut* own t) void {
     if (t == null) { return; }
-    for (u64 mut i = 0; i < t->kids.len; i++) {
-        free_tree(move(t->kids[i]));     // the slot is null afterwards
-    }
-    del(t->kids);                        // the slots; t->kids is {null, 0} afterwards
-    del(t);                              // the node; t is null afterwards
+    del(t->kids, free_tree);             // drop each child and free the span
+    del(t);                              // the node now has an empty kids slot
 }
 ```
 
@@ -592,8 +590,11 @@ field paths, weak updates and the bounds on recursive paths.
 **Calls.** Derive summaries from verified bodies and validated imports. Solve recursive
 groups before final diagnostics (`fir.md` 11.2). Apply requirements and possible effects
 to aliases, nested results, out-parameters and globals. Use only proved guarantees.
-For example, `std.io.read_all` calls `strbuf.reserve` before each read. It takes a temporary
-writable view `out->data[out->len..]` after the reserve. The read can write those bytes.
+For example, `std.io.read_all` calls `strbuf.reserve` before each read. The call can keep
+the old buffer or release it and install a new one. For each possible origin of
+`out->data` on return, the buffer it then names is live. Keep this relation at the loop
+join and across library calls (`fir.md` 11.1 and 11.2). It permits a temporary writable
+view `out->data[out->len..]` after each reserve. The read can write those bytes.
 It does not keep the view. The next iteration takes a new view after the next reserve.
 On failure, `read_all` restores `out->len`. It can still have replaced `out->data`.
 Neither return value alone proves preservation. To use an earlier view, prove that the
@@ -1070,7 +1071,7 @@ Notes:
   body of a `noreturn` function and after every call to one (D8.5, D19.7). It is reachable only
   when an `extern` declared `noreturn` returns anyway. Linux x86-64 raises SIGILL.
   Mac arm64 raises SIGTRAP. Neither target flushes buffered output before that signal.
-- The compiler has no option that removes a check (D10.6). Until 2026-11-11 the option
+- No option removes an unproved index, span or null check (D10.6). Until 2026-11-11 the option
   `--no-bounds-check` removed the index and span checks. Bootstrap-0 is frozen, and it keeps its
   option.
 
@@ -1224,9 +1225,9 @@ time to its caller, or it ends the process. No row makes a declaration of `setjm
 `sigsetjmp`, `__sigsetjmp`, `getcontext`, `longjmp`, `_longjmp`, `siglongjmp`, `setcontext` or
 `swapcontext` legal. The lint of D9.8 reports each one (D9.8, "Calls from C"). Only `str.from_cstr`
 and `rt.args_init` can write `p[lo..hi]` (D6.9), and only a trusted module calls them, with a call
-row (D9.8), so a span beyond the object is a case of the trusted premise. The compiler has no option
-that removes an unproved check (D10.6), while proved-safe `bounds`, `span`, and `null` checks elide
-in `fir_passes` (D19.8).
+row (D9.8), so a span beyond the object is a case of the trusted premise. Each build
+keeps unproved `bounds`, `span` and `null` checks (D10.6). The build-mode pass removes
+these checks when static analysis proves them safe (D19.8).
 
 ```fort
 i32 mut@ own a = new(i32, 4);
