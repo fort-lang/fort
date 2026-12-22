@@ -4,8 +4,8 @@
 static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`, `src/fort/fir/summary.ft`).
 The active rules live in `spec/decisions.md` (D5.1, D5.9, D6.7 to D6.9, D10.5 to D10.7, D17.9 to
 D17.14, D17.20 to D17.22, D19.8), `spec/memory-model.md`, `spec/type-system.md`, `spec/fir.md`,
-and `spec/toolchain.md`. The historical text below stays as a record only (including the historical
-A7 foreign-contract phrasing cited by D9.8 and D10.7).
+and `spec/toolchain.md`. D9.8 and D10.7 retain the five points of the foreign contract
+in A7 (section 5.1). Those points remain binding. The rest of this design is historical.
 
 Status before 2026-12-21: a design. The user ruled on its questions on 2026-10-23, and on
 assumption A8 on 2026-10-26 (section 12). It adds no rule to fort. `decisions.md` and `grammar.md`

@@ -771,8 +771,9 @@ distinct (section 5), so this order is total. Each declaration has one of these 
 - The type of a `mut` global holds its `mut` as the source writes it (D7.10). Its value is the
   zero value of its type: `0` for an integer, `0.0e0` for a float, `false`, `'\x00'`, `null` for a
   pointer or a function pointer, and `{}` for an enum, a struct, an array, a span or a `string`.
-  No dependent reads the initializer of a `mut` global (D4.6), so a change of it does not change
-  the interface hash.
+  The actual initializer of a `mut` global does not appear in `interface.ft` (D4.6).
+  A change from `null` to the address of a global changes the initial origin in
+  `summaries/ownership`. This changes the interface hash and dependent keys (D9.11).
 - No `$if`, no `$cfg` and no function body remain.
 
 **Values.** The value of a constant is its folded value (D4.4, D4.6, D7.10), in this form:

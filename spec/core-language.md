@@ -129,6 +129,11 @@ i32 y = y;                // error: unknown name 'y'
 
 ### 3.2 Storage levels (D5.1, D5.2)
 
+Check unused level-0 `mut` on locals and parameters in selected function definitions.
+Skip declarations without bodies. Check selected global definitions in each ordinary
+compilation, including `--check` without `main` and an entry unit with `--use`. Exempt
+`--lib` globals and imported declarations (D5.1, D9.11, `type-system.md` 7.1).
+
 Everything is immutable unless marked `mut`: variables, parameters, the targets of pointers and
 the elements of spans (D5.1). To say exactly what a `mut` covers, a declared type is read as a
 chain of storage levels (D5.2). Level 0 is the binding's own storage. Each `*` and each `@`
@@ -1138,11 +1143,12 @@ for (vec v : vecs) { }                         // error: elements are owning; it
 - `break` inside a case exits the `switch`. Inside a loop, `break` in a `switch` therefore exits
   the `switch`, not the loop (C semantics). `continue` targets the enclosing loop.
 - A `switch` over an enum with no `default` must list every member (D7.7), so that adding a
-  member finds every `switch` that needs updating. Listing every member is not covering every
-  value: a zeroed enum holds 0 whether or not 0 is a member and an integer casts to an enum
-  unchecked (D3.9), so the compiler gives such a `switch` a `default` of its own that reports a
-  runtime error, `enum value 0 is not a member of level`, and aborts (D7.7, D11.4). No build mode
-  and no option of the compiler removes it (D10.6).
+  member finds every `switch` that needs updating. Zero initialization or an unchecked
+  integer cast can produce a value outside the member set (D3.9). An explicit `default`
+  handles such values. Otherwise the compiler supplies a `default`. A reachable
+  path-constant failure there is a compile error (D10.6, D19.8). A dynamic failure in
+  either build mode reports a runtime error such as `enum value 0 is not a member of level`
+  and aborts (D7.7, D11.4).
 
 `break;` exits the innermost enclosing loop or `switch`; `continue;` continues the innermost
 enclosing loop, running `step` in a `for`. Outside a loop or `switch` they are errors. There is
@@ -1506,8 +1512,9 @@ are the elements of `s`, moved: each keeps its value, and an element that holds 
 it. Each other element holds the zero value. The result is in new storage also when `n` equals
 `s.len`. After it moves the elements, `regrow` stores the zero value into each owner slot in the
 fixed storage of each old element, and then it releases the old storage. Each other byte of the old
-storage keeps its value. The old storage is dead (D10.9), so a `move` through a view of an old
-element gives the zero value or a memory fault, and no second owner. The operand `s` is the zero
+storage keeps its value. The old storage is dead. A `move` through a view of an old
+element is a compile error (D12.2, D17.11). If such a move reaches the runtime during
+the transition under D10.9, it gives zero or a memory fault. The operand `s` is the zero
 span, or its `.ptr` is the start of a live allocation of the runtime. When `s` is the zero span, the
 result is that of `new(T, n)`: a new span of `n` zero elements. A `.ptr` that is not `null` and is
 no start of a live allocation of the runtime is the runtime error `invalid release` (D10.9). An
