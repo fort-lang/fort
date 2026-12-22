@@ -14,10 +14,11 @@
 //| V11 ok
 //| V12 ok
 //| V13 ok
+//| V14 V15 ok
 //| graphs ok
 //| report ok
 /// Checks the FIR verifier: `types_agree`, the runtime entries, the text of a violation, and for
-/// each clause of the rules V1 to V13 a function that breaks it and a function on the edge that
+/// each clause of the rules V1 to V15 a function that breaks it and a function on the edge that
 /// keeps it. A case parses a FIR text against a checked prelude and a sandbox runtime.
 import fort.ast;
 import check_env;
@@ -399,7 +400,7 @@ fn red(env mut* e, string lets, string blocks, u32 rule, string what, u32 block,
 
 // Whether `rule` is a flow rule. The flow rules run after every local rule.
 fn flow_rule(u32 rule) bool {
-    return rule == 9 || rule == 11 || rule == 12 || rule == 13;
+    return rule == 9 || (rule >= 11 && rule <= 15);
 }
 
 // Holds that the function `header` with `lets` and `blocks` breaks no local rule. The local
@@ -2298,7 +2299,7 @@ fn v11_keeps_a_continuation_that_only_its_check_names() void {
     flow_green(e, F, join[..]);
     string[3] overwrite = {
         "let _1 (p): u8 mut* own;",
-        "bb0: { _1 = const null u8 mut* own; check(overwrite: _1) -> bb1; }",
+        "bb0: { live(_1); _1 = const null u8 mut* own; check(overwrite: _1) -> bb1; }",
         "bb1: { return; }",
     };
     flow_green(e, NOTHING, overwrite[..]);
@@ -2452,7 +2453,7 @@ fn v12_a_move_of_a_part_empties_the_temporary() void {
     flow_green(e, NOTHING, whole[..]);
     // a move through a deref empties the storage the pointer designates, and not the pointer
     string[5] through = {
-        lets, pointer, "bb0: { _4 = const zero holder; _5 = addr mut(_4);",
+        lets, pointer, "bb0: { live(_4); _4 = const zero holder; _5 = addr mut(_4);",
         "_2 = move (*_5).0; _3 = copy (*_5).1;", "del(move _2); return; }",
     };
     flow_green(e, NOTHING, through[..]);
@@ -2594,7 +2595,7 @@ fn v13_keeps_the_temporaries_of_the_lowering() void {
     // a range `for` over a span copied into a temporary, with its counter
     string[6] range = {
         "let _2 (s): i32@; let _3: i32@; let _4: u64; let _5: bool; let _6 (x): i32;",
-        "bb0: { _3 = copy _2; _4 = const u64 0; goto bb1; }",
+        "bb0: { live(_2); _3 = copy _2; _4 = const u64 0; goto bb1; }",
         "bb1: { _5 = lt(copy _4, copy _3.1); switch(copy _5) -> [true: bb2, otherwise: bb4]; }",
         "bb2: { live(_6); _6 = copy _3[_4]; dead(_6); goto bb3; }",
         "bb3: { _4 = add(copy _4, const u64 1); goto bb1; }",
@@ -2615,9 +2616,10 @@ fn v13_keeps_what_the_rule_does_not_name() void {
     };
     flow_green(e, F, dead[..]);
     // `_0`, a parameter and a named local need no assignment
-    string[3] named = {
+    string[4] named = {
         "let _2 (x): i32;",
-        "bb0: { _0 = copy _2; _2 = copy _0; switch(copy _1) -> [true: bb1, otherwise: bb1]; }",
+        "bb0: { live(_2); _0 = copy _2; _2 = copy _0;",
+        "switch(copy _1) -> [true: bb1, otherwise: bb1]; }",
         "bb1: { return; }",
     };
     flow_green(e, F, named[..]);
@@ -2631,7 +2633,7 @@ fn v13_keeps_what_the_rule_does_not_name() void {
     // a store through an assigned pointer, and a read after an assignment in one block
     string[3] through = {
         "let _1: i32 mut*; let _2 (x): i32; let _3: i32;",
-        "bb0: { _1 = addr mut(_2); (*_1) = const i32 0;",
+        "bb0: { live(_2); _1 = addr mut(_2); (*_1) = const i32 0;",
         "_3 = const i32 0; _3 = add(copy _3, const i32 1); return; }",
     };
     flow_green(e, NOTHING, through[..]);
@@ -2641,6 +2643,68 @@ fn v13_keeps_what_the_rule_does_not_name() void {
         "bb0: { _1.0 = const i32 1; _1 = const zero pair; _2 = copy _1.0; return; }",
     };
     flow_green(e, NOTHING, whole[..]);
+}
+
+// ---- V14 and V15 ----------------------------------------------------------------------------
+
+fn named_locals_need_a_current_life() void {
+    env mut* own e = make();
+    defer drop_made(move(e));
+    red(e, "let _1 (x): i32; let _2: i32;", "bb0: { _2 = copy _1; live(_1); return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    red(e, "let _1 (x): pair; let _2: i32*;", "bb0: { _2 = addr(_1.0); return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    red(e, "let _1 (x): i32[4]; let _2: i32@;",
+        "bb0: { _2 = slice(_1, const u64 0, const u64 4); return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    red(e, "let _1 (i): u64; let _2: i32[4];", "bb0: { _2[_1] = const i32 1; return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    red(e, "let _1 (p): i32 mut*;", "bb0: { (*_1) = const i32 1; return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    red(e, "let _1 (p): u8 mut* own;", "bb0: { live(_1); dead(_1); del(move _1); return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 2);
+    red(e, "let _1 (p): u8 mut* own;",
+        "bb0: { check(overwrite: _1) -> bb1; } bb1: { return; }",
+        14, fir_verify.V14_NOT_LIVE, 0, 0);
+    string[5] join = {
+        "let _2 (x): i32;",
+        "bb0: { live(_2); switch(const true) -> [true: bb1, otherwise: bb2]; }",
+        "bb1: { goto bb3; }",
+        "bb2: { dead(_2); goto bb3; }",
+        "bb3: { _0 = copy _2; return; }",
+    };
+    flow_red(e, F, join[..], 14, fir_verify.V14_NOT_LIVE, 3, 0);
+    string[4] loop = {
+        "let _2 (x): i32;",
+        "bb0: { goto bb1; }",
+        "bb1: { live(_2); _0 = copy _2; dead(_2);",
+        "switch(copy _1) -> [true: bb1, otherwise: bb2]; } bb2: { return; }",
+    };
+    flow_green(e, F, loop[..]);
+}
+
+fn aggregate_results_need_a_whole_assignment() void {
+    env mut* own e = make();
+    defer drop_made(move(e));
+    string pair = "fn main.t3(_1 (p): pair) -> pair";
+    red_in(e, pair, "", "bb0: { return; }", 15, fir_verify.V15_UNASSIGNED, 0, 0);
+    red_in(e, pair, "", "bb0: { _0 = copy _0; return; }",
+           15, fir_verify.V15_UNASSIGNED, 0, 0);
+    red_in(e, pair, "let _2: i32;", "bb0: { _0.0 = const i32 1; _2 = copy _0.0; return; }",
+           15, fir_verify.V15_UNASSIGNED, 0, 1);
+    red_in(e, pair, "let _2: i32*;", "bb0: { _2 = addr(_0.0); _0 = copy _1; return; }",
+           15, fir_verify.V15_UNASSIGNED, 0, 0);
+    string[3] join = {
+        "bb0: { switch(const true) -> [true: bb1, otherwise: bb2]; }",
+        "bb1: { _0 = copy _1; goto bb2; }",
+        "bb2: { return; }",
+    };
+    flow_red(e, pair, join[..], 15, fir_verify.V15_UNASSIGNED, 2, 0);
+    string[2] whole = {
+        "let _2: i32*;",
+        "bb0: { _0 = copy _1; _2 = addr(_0.0); _0.0 = copy (*_2); return; }",
+    };
+    flow_green(e, pair, whole[..]);
 }
 
 // ---- the flow rules on larger graphs ---------------------------------------------------------
@@ -2904,6 +2968,9 @@ fn main() i32 {
     v13_keeps_the_temporaries_of_the_lowering();
     v13_keeps_what_the_rule_does_not_name();
     println("V13 ok");
+    named_locals_need_a_current_life();
+    aggregate_results_need_a_whole_assignment();
+    println("V14 V15 ok");
     flow_rules_follow_an_irreducible_loop();
     flow_rules_follow_nested_loops();
     flow_rules_scale_to_a_long_chain();

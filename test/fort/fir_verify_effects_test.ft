@@ -5,7 +5,7 @@
 //| sets ok
 //| order ok
 //| verdicts ok
-/// Checks the effect list of V12 and V13 and the sets that it gives the dataflow. The list and
+/// Checks the effect list of V12 to V15 and the sets that it gives the dataflow. The list and
 /// the sets replace a walk of every block at every transfer, so each case holds them against what
 /// that walk did: the effects in item order, and a transfer as sets that equals the effects
 /// applied in order.
@@ -36,7 +36,7 @@ string[PRELUDE_LINES] PRELUDE = {
 };
 
 // Writes each effect of `e` as ` bb<b>.<position>:<kind><local>`, the kind as `r` for a read, `e`
-// for an emptying and `f` for a fill.
+// for an emptying, `f` for a fill and `d` for a dead.
 fn effects_text(fir_verify.effects* e, u32 blocks, strbuf.str_buf mut* out) void {
     strbuf.clear(out);
     u32 mut b = 0;
@@ -53,6 +53,8 @@ fn effects_text(fir_verify.effects* e, u32 blocks, strbuf.str_buf mut* out) void
                 strbuf.push(out, 'r');
             } else if (ef.kind == fir_verify.effect_kind.ef_empty) {
                 strbuf.push(out, 'e');
+            } else if (ef.kind == fir_verify.effect_kind.ef_dead) {
+                strbuf.push(out, 'd');
             } else {
                 strbuf.push(out, 'f');
             }
@@ -137,7 +139,8 @@ fn the_effects_follow_the_items_in_order() void {
         "}",
         "",
     };
-    expect_effects(e, moves[..], " bb0.0:f1 bb0.1:r1 bb0.1:e1 bb0.1:f2 bb0.3:r2 bb0.3:e2");
+    expect_effects(e, moves[..],
+                   " bb0.0:f1 bb0.1:r1 bb0.1:e1 bb0.1:f2 bb0.3:r2 bb0.3:e2 bb1.0:r3");
     // an index local and a deref pointer are reads; a move through a deref empties nothing; a
     // terminator reads at the position after the last statement
     string[11] places = {
@@ -154,8 +157,8 @@ fn the_effects_follow_the_items_in_order() void {
         "}",
     };
     string[2] places_want = {
-        " bb0.0:f1 bb0.1:r1 bb0.2:r1 bb0.2:f3 bb0.3:r3 bb0.3:f4 bb0.4:r4 bb0.4:f5",
-        " bb0.5:r5 bb1.0:r4",
+        " bb0.0:f1 bb0.1:r1 bb0.2:r1 bb0.2:r2 bb0.2:f3 bb0.3:r3 bb0.3:f4",
+        " bb0.4:r4 bb0.4:f5 bb0.5:r5 bb1.0:r4",
     };
     expect_effects_of(e, places[..], places_want[..]);
     // a move of a part empties the temporary, a move through a deref does not, and a global is
@@ -174,7 +177,15 @@ fn the_effects_follow_the_items_in_order() void {
         "",
     };
     expect_effects(e, parts[..],
-                   " bb0.1:f1 bb0.2:r1 bb0.2:f2 bb0.3:f3 bb0.4:r2 bb0.4:e2 bb0.4:f4");
+                   " bb0.1:r5 bb0.1:f1 bb0.2:r1 bb0.2:f2 bb0.3:f3 bb0.4:r2 bb0.4:e2 bb0.4:f4");
+    string[5] result = {
+        "fn main.f() -> pair {",
+        "    let _1 (x): pair;",
+        "    bb0: { live(_1); _0 = copy _1; dead(_1); return; }",
+        "}",
+        "",
+    };
+    expect_effects(e, result[..], " bb0.0:f1 bb0.1:r1 bb0.1:f0 bb0.2:d1 bb0.3:r0");
 }
 
 // ---- the sets ------------------------------------------------------------------------------
@@ -247,7 +258,7 @@ fn the_last_deciding_effect_decides_the_block() void {
     expect_sets(&e, 13, "gen 1 2 kill 1 2");
 }
 
-// Whether the rule decides at each kind: V12 at an emptying and a fill, V13 at a fill.
+// V12 tracks moves. The other flow set tracks whole assignments and active lives.
 fn each_rule_decides_at_its_own_effects() void {
     assert(fir_verify.effect_decides(12, fir_verify.effect_kind.ef_empty));
     assert(fir_verify.effect_decides(12, fir_verify.effect_kind.ef_fill));
@@ -255,6 +266,9 @@ fn each_rule_decides_at_its_own_effects() void {
     assert(!fir_verify.effect_decides(13, fir_verify.effect_kind.ef_empty));
     assert(fir_verify.effect_decides(13, fir_verify.effect_kind.ef_fill));
     assert(!fir_verify.effect_decides(13, fir_verify.effect_kind.ef_read));
+    assert(!fir_verify.effect_decides(12, fir_verify.effect_kind.ef_dead));
+    assert(fir_verify.effect_decides(13, fir_verify.effect_kind.ef_dead));
+    assert(!fir_verify.effect_adds(13, fir_verify.effect_kind.ef_dead));
     assert(fir_verify.effect_adds(12, fir_verify.effect_kind.ef_empty));
     assert(!fir_verify.effect_adds(12, fir_verify.effect_kind.ef_fill));
     assert(fir_verify.effect_adds(13, fir_verify.effect_kind.ef_fill));
@@ -297,7 +311,7 @@ fn the_sets_equal_the_effects_applied_in_order() void {
         u64 n = next(&g, 13);
         u64 mut k = 0;
         while (k < n) {
-            fir_verify.effect_kind kind = cast(next(&g, 3), fir_verify.effect_kind);
+            fir_verify.effect_kind kind = cast(next(&g, 4), fir_verify.effect_kind);
             fir_verify.effect_push(&e, kind, cast(next(&g, cast(LOCALS, u64)), u32),
                                    cast(k, u32));
             k += 1;

@@ -1,14 +1,8 @@
-/// Tests the rules V1 to V13 of spec/fir.md 10 on one FIR function. A violation is an internal
-/// error of the pass that made the function, so `verify` ends the program with a panic that names
-/// the rule, the function, the block and the statement. `verify_report` writes the violation and
-/// returns.
+/// Tests a FIR function. `verify` panics on a violation and names the rule, function, block and
+/// statement. `verify_report` writes the violation and returns.
 //
-// The module uses switches and no function-pointer dispatch table; it gives the dataflow of
-// fir_flow the transfers of V12 and V13 as gen and kill sets, which one list of the effects of
-// the items on the temporaries gives. The module holds no module-level mutable state.
-// The local rules V1 to V8 and V10 run first, in number order, and each walks the whole function:
-// the blocks in order, and in each block the statements in order and then the terminator. The
-// flow rules V9, V11, V12 and V13 run after them, in number order, over one predecessor table.
+// The local rules run first in number order. The flow rules share one predecessor table.
+// The last three rules share one intersection and report the first missing fact in item order.
 // The first violation stops the walk. So a rule reads what the rules before it guarantee: V2
 // reads the terminator that V1 found, V4 reads the place types that V3 found well formed, and V6
 // and V7 read the rvalue types and the callee types that V4 found well formed. The flow rules
@@ -37,6 +31,8 @@ u32 RULE_V10 = 10;
 u32 RULE_V11 = 11;
 u32 RULE_V12 = 12;
 u32 RULE_V13 = 13;
+u32 RULE_V14 = 14;
+u32 RULE_V15 = 15;
 
 // The count of the check kinds, chk_overflow to chk_panic.
 u64 CHECK_KINDS = 11;
@@ -118,6 +114,8 @@ string V10_LOCAL = "live or dead of a local that is not named";
 string V11_PREDECESSORS = "the continuation of a check has another predecessor";
 string V12_MOVED = "a read of a temporary after a move of it";
 string V13_UNASSIGNED = "a read of a temporary before an assignment of it";
+string V14_NOT_LIVE = "a use of a named local outside its life";
+string V15_UNASSIGNED = "a use of an aggregate result before a whole store";
 
 // ---- the runtime entries ---------------------------------------------------------------------
 
@@ -1163,19 +1161,19 @@ fn v9_reachable(walk mut* w) bool {
     defer del(seen.words);
     u32 mut@ own stack = new(u32, cast(n, u64));
     defer del(stack);
-    mark_reachable(w->f, &seen, stack);
+    mark_reachable(w->f, &seen, stack, true);
     return check_reached(w, &seen);
 }
 
-// The walk of v9_reachable: it marks in `seen` each block that it reaches, with `stack` as its
-// stack. The caller keeps `seen`, so it is no local owner here.
-fn mark_reachable(fir.func* f, fir_flow.bits mut* seen, u32 mut@ stack) void {
+// Only V9 prunes the other edges of a constant switch.
+fn mark_reachable(fir.func* f, fir_flow.bits mut* seen, u32 mut@ stack, bool prune) void {
     u64 mut top = 0;
     reach(seen, stack, &top, 0);
     while (top > 0) {
         top -= 1;
         fir.terminator* t = &fir.block_at(f, stack[top])->term;
-        if (t->kind == fir.term_kind.tk_switch && t->cond.kind == fir.operand_kind.ok_const) {
+        if (prune && t->kind == fir.term_kind.tk_switch
+            && t->cond.kind == fir.operand_kind.ok_const) {
             reach(seen, stack, &top, selected_target(f, t));
         } else {
             u32 mut i = 0;
@@ -1222,16 +1220,15 @@ fn v11_continuations(walk mut* w, fir.pred_table* pt) bool {
     return true;
 }
 
-// ---- V12 and V13 ---------------------------------------------------------------------------
+// ---- Effects on local storage ---------------------------------------------------------------
 
-// What an item does to a temporary, as V12 and V13 see it.
 enum effect_kind {
-    ef_read, // a read of the temporary: V12 refuses it after a move, V13 before an assignment
-    ef_empty, // a `move` or a `del` that empties the temporary after its read (V12)
-    ef_fill, // an assignment of the whole temporary: V12 forgets its move, V13 counts it
+    ef_read,
+    ef_empty, // a move or del of a temporary
+    ef_fill, // a whole assignment of a temporary or aggregate result, or a named local's live
+    ef_dead,
 }
 
-// One effect on the temporary `local`, made by the item at `position` of its block.
 struct effect {
     effect_kind kind;
     u32 local;
@@ -1240,7 +1237,7 @@ struct effect {
 
 // The effects of the items of every block of one function, in block order and, in each block,
 // in item order. The effects of block `b` are `items[first[b]..first[b + 1]]`, and `items.len`
-// is the capacity. effects_of builds the list once, and V12 and V13 both read it.
+// is the capacity. Both dataflows read the same list.
 struct effects {
     effect mut@ own items;
     u64 len;
@@ -1264,22 +1261,26 @@ fn effect_push(effects mut* e, effect_kind kind, u32 local, u32 position) void {
     e->len += 1;
 }
 
-// Whether local `n` of `f` is a temporary of the lowering. V12 and V13 test no other local.
-fn is_temp(fir.func* f, u32 n) bool {
-    return fir.local_at(f, n)->kind == fir.local_kind.lk_temp;
+fn aggregate_result(fir.local* l) bool {
+    return l->kind == fir.local_kind.lk_return && fir.type_aggregate(l->ty);
 }
 
-// The effects of the reads in `reads`, in order: a read of the temporary at the base of each
-// place, then, for a `move` or a `del`, the emptying of that temporary when the place is fixed
-// storage, a part of the temporary included. A `move` through a deref or a span index empties
-// memory that the temporary points to, and not the temporary.
+// Parameters and scalar results have their value at entry.
+fn needs_store(fir.local* l) bool {
+    return l->kind == fir.local_kind.lk_temp || aggregate_result(l);
+}
+
 fn read_effects(fir.func* f, fir.read_list* reads, u32 position, effects mut* e) void {
     u64 mut k = 0;
     while (k < reads->len) {
         fir.place p = reads->items[k].place;
-        if (p.base == fir.base_kind.bk_local && is_temp(f, p.local)) {
-            effect_push(e, effect_kind.ef_read, p.local, position);
-            if (reads->items[k].empties && fir.place_fixed(f, p)) {
+        if (p.base == fir.base_kind.bk_local) {
+            fir.local* l = fir.local_at(f, p.local);
+            if (l->kind == fir.local_kind.lk_named || needs_store(l)) {
+                effect_push(e, effect_kind.ef_read, p.local, position);
+            }
+            if (l->kind == fir.local_kind.lk_temp && reads->items[k].empties
+                && fir.place_fixed(f, p)) {
                 effect_push(e, effect_kind.ef_empty, p.local, position);
             }
         }
@@ -1287,25 +1288,43 @@ fn read_effects(fir.func* f, fir.read_list* reads, u32 position, effects mut* e)
     }
 }
 
-// The effects of every item of `f`. A statement has the effects of each read that fir.stmt_read
-// gives, in evaluation order, then the fill of an assignment into a whole temporary. A write
-// into a part of a temporary fills nothing. A terminator has the effects of each read that
-// fir.term_read gives: V6 lets no `move` stand in a terminator, and its place empties all the
-// same. A read that is no use still loads the storage, so it is a read here too.
+// The read list omits the storage whose address an addr or a fixed array slice exposes.
+// An indirect place already has a read of its pointer. A temporary still follows V13.
+fn assignment_effects(fir.func* f, fir.statement* s, u32 i, effects mut* e) void {
+    fir.rvalue r = s->value;
+    bool array = r.kind == fir.rvalue_kind.rv_slice
+        && fir.place_type(f, r.place)->kind == types.type_kind.k_array;
+    if ((r.kind == fir.rvalue_kind.rv_addr || array) && fir.place_fixed(f, r.place)) {
+        fir.local* l = fir.local_at(f, r.place.local);
+        if (l->kind == fir.local_kind.lk_named || aggregate_result(l)) {
+            effect_push(e, effect_kind.ef_read, r.place.local, i);
+        }
+    }
+    fir.place p = s->place;
+    if (p.base == fir.base_kind.bk_local && p.proj_len == 0
+        && needs_store(fir.local_at(f, p.local))) {
+        effect_push(e, effect_kind.ef_fill, p.local, i);
+    }
+}
+
 fn effects_of(fir.func* f) effects {
     u32 n = fir.block_count(f);
     effects mut e = effects{};
     e.first = new(u64, cast(n, u64) + 1);
     fir.read_list mut reads = fir.read_list{};
     defer del(reads.items);
-    collect_effects(f, &reads, &e);
+    // A dead in a block with no path from entry must not clear a bit at a reachable join.
+    fir_flow.bits mut seen = fir_flow.bits_new(n);
+    defer del(seen.words);
+    u32 mut@ own stack = new(u32, cast(n, u64));
+    defer del(stack);
+    mark_reachable(f, &seen, stack, false);
+    collect_effects(f, &reads, &e, &seen);
     return e;
 }
 
-// Collects the effects of effects_of into `e`, whose `first` has one entry for each block of `f`
-// and one more, with `reads` as the scratch list. The caller keeps `reads` and `e`, so they are no
-// local owners here.
-fn collect_effects(fir.func* f, fir.read_list mut* reads, effects mut* e) void {
+fn collect_effects(fir.func* f, fir.read_list mut* reads, effects mut* e,
+                   fir_flow.bits* seen) void {
     u32 n = fir.block_count(f);
     u32 mut b = 0;
     while (b < n) {
@@ -1316,10 +1335,12 @@ fn collect_effects(fir.func* f, fir.read_list mut* reads, effects mut* e) void {
             fir.statement* s = fir.block_statement(f, b, i);
             fir.stmt_read_all(f, s, reads);
             read_effects(f, reads, i, e);
-            fir.place p = s->place;
-            bool whole = p.base == fir.base_kind.bk_local && p.proj_len == 0;
-            if (s->kind == fir.stmt_kind.st_assign && whole && is_temp(f, p.local)) {
-                effect_push(e, effect_kind.ef_fill, p.local, i);
+            if (s->kind == fir.stmt_kind.st_assign) {
+                assignment_effects(f, s, i, e);
+            } else if (s->kind == fir.stmt_kind.st_live) {
+                effect_push(e, effect_kind.ef_fill, s->local, i);
+            } else if (s->kind == fir.stmt_kind.st_dead && fir_flow.bits_get(seen, b)) {
+                effect_push(e, effect_kind.ef_dead, s->local, i);
             }
             i += 1;
         }
@@ -1330,18 +1351,17 @@ fn collect_effects(fir.func* f, fir.read_list mut* reads, effects mut* e) void {
     e->first[cast(n, u64)] = e->len;
 }
 
-// Whether an effect of `kind` decides a temporary for `rule`, so that it adds the temporary to
-// the set of the rule or removes it. V12 decides at an emptying and at a fill. V13 decides at a
-// fill and ignores an emptying. A read decides nothing.
+// V12 tracks moved temporaries. The intersection tracks assignments and active lives.
 fn effect_decides(u32 rule, effect_kind kind) bool {
     if (kind == effect_kind.ef_fill) {
         return true;
     }
-    return rule == RULE_V12 && kind == effect_kind.ef_empty;
+    if (rule == RULE_V12) {
+        return kind == effect_kind.ef_empty;
+    }
+    return kind == effect_kind.ef_dead;
 }
 
-// Whether an effect of `kind` that decides a temporary for `rule` adds it to the set of the rule:
-// the set of V12 holds the emptied temporaries and the set of V13 the filled ones.
 fn effect_adds(u32 rule, effect_kind kind) bool {
     if (rule == RULE_V12) {
         return kind == effect_kind.ef_empty;
@@ -1349,8 +1369,6 @@ fn effect_adds(u32 rule, effect_kind kind) bool {
     return kind == effect_kind.ef_fill;
 }
 
-// Applies the effect `ef` of `rule` to `set`, which holds the temporaries that a `move` emptied
-// (V12) or that an assignment filled (V13).
 fn apply_effect(u32 rule, effect ef, fir_flow.bits mut* set) void {
     if (!effect_decides(rule, ef.kind)) {
         return;
@@ -1362,10 +1380,7 @@ fn apply_effect(u32 rule, effect ef, fir_flow.bits mut* set) void {
     }
 }
 
-// The transfer of `rule` for each block, as two sets: the transfer removes the temporaries of
-// `kills[b]` and adds those of `gens[b]`. The last effect of a block that decides a temporary
-// decides it for the block: a temporary that such an effect adds last is in `gens[b]`, and every
-// temporary that such an effect decides is in `kills[b]`. A read decides nothing.
+// The last effect that sets or clears a bit determines its value at the exit of the block.
 fn transfer_sets(effects* e, u32 rule, u32 n, u32 count, fir_flow.bits mut@ gens,
                  fir_flow.bits mut@ kills) void {
     u32 mut b = 0;
@@ -1387,12 +1402,18 @@ fn transfer_sets(effects* e, u32 rule, u32 n, u32 count, fir_flow.bits mut@ gens
     }
 }
 
-// Runs the dataflow `d` of `rule` over the effects `e` and then tests each block from its
-// in-set, in block order. The first read of a temporary that breaks the rule is the violation
-// `what`, at the position of its item: V12 refuses a read of a temporary in the set, and V13 a
-// read of a temporary not in the set.
-fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dataflow mut* d,
-             string what) bool {
+fn missing_value(walk mut* w, effect ef, u32 b) bool {
+    if (ef.local == 0) {
+        return fail(w, RULE_V15, V15_UNASSIGNED, b, ef.position);
+    }
+    if (fir.local_at(w->f, ef.local)->kind == fir.local_kind.lk_named) {
+        return fail(w, RULE_V14, V14_NOT_LIVE, b, ef.position);
+    }
+    return fail(w, RULE_V13, V13_UNASSIGNED, b, ef.position);
+}
+
+// Scan each block in item order from the set at its entry.
+fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dataflow mut* d) bool {
     u32 n = fir.block_count(w->f);
     // `at` comes first, so that its `del` runs after the calls of the next deferred block
     fir_flow.bits mut at = fir_flow.bits_new(d->count);
@@ -1419,8 +1440,11 @@ fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dat
             effect ef = e->items[k];
             if (ef.kind == effect_kind.ef_read) {
                 bool held = fir_flow.bits_get(&at, ef.local);
-                if ((rule == RULE_V12 && held) || (rule == RULE_V13 && !held)) {
-                    return fail(w, rule, what, b, ef.position);
+                if (rule == RULE_V12 && held) {
+                    return fail(w, RULE_V12, V12_MOVED, b, ef.position);
+                }
+                if (rule == RULE_V13 && !held) {
+                    return missing_value(w, ef, b);
                 }
             } else {
                 apply_effect(rule, ef, &at);
@@ -1442,19 +1466,18 @@ fn v12_moves(walk mut* w, fir.pred_table* pt, effects* e) bool {
                                                           fir_flow.join_kind.join_union,
                                                           no_transfer);
     defer fir_flow.dataflow_drop_made(move(d));
-    return test_flow(w, pt, e, RULE_V12, d, V12_MOVED);
+    return test_flow(w, pt, e, RULE_V12, d);
 }
 
-// V13: the assigned temporaries, joined by intersection. `bb0` starts empty and every other
-// block full, so a block that no edge reaches keeps the rule. The dataflow follows every edge,
-// the edge that V9 prunes on a constant switch included.
-fn v13_assignments(walk mut* w, fir.pred_table* pt, effects* e) bool {
+// V13 to V15 intersect the sets of initialized locals. The entry starts empty and each other
+// block starts full. The dataflow follows both edges of a constant switch.
+fn initialized_locals(walk mut* w, fir.pred_table* pt, effects* e) bool {
     fir_flow.dataflow mut* own d = fir_flow.dataflow_make(fir.local_count(w->f),
                                                           fir_flow.join_kind.join_intersect,
                                                           no_transfer);
     defer fir_flow.dataflow_drop_made(move(d));
     fir_flow.bits_fill(&d->init);
-    return test_flow(w, pt, e, RULE_V13, d, V13_UNASSIGNED);
+    return test_flow(w, pt, e, RULE_V13, d);
 }
 
 // ---- the rules in order --------------------------------------------------------------------
@@ -1536,9 +1559,8 @@ fn find_violation(fir.func* f, runtime* rt, violation mut* out) bool {
         fir.pred_table mut pt = fir.func_predecessors(f);
         ok = v9_reachable(&w) && v11_continuations(&w, &pt);
         if (ok) {
-            // V12 and V13 read one list of the effects of the items on the temporaries
             effects mut e = effects_of(f);
-            ok = v12_moves(&w, &pt, &e) && v13_assignments(&w, &pt, &e);
+            ok = v12_moves(&w, &pt, &e) && initialized_locals(&w, &pt, &e);
             del(e.items);
             del(e.first);
         }
