@@ -628,14 +628,14 @@ without a rewrite.
 ## 7. GitHub Actions
 
 - `main` is pushed to `fort-lang/fort`, a public repository, and CI runs there (T-261).
-  `.github/workflows/ci.yml` calls `bootstrap0.yml` and `fort.yml` and holds the job `ci-status`.
+  `.github/workflows/ci.yml` calls `bootstrap0.yml` and `fort.yml` for Linux and `darwin.yml`
+  for macOS. Use manual dispatch on `ci.yml` for both targets or on one workflow for its jobs.
   The ruleset on `main` holds two rules. `required_status_checks` requires `ci-status` and no
   other check, with `strict_required_status_checks_policy` false. `merge_queue` sets
   `merge_method` `REBASE`, `check_response_timeout_minutes` 180, `grouping_strategy` `ALLGREEN`
   and `max_entries_to_build` 5. One CI cycle takes 1 to 1.5 h, so the UI default timeout of 60
-  minutes drops every PR. The ruleset has no bypass actors. `ci-status` fails when any job of
-  either called workflow ends in a result other than `success`, so a new job in a component
-  workflow joins the gate with no edit to `ci.yml`.
+  minutes drops every PR. The ruleset has no bypass actors. The gate `ci-status` requires
+  `success` from all three workflows. Include each new workflow in its `needs` list.
 - `main` merges through a GitHub merge queue. `ci.yml` triggers on `merge_group`, so `ci-status`
   reports on the merge-group commit, which holds `main` plus the queued PRs. The concurrency group
   holds the event name and, for `merge_group` and `schedule`, the commit SHA. Only a
@@ -646,7 +646,7 @@ without a rewrite.
   checks of that commit already belong to its SHA. A scheduled run (`cron: '17 9 * * *'`, 09:17
   UTC) runs the full matrix on `main` each night. It finds flaky tests and drift of the
   environment: a runner image, a toolchain or a mirror.
-- `fort.yml` builds and tests the language server in its job `lsp`, apart from the job
+- On Linux, `fort.yml` builds and tests the language server in its job `lsp`, apart from the job
   `bootstrap` (T-264). `bootstrap` builds the default targets except `fort_lsp` and the C unit
   suites, and runs the label `fort` without the labels `modules` and `libraries`; `modules`
   runs the label `modules`; `libraries` runs the label `libraries`; `lsp` builds `fort_lsp`
@@ -656,7 +656,7 @@ without a rewrite.
   in `CMakeLists.txt` gets no CI build until its name joins that list or a job of its own; nothing
   reports the gap. Every `ctest` step passes `--no-tests=error`, so a label that selects no test
   fails the job.
-- The job `libraries` builds the compiler from libraries (D9.11). It runs the label
+- Both targets build the compiler from libraries (D9.11). Each runs the label
   `libraries` twice. The first run builds `std.flib`, `fort.flib` from `src/fort` and the
   compiler from the two with a cold cache in `build/<Host>/release/libraries`, and then runs
   `test/fort` against the two artifacts. The second run reads that cache. The file
@@ -670,11 +670,16 @@ without a rewrite.
   runner: `debug`, `release`, `asan-debug`, `asan-release`,
   `ubsan-debug`, `ubsan-release`, `msan-debug` and `msan-release`. Darwin has no msan. tsan
   stays out of CI (the user, T-261). The sanitizer flags set no `-O` level, so the build type
-  decides it. On macOS, `checks-darwin` runs format and lint with one Debug configuration.
-  The lint step runs after a format failure if configuration succeeds and the job is not cancelled.
-  The job `unit-darwin` runs the 6 presets without msan after one tool setup.
-  A failed preset stops its remaining commands but permits later presets to run.
-  The job fails after the loop if a preset fails.
+  decides it.
+- On macOS, each job in `darwin.yml` builds the Release compiler and runs one module shard.
+  Job 1 checks the C format and lint in Debug. It runs the 6 C unit presets without msan and
+  the `fort` tests without `modules` and `libraries`. Job 2 checks the C test helper format
+  and the fort lint. It runs the library tests and the language server tests.
+  The cold run requires an absent `build/Darwin/release/libraries` directory.
+  The warm run requires a successful cold run.
+  Each independent step checks `!cancelled()` and its prerequisites after a failure.
+  A failed C preset stops its remaining commands. The loop runs later presets and then fails
+  the step. Keep `fail-fast: false` so a failure in one job permits the other job to finish.
 - The runners are `ubuntu-24.04`, `ubuntu-latest` and `macos-latest`. Each Linux job runs on
   the two Ubuntu images. `ubuntu-24.04` is the release of the VM of section 1, and
   `ubuntu-latest` is Ubuntu 26.04 (`resolute`), the image that GitHub gives by default. The two
@@ -739,20 +744,19 @@ without a rewrite.
   `ubuntu-24.04` and 10 to 48 s in 51 jobs on `ubuntu-latest`. 2 of the 51 `ubuntu-latest` jobs used
   the fallback, in the region `westus`, and took 46 and 48 s. A normal install took 21 to 52 seconds
   on Darwin.
-- The `bootstrap` job builds the chain and runs the label `fort` without the label `modules`.
-  The job `modules` runs the module corpus `test/fort` in 2 parts
+- The job `modules` runs the module corpus `test/fort` in 2 parts
   (`FORT_MODULE_SHARDS` in `CMakeLists.txt`, `notes/testing.md`). Each host runs 2 `modules`
   jobs, and each one runs 1 part, `ctest -R '^fort-modules-<k>-of-2$'`. The bootstrap in a
   `modules` job takes about 1 minute. A part name holds the count of parts. If the `-of-<n>`
   of the `ctest -R` pattern differs from `FORT_MODULE_SHARDS`, each `modules` job selects no test
   and `--no-tests=error` fails it. That guard does not see a matrix that leaves a part out:
-  `shard: [1]` with `-of-2` passes and never runs part 2. The ctest `fort-modules-shards` reads
-  `fort.yml` for that case. It fails unless the `modules` matrix `shard` lists each part 1 to
-  `FORT_MODULE_SHARDS` once, and the `ctest -R` pattern and the job name hold that count.
-- Each run now holds 2 more macOS jobs than before the split: 6 `modules` jobs, 2 of them on
-  `macos-latest`. GitHub runs fewer macOS jobs at a time than Linux jobs, so a macOS job can
-  wait in the queue while the Linux jobs run. The wall time of a run can then exceed the time of
-  its longest job, because a job bound counts from the start of the job and not from the queue.
+  `shard: [1]` with `-of-2` passes and never runs part 2. The ctest `fort-modules-shards`
+  checks the `modules` matrices in `fort.yml` and `darwin.yml`. Each must list parts 1 to
+  `FORT_MODULE_SHARDS` once. The `ctest -R` pattern and the job name must hold that count.
+- GitHub can keep macOS jobs in the queue while the Linux jobs run. A job timeout starts
+  when the runner starts the job. In run 50977959858 the nine macOS jobs took 4013 s in total.
+  The suites for shard 1 took 2074 s and those for shard 2 took 1939 s, including tool setup.
+  Each of the two jobs now has a 90-minute limit, more than twice the longer time.
 - **Why the corpus runs on 2 runners.** Before the split, on 2026-10-16, `bootstrap` took 57 to
   90 minutes: main at 5a0bb72b took 90 minutes on ubuntu-latest. The 90-minute bound cancelled
   two merge groups with no failed test: run 38858719872 after 90 m 33 s on ubuntu-latest, and run
@@ -772,6 +776,6 @@ without a rewrite.
   minutes (run 38434591745, 2026-10-13) to 16.5 to 36.9 minutes (2026-10-16).
 - The revert of the ownership wave on 2026-10-22 removed the audit step and its 4 enforce steps
   from `bootstrap`, and the ownership tests from the module corpus. In PR CI run 39899589232 the
-  3 `bootstrap` jobs took 2m10s to 3m9s, and the 6 `modules` jobs took 3m20s to 5m53s. The bound
-  of `bootstrap` is 30 minutes and the bound of `modules` is 30 minutes. A PR run must show each
+  3 `bootstrap` jobs took 2m10s to 3m9s, and the 6 `modules` jobs took 3m20s to 5m53s. On Linux
+  the jobs `bootstrap` and `modules` each have a 30-minute limit. A PR run must show each
   job under half its bound. Measure the job time of a run before you change a bound.

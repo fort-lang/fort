@@ -1,0 +1,121 @@
+# Each Darwin runner takes one part of the module corpus. Split the other suites
+# between the runners. Check only the prerequisites of each step after a failure.
+name: darwin
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  modules:
+    name: Darwin (macos-latest, ${{ matrix.shard }}/2)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Install the tools
+        id: setup
+        timeout-minutes: 25
+        run: tools/ci_setup.sh darwin lint
+
+      - name: Configure Debug for the C checks
+        if: matrix.shard == 1
+        id: debug
+        run: cmake --preset debug
+      - name: Check the format of the C sources
+        if: ${{ !cancelled() && steps.debug.outcome == 'success' }}
+        timeout-minutes: 30
+        run: cmake --build --preset debug --target bootstrap0-format-check
+      - name: Run clang-tidy
+        if: ${{ !cancelled() && steps.debug.outcome == 'success' }}
+        timeout-minutes: 30
+        run: cmake --build --preset debug --target bootstrap0-lint
+      - name: Run the bootstrap0 unit suites
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.setup.outcome == 'success' }}
+        timeout-minutes: 45
+        run: |
+          ulimit -c 0
+          status=0
+          for preset in debug release asan-debug asan-release ubsan-debug ubsan-release; do
+            echo "::group::$preset"
+            cmake --preset "$preset" &&
+              cmake --build --preset "$preset" --target fort_bootstrap0_unit_tests &&
+              ctest --preset "$preset" -L '^bootstrap0$' --no-tests=error \
+                -j "$(getconf _NPROCESSORS_ONLN)" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+      - name: Configure Release
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        id: release
+        run: cmake --preset release
+      - name: Check the format of the C test helpers
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.release.outcome == 'success' }}
+        timeout-minutes: 30
+        run: cmake --build --preset release --target format-check
+      - name: Bootstrap the compiler
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        id: compiler
+        timeout-minutes: 30
+        run: cmake --build --preset release --target fort fort_std
+      - name: Run the fort tests
+        if: ${{ !cancelled() && matrix.shard == 1 && steps.compiler.outcome == 'success' }}
+        id: tests
+        timeout-minutes: 30
+        run: |
+          ulimit -c 0
+          cmake --build --preset release --target lang_ffi_helpers
+          ctest --preset release -L '^fort$' -LE '^(modules|libraries)$' --no-tests=error \
+            -j "$(getconf _NPROCESSORS_ONLN)"
+      - name: Keep the fixpoint diffs
+        if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fixpoint-macos-latest
+          path: build/*/release/cmake-fixpoint/fixpoint/*/module.diff
+          if-no-files-found: ignore
+
+      - name: Lint the fort sources
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.compiler.outcome == 'success' }}
+        timeout-minutes: 60
+        run: cmake --build --preset release --target lint
+      - name: Build from libraries and run the module tests, cold cache
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.compiler.outcome == 'success' }}
+        id: cold
+        timeout-minutes: 30
+        run: |
+          ulimit -c 0
+          test ! -e build/Darwin/release/libraries
+          ctest --preset release -L '^libraries$' --no-tests=error --output-on-failure -V
+      - name: Build from libraries and run the module tests, warm cache
+        if: ${{ !cancelled() && steps.cold.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          ulimit -c 0
+          ctest --preset release -L '^libraries$' --no-tests=error --output-on-failure -V
+      - name: Build and test the language server
+        if: ${{ !cancelled() && matrix.shard == 2 && steps.compiler.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          ulimit -c 0
+          cmake --build --preset release --target fort_lsp
+          ctest --preset release -L '^lsp$' --no-tests=error \
+            -j "$(getconf _NPROCESSORS_ONLN)"
+
+      - name: Run one part of the module tests
+        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}
+        timeout-minutes: 30
+        run: |
+          ulimit -c 0
+          ctest --preset release -L '^modules$' \
+            -R '^fort-modules-${{ matrix.shard }}-of-2$' --no-tests=error

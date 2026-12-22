@@ -24,7 +24,7 @@ bullet at a time and without a rewrite.
   `bootstrap0`, `fort` or `lsp`, and a new test must carry one too. The targets select by
   component and step (`ctest -L '^(fort|lsp)$' -L '^unit$'`; repeated `-L` options select the
   tests that match all of them), and so does CI (T-261). The label `lsp` holds the language
-  server's tests, `lsp-modules` (`test/lsp`) and `lsp-binary`, so a CI job runs them apart from
+  server's tests, `lsp-modules` (`test/lsp`) and `lsp-binary`, so a CI step runs them apart from
   the compiler's (T-264). Unit:
   `test/fort` (`fort-modules-1-of-2` and `fort-modules-2-of-2`, and `fort-modules-shards`, which
   holds the parts against the whole list), `test/lsp` (`lsp-modules`), `test/fir` (`fir` and
@@ -60,15 +60,15 @@ bullet at a time and without a rewrite.
   src/fort, and so does `leak-sites` through each suite that imports a module of src/fort; the build
   of `fort-lsp` with the compiler of HEAD holds src/lsp; and each test build holds the std modules
   that it imports. The label `libraries` holds `library-compiler` and `fort-modules-libraries`,
-  which carry no step label, so `unit` and `integration` leave them out; the CI job `libraries` runs
-  them (`notes/environment.md` 7). `stack_depth` gives each compiler of the build a 1 MB stack and a
+  which carry no step label, so `unit` and `integration` leave them out. CI runs them twice
+  (`notes/environment.md` 7). `stack_depth` gives each compiler of the build a 1 MB stack and a
   type of 254 nested groups (D2.11). Before the checkers kept their suffixes on a stack of their
   own, that type needed 1792 KB in a darwin debug build. The unit tests of the tools
   (`lang_selftest`, `fort_lint_selftest`, `mutate_selftest`) went on 2026-09-26. On linux each
   target runs as `tools/vm <target>`.
 - **GitHub PR CI supplies the merge gate** (2026-10-01; T-306).
   `.github/workflows/ci.yml` runs on PRs against the repository.
-  The `bootstrap0` and `fort` jobs call component workflows. `ci-status` requires both to pass.
+  The gate `ci-status` requires `bootstrap0`, `fort` and `darwin` to pass.
   Read those workflows for the current OS, sanitizer, format, lint, test, and fixpoint matrices.
   Record the PR head SHA and the tested revision. PR CI can test a generated merge revision.
   Record run URLs, job conclusions, and relevant test counts in the ticket.
@@ -423,8 +423,9 @@ bullet at a time and without a rewrite.
   `FORT_MODULE_SHARDS` in `CMakeLists.txt` sets n (2). The label `modules` marks the parts, and
   the CI job `modules` runs one part on each runner (`notes/environment.md` 7).
   `test/module_shards_test.py` (ctest `fort-modules-shards`) lists the whole corpus and each
-  part with `--list` and fails when a test is in two parts or in none. It also fails unless the
-  matrix of the CI job `modules` lists each part once. A `test/fort` test is an
+  part with `--list` and fails when a test is in two parts or in none. It checks that the Linux
+  and Darwin matrices each list each part once and that the gate requires both targets.
+  A `test/fort` test is an
   ordinary run test in the D14.5 directives whose header carries `//! flags: -I ../../src` (the
   compiler's working
   directory is the corpus root, so the path has two `..`, not three). A compiler module is
@@ -1546,7 +1547,7 @@ bullet at a time and without a rewrite.
   attribute group 0, `noundef` on each parameter of an `extern` declaration, `fastcc` on each
   `define` line, `fastcc` on each call of a fort function, `thread_local` on each mutable global,
   `llvm.memcpy` in `gen.COPY_INTRINSIC`, and the same name in quotes. The test has the labels `fort`
-  and `integration`, so the CI job `bootstrap (<os>)` of `.github/workflows/fort.yml` runs it. A
+  and `integration`, so the fort tests on Linux and Darwin include it. A
   change that makes the emitter write a new word or a new form must change the test and the census
   in one commit. The test cannot see a property that needs a run: the value of an index, a null
   pointer, two places that overlap.
@@ -1921,7 +1922,7 @@ bullet at a time and without a rewrite.
   text, and the count of the index (the records, and the brackets of a call through a value) is
   the authority: a callee that the text counts lower is an error. Each target lints its own
   `$if` branches and
-  `std/<target>`, so the CI job `lint` of macOS checks the rows of `std/darwin`. In the VM a
+  `std/<target>`, so the lint step on macOS checks the rows of `std/darwin`. In the VM a
   wrapper script that adds
   `--target arm64-apple-macosx11.0.0` to the compiler, with `--std-dir` set to the output of
   `tools/assemble_std.sh darwin` and `--target darwin`, lints the Darwin side.
