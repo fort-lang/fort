@@ -715,10 +715,10 @@ bullet at a time and without a rewrite.
   in one program through `fir_verify.find_violation`, which returns the violation and does not
   panic. It parses each case against a prelude and a sandbox `std/rt.ft` that declares the eleven
   runtime entries, because a `check_env` sandbox has an empty runtime (T-229).
-  **The flow rules V9, V11, V12 and V13 run after every local rule**, so a green case of a local
-  rule may break a flow rule: 92 of them read a temporary that nothing assigns (V13). The helpers
-  `green` and `green_func` accept a flow violation, and `flow_green` accepts none. A green `.fir`
-  file keeps every rule, because the pass `verify` runs them all. `//! panic:` matches a
+  **The verifier finishes all local rules before it runs V9 and V11 to V15.** A green case of
+  a local rule can break a flow rule. For example, it can read an unassigned temporary.
+  The helpers `green` and `green_func` accept a flow violation, and `flow_green` accepts none.
+  A green `.fir` file that runs `verify` keeps all rules. `//! panic:` matches a
   substring, so a red file whose text passes 100 columns drops the prefix `fir.verify: ` (T-233).
   **The pass `run` writes a report in place of the module** (`test/fir/run/`, `spec/fir.md`
   16.3): what the run wrote to the descriptors 1 and 2, then one line for its end. The tests run

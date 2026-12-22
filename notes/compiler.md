@@ -754,7 +754,7 @@ came here.
   below it in the file: six comment lines added above `alloc` moved 9 records in `std.rt`.
 - **A FIR read is a load, and `fir.read.is_use` says whether it is a use** (T-233): the test of
   `p` in `check(overwrite: p)` is the one read with `is_use` false (`spec/fir.md` 14), so an
-  ownership analysis such as T-182 skips it, and V12 and V13 test every read. The pointers that
+  ownership analysis can skip it. V12 to V15 test reads. The pointers that
   the address of `p` loads come before it as uses (T-259): skip the test and not those loads.
 - **The FIR lowering takes each type from the checker and derives none** (T-236):
   `fir_lower.lower_function` gives a temporary the type that the checker gave its node. So a `?:`
@@ -1607,7 +1607,7 @@ came here.
   so LLVM read `undef`. A `live` writes its local, so it ends the note of an overflow check as an
   assignment does (`spec/fir.md` 12.2).
   `fir_llvm.write_locals` stores the zero value into `%result`, the storage of a scalar `_0`, in
-  the entry block. No rule of the verifier asks for an assignment of `_0` before a `return`, so
+  the entry block. No rule requires a store into a scalar `_0` before a `return`, so
   FIR text such as `fn main.f() -> u64 { bb0: { return; } }` loaded `%result` with no store, and
   the interpreter gave 0 (`test/fir/run/011_result_zero.fir`). An aggregate `_0` takes no such
   store: `%ret.sret` is the destination of the caller, and `s = f(&s)` lets the callee read it.
@@ -2493,8 +2493,8 @@ fn main() i32 {
   field stores (E10). Into the whole storage of a temporary or of `_0`, the lowering writes a
   literal of a type with padding as `aggregate zeroed` (`fresh_storage`, `fir_lower.ft:1450`,
   `fir_lower.ft:2018`), and rule V4 of the verifier refuses the form with no `zeroed` there
-  (`keeps_padding`, `fir_verify.ft:738`). The verifier does not check that a `live` stands before
-  each use of a named local; the lowering writes it (`spec/fir.md` 7). A read through a kept pointer
+  (`keeps_padding` in `fir_verify.ft`). V14 checks the life of a named local and V15 checks the
+  whole store of an aggregate result (`spec/fir.md` 10). A read through a kept pointer
   to the storage of a call that returned is E03. Evidence: the program of 9.2 ended with SIGSEGV in
   the checked mode at ff4441b8, before the emitter wrote the zero bytes. Now the IR of `peek` holds
   `llvm.memset` over `%x.1` before the two field stores, and both modes print `the padding byte is

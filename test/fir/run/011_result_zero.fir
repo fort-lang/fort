@@ -11,7 +11,7 @@
 //| return i32 0
 //| return i32 5
 // The result `_0` of a scalar type holds the zero value at the entry of its function
-// (spec/fir.md 12.1, D10.1). No rule of the verifier asks for an assignment of `_0` before a
+// (spec/fir.md 12.1, D10.1). No rule requires an assignment of a scalar `_0` before a
 // `return`, so FIR text can reach a `return` with none. `f`, `flag` and `small` assign nothing.
 // `pick` assigns `_0` on one path of two. The passes of this test run the interpreter only.
 // `the_entry_block_stores_zero_into_a_scalar_result` of test/fort/fir_llvm_test.ft holds the

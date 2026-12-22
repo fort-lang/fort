@@ -389,32 +389,28 @@ Rules:
   array has a place whose base is the local. Each `live` also gives each byte of the storage of
   its local the value 0, padding included (D10.1): the translator writes the zero value at the
   `live` (12.2), and the interpreter clears the bytes. In the end state the same holds in frame
-  storage. A premise of the lowering is a `live` of each named local that is not a parameter before
-  each use of that local; the verifier does not check it yet. Each byte of the storage of a
-  parameter holds 0 when its run starts, before the argument goes in, and each byte of the storage
-  of a temporary holds 0 before the first store of the statement that makes it. No statement can
-  read that 0 through a pointer to live storage, so no instruction writes it. A pointer that the
-  program kept to a parameter or to a local of a call that returned points at dead storage (D10.9).
+  storage. Rule V14 checks the life of a named local at a read or an address (section 10).
+  Each byte of the storage of a parameter holds 0 when its run starts, before the argument goes in.
+  Each byte of a temporary holds 0 before the first store of the statement that makes it.
+  No statement can read that 0 through a pointer to live storage, so no instruction writes it.
+  A pointer that the program kept to a parameter or local of a returned call points at dead
+  storage (D10.9).
   Until frame storage of D10.9 is in the compiler, a read through such a pointer can reach the
   storage of a parameter, of a temporary or of an aggregate `_0` before its first store, and it gets
   the bytes that the storage held before. The argument is a whole store, which writes each byte of
   the parameter (section 6). Rule V13 lets no statement read a temporary before an assignment of the
   whole temporary, and rule V4 lets that assignment leave no padding byte as it was. Rule V4 holds
   the same for the whole of `_0`.
-  No rule asks for an assignment of `_0` before a `return`, so `_0` gets its first value in a
-  different way. The translator stores the zero value into `%result`, the storage of a scalar
+  The translator stores the zero value into `%result`, the storage of a scalar
   `_0`, in the entry block (12.1), and the interpreter gives each byte of `_0` the value 0 when
   the call starts. Thus a `return` on a path with no assignment of `_0` gives the zero value of
   a scalar result type in the two. The storage of an aggregate `_0` is the destination of the
   caller (item 7), which an argument of the call can point to: `s = f(&s)` lets `f` read `s`
   before the store of its result. Thus the translator writes no zero bytes into that storage,
   also not for the read through a kept pointer to dead storage that the text above names.
-  After a `return` on a path with no assignment of an aggregate `_0`, the destination holds the
-  bytes that it held before the call in the translation, and zero bytes in the interpreter. The
-  lowering stores into `_0` on each path to a `return` of a function whose result type is not
-  `void`, so only FIR text reaches such a path. The
-  lowering writes `dead` for each local of a scope at
-  each exit of that scope, after the deferred statements of that scope (section 9.5).
+  Rule V15 requires a whole assignment of an aggregate `_0` on each path to a `return`.
+  The lowering writes `dead` for each local at each exit of its scope, after the deferred
+  statements of that scope (section 9.5).
 - The lowering puts each store of D17.11, a write into a place of an `own` reference type that
   an lvalue of the source names, right after a `check(overwrite: p)` before the build-mode pass
   (D17.11, section 9.3). The ownership pass proves each store that needs a proof, with a check or
@@ -914,16 +910,26 @@ statement index.
   of it in between, on any path. An item reads a temporary when it reads a place whose base is
   that temporary (section 7). A `move` or a `del` of a place that designates fixed storage and
   whose base is the temporary is a move of it. An assignment of it writes the whole temporary.
-- **V13**: every read of a temporary is preceded, on every path from `bb0`, by an assignment of it.
-  A named local needs no such rule: the checker requires an initializer (D7.1), and the entry block
-  zeroes every `own` reference (9.2). The rule matters most for a temporary that the translator
-  keeps in an `alloca` (12.1): a read before any assignment would read bytes that no store
-  wrote, and LLVM's verifier does not report it. The verifier tests V13 with a forward dataflow
-  over the
-  blocks: the set of temporaries assigned on every path, joined by intersection. `bb0` starts with
-  the empty set and every other block with the set of all temporaries, so a block that no edge
-  reaches, such as the block after a terminator (D14.2), passes. V13 follows every edge, the edge
-  that V9 prunes on a constant `switch` included.
+- **V13**: each path from `bb0` to a read of a temporary includes an earlier assignment of the
+  whole temporary. A read of a temporary in an `alloca` (12.1) could otherwise load bytes that
+  no store wrote. LLVM's verifier does not report that read.
+- **V14**: each path from `bb0` to a read of a named local or its address includes an earlier
+  `live` of that local. No `dead` of the local can stand between that `live` and the use.
+  An assignment cannot start a life. Parameters have their values at entry (12.1).
+- **V15**: each path from `bb0` to a read of an aggregate `_0` or its address includes an earlier
+  assignment of the whole `_0`. A field or element store cannot establish this fact.
+  A `return` reads the result. A scalar `_0` has its zero value at entry (12.1).
+
+V14 and V15 test the base of each place that a statement or terminator reads (section 7).
+They also test the base when an `addr` or a fixed array `slice` takes the address of that storage
+or a part of it. These rules do not follow aliases. A read through a pointer parameter has that
+parameter as its base, even when the caller passes the address of the result destination (12.1).
+
+V13 to V15 share a forward dataflow. It intersects the sets of assigned temporaries, live named
+locals and assigned aggregate results at each join. The entry starts empty. Other blocks start
+full. A block with no path from the entry cannot remove a fact. The dataflow follows all edges,
+including those that V9 prunes on a constant `switch`.
+
 V9 closes the termination gap of section 1. The direct path wrote `unreachable` at the end of a
 body because `check_terminates` said that the body terminates, and the translator writes the
 `unreachable` that the lowering puts there for the same reason. With V9, a disagreement is an
