@@ -7,13 +7,14 @@ part, with `--list`, and holds the parts against the whole: they are disjoint,
 they hold every test, and their sizes differ by one at most. `--list` needs no
 compiler, so the test runs before the build.
 
-The CI job `modules` in .github/workflows/fort.yml runs one part on each runner.
-This test also reads that job. Its matrix `shard` must list each part 1..PARTS
-once, and the part name in its `ctest -R` and in its job name must hold PARTS.
+The CI jobs in fort.yml and darwin.yml run one part on each runner.
+Each matrix must list each part 1..PARTS once. The test checks both
+matrices, the part counts and the dependencies of ci-status.
 """
 
 import argparse
 import importlib.util
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -74,9 +75,13 @@ def workflow_problems(text, parts):
     if shards != list(range(1, parts + 1)):
         problems.append("the matrix shard [%s] is not each of 1..%d once" % (lists[0], parts))
     joined = "\n".join(block)
-    counts = re.findall(r"fort-modules-\$\{\{ matrix\.shard \}\}-of-(\d+)", joined)
+    counts = re.findall(
+        r"^[^#\n]* -R '\^fort-modules-\$\{\{ matrix\.shard \}\}-of-(\d+)\$' --no-tests=error",
+        joined,
+        re.M,
+    )
     if counts != [str(parts)]:
-        problems.append("the ctest pattern holds -of-%s, not one -of-%d" % (counts, parts))
+        problems.append("expected one ctest pattern with -of-%d and --no-tests=error" % parts)
     names = re.findall(r"\$\{\{ matrix\.shard \}\}/(\d+)\)", joined)
     if names != [str(parts)]:
         problems.append("the job name holds /%s, not one /%d" % (names, parts))
@@ -124,8 +129,34 @@ class ShardTest(unittest.TestCase):
                 parse(bad)
 
     def test_workflow_runs_each_part_once(self):
-        with open(OPTIONS.workflow) as file:
-            self.assertEqual(workflow_problems(file.read(), OPTIONS.parts), [])
+        linux = Path(OPTIONS.workflow)
+        for path in (linux, linux.with_name("darwin.yml")):
+            with self.subTest(path=path):
+                self.assertEqual(workflow_problems(path.read_text(), OPTIONS.parts), [])
+
+    def test_darwin_keeps_both_parts_enabled_after_independent_failures(self):
+        text = Path(OPTIONS.workflow).with_name("darwin.yml").read_text()
+        block = job_block(text, "modules")
+        self.assertIn("    runs-on: macos-latest", block)
+        self.assertIn("      fail-fast: false", block)
+        self.assertFalse(any(line.strip().startswith("exclude:") for line in block))
+        # A shard condition on this step can omit a part even with a complete matrix.
+        steps = "\n".join(block).split("\n      - ")
+        (modules,) = [step for step in steps if "fort-modules-" in step]
+        self.assertIn(
+            "        if: ${{ !cancelled() && steps.compiler.outcome == 'success' }}",
+            modules.splitlines(),
+        )
+
+    def test_ci_requires_the_linux_and_darwin_workflows(self):
+        text = Path(OPTIONS.workflow).with_name("ci.yml").read_text()
+        gate = job_block(text, "ci-status")
+        (needs,) = [line for line in gate if line.startswith("    needs: ")]
+        dependencies = re.findall(r"[\w-]+", needs.partition("#")[0].split(":")[1])
+        for job in ("bootstrap0", "fort", "darwin"):
+            with self.subTest(job=job):
+                self.assertIn(job, dependencies)
+                self.assertIn(f"    uses: ./.github/workflows/{job}.yml", job_block(text, job))
 
     def test_bad_workflow_matrix_is_a_problem(self):
         with open(OPTIONS.workflow) as file:
