@@ -640,8 +640,13 @@ without a rewrite.
   reports on the merge-group commit, which holds `main` plus the queued PRs. The concurrency group
   holds the event name and, for `merge_group` and `schedule`, the commit SHA. Only a
   `pull_request` run cancels an older run, so nothing cancels a merge-group run or a scheduled
-  run, and neither shares a group with a PR run. No job tests `github.event_name`, and every
-  matrix is static, so each event runs every job.
+  run, and neither shares a group with a PR run.
+- The Darwin workflow uses `tools/darwin_gate.py` on Ubuntu. The repository variable
+  `FORT_DARWIN_REPORTER` selects the numeric GitHub ID that reports a private result.
+  Remove this variable to route new jobs to GitHub-hosted macOS. External PRs always
+  use hosted jobs. The controller has 180 seconds to claim an eligible run.
+  It runs two disposable Tart VMs in sequence. A claimed run has 150 minutes to finish.
+  The controller must use the same suite commands as the hosted jobs.
 - `main` gets no push run. GitHub moves `main` to the commit that the queue tested, and the
   checks of that commit already belong to its SHA. A scheduled run (`cron: '17 9 * * *'`, 09:17
   UTC) runs the full matrix on `main` each night. It finds flaky tests and drift of the

@@ -95,6 +95,51 @@ def harness_module():
     return module
 
 
+class DarwinGateTest(unittest.TestCase):
+    def setUp(self):
+        path = Path(OPTIONS.workflow).resolve().parents[2] / "tools" / "darwin_gate.py"
+        spec = importlib.util.spec_from_file_location("darwin_gate", path)
+        self.gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.gate)
+        self.status = dict(context="fort/darwin/1/2", creator=dict(id=7), state="success")
+
+    def select(self, *responses):
+        queue = list(responses)
+        clock = [0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        def read():
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        return self.gate.select(read, self.status["context"], 7, lambda: clock[0], sleep)
+
+    def test_use_hosted_when_unclaimed(self):
+        self.assertEqual(self.select([]), "hosted")
+        self.assertEqual(self.gate.route({}), "hosted")
+        self.assertEqual(self.gate.route(dict(ELIGIBLE="false", REPORTER="7")), "hosted")
+
+    def test_reject_another_attempt_or_reporter(self):
+        for field, value in (("context", "fort/darwin/1/1"), ("creator", None), ("creator", dict(id=8))):
+            self.assertEqual(self.select([{**self.status, field: value}]), "hosted")
+
+    def test_wait_for_the_claimed_result(self):
+        pending = dict(self.status, state="pending")
+        self.assertEqual(self.select([pending], [], [self.status, pending]), "tart")
+        for final in ([], [pending], [dict(self.status, state="error")], [dict(self.status, state="failure")]):
+            with self.assertRaises(RuntimeError):
+                self.select([pending], final)
+
+    def test_require_a_complete_route(self):
+        text = Path(OPTIONS.workflow).with_name("darwin.yml").read_text()
+        self.assertIn("    if: needs.route.outputs.route == 'hosted'", job_block(text, "modules"))
+        gate = job_block(text, "result")
+        self.assertIn("    needs: [route, modules]", gate)
+        self.assertIn("    if: always()", gate)
+        self.assertIn("            success/tart/skipped|success/hosted/success) exit 0 ;;", gate)
+
+
 class ShardTest(unittest.TestCase):
     def test_parts_hold_each_test_once(self):
         whole = listed()

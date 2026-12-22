@@ -8,9 +8,37 @@ on:
 
 permissions:
   contents: read
+  statuses: read
 
 jobs:
+  route:
+    name: Select Darwin runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 155
+    outputs:
+      route: ${{ steps.select.outputs.route }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/darwin_gate.py
+          sparse-checkout-cone-mode: false
+      - name: Select a runner and verify the private result
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORTER: ${{ vars.FORT_DARWIN_REPORTER }}
+          ELIGIBLE: >-
+            ${{ github.repository == 'fort-lang/fort' && github.actor == 'whalbawi' &&
+            github.triggering_actor == 'whalbawi' &&
+            (github.event_name != 'pull_request' ||
+            (github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == 'whalbawi')) }}
+        run: python3 -I tools/darwin_gate.py
+
   modules:
+    needs: route
+    if: needs.route.outputs.route == 'hosted'
     name: Darwin (macos-latest, ${{ matrix.shard }}/2)
     strategy:
       fail-fast: false
@@ -119,3 +147,20 @@ jobs:
           ulimit -c 0
           ctest --preset release -L '^modules$' \
             -R '^fort-modules-${{ matrix.shard }}-of-2$' --no-tests=error
+
+  result:
+    name: Require Darwin
+    needs: [route, modules]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the selected Darwin route to pass
+        env:
+          ROUTE_RESULT: ${{ needs.route.result }}
+          ROUTE: ${{ needs.route.outputs.route }}
+          HOSTED: ${{ needs.modules.result }}
+        run: |
+          case "$ROUTE_RESULT/$ROUTE/$HOSTED" in
+            success/tart/skipped|success/hosted/success) exit 0 ;;
+            *) echo "Darwin failed ($ROUTE_RESULT/$ROUTE/$HOSTED)" >&2; exit 1 ;;
+          esac
