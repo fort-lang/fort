@@ -9,6 +9,8 @@ fn main.f() -> u8 mut* {
     let _3: u8 mut*;
     let _4: u8* mut*;
     bb0: {
+        live(_1);
+        live(_2);
         _1 = alloc<u8>(const u64 8) #2:1;
         _2 = move _1 #3:1;
         _3 = cast<u8 mut*>(copy _1) #4:1;
