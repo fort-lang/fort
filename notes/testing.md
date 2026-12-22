@@ -69,6 +69,9 @@ bullet at a time and without a rewrite.
 - **GitHub PR CI supplies the merge gate** (2026-10-01; T-306).
   `.github/workflows/ci.yml` runs on PRs against the repository.
   The gate `ci-status` requires `bootstrap0`, `fort` and `darwin` to pass.
+  Darwin requires the hosted matrix or the selected reporter's success on the tested SHA.
+  The status context `fort/darwin/<run>/<attempt>` isolates retries. A failed or expired
+  private claim fails Darwin. Only an unclaimed run can fall back to hosted macOS.
   Read those workflows for the current OS, sanitizer, format, lint, test, and fixpoint matrices.
   Record the PR head SHA and the tested revision. PR CI can test a generated merge revision.
   Record run URLs, job conclusions, and relevant test counts in the ticket.
