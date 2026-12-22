@@ -8,15 +8,11 @@ Status: implemented. Written 2026-09-28 as a design (T-209); T-213 to T-255 impl
 since T-255 (2026-09-30) the translator writes every function of a build. Section 16 gives the
 migration, which T-255 ended, and section 17 gives the open questions and their rulings.
 
-**The state since 2026-12-21.** A fort program has no undefined behavior (D10.7). The unified
-modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`,
-`src/fort/fir/summary.ft`; D17.11, D19.8) runs on concrete FIR before the build-mode pass in every
-mode (`--check`, checked, and `--release`) with zero `'a` lifetime annotations, zero report-only
-flags, and zero heuristic work cutoffs. The `check` terminator has kind `null` (section 8) and
-carries a `proved_safe` flag so `fir_passes` elides proved-safe `bounds`, `span`, and `null` checks
-to `goto` (section 11). No option removes an unproved check (D10.6). Dead storage (`D10.9`) stays
-active as a transitional runtime bridge until unified static enforcement replaces Wave 2 in default
-builds and dead storage retires. The translator zeroes locals at `live` and emptied places at
+**Static analysis contract (D19.8).** Sections 3 and 11 describe the target of migration.
+The compiler checks verified FIR in `--check`, checked and `--release` modes before mode changes.
+The build-mode pass replaces proved `bounds`, `span` and `null` checks with `goto`.
+It keeps unknown cases (D10.6). D10.9 remains in force until a separate change after migration
+and regression testing. The translator zeroes locals at `live` and emptied places at
 `move`/`del` (section 12.2, D10.1), and uses `llvm.memmove` for aggregate stores (section 12.1,
 D6.3, D19.3). No other part of the FIR core changes.
 
@@ -81,7 +77,7 @@ Each term has one meaning in this document.
 - **Rvalue**: the right side of an assignment: an operand, an operation on operands, or an
   aggregate.
 - **Check**: the terminator `check` of section 8, and nothing else. Every runtime check of D10.6,
-  D11.1 and D11.3 is one. The overwrite check of D17.11 is one too, but the emptiness pass proves
+  D11.1 and D11.3 is one. The overwrite check of D17.11 is one too, but the ownership pass proves
   it at compile time and no build keeps it (section 11). The checker is the pass that resolves
   names and types. The verifier tests rules.
 - **Failure block**: an LLVM block that the translator writes for a `check` or for a `fail`
@@ -96,21 +92,17 @@ Each term has one meaning in this document.
 
 ## 3. The pipeline
 
-For each module in the order of D9.10, and for each function in source order:
+Process the unit in module order (D9.10, D9.11) and each module in source order.
 
 1. The checker has checked the whole closure (`toolchain.md` 2, step 3), including front-end unused
    level-0 `mut` and constant index/span checks (D5.1, D6.8, D6.9).
-2. The lowering makes the FIR function from the checked tree (section 9).
-3. The verifier tests it (section 10). A violation is an internal error: the compiler calls
-   `panic` with the rule, the function and the block (D13.3).
-4. The unified modular FIR static analysis runs on concrete FIR before the build-mode pass in every
-   mode (`--check`, checked, and `--release`; sections 11 and 14, D19.8):
-   - the ownership, borrow-origin, and null pass (`src/fort/fir/owner.ft`, D17.11);
-   - the sparse relational OOB and constant-trap pass (`src/fort/fir/bounds.ft`, D6.8, D6.9);
-   - modular bottom-up Tarjan SCC summaries (`src/fort/fir/summary.ft`, D9.11, D17.10).
-
-   Any unproved obligation is a compile error. Proved-safe `bounds`, `span`, and `null` checks are
-   marked `proved_safe`.
+2. Lower each checked body of the unit to FIR (section 9). Read validated summaries for imports
+   without bodies (D9.11).
+3. Verify each function (section 10). A violation is an internal error. The compiler calls
+   `panic` with the rule, function and block (D13.3).
+4. Solve the call graph for the unit. Use stable summaries for ownership, borrow, null and
+   bounds checks (sections 11 and 14). Check program return for an executable (D17.20).
+   Report errors and mark proved checks before any mode rewrite. Stop here for `--check`.
 5. The build-mode pass rewrites the function for the selected mode and replaces proved `overwrite`
    checks and `proved_safe` `bounds`, `span`, and `null` checks with `goto` (section 11). The
    verifier runs again.
@@ -423,7 +415,7 @@ Rules:
   each exit of that scope, after the deferred statements of that scope (section 9.5).
 - The lowering puts each store of D17.11, a write into a place of an `own` reference type that
   an lvalue of the source names, right after a `check(overwrite: p)` before the build-mode pass
-  (D17.11, section 9.3). The emptiness pass proves each store that needs a proof, with a check or
+  (D17.11, section 9.3). The ownership pass proves each store that needs a proof, with a check or
   with none (section 11).
 - Every statement and terminator carries its location and its statement index (principle 12).
   A statement that a pass makes takes the index of the statement it replaces.
@@ -525,9 +517,8 @@ checker records becomes a new annotation, not a second derivation.
 
 ### 9.2 The entry block
 
-1. For each named local whose type is an `own` reference: `_n = const zero T`. The emptiness
-   pass reads this store as the entry zeroing of D17.11, so the first execution of the declaration
-   passes its overwrite check (section 11).
+1. For each named local of `own` reference type, write `_n = const zero T`.
+   Each `live` starts a separate instance. A prior instance must pass O-end (section 11.1).
 2. The body, lowered as a scope of kind `fn` (section 9.5).
 
 A parameter needs no statement. The translator stores each scalar parameter into its `alloca`
@@ -542,8 +533,9 @@ A parameter needs no statement. The translator stores each scalar parameter into
   (item 18).
 - **`lv = e;`**: the place `p` of `lv` first, with its index temporaries and their checks
   (D6.3). When `e` contains a writer and `p` does not designate fixed storage (5.5), the lowering
-  holds `_a = addr mut(p)` before `e` and writes `(*_a)` in place of `p`; the emptiness pass
-  reads `(*_a)` as `p` (section 11). Then `e` into `p`. For an
+  holds `_a = addr mut(p)` before `e` and writes `(*_a)` in place of `p`; the ownership pass
+  checks the saved target, even when `e` changes the path to `p` (section 11.1).
+  Then `e` into `p`. For an
   `own` reference type: `e` into a temporary, `check(overwrite: p)`, then `p = move _t`. The check
   and the store stand at the `=` (D17.11). The store of a scalar `e` stands at the `=` too, as
   section 13 stores `*p = 7`. An aggregate `e` writes into `p` at its own node.
@@ -702,10 +694,9 @@ assignment to a fixed temporary does not require an earlier operand to be held.
   done]`; in body `_r = call fn d(move _t[_i])`, `_i = add(copy _i, const u64 1)` and `goto
   head`; in done `del(move _t)`. The counter never passes the length, so neither the index nor the
   `add` needs a check. The call stands at `d`, and each other statement and terminator at the name
-  `del`. The FIR has no form of its own for the drain, so the verifier, the emptiness pass, the
-  interpreter and the translator take it as they take a loop. After the lowering of the last
-  function, the release-only bit of D17.9 reads the FIR of each function of the unit
-  (`src/fort/fir/release.ft`) and decides each drop.
+  `del`. This loop implements a drain. Check the drop and the final release as one drain,
+  distinct from a source `del(s)` with one operand (D17.9). Use the release-only facts
+  of the unit (`src/fort/fir/release.ft`) and validated imported bits (section 11).
 - **The print family**: `fd` into an operand once, then one `call fn std.rt.print_*` for each
   argument, left to right, with the conversions of item 19: an enum as `cast<i32>(a)` and
   `_t = aggregate enum_member@(const enum_table m.E, const u64 n)` of its `n` members; a
@@ -954,35 +945,15 @@ writes diagnostics or marks checks `proved_safe`. A rewriting pass changes the f
 verifier runs after it. The passes run in this order:
 
 1. **The verifier** (section 10).
-2. **The unified modular FIR static analysis** (D17.11, D19.8), running on concrete FIR before the
-   build-mode pass in every mode (`--check`, checked, `--release`, and `--fir`) with identical
-   verdicts, zero `'a` lifetime annotations, zero report-only flags (retiring `--leak-report`,
-   `--whole-store-report`, and `--span-del-report`), and zero heuristic work cutoffs. A function
-   with an error reaches no later pass, and the build writes no IR module. It has three modular
-   passes:
-   - **Ownership, borrow-origin, and null pass (`src/fort/fir/owner.ft`, D5.9, D6.7, D10.5, D17.9,
-     D17.11, D17.20, D17.21).** Runs a finite monotone lattice over `fir_flow`:
-     - **Recency abstraction.** Each `alloc<T>` site `a` tracks `Current(a)` (strictly `Singleton`,
-       allowing strong field updates and strong kills) and `Prior(a)` (strictly `Summary`,
-       requiring weak updates and weak `MaybeFreed` kills). Executing `alloc` at site `a` folds
-       `Current(a)` into `Prior(a)` and initializes a fresh `Live` `Current(a)`. This accepts
-       `new`/`del` loops and strong clears on fresh allocations while soundly rejecting
-       loop-escaping use-after-free and sibling reads on loop-allocated heap graphs.
-     - **Domains.** Values track origin sets over `{Static, Current(a), Prior(a), Local(x),
-       Param(k), ParamField(k, path), Global(sym), Foreign, Forged}`. Owner slots track `{Empty,
-       Live, Moved, Freed, MaybeFreed}`. Local frames track `{Live, Ended}`. Pointers and function
-       pointers track nullability `{Null, NonNull, MaybeNull}`.
-     - **Shallow view invalidation.** Non-owning scalar and view aliasing stays legal (D5.9). Only
-       owner-destructive operations (`del`, `regrow`, vacating or replacing an owning slot, or
-       ending a frame) invalidate views borrowing that origin. To avoid false rejects, the pass
-       reports UAF at use sites rather than pinning at `del`, applies callee non-escape summaries,
-       and separates container spine fields from owned element allocations.
-     - **Obligations.** Reports compile errors for overwrite and whole-store non-emptiness
-       (O-store), local scope-end and return leaks (O-end), shallow-`del` and `own`-`cast`
-       inner-owner leaks and 1-arg span-of-owners `del` (O-del), `del` on `{Foreign}` origins
-       (D17.9), use-after-move/del and double-`del` (O-use), view/frame UAF including `return
-       &local` and `defer` order (O-borrow), and reachable definite-`Null` dereferences and
-       indirect calls (O-null). Sets `proved_safe` on `null` checks proved `NonNull`.
+2. **Static analysis** (D17.11, D19.8). Use verified FIR in `--check`, checked, `--release` and
+   `--fir`. These modes have the same verdict for the same input and entry. There are no lifetime
+   annotations, report-only flags or heuristic work limits. On a source error, emit no module.
+   - **Summaries** (`src/fort/fir/summary.ft`). Solve the call graph with the ownership transfer
+     rules below. Do not emit diagnostics or mark checks from intermediate rounds.
+   - **Ownership, origin and null checks** (`src/fort/fir/owner.ft`). Use stable summaries and
+     stable block inputs for the six obligations of D17.11. This includes program return,
+     range loans, foreign releases and the order of deferred statements. Reject reachable
+     definite null uses and mark a `null` check `proved_safe` only for `NonNull` (D10.5).
    - **Sparse relational OOB and constant-trap pass (`src/fort/fir/bounds.ft`, D6.8, D6.9, D10.6,
      D19.8).** Combines non-relational `i128` intervals for all integer locals (`O(V)`) with a
      sparse tracked-length difference domain (`x - y <= c`) capped at `K <= 64` index/control
@@ -999,13 +970,9 @@ verifier runs after it. The passes run in this order:
      - Sets `proved_safe` on proved-safe `bounds` and `span` checks, checks constant `lo <= hi` on
        `slice_ptr`, and rejects path-constant `div_zero`, `div_overflow`, `shift`, `overflow`, and
        `enum` traps identically in checked and `--release` modes.
-   - **Modular bottom-up SCC summaries (`src/fort/fir/summary.ft`, D9.11, D17.10, D17.11).**
-     Computes Tarjan SCC summaries once per function (`ret_origins`, `out_param_origins`,
-     `param_field_effects`, `global_effects`, `may_abort_only`, plus release-only status for
-     D17.9) and persists them in `summaries/ownership` (accepting `.type.n<K>...` concrete symbol
-     names). Generalizes D17.10 range-loop checks (permitting spine-preserving fort calls and
-     rejecting spine-invalidating calls and `regrow`), rejects aliased owner-destructive calls,
-     and applies conservative union summaries to D3.10 indirect calls.
+     - Use the same call effects to discard facts about indices and lengths that can change.
+       Check the actual header read in D6.3 order. Keep the runtime check on unknown bounds.
+       Loss of precision, including a domain limit, proves neither safety nor failure.
 
    `--fir-verify-report` and the pass `build-mode` of a FIR test run the static passes for their
    proofs and `proved_safe` flags without printing source diagnostics.
@@ -1040,12 +1007,178 @@ verifier runs after it. The passes run in this order:
 FIR changes at two points of this order, and `--fir-after=<pass>` (D14.1) names them: `lower` is
 the output of the lowering (section 9), and `build-mode` is the output of step 3.
 
+### 11.1 Storage, slots and views (D5.9, D17.11, D17.21)
+
+Use a finite domain over `fir_flow`. Unreachable input contributes no facts. Iterate loops to
+a fixed point. At joins take the union of possible values, origins, histories and effects.
+Keep a must fact only when each reachable input proves it.
+
+| Fact                     | Alternatives and join                                               |
+|--------------------------|---------------------------------------------------------------------|
+| Owner slot occupancy     | `Empty` or `Occupied`. Their join is `MaybeOccupied`.                 |
+| Owner slot history       | A subset of `Ready`, `Moved`, `Deleted`. Keep all possibilities.      |
+| Allocation lifetime      | `Live` or `Freed`. Their join is `MaybeFreed`.                       |
+| Local storage lifetime   | `Live` or `Ended`. Their join is `MaybeEnded`.                        |
+| Pointer or call target   | `Null` or `NonNull`. Their join is `MaybeNull`.                      |
+
+A path starts at storage or an input. Its steps select a field, an element or a dereference.
+Track origins for references at each path, including those inside aggregates and spans.
+Roots include `Static`, `Global(sym)`, `Param(k)`, `ParamField(k, path)`, local instances,
+allocation sites, `Foreign` and `Forged`. An input path denotes its entry value. Preserve
+that value across a later write to the path. Zero has no allocation origin. Unknown origins
+cover all compatible sources. They cannot establish liveness, freshness or separation.
+
+Keep distinct fields and proved distinct indices separate. Bound the path set with the
+finite projections of the unit and its imported summaries. Include their prefixes. Merge
+other suffixes at a wildcard that covers all deeper compatible paths. Merge unknown indices
+with all possible elements. A wildcard can overlap a named path, including through cycles.
+A dereference follows the stored origins. Distinct fields can contain aliases.
+
+- On `live`, start a new local instance. Zero initialization means `Empty` and `Ready`.
+  Check O-end before `dead` or return, after deferred work (section 9.5). End that instance.
+  Reject an escaping local address or local-array span, including one in a nested result,
+  a global or a surviving out-parameter. Do not confuse a local header with its allocation.
+  Check a returned view again after deferred statements. They can release its target.
+- A move transfers the occupancy and origins to the result. Empty the source and record `Moved`.
+  A `del` releases the nonzero operand and leaves an lvalue empty with history `Deleted`.
+  The FIR `move` operand of a `del` implements this emptying. A second `del` of zero is
+  harmless. A second release of an allocation is an error. Apply D17.21 to each read,
+  including access paths. Preserve its exceptions for zero observations.
+- Prove O-store after right-hand effects. A definite store sets the covered slots to
+  `Ready` with the supplied occupancy and origins. A zero store also needs O-store.
+  A null test can refine the tested value while it stays unchanged. Only the non-null
+  edge excludes vacated histories. A zero length permits a live allocation (D10.2).
+- A strong update replaces facts only for a definite single destination with full coverage.
+  Otherwise join new and old facts for each possible target. Discard invalid refinements,
+  including those reached through aliases. Retain facts for disjoint storage. An exact
+  address held across a move and refill identifies the same slot while its storage lives
+  (D17.11, form 1). This fact does not clear other slots in a summary.
+- A view obtained by `&` names slot storage. Lending an owner gives a view of the allocation.
+  Reading the slot again observes its new value. A saved view keeps its original target.
+  Require each possible target live at the use, including a store through an address
+  computed before evaluation of the right side (D6.3). Null and bounds checks still apply.
+  Track escapes separately. An unused alias alone does not block transfer or release.
+
+**Recency.** At each allocation site `a`, `Current(a)` represents at most one object per
+execution state. `Prior(a)` summarizes older instances. Before creating a new current object,
+rename the old current to prior throughout the state. Include pointer copies, saved
+temporaries, nested fields, aliases in globals, outstanding loans and call results. Join
+its facts into prior. Never rebind an old alias to the new object. Only then create a live
+singleton. Apply the same rule at a fresh result of `regrow`, at calls (section 11.2) and at
+each new instance of `Local(x)`, including loop entries and recursive calls.
+
+A possible release in a summary preserves possible death (`MaybeFreed`). A possible scope
+end preserves `MaybeEnded`. Neither a new instance nor a weak store clears this possibility.
+Reject an unproved later use. A loop can allocate and release its current object each time.
+It cannot carry an old view across the release and use it after the next allocation.
+
+A transfer preserves allocation identity. Thus a list can hold a non-owning `prev` link to a
+live node while its owner moves. A `regrow` transfers the old elements and their origins into
+fresh storage. It ends the old element storage, even for the same length (D12.2). A view of
+an old element slot then fails. A view of a separately allocated child remains valid if the
+operation transferred that child and the child still lives. A range loan also requires the
+collection and containing storage to remain in place throughout the loan (D17.10).
+
+### 11.2 Function summaries and calls (D9.11, D17.9 to D17.11, D19.8)
+
+Derive a summary for each concrete fort function from its verified body and callee summaries.
+Use symbolic input paths for parameters, reachable memory and globals. Do not assume that
+distinct parameters name distinct objects or that a global has its initial value on entry.
+Include the following information in the summary.
+
+- **Requirements.** Record which input slots must be empty, which origins must live and
+  which paths must be separate for a use, store, transfer, release or escape to be safe.
+  Infer requirements only on inputs. Reject a local violation in the body. A precondition
+  cannot replace a dynamic null or bounds check.
+- **Effects.** May effects cover any path. Must effects hold on all normal returns.
+  Record possible reads, writes, moves, releases, replacements and escapes,
+  including transient effects before return or abort. Include effects on parameter paths
+  (`param_field_effects`) and globals (`global_effects`). Record definite postconditions on
+  normal returns, including occupancy, history, preservation and nullability. A possible
+  write does not prove initialization. A possible release does not prove emptiness.
+- **Outputs.** For each nested reference path of a result (`ret_origins`), out-parameter
+  (`out_param_origins`) or global, give its possible sources. Include aliases of entry values,
+  fresh objects, zero and foreign storage. Record where an input can escape, including
+  through another argument. Distinguish a returned owner from a view. Keep shared origins
+  for outputs that refer to the same object. Include the case of an unchanged output.
+  If a retained view can outlive its target, reject the escape (D6.7, D17.11).
+- **Control.** Distinguish possible normal return, abort and divergence. Only proof of no
+  normal return removes the continuation. Compute the release-only bit by D17.9.
+
+**Order.** Build a call graph with direct calls and all possible indirect targets (D3.10).
+Use Tarjan's algorithm to find strongly connected components. Solve callees before callers.
+Use validated imports as fixed inputs. Within a recursive component, iterate the transfer
+of all members until their summaries stop changing. Include loops and recursive calls to
+the same function. Use finite symbolic site and path sets. Start possible effects and
+requirements at the empty set and grow them by union. Include a possible normal return as
+soon as a finite return path exists. Intersect guarantees over possible normal returns.
+A path that never returns supplies no guarantee for a caller that continues.
+A recursive cycle alone proves neither preservation nor cleanup.
+Check the fixed point against each body. When
+precision is insufficient, include possible effects and drop unproved guarantees. Use no
+iteration cutoff. Recheck obligations with the stable facts before diagnostics or elision.
+
+**Application.** Evaluate the callee and arguments in D6.3 order. Substitute actual origins
+and paths for the symbolic inputs, including aliases between arguments, results and globals.
+Meet the requirements of each possible target. Propagate a requirement to the enclosing
+summary only if it concerns its inputs. Discharge all reachable requirements at program
+entry. Reject an unproved obligation. Combine possible effects by union and guarantees by
+intersection over returning targets and paths. A possible abort still contributes effects
+and requirements before it aborts. Never infer preservation from a lack of a definite write.
+
+Apply effects to the same storage for overlapping paths. Use a strong postcondition only
+when it holds under that overlap. If order matters, prove the required order or require
+separation. For example, reject `strbuf.append(&b, strbuf.view(&b))` when growth can release
+the bytes before their use. No such conflict follows from two writable aliases alone.
+Invalidate affected null and length facts. Keep an old view only with proof that the call
+preserves its storage. A possible release invalidates even a copy outside the argument list.
+
+Instantiate each distinct fresh output with a site in the caller, qualified by call site
+and symbolic source. Reuse the same instance for its aliases. Apply recency before reuse,
+including in loops. Never expand a recursive call chain into unbounded site names. Merge
+repeated or indistinguishable instances into a summary unless uniqueness is proved.
+A call that can return either its input or fresh storage retains both alternatives.
+
+**Callback inputs.** A callback can come from a parameter or a field of an input object.
+Keep such a call symbolic when the body has no closed set of targets. Infer the requirements
+that make the surrounding body safe. Record the callback path, signature, actual argument
+paths, possible invocation order and repetition, and dependencies on results and effects.
+Preserve the distinction between paths in the caller and storage local to the invocation.
+For example, a sort comparator can receive two element addresses. It must preserve the array
+for later accesses and cannot retain an address beyond its lifetime. A lookup callback
+can fill a result through a local slot. Track the origins of the value it writes and require
+that it cannot keep the slot past scope end. A transfer callback can modify a local set
+through a temporary writable address.
+
+Carry the symbolic call and its constraints through forwarding functions and imported
+summaries (D9.11). At a caller substitute the actual targets and argument paths, including
+context fields. Apply the same requirements, alias checks and may and must rules as for
+direct calls. Compose effects at the invocation point, including effects on globals,
+output paths and escapes. A callback can reenter its caller. Include those edges in the
+fixed point before using any result. Keep symbolic paths finite as in section 11.1.
+A library body must be safe under its inferred requirements. It cannot remove a runtime
+check on the assumption that an unknown callback has a particular target.
+
+At a use that must discharge the requirements, include all compatible targets if necessary.
+For a still open set, assume all compatible effects, aliases and escapes. Grant no unproved
+guarantee. Reject a call if it cannot meet an obligation. No annotation is necessary.
+
+**Foreign calls.** An extern has no fort body. Use only the trusted contract
+of D9.8, D10.7 and D17.13. Include callback effects. Treat an owning C result as `Foreign`.
+No assumption about a trusted call exempts the fort body of its wrapper.
+
+**Program return.** Compose initial global facts, startup, the entry function with its
+deferred work and shutdown in D11.6 order. Check O-end after shutdown on every normal
+return (D17.20). Include runtime and imported globals. A library exports its effects
+between calls. It has no program return of its own.
+
+### 11.3 Interpreter
+
 The **interpreter** `fir.interpreter` (`src/fort/fir/interpreter.ft`) runs FIR and changes none
-of it. It is the reference semantics of the ownership checks (`spec/ownership-design.md` 3), and
-it can serve the compile-time function evaluation that D15 defers. It runs each function as the
-lowering makes it, after the verifier and before the emptiness pass, so it runs each check of the
-checked mode, and a `check(overwrite: p)` continues. It runs each function as the translator
-writes it (section 12), and it starts a program as `toolchain.md` 6 item 22 starts it:
+of it. It observes one run for tests (D14.1). Sections 11.1 and 11.2 specify the static proof.
+The interpreter runs verified FIR before static analysis and the build-mode pass. It runs
+checked-mode tests and continues through `check(overwrite: p)`. It starts a program in the
+order of `toolchain.md` 6 item 22.
 - Each global, data constant, function, frame and allocation takes a new range of a 64-bit
   address space, and no address comes twice. A pointer is an address, so `cast<u64>` keeps it.
   A place has the layout and the little-endian bytes of the target.
@@ -1061,8 +1194,8 @@ writes it (section 12), and it starts a program as `toolchain.md` 6 item 22 star
   moves the elements and their owners itself, stores the zero value into each owner slot of each
   old element and into the place of the span, and calls `std.rt.release` with the old pointer and
   the position of the statement. It does not run `std.rt.regrow_move`.
-- A call of an extern of the list of `spec/ownership-design.md` 3.2 runs, from `std.rt` or from
-  the program: `exit`, `abort`, `write`, `calloc`, `free`, `isatty`, `strlen`, `memcpy`,
+- The interpreter models these externs for the runtime and the program.
+  It models `exit`, `abort`, `write`, `calloc`, `free`, `isatty`, `strlen`, `memcpy`,
   `memmove`, `memcmp`, `__errno_location`, `__error`, `strtod` and `strtof` with a null end
   pointer, and `snprintf` only with the arguments of `std.libc.snprintf_float`. Three model
   externs serve the tests: `oracle_keep(void* p) void` keeps `p` in a slot of the run,
@@ -1090,9 +1223,11 @@ writes it (section 12), and it starts a program as `toolchain.md` 6 item 22 star
   fails its `check` of the kind `null` (section 8), and a load or a store in the storage of a
   frame that ended has a result of D10.9. Later changes of the interpreter implement those two.
 - The shadow state `fir.shadow` (`src/fort/fir/shadow.ft`) observes each run and changes none of its
-  outcome. It keeps the owner slots, the tags and the events of `spec/ownership-design.md` 3.3 and
-  3.4. A run reports each event once, as the line `event <kind> in <function> at <line>:<col>`,
-  where `<kind>` is a name of the table of 3.4 and the location is that of the statement or the
+  outcome. It tracks owner slots and the source of each view. The event kinds are
+  `overwrite`, `leak`, `leak at exit`, `double release`, `invalid release`, `use after release`,
+  `use after move`, `use after scope`, `duplicate owner` and `forged`.
+  For each event it writes `event <kind> in <function> at <line>:<col>` once.
+  The location is that of the statement or
   terminator that runs. An `overwrite` at a statement that the expansion of a deferred statement
   made adds ` exit <line>:<col>`, the location of the exit that expanded it (9.5), so the expansions
   of one deferred store at two exits give two events. The line ends with the tags of the value of
@@ -1245,7 +1380,7 @@ lost a `zeroext`.
 - `check(f, kind, args) -> bb` is `br i1 %f, label %fail, label %bb`, the failure label first
   (D19.6). The kind `user` branches to the continuation first, `br i1 %c, label %bb, label
   %fail` (item 14). No `check(overwrite: p)` reaches the translator in a build: the build-mode
-  pass replaced each one, which the emptiness pass proved, by `goto` (section 11, item 18). A
+  pass replaced each one, which the ownership pass proved, by `goto` (section 11, item 18). A
   check that reaches it is an internal error (D13.3).
 - The translator makes one failure block for each `check`: one call of the runtime entry of
   `kind` with `args`, the `@.file.N`, the line and the column, then `unreachable`. A FIR block
@@ -1467,8 +1602,8 @@ The deferred `del(p)` appears twice, once on each path to an exit, and nowhere e
 reads each path and finds the `del` on it without a model of D7.8. The statement indices count
 the six statements of the body and the two expansions (9.7): `s2` is the `defer`, which emits
 nothing, `s5` and `s8` are its expansions, and `s0` is the zeroing of the entry block. `_3` is
-read only by `s1`. In every build mode, the emptiness pass proves the check: the entry block
-zeroes `_2`, and no kill rule applies to `_2` before the check, because `alloc` is no call. The
+read only by `s1`. In every build mode, the ownership pass proves the check: the entry block
+zeroes `_2`, and no operation changes `_2` before the check. The
 build-mode pass then turns the `check` into `goto bb1` (section 11). It folds `_3 =
 alloc<i32>(const u64 1)` and `_2 = move _3` into `_2 = alloc<i32>(const u64 1)`, at the location
 of the `alloc`, and merges `bb1` into `bb0`, so `bb2` and `bb3` become `bb1` and `bb2`. After the
@@ -1478,7 +1613,7 @@ fold no statement names `_3`, so `_3` gets no storage (12.1).
 
 A flow analysis reads a verified function before the build-mode pass. It may assume these facts:
 
-- every path from `bb0` ends in an exit or in an abort block;
+- a path from `bb0` can return, abort or run forever;
 - an abort block is a sink: runtime errors do not run deferred code (D7.8, D11.4), and no rule
   about the state at an exit applies to it;
 - a `switch` whose operand is a constant has one edge only, the edge that the constant selects,
@@ -1501,7 +1636,7 @@ A flow analysis reads a verified function before the build-mode pass. It may ass
 
 **Escape.** Storage that an address can reach can change without a statement that names its
 place. A place is **escaped** at a point of the function when one of these is true:
-- its base is a global, which every `call` and every write through a pointer can change;
+- its base is a global. Use the effects of section 11.2 to determine which calls change it;
 - an `addr` or a `slice` of the place, of a place that contains it, or of a place that it
   contains, stands on some path from `bb0` to that point, whether the result is stored, passed to
   a call or dropped. A `slice` counts because the span it makes points into the place;
@@ -1513,8 +1648,8 @@ place. A place is **escaped** at a point of the function when one of these is tr
 At a `call`, at every assignment or `del` whose place may overlap an escaped place, and at every
 `move` operand whose place may overlap an escaped place (5.5), a conservative analysis treats
 overlapping escaped places according to its origin sets and callee summaries. A `del` or `regrow`
-retires its allocation origin and invalidates views borrowing that origin under the shallow view
-versus owner-destructive model (D5.9, D17.11, D17.14). A place that is not escaped changes only
+ends the allocation it releases. A transfer keeps that allocation live (D5.9, D17.11, D17.14).
+A place that is not escaped changes only
 through the statements that name it, which makes intraprocedural tracking of non-escaped locals
 exact.
 
@@ -1536,7 +1671,7 @@ translator and the analyses:
 
 - **Linear ownership and definite assignment**: an analysis over `move`, `dead` and the
   places. No change to the core.
-- **Compile-time function evaluation**: the interpreter of section 11, which lowers a function
+- **Compile-time function evaluation**: the interpreter of section 11.3, which lowers a function
   when it first calls it. The checker must then run a function while it checks another one, so
   the pipeline of section 3 changes to lower on demand. No change to the core.
 - **Tagged unions and `Result`**: the checker, and a lowering to `switch` on the tag. One
@@ -1590,10 +1725,10 @@ below are the record of how it ran.
    module `main` (D14.1). The harness parses the input, runs the pass,
    prints the result and compares. The verifier's rules, the build-mode pass and each analysis
    get their tests in this form, one file for each rule or each rewrite. The pass `run` runs the
-   module with the interpreter of section 11 and writes a report in place of the module: a line
+   module with the interpreter of section 11.3 and writes a report in place of the module: a line
    `stdout "..."` and a line `stderr "..."` for the bytes that the run wrote to the descriptors 1
    and 2, quoted as section 13 quotes a string, then a line for each ownership event of the run
-   (section 11), then one line for its end: `return` with the type and the value of a scalar
+   (section 11.3), then one line for its end: `return` with the type and the value of a scalar
    result (`true` or `false`, a decimal integer or address, or the binary64 pattern of a float),
    `exit <status>`, `abort`, `trap at <line>:<col>`, `outside <name>`, or `fault <what> at
    <line>:<col>`.

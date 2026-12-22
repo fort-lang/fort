@@ -382,9 +382,9 @@ Sections:
   An `extern fn` in value position is an error: the direct call takes its target ABI form from
   the extern declaration (D9.8), and a function-pointer type has no C variable tail (D8.3).
   Wrap a C call in a fort function when C needs a function pointer.
-  `null` is a valid function-pointer value; a call of it is the runtime error `null call` in
-  both build modes (D10.6). `==`/`!=` compare identity. Function pointers are in the C bootstrap's
-  subset
+  `null` is a valid function-pointer value. A definite null call is a compile error (D10.5).
+  Otherwise a call checks for null at run time unless FIR proves the target non-null (D10.6).
+  `==`/`!=` compare identity. Function pointers are in the C bootstrap's subset
   (`toolchain.md` 7.3): a function pointer is an ordinary `ptr` value and a call through one an
   ordinary `call` in LLVM IR (D19.2), so the bootstrap implements them.
 - history: Amended 2026-09-10: an `extern` name was a value like any other, which emitted a
@@ -402,6 +402,7 @@ Sections:
   Amended 2026-11-11: the rule said that a call of a null function pointer was undefined behavior.
   The user ruled on 2026-11-11: "I don't want anything undefined." The call is now the runtime
   error `null call` (D10.6). The compiler implements this rule in a later change.
+  Amended 2026-12-21: the earlier text gave only the runtime result for a null call.
 
 ### D3.11 The void pointer
 - owner: `type-system.md`.
@@ -954,13 +955,18 @@ Sections:
 ### D5.1 Immutable by default
 - owner: `core-language.md` (Declarations and mutability), `type-system.md` (Mutability levels).
 - rule: Everything is immutable unless marked `mut`. This applies to variables, parameters, the
-  targets of pointers and the elements of spans. A level-0 `mut` binding (a local variable, a
-  parameter, or a non-exported global) that no operation mutates across all parsed `$if` branches
-  is a compile error (D21.2). This check honors D17.6: `move` and `del` on an immutable `own`
-  binding need no level-0 `mut`. Exported `--lib` globals are exempt from this check (D9.11).
+  targets of pointers and the elements of spans. Reject an unused level-0 `mut` on a selected
+  local, parameter or non-exported global. Exempt exported `--lib` globals (D9.11).
+  Count a write, including compound assignment, `++` or `--`, to the binding or its fixed
+  storage. Count taking a writable address or a writable span of that storage. Initialization
+  alone does not count. Neither do `move` and `del` alone (D17.6). A write through a pointer
+  or span does not rebind it (D5.2). Include possible uses from the syntax of inactive
+  `$if` branches only as D21.2 specifies.
 - history: Amended 2026-12-21: the rule had no unused level-0 `mut` error. It now rejects unused
   level-0 `mut` bindings across all parsed `$if` branches while honoring D17.6 and exempting
   exported `--lib` globals.
+  Amended 2026-12-21: the earlier text did not separate selected bindings from evidence
+  of a possible write in inactive syntax.
 
 ### D5.2 Storage levels
 - owner: `core-language.md` (Declarations and mutability), `type-system.md` (Mutability levels).
@@ -1085,13 +1091,13 @@ Sections:
 - owner: `core-language.md` (Declarations and mutability), `type-system.md` (Mutability levels).
 - rule: Shallow model. Immutability of a variable never propagates through a pointer or span it
   contains; the levels behind an indirection are fixed by the type. `node n` with a field `node mut*
-  next`: `n.value = 1` is an error, `n.next->value = 1` is allowed. Non-owning scalar and view
-  aliasing stays legal: fort enforces no exclusive-mutable-borrow ban on views and uses no `'a`
-  lifetime annotations (D17.14). Only owner-destructive operations (`del`, `regrow`, vacating or
-  replacing an owning slot, or ending a frame) invalidate views that borrow that origin (D17.11,
-  D17.14).
+  next`: `n.value = 1` is an error, `n.next->value = 1` is allowed. Views can alias, including
+  writable views. A view names storage. A view of an owner slot reads the current slot value.
+  A view of its allocation follows that allocation across a transfer. Only the end of the viewed
+  storage invalidates the view (D17.4, D17.11). A write can still change facts about its contents.
 - history: Amended 2026-12-21: added the shallow view versus owner-destructive rule. Non-owning
   aliasing stays legal, and only owner-destructive operations invalidate views.
+  Amended 2026-12-21: the earlier text treated a change of owner as a change of lifetime.
 
 ## D6 Expressions and evaluation
 
@@ -1184,8 +1190,7 @@ Sections:
   and indexing on an rvalue struct or array are allowed and yield rvalues (copied through a
   temporary). `&e` requires an lvalue. Returning the address of a local or a span of a local array,
   or retaining a borrow of a local past its scope end or frame end, is a compile error in the FIR
-  ownership and borrow-origin pass (D17.11, D17.14). Until that pass replaces Wave 2 enforcement in
-  default builds, D10.9 dead storage stays active as a transitional runtime bridge.
+  ownership and borrow-origin pass (D17.11, D17.14). D10.9 remains in force during migration.
 - history: Amended 2026-11-11: the rule said that a return of the address of a local, or of a span
   of a local array, was "documented undefined behavior, as in C". The user ruled on 2026-11-11:
   "I don't want anything undefined." The result now points at dead storage (D10.9). The compiler
@@ -1193,6 +1198,7 @@ Sections:
   Amended 2026-12-21: escaping the address of a local or a span of a local array past its scope or
   frame end is now a compile error in the unified FIR ownership pass (D17.11, D17.14). Before this
   date, it was not diagnosed and pointed at dead storage (D10.9).
+  Amended 2026-12-21: the earlier text tied the end of D10.9 to default enforcement alone.
 
 ### D6.8 Indexing
 - owner: `core-language.md` (Expressions).
@@ -2294,11 +2300,12 @@ Sections:
   the unit, the compiler identity, the target, the build mode, the bounds mode, each configuration
   pair (D21.1), `--cc`, each `-Xcc` argument, `--ar`, the source hash, the interface hash of each
   used library, the key, the interface hash, the archive hash and the summaries version.
-  `summaries/` holds the file `ownership`, the ownership summaries of the functions of the
-  library (`spec/ownership-design.md` 8), and its version is 2. The file also holds the
-  release-only bit of each function of the library (D17.9), the one fact of another function that
-  the ownership analysis reads (D17.11). The change that adds the bit sets the next version, and
-  `toolchain.md` 2.2 names the version and the line of the bit.
+  `summaries/ownership` has version 3. It records initial global facts and a summary for each
+  concrete fort function. The compiler derives these from checked bodies, initializers and
+  validated imports (D17.11, D19.8). The summary includes the release-only bit (D17.9)
+  and symbolic callback requirements and effects for substitution across units.
+  A used library must pass the version, hash and content checks of `toolchain.md` 2.2.
+  A missing summary or an older version supplies no proof and makes the artifact invalid.
 
   The interface file holds one section for each module of the library, in byte order of the
   module path. The section of a trusted module that is not of `std` starts with `import extern;`
@@ -2308,9 +2315,10 @@ Sections:
   that the compiler makes. Then the section holds each selected declaration
   of the module (D21.2), in byte order of its name. A name of another module is qualified with the
   binding of its module. Each constant has its folded value (D4.4, D4.6). Each `mut` global has the
-  zero value of its type, because no dependent reads its initializer. No `$if` and no `$cfg`
-  remain. A function is a bodiless declaration, `fn name(T p) R;`, which is legal only in an
-  interface file. It declares a function of the internal calling convention (D9.9) with the symbol
+  zero value of its type in this text. The summary gives its actual initial facts.
+  No `$if` and no `$cfg` remain. A function is a bodiless declaration, `fn name(T p) R;`.
+  Only an interface file permits this form. The function uses the internal calling convention
+  (D9.9) with the symbol
   `<module>.<name>` (D9.7), and the object of the library defines it. `module-system.md` 10.3 fixes
   the spelling of each value and the spacing. The bytes of the file are a function of the sources
   of the library, the interface files that the build reads, the target and the configuration map.
@@ -2328,6 +2336,7 @@ Sections:
   to a library that keeps its interface hash keeps the key of each dependent, so no dependent is
   rebuilt. A change of its interface hash changes the key of each unit that uses the library. A
   change of a summary changes the interface hash, so it rebuilds each dependent.
+  This includes a change of effect in a body with no change to its declaration.
 
   The cache directory is `--cache-dir <dir>`. Its default is `<root>/.fort-cache/` under `--lib`
   and `<entry dir>/.fort-cache/` otherwise. The cache entry of the key K is `<dir>/1/K/`. The
@@ -2375,7 +2384,7 @@ Sections:
   Whole-program mode stays the default. It reads no artifact, writes no cache and runs no
   archiver, and its emitted text does not change (D19.5). The bootstrap chain (D14.7), the
   fixpoint and the IR snapshots therefore do not change. The emitted text of a unit is a function
-  of its sources, the interface files that it reads, the target and the invocation inputs other
+  of its sources, imported interfaces and summaries, the target and the invocation inputs other
   than `-o`, `--cache-dir` and `--cache-stats`. A program that a library build makes writes the
   same output and exits with the same status as its whole-program build. There are two
   exceptions. The first is a path in a runtime error message (D11.4): it is the path that the
@@ -2387,9 +2396,8 @@ Sections:
   and `lib.a` need not be.
 - rationale: the user asked for "non-trivial caching resulting in e.g. static libraries --
   something similar to crates" on 2026-10-22. An interface file is fort text, so the parser and
-  the checker read it and no second format needs a reader. A key that holds the interface hash of
-  a dependency and not its source hash gives the crate rule: a change to a body rebuilds one
-  library.
+  the checker read it and no second format needs a reader. A body change confined to one
+  library needs no dependent rebuild when the interface and summaries stay the same.
 - history: Amended 2026-10-23: a first ruling of the user on 2026-10-23, "prefix outside only",
   let a module of a library import a sibling by its path below the root. The user replaced that
   ruling on 2026-10-23 with "long spelling only": every import names `<name>.<path>`, inside a
@@ -2425,6 +2433,8 @@ Sections:
   exception to the equal output of a library build. Before, the rule named the path of a runtime
   error message as "the one exception", and the number of an address can differ between two
   builds (D10.7).
+  Amended 2026-12-21: version 2 could not carry the body effects and initial global facts.
+  Version 3 also carries the effects of callback inputs across units.
 
 ## D10 Memory and runtime checks
 
@@ -2517,8 +2527,8 @@ Sections:
   its own allocator (D10.9), so `new`/`del` and C `malloc`/`free` are not interchangeable. Memory
   from C is owned when its `extern` declaration says `own` (D17.13). A C function whose declaration
   takes the owner as `own`, for example `free`, releases it, and only a trusted module calls that
-  function (D9.8). A `del` of an owner that C gave is the runtime error `invalid release`, because
-  its address is no start of a live allocation of the runtime (D10.9). Storage of `new` or of
+  function (D9.8). A possible foreign origin makes `del` a compile error (D17.9).
+  D10.9 still checks the start address at run time. Storage of `new` or of
   `regrow` that a call gives to the C `free` breaks the contract of `free`: the call is a case of
   the trusted premise (D10.7).
 - history: Amended 2026-09-29 (T-257): the rule read "memory from C is adopted with `cast`
@@ -2528,6 +2538,7 @@ Sections:
   now has its own allocator (D10.9), so a `del` of an owner that C gave is the runtime error
   `invalid release`, and a C function that takes the owner as `own` releases it. The compiler and
   the runtime implement this rule in a later change.
+  Amended 2026-12-21: the earlier text gave only the runtime result for a foreign owner.
 
 ### D10.4 No pointer arithmetic
 - owner: `memory-model.md`.
@@ -2550,9 +2561,8 @@ Sections:
   is expected, so `print(null)` and `null == null` are errors. The FIR ownership pass tracks
   nullability in `{Null, NonNull, MaybeNull}` (D19.8). A reachable dereference or indirect call
   through a definite-`Null` value is a compile error in `--check`, checked, and `--release` modes.
-  A dereference through a `MaybeNull` pointer is the runtime error `null dereference`, and an
-  indirect call through a `MaybeNull` function pointer is the runtime error `null call`, each in
-  both build modes (D10.6). A `check` of kind `null` proved `NonNull` elides in `fir_passes`
+  A `MaybeNull` site keeps its runtime check in both modes (D10.6). Only a null value at run
+  time gives `null dereference` or `null call`. The compiler elides a check proved `NonNull`
   (D19.8). Between two operands neither of which is `null`, the same-type rule is D6.2's.
 - history: Amended 2026-09-11: the last sentence is a signpost added after T-027 consulted this
   decision for a pointer comparison that did not involve `null`.
@@ -2563,6 +2573,7 @@ Sections:
   Amended 2026-12-21: before this date, every `null` dereference or call was a runtime error only.
   The FIR pass now rejects reachable definite-`Null` dereferences and calls at compile time, keeps
   `MaybeNull` runtime checks, and elides `NonNull` checks.
+  Amended 2026-12-21: the earlier text described each uncertain site as a runtime failure.
 
 ### D10.6 Runtime checks
 - owner: `memory-model.md`.
@@ -2572,11 +2583,9 @@ Sections:
   - an index out of range (D6.8) and a span expression out of range (D6.9): dynamic bounds checks
     guard every index and span operation that the FIR bounds pass does not mark `proved_safe`
     (D19.8);
-  - `null dereference`: each evaluation of a place that goes through a `MaybeNull` pointer, as `*p`
-    and `p->f`, that the FIR ownership pass does not prove `NonNull`. A load, a store, an `&`, a
-    span expression, a `move` and a `del` of such a place are this error, also when the operation
-    reads no storage, as `&p->f`: its result would derive from no address (D10.7);
-  - `null call`: a call of a `MaybeNull` function pointer (D3.10, D10.5);
+  - `null dereference` when a checked pointer is null. The check guards a load, a store, an `&`,
+    a span expression, a `move` or a `del` through the pointer. This includes `&p->f` (D10.7).
+  - `null call` when a checked function pointer is null (D3.10, D10.5).
   - `invalid release` (transitional while D10.9 dead storage remains active): a `del` or a `regrow`
     whose pointer is not `null` and is no start of a live allocation of the runtime; the pointer of
     a span or a `string` is its `.ptr` (D10.9, D12.2). In checked fort code, `del` on a `{Foreign}`
@@ -2590,11 +2599,8 @@ Sections:
   compile errors identically in `--check`, checked, and `--release` modes (D19.8). Proved-safe
   `bounds`, `span`, and `null` checks elide to `goto` in `fir_passes` without changing observable
   behavior. The compiler has no option that removes an unproved check. Bootstrap-0 is frozen, and it
-  keeps its option `--no-bounds-check`. A use of an owner that is no local owner after its `move` or
-  `del` reads the zero value (D17.6, D17.21). When static analysis proves that value definite
-  `Null`, a dereference is a compile error (D10.5); when `MaybeNull`, a dereference is `null
-  dereference`, an index of a zero span or string is the index error because its length is 0, and a
-  `del` of it has no effect (D17.9). A `del` of `null` has no effect and is no error.
+  keeps its option `--no-bounds-check`. A vacated non-local slot holds zero until the next
+  store (D17.6, D17.21). The same null and bounds rules apply. A `del` of zero has no effect.
 - history: Amended 2026-11-11: the title was "Bounds checks", and the rule said: "Bounds checks are
   performed on every index and span operation, in every build mode; `--no-bounds-check` disables
   them for benchmarking and is documented as unsafe." The user ruled on 2026-11-11: "I don't want
@@ -2604,6 +2610,7 @@ Sections:
   Amended 2026-12-21: added static rejection of reachable definite OOB, definite-`Null`,
   path-constant traps, and `{Foreign}` `del`, allowed `proved_safe` and `NonNull` check elision in
   FIR passes, and marked D10.9 `invalid release` and frame-storage checks transitional.
+  Amended 2026-12-21: the earlier text confused an unknown value with a failed check.
 
 ### D10.7 Undefined behavior in v1
 - owner: `memory-model.md`.
@@ -2660,12 +2667,12 @@ Sections:
 
   | case                                                            | defined result      | rule   |
   |-----------------------------------------------------------------|---------------------|--------|
-  | a view or copy used after `del`, `regrow`, or owner replace     | a compile error     | D17.11 |
+  | a view used after its storage ends                              | a compile error     | D17.11 |
   | a pointer or span to a local used after its scope or frame end  | a compile error     | D6.7   |
   | dynamic-index pool, `Prior(a)` graph, or indirect-call UAF risk | a compile error     | D17.14 |
   | a dereference or call of a definite-`Null` value                | a compile error     | D10.5  |
-  | a dereference of a `MaybeNull` pointer                          | `null dereference`  | D10.6  |
-  | a call of a `MaybeNull` function pointer                        | `null call`         | D10.6  |
+  | a `MaybeNull` pointer that is null at dereference               | `null dereference`  | D10.6  |
+  | a `MaybeNull` function pointer that is null at the call         | `null call`         | D10.6  |
   | a `del` on a `{Foreign}` origin pointer                         | a compile error     | D17.9  |
   | an owner that is no local owner, used after its `move` or `del` | the zero value      | D17.6  |
   | a C-forged `own` pointer given to `del` or `regrow`             | the trusted premise | D9.8   |
@@ -2676,15 +2683,12 @@ Sections:
   | a store over an owner that is not empty, a whole store          | a compile error     | D17.11 |
   | a leak of a local owner, a shallow `del`                        | a compile error     | D17.20 |
   | a `del` of a span of owners with one operand                    | a compile error     | D17.9  |
-  | a local owner, used after its `move` or `del`, or double `del`  | a compile error     | D17.21 |
+  | a forbidden local use after transfer or a second release        | a compile error     | D17.21 |
+  | an occupied global on normal program return after cleanup       | a compile error     | D17.20 |
 
-  The rows are exact as follows. The first three rows cover view and frame use-after-free in checked
-  fort code: the unified FIR ownership, borrow-origin, and SCC summary analysis (D17.11, D17.14,
-  D19.8) rejects every view use after an owner-destructive operation (`del`, `regrow`, vacating or
-  replacing an owning slot, or ending a frame), including conservative rejection on dynamic-index
-  pools, loop-allocated `Prior(a)` heap graphs, and indirect calls. While D10.9 dead storage remains
-  active as a transitional bridge before default enforcement lands, an unrejected dead-storage
-  access keeps the defined results of D10.9.
+  The first three rows require proof of storage lifetime (D17.11, D17.14).
+  A transfer keeps the allocation live. A release ends it. D10.9 still defines any access to
+  dead storage during migration.
   The checks of `null` stand in both build modes for `MaybeNull` sites, and FIR holds each one as a
   `check` of the kind `null` (`fir.md` 8); definite-`Null` sites fail at compile time (D10.5) and
   `NonNull` checks elide (D19.8). An owner that is no local owner is an owner in a global, a place
@@ -2693,8 +2697,9 @@ Sections:
   Each use has one result:
   - a dereference of it is a compile error when proved definite `Null` (D10.5), or the runtime error
     `null dereference` when `MaybeNull` (D10.6);
-  - an index of it is the index error, and a span expression of it with a bound above 0 is the
-    span error, because its `.len` is 0 (D10.6);
+  - any index fails at length 0. Only a span with both bounds zero can succeed.
+    D6.8 and D6.9 reject definite errors.
+    The runtime checks the remaining cases (D10.6).
   - its `.len` is 0, and its `.ptr` is `null`;
   - a `del` of it has no effect (D17.9);
   - a `move` of it gives the zero value (D17.6);
@@ -2705,12 +2710,11 @@ Sections:
   aggregate leaves the zero value in each field (D17.6), so a call through a function-pointer field
   of that aggregate is a compile error when definite `Null` (D10.5) or the runtime error `null call`
   when `MaybeNull` (D10.6).
-  A `del` on a `{Foreign}` origin pointer is a compile error in checked fort code (D17.9). While
-  D10.9 remains active as a transitional runtime bridge, the runtime also checks `invalid release`
-  at run time (D10.9); after D10.9 retires, a trusted module forging an interior, stack, or aliased
-  `own` pointer through `extern` into `del` or `regrow` is case 3 of the trusted premise. A fort
-  program has one thread: no trusted module declares a C function that starts a thread, and the
-  lint of D9.8 reports a declaration of `pthread_create`, `clone`, `clone3`, `thrd_create` or
+  A `del` on a `{Foreign}` origin pointer is a compile error in checked fort code (D17.9).
+  The runtime also checks for `invalid release` (D10.9). The trusted premise still
+  covers a violation of a C contract (D9.8).
+  A fort program has one thread. No trusted module declares a C function that starts a thread.
+  The lint of D9.8 reports a declaration of `pthread_create`, `clone`, `clone3`, `thrd_create` or
   `vfork`. C calls a fort function only while a call of C that fort code made runs (D9.8, "Calls
   from C"). So such a function runs inside that call, and no fort function runs between two
   operations of a run. A call of C that fort code makes returns one time to its caller, or it ends
@@ -2718,9 +2722,8 @@ Sections:
   time for each run of the call. Control leaves a block only on one of the paths of D7.8, or the
   process ends. The compiler has no option that removes an unproved check (D10.6). D6.9 gives the
   bodies that can write `p[lo..hi]`. A span beyond the object is case 3 of the trusted premise. The
-  compile errors are the obligations of D17.11, D17.20, D17.21, D17.9, D6.7-D6.9, and D10.5: what
-  the compiler cannot prove safe is an error, with zero report-only flags and zero `'a` lifetime
-  annotations.
+  compiler rejects unproved ownership and lifetime obligations (D17.11). Unknown bounds
+  and nullability keep runtime checks (D10.6).
   There is no strict-aliasing rule:
   reading an object through a pointer to another type of the same size or a smaller one (`*cast(&x,
   u64*)` for an `f64 x`) is defined and yields the bit pattern. A load of a `bool` place gives the
@@ -2737,18 +2740,15 @@ Sections:
   return of its run, and no later local takes that storage (D10.9). Each entry of the block that
   declares a named local starts a new local, so a pointer to the local of an earlier entry points at
   dead storage.
-  **Defined leaks.** Five cases keep an allocation until the process ends. Each is a defined result,
-  and no rule makes it an error:
-  - an allocation that only a cycle of owners holds, or that the program reaches only through such
-    a cycle;
-  - an allocation that an owner in a global holds, or that the program reaches only through such an
-    owner;
-  - an allocation that an owner holds on a path that calls `exit`, or that ends in a runtime error,
-    a `panic`, a failed `assert` or a memory fault;
-  - an allocation whose only owner is a place in dead storage, which a store through a pointer or
-    a span to dead storage wrote, or that the program reaches only through such an owner (D10.9);
-  - an allocation whose only owner is a place in storage of C, which a store through a pointer or
-    a span to storage of C wrote, or that the program reaches only through such an owner (D9.8).
+  **Defined leaks.** Normal executable return requires empty owning globals (D17.20).
+  These exceptions do not excuse an occupied global on that path.
+  - A cycle can retain allocations that only the cycle holds or reaches (D17.14).
+  - A path that calls `exit` or ends in a runtime error, `panic`, a failed `assert` or a memory
+    fault can retain allocations until process exit. It has no normal return.
+  - A store through a view of dead storage can leave an owner there during migration.
+    D10.9 defines this case, including allocations that only this owner reaches.
+  - A store through a view of C storage can leave an owner there. D9.8 covers this case,
+    including allocations that only this owner reaches.
 
   **No forged pointer.** Fort code reaches storage only through a value that derives from an address
   of that storage, inside its object. A pointer to dead storage (D10.9) is such a value: it derives
@@ -2883,6 +2883,8 @@ Sections:
   runtime `invalid release`. The defined-results table now reflects the unified modular FIR static
   analysis: view UAF, frame escape, definite-`Null`, definite OOB, and `{Foreign}` `del` are compile
   errors, while D10.9 dead storage stays active as a transitional bridge until retired.
+  Amended 2026-12-21: the earlier list allowed globals to retain allocations on normal return.
+  The earlier view rule also invalidated views on transfer and omitted the zero observations.
 
 ### D10.8 Stack probes
 - owner: `memory-model.md`.
@@ -2902,13 +2904,12 @@ Sections:
 
 ### D10.9 Dead storage
 - owner: `memory-model.md`.
-- rule: Dead storage (**transitional**). This decision is a transitional zero-UB runtime bridge
-  while the unified modular FIR static analysis (`src/fort/fir/owner.ft`, `src/fort/fir/bounds.ft`,
-  `src/fort/fir/summary.ft`; D17.11, D19.8) replaces Wave 2 enforcement. Once the unified static UAF
-  and frame-escape checks become active in default builds, dead storage (`std.heap`) is scheduled
-  for retirement in favor of standard `libc.calloc` and `libc.free` allocation with
-  `std.rt.live_bytes()` accounting. While this bridge remains active, the six rules below define its
-  runtime behavior.
+- rule: Dead storage (**transitional**). All six rules remain in force during migration.
+  Run the new analysis in CI before general enforcement. Keep existing checks active.
+  No public option disables them. Retirement needs a separate change after migration of the
+  compiler, runtime, libraries and programs to default enforcement. Regression tests must cover
+  view and frame lifetimes, repeated allocations, calls across units, exits and the runtime
+  guarantees below. Replacing the allocator or reusing addresses needs a separate decision.
 
   The storage of an allocation is dead after its `del` (D10.3) and after its
   `regrow` (D12.2). A local that an `&` names is in frame storage (rule 3). The
@@ -2951,8 +2952,9 @@ Sections:
      reads the source and no run. Frame storage is storage of the same kind as an allocation:
      rule 1 and rule 2 hold for it. A local that no `&` names has no address, so no pointer
      reaches it.
-  4. `del(p)` of a pointer that is not `null` and is no start of a live allocation of the runtime is
-     the runtime error `invalid release` (D10.6). Such a pointer is an interior pointer, a pointer
+  4. When a release reaches the runtime, a non-null pointer that starts no live allocation is
+     the runtime error `invalid release` (D10.6). This does not weaken D17.9 or D17.21.
+     Such a pointer is an interior pointer, a pointer
      to dead storage, or an address that C gave. For a span and a `string`, the pointer is the
      `.ptr`. The test is exact: the runtime knows each start. So a second `del` of one allocation,
      through a copy of its owner, is this error. `regrow(s, n)` makes the same test of the `.ptr`
@@ -3008,11 +3010,7 @@ Sections:
   i32 x = p->value;       // `null dereference` at this line when p is null.
   ```
 
-- rationale: The user's rulings "no annotation" and "I don't want anything undefined." (user,
-  2026-11-11) leave no proof at compile time for a view. Rule (e) of `ownership-design.md` 6.5
-  measured 1,400 sites in 128 functions of `src/fort` and 17,193 sites in 1,981 functions of
-  `test/fort`, and two cases stayed outside its scope (X4 and X5 of that document as it stood on
-  2026-11-10). So the storage rules give the result at run time, with no annotation and no proof.
+- rationale: The runtime keeps the defined results during migration to static checks.
   The cost has targets. The checks of `null` cost at most 5 % of the run time. Dead storage with
   frame storage costs at most 15 % of the run time and at most 2 times the peak memory. A result
   above a target does not reopen the guarantee: it starts the next optimization of this fixed list,
@@ -3048,6 +3046,7 @@ Sections:
   Amended 2026-12-21: marked D10.9 transitional until the unified modular FIR static analysis
   replaces Wave 2 enforcement in default builds and dead storage (`std.heap`) retires. Before this
   date, dead storage was the permanent runtime answer for view and frame use-after-free.
+  Amended 2026-12-21: the earlier transition tied retirement to default enforcement alone.
 
 ## D11 Build modes and the runtime contract
 
@@ -3244,8 +3243,8 @@ Sections:
   reference in a field or in an element of a fixed array, at any level. An element of an `own` span
   that an old element held is in another allocation, which the new element owns, and `regrow` does
   not change it. Each other byte of the old storage keeps its value, so a `T` with no owner slot
-  takes no store. The old storage is dead (D10.9). So a `move` through a view of an old element
-  gives the zero value or a memory fault, and no second owner.
+  takes no store. A later use of a view into the old storage is an error (D17.11).
+  D10.9 still defines an access to dead storage during migration.
   The operand `s` is the zero span (`{null, 0}`), or its `.ptr` is the start of a live allocation
   of the runtime. When `s` is the zero span, `regrow` releases nothing, and the result is that of
   `new(T, n)`: a new span of `n` zero elements. A `.ptr` that is not `null` and is no start of a
@@ -3266,9 +3265,9 @@ Sections:
   ```
 
   The value is an `own` rvalue, so it must land (D17.8).
-  The ownership analysis reads `regrow` as a `move` of `s` and a fresh allocation, with no call:
-  kill rule 5 of D17.11 does not apply to it. The result is no fresh `new` of D17.11, and no gen
-  rule gives a fact of an element of the result, because the first `s.len` elements can hold owners.
+  The analysis transfers the old elements into fresh storage, then ends the old allocation.
+  It preserves the origins of separately owned children (D17.11). It treats only the added
+  elements as new zero values.
   The release-only bit of D17.9 reads `regrow` the same way: it is no call of an `extern fn` and no
   call of a function value. In a range loop, D17.10 refuses the `move` of the collection that such
   a `regrow` needs. `regrow` replaces the loop that moves each element into a larger span, whose
@@ -3294,6 +3293,7 @@ Sections:
   ruling: the 13 stores of the trees that grow a span of owners in a loop have no proof under
   D17.11, and no gen rule for the elements of a fresh `new(T, n)` enters (D17.11, the history of
   2026-11-07). The compiler implements this rule in a later change.
+  Amended 2026-12-21: the earlier text cited obsolete transfer rules for the old elements.
 
 ## D13 Standard library scope
 
@@ -3454,7 +3454,7 @@ Sections:
   translator does not write is a compile error, `spec/fir.md` 9.8; a bodiless declaration of D9.11
   is no definition; combining it with `--tokens`, `--ast`,
   `--check`, `--index`, `--fir` or `--fir-test` is a usage error), `--fir-run` (check the closure
-  of a program and run its FIR with the interpreter of `spec/fir.md` 11 in place of a build, as the
+  of a program and run its FIR with the interpreter of `spec/fir.md` 11.3, as the
   `main` that a build emits starts it; it writes no file, takes the target rule of `--check`,
   and ends as the checked build of the program ends: with its exit status, or by SIGABRT after
   an abort and by the trap signal of the target after a trap; a call that the interpreter does
@@ -3464,7 +3464,7 @@ Sections:
   `--fir-after`, `--fir-verify-report`, `--fir-test` or
   `--fir-stats` is a usage error; the run keeps each check of the checked mode), `--fir-events`
   (with `--fir-run`, write each ownership event of the run to stderr after the run, one line
-  each, as `spec/fir.md` 11 spells it; it changes no status, and it is a usage error without
+  each, as `spec/fir.md` 11.3 spells it; it changes no status, and it is a usage error without
   `--fir-run`), `--` (each argument after it is an argument of the program of `--fir-run`, and
   it is a usage error without `--fir-run`), `--lib <name> <root>`,
   `--use <name>=<path>` (repeatable), `--emit-interface`, `--emit-summaries`, `--cache-dir
@@ -3544,6 +3544,8 @@ Sections:
   operation with no defined result" for a stop of the interpreter of `--fir-run`. No operation of a
   fort program is such an operation (D10.7), so the words "an operation at which the interpreter
   stops" replaced those words. The compiler implements this rule in a later change.
+  Amended 2026-12-21: the interpreter and its event format now have section 11.3 of `fir.md`.
+  The earlier references named all of section 11.
 
 ### D14.2 Diagnostics and recovery
 - owner: `toolchain.md`.
@@ -3859,15 +3861,14 @@ says ownership is "by convention", this section supersedes it.
   `del`, transfer, lending, the overwrite check), `core-language.md` (the `move` builtin,
   statements).
 - rule: `own` is a qualifier on reference types: `T* own`, `void* own`, `T@ own`, `string own`. It
-  states that the reference designates the start of a live allocation. The allocation is one of
-  `new` (D10.2) or of `regrow` (D12.2), or one that an `extern` whose signature says `own` gave
-  (D17.13). `del` releases an allocation of `new` or of `regrow`. A `del` of an owner that C gave
-  is the runtime error `invalid release`, and a C function that takes the owner as `own` releases
-  it (D10.3).
-  It is erased at run time (same bits, layout and ABI) and is part of type identity: `node* own`
-  and `node*` are different types, as are `fn (node* own) void` and `fn (node*) void`. `own` on a
-  non-reference type (`i32 own`, `point own`, `i32[4] own`) or on a function-pointer type is an
-  error; an array or struct that *contains* an `own` reference is an owning aggregate (D17.7).
+  states that a nonzero reference designates the start of a live allocation. It comes from
+  `new` (D10.2), `regrow` (D12.2) or an `extern` whose signature says `own` (D17.13).
+  `del` releases an allocation of `new` or of `regrow`. A foreign owner needs its
+  matching C release function. A `del` of it is a compile error (D10.3, D17.9).
+  The compiler erases `own` at run time (same bits, layout and ABI). It affects type identity.
+  `node* own` and `node*` differ, as do `fn (node* own) void` and `fn (node*) void`.
+  `own` on a non-reference type (`i32 own`, `point own`, `i32[4] own`) or a function pointer
+  is an error. An array or struct with an `own` reference is an owning aggregate (D17.7).
 - history: Amended 2026-09-29 (T-257): the allocation was "obtained from `new` (or adopted with
   `cast`, D17.3)". A cast no longer adds `own` (D3.14).
   Amended 2026-11-11: the rule said that the allocation was "obtained from `new` (or answered by an
@@ -3876,6 +3877,7 @@ says ownership is "by convention", this section supersedes it.
   so a `del` of an owner that C gave is the runtime error `invalid release` (D10.3). The rule now
   names `regrow` as a source of an allocation (D12.2). The compiler and the runtime implement this
   rule in a later change.
+  Amended 2026-12-21: the earlier text omitted zero and gave only a runtime result for C owners.
 
 ### D17.2 Where an own marker goes
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -3976,6 +3978,8 @@ says ownership is "by convention", this section supersedes it.
   an error as `node mut* mut@ w = kids` is. In a read-only view the cast keeps each pointer place
   that carries `mut` or `own` with its exact type too (D3.14), so `cast(kids, node mut*@)` is an
   error, although `node mut*@ seen = kids` lends.
+  Lending preserves the identity of the viewed storage. A later transfer of its owner preserves
+  that identity (D5.9, D17.11). No lifetime annotation or exclusive access is necessary.
   Operands of `==`, `!=` and `?:` lend, so an `own` **lvalue** never blocks a comparison; an `own`
   **rvalue** operand is the error of D17.8 instead, `make() == null` above all, since lending it
   would leave nothing able to free it. `?:` is the exception: it yields `own` when both operands are
@@ -4006,6 +4010,7 @@ says ownership is "by convention", this section supersedes it.
   Amended 2026-10-30: the sentence on a read-only view. The user ruled "Forbid it; typed handles"
   (2026-10-27), and a cast keeps each pointer place that carries a mark in any view (D3.14), with
   no exception for a drop that this rule makes implicitly.
+  Amended 2026-12-21: the earlier text left the lifetime of a loan across transfer implicit.
 
 ### D17.5 Transfer
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -4074,10 +4079,8 @@ says ownership is "by convention", this section supersedes it.
   span or `string own`, as an lvalue or an rvalue. On an lvalue, `del` empties the operand under the
   rules of D17.6, with the same mutability requirement through indirections; on an rvalue it only
   frees. `del(null)` (the literal adopts `void* own`) and `del` of a zero span or string are no-ops,
-  so `del(buf); del(buf);` frees once. A use of a local owner after its `del` or `move` is a compile
-  error (D17.21). A use of each other owner after its `del` or `move` reads the zero value (D17.6),
-  and D10.7 names the result of each such use: a dereference is the runtime error `null dereference`
-  (D10.6), and a `.len` is 0 with no error. `del` of
+  so `del(buf); del(buf);` frees at most once. D17.21 gives the permitted zero observations
+  after a move or deletion. A second release of the same allocation is a compile error. `del` of
   a view, a sub-span, a `.ptr`, a stack address or a literal is a compile error, because none of
   them has an `own` type. This supersedes the earlier "del does not null its argument".
   A span of owners is an `own` span, of each mutability, whose element type `E` holds an `own`
@@ -4102,16 +4105,17 @@ says ownership is "by convention", this section supersedes it.
   `string`. A constant of such a type is its zero value, so its store frees nothing and keeps
   nothing. It calls no `extern fn` and no function value, also when the call is harmless. Each
   fort function that it calls is release-only. The release-only functions are the greatest set
-  that keeps the three conditions, so a cycle of calls with no break is release-only. A function
-  whose body the build does not have is not release-only: a function of a used library (D9.11)
-  among them, until its artifact holds the bit. When `d` is not release-only, `del(s, d)` is a
+  that keeps the three conditions, so a cycle of calls with no break is release-only. Use the
+  validated release-only bit for an imported function (D9.11). Without a body or validated
+  summary there is no proof. When `d` is not release-only, `del(s, d)` is a
   compile error at `d`: `cannot drop the elements with '<d>': it is not release-only`. The notes
   name the statement that breaks the bit and the calls that reach it from `d`: `'<f>' calls '<g>'
   here` at each call of a shortest chain, and then one of `'<f>' stores an owner through memory
   here`, `'<f>' calls the extern '<x>' here`, `'<f>' calls a function value here` and `'<f>'
   calls '<g>', which has no body in this build`. A `d` with no body takes the note `'<d>' has no
-  body in this build` at `d`. Checked and release builds give the same verdict, and `--check`
-  gives it too.
+  body in this build` at `d` if it has no imported summary. For a negative imported bit, name
+  the imported function that fails the condition. Checked and release builds agree, and `--check`
+  gives the same result.
   A `cast` that carries `own` from a span of owners to a span or a pointer of another element type
   is a compile error. The rules of D3.14 refuse each such cast: a span casts only to a span whose
   element type has the same shape, and a pointer place that carries a mark keeps its exact type.
@@ -4125,8 +4129,8 @@ says ownership is "by convention", this section supersedes it.
   foreign allocations must be released through their matching `extern` function (D10.3).
   Modular SCC summaries persist callee release-only and ownership effects in `summaries/ownership`
   for precompiled libraries (D9.11, D19.8).
-- rationale: a span of owners is the one owner whose elements no fact of D17.11 tracks, so no
-  rule of one function can prove them empty before the storage goes (D17.20). The compiler writes
+- rationale: the compiler cannot assume that the elements of a span of owners are empty
+  before the storage goes (D17.20). The compiler writes
   the loop of the drain, and part 1 of D17.20 proves the parameter of `d` empty at each exit of
   `d`. The bit keeps `d` from storing an owner back into memory, which a drain could not see: the
   probe of the design wrote a new owner into element 0 through a global view of the span. So no
@@ -4145,6 +4149,8 @@ says ownership is "by convention", this section supersedes it.
   Amended 2026-12-21: removed the transitional `--span-del-report` flag so 1-arg span-of-owners
   `del` is an unconditional compile error, added static compile-error rejection of `del` on
   `{Foreign}` origin pointers, and noted modular SCC summary persistence in `summaries/ownership`.
+  Amended 2026-12-21: the earlier text excluded imported drops and confused deletion of a zero
+  slot with a second release.
 
 ### D17.10 Ownership in a range loop
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -4158,9 +4164,9 @@ says ownership is "by convention", this section supersedes it.
   The checker refuses `del`, `regrow`, assignment, and `move` of the collection or containing
   storage inside the loop body. This rule also applies through aliases.
   The FIR ownership and modular SCC summary passes (D17.11, D19.8) enforce this rule using origin
-  sets and callee `param_field_effects` and `global_effects`: a fort call is permitted when its
-  summary proves that it preserves the collection storage spine, and refused when it can invalidate
-  that spine. This replaces the front-end ban on all fort calls inside range loops.
+  sets and callee effects on parameters and globals. The call must preserve the borrowed
+  collection and its containing storage throughout the call. An equal header at return alone
+  does not prove preservation. This replaces the front-end ban on all fort calls inside range loops.
   Element writes remain legal if they do not invalidate the collection storage.
   A loop that changes its collection storage uses `while`.
   The loop variable's type is the element type without its outermost `own`.
@@ -4175,6 +4181,7 @@ says ownership is "by convention", this section supersedes it.
   Amended 2026-12-21: the rule now names `regrow` alongside `del`, assignment, and `move`, and
   enforces range-loop preservation through FIR origin sets and modular SCC summaries rather than a
   front-end ban on all fort calls.
+  Amended 2026-12-21: the earlier text left the interval for preservation implicit.
 
 ### D17.11 The overwrite check
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -4186,14 +4193,10 @@ says ownership is "by convention", this section supersedes it.
   rules: the normative split, the obligations, the form catalogue, and the unified analysis model.
   It then holds the overwrite check.
   **The normative split.** A decision of the owner rules holds three normative things: the
-  guarantee, the obligations, and the forms that must compile. The guarantee is the compile-error
-  rows of the table of D10.7. In a program that the compiler accepts, no run in checked fort code
-  stores over an owner that holds an allocation, lets a local owner hold an allocation at the end of
-  its scope, frees an object while an owner in it holds an allocation, uses a local owner after its
-  `move` or `del`, calls `del` on a `{Foreign}` pointer, dereferences or calls a definite-`Null`
-  value, or uses a view after an owner-destructive operation (`del`, `regrow`, vacating or replacing
-  an owning slot, or ending a frame). The analysis adds zero `'a` lifetime annotations (D17.14),
-  uses zero report-only flags (retiring `--whole-store-report`, `--leak-report`, and
+  guarantee, the obligations, and the forms that must compile. The guarantee covers the
+  compile errors of D10.7. It includes the exit of an executable after cleanup (D17.20).
+  The analysis needs no lifetime annotations (D17.14). It uses no report-only flags
+  (retiring `--whole-store-report`, `--leak-report`, and
   `--span-del-report`), uses zero heuristic work cutoffs, and produces identical verdicts in
   `--check`, checked, and `--release` modes (D19.8). The obligations and the form catalogue follow
   below.
@@ -4206,24 +4209,25 @@ says ownership is "by convention", this section supersedes it.
   - O-store: each slot of the destination of a store is empty at the store. The overwrite check of
     this entry is this obligation. It covers every `own` reference store and every whole store of an
     owning aggregate.
-  - O-end: each slot of a local is empty at its `dead` or `return` (part 1 of D17.20).
+  - O-end: each local slot is empty at its `dead` or `return`. Each owning global slot is
+    empty on normal executable return after cleanup (part 1 of D17.20).
   - O-del: each slot of the pointee of a `del` or `own` `cast` is empty at the operation (part 2 of
     D17.20), a span of owners takes `del(s, d)` (D17.9), and `del` rejects `{Foreign}` origins
     (D17.9).
-  - O-use: no use of a tracked owner reads it after its `move` or `del`, and no double-`del` frees
-    an already freed (`Freed` or `MaybeFreed`) allocation origin (`del` on an emptied zero slot
-    remains a no-op, D17.9, D17.21).
-  - O-borrow: no view is used after an owner-destructive operation on its origin (`del`, `regrow`,
-    vacating or replacing an owning slot, or ending a frame), and no borrow of a local escapes its
-    scope or frame end (D5.9, D6.7, D17.14). Non-owning scalar and view aliasing stays legal (D5.9).
+  - O-use: no forbidden read of a vacated local owner and no second release of a possibly
+    freed allocation. A zero operand of `del` releases nothing (D17.9, D17.21).
+  - O-borrow: prove that the storage of a view lives through each use. No borrow of local
+    storage escapes its lifetime (D6.7). Check at use and escape. An unused view does not
+    prevent release. The range loan has the additional rule of D17.10.
   - O-null: no reachable dereference or indirect call uses a definite-`Null` value (D10.5).
 
   No syntactic condition selects what the compiler checks: the type of the place selects it. An
   operation on a place whose type has a slot or borrows an origin has its obligation in every form
-  that the language can write. Every obligation is an unconditional compile error with zero
-  report-only flags.
+  that the language can write. An unproved ownership obligation is a compile error. Unknown
+  null and bounds cases retain their checks (D10.6).
   **The form catalogue.** Each form of this list must compile with no error of an owner rule, in
-  each storage class and for each type that the form can name. A form that does not compile is a
+  each storage class and for each type that the form can name. The operands, calls and later
+  uses must meet their own obligations. A failure to accept a valid form is a
   defect of the compiler. In the forms, `T` is an owning type: an `own` reference or an owning
   aggregate (D17.7). `P` is a place of type `T`. `T_drop` is the value drop of `T` (D13.5), a fort
   function that takes a `T` and releases each owner in it; for an `own` reference, `T_drop(move(x))`
@@ -4288,29 +4292,38 @@ says ownership is "by convention", this section supersedes it.
      v->items = regrow(move(v->items), cap);
      ```
 
-  **Unified modular FIR analysis (`fir.md` 11).** The analysis runs as a finite monotone lattice
-  over `fir_flow` with no heuristic work cutoffs:
-  - **Recency abstraction.** Each `alloc<T>` site `a` maintains two abstract regions: `Current(a)`
-    (strictly `Singleton`, allowing strong field updates and strong kills) and `Prior(a)` (strictly
-    `Summary`, requiring weak updates and weak `MaybeFreed` kills). Executing `alloc` at site `a`
-    folds `Current(a)` into `Prior(a)` and initializes a fresh `Live` `Current(a)`. This accepts
-    `new`/`del` loops and strong clears on fresh allocations while soundly rejecting loop-escaping
-    use-after-free and sibling reads after deleting a loop-allocated graph node.
-  - **Abstract domains.** Each value tracks an origin set over `{Static, Current(a), Prior(a),
-    Local(x), Param(k), ParamField(k, path), Global(sym), Foreign, Forged}`. Each owner slot tracks
-    a state in `{Empty, Live, Moved, Freed, MaybeFreed}`. Each local frame tracks `{Live, Ended}`.
-    Each pointer and function pointer tracks nullability in `{Null, NonNull, MaybeNull}`.
-  - **Shallow view invalidation and false-reject avoidance.** Non-owning scalar aliasing stays
-    legal (D5.9). Only owner-destructive operations invalidate origins. To avoid false rejects on
-    real fort code, the pass applies three rules: (1) use-site use-after-free reporting rather than
-    `del`-site pinning, (2) callee non-escape summaries, and (3) field-path separation of container
-    spines from owned element allocations.
-  - **Modular bottom-up SCC summaries (`src/fort/fir/summary.ft`).** Tarjan SCC traversal computes
-    each function's summary once: `ret_origins`, `out_param_origins`, `param_field_effects`,
-    `global_effects`, and `may_abort_only` (plus release-only status for D17.9). Library artifacts
-    persist these summaries in `summaries/ownership` (D9.11). Summaries generalize D17.10 range-loop
-    checks, reject aliased owner-destructive calls (such as `strbuf.append(&b, strbuf.view(&b))`),
-    and apply conservative union summaries to D3.10 indirect calls.
+  **Storage and values.** The analysis keeps these facts separate (`fir.md` 11).
+  - Each slot has occupancy `Empty`, `Occupied` or `MaybeOccupied`. Each slot also has a set
+    of possible histories from `Ready`, `Moved` and `Deleted` (D17.21).
+  - Each allocation has state `Live`, `Freed` or `MaybeFreed`. Local storage can be live,
+    ended or possibly ended. Values have finite sets of possible origins. Nullability is
+    `Null`, `NonNull` or `MaybeNull` (D10.5). At a join, combine possible facts by union.
+    Keep a definite fact only if all reachable inputs support it.
+  - A move transfers the value and its origins, including child allocations. It empties the
+    source. A deletion empties its lvalue and ends the designated allocation. A `regrow`
+    ends the old element storage and transfers the elements into fresh storage (D12.2).
+    Moving or refilling a slot does not end its storage or change a saved view's origin.
+    A view of the slot sees the current value under D17.21. A view of its former referent
+    needs that referent live, even if the slot holds a new allocation.
+  - Use separate paths for fields, elements and indirections. Preserve facts about disjoint
+    paths and invalidate facts about possible overlaps. Summarize unbounded paths and
+    indices conservatively. A summary cannot prove disjointness from itself.
+  - At a fresh allocation, fold the preceding `Current(a)` into `Prior(a)` at site `a`.
+    Rename all references before reuse. Only a definite singleton permits a strong update.
+    Keep possible deaths in the summary. Apply this rule to calls that produce fresh objects
+    and to successive instances of local storage. No earlier alias becomes live again.
+
+  **Calls.** Infer requirements and effects from verified FIR and validated imports (D9.11).
+  Solve recursive groups to a conservative fixed point before final diagnostics (D19.8).
+  Apply facts to actual paths, including aliases, nested results, out-parameters, global
+  effects, escapes and fresh allocations. For a callback input, infer symbolic requirements
+  and effects at each invocation. Carry them through a wrapper or library boundary until
+  the caller supplies the targets. Substitute actual targets and their effects, including
+  calls back into a recursive group. Check requirements on every possible target.
+  A remaining unknown permits no unproved guarantee (`fir.md` 11.2).
+  Join possible effects by union. Keep only guarantees common to all normal returns.
+  A possible release defeats a proof of survival. An unproved guarantee never permits an
+  overwrite, escape or later use. The detailed transfer rules are in `fir.md` 11.
 
   Overwrite check. A store into an `own` reference-typed lvalue or a whole store of an owning
   aggregate (D17.7) is legal only when the FIR ownership analysis proves that every owner slot in
@@ -4320,9 +4333,11 @@ says ownership is "by convention", this section supersedes it.
   store` at the `=` token of an assignment or at the declared name of a declaration. A store of the
   zero value into an `own` lvalue needs the same proof. Checked and release builds give the same
   verdict, and `--check` gives it too (D20.1). No build emits a runtime check for a store.
-  `del`, `move`, zero-form stores, fresh `new`, and null-test edges establish `Empty`. A
-  declaration in a loop is an error when the loop body does not `del` or `move` the local, because
-  the back edge joins a `Live` slot with entry zeroing.
+  Zero initialization, an explicit zero store, a move or a deletion leaves the slot empty.
+  A null test proves emptiness on the null edge for that unchanged pointer or header pointer.
+  A length of zero does not prove emptiness. Even `new(T, 0)` occupies the receiving slot.
+  Fresh zeroed storage has empty inner slots. Check the old local at each scope exit before
+  zeroing a new instance on the next iteration.
 - history: Amended 2026-09-11: `for (i32 mut i = 0; i < 3; i++) { i32 mut* own p = new(i32); }`
   leaked one allocation per iteration with no diagnostic, while the same program written as an
   assignment trapped (T-022's review).
@@ -4440,6 +4455,9 @@ says ownership is "by convention", this section supersedes it.
   `src/fort/fir/summary.ft`, D19.8). The rule now adds obligations O-borrow and O-null, recency
   abstraction (`Current(a)` versus `Prior(a)`), and Tarjan SCC summaries while keeping zero `'a`
   lifetime annotations and the 7-form catalogue.
+  Amended 2026-12-21: the earlier single state confused occupancy, use history and lifetime.
+  It treated transfer as release and specified one visit for recursive calls. It omitted
+  the symbolic effects of callback inputs.
 
 ### D17.12 Owned strings
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
@@ -4522,25 +4540,18 @@ says ownership is "by convention", this section supersedes it.
 - owner: `type-system.md` (the `own` qualifier, placement, identity), `memory-model.md` (`move`,
   `del`, transfer, lending, the overwrite check), `core-language.md` (the `move` builtin,
   statements).
-- rule: Fort uses zero `'a` lifetime annotations. The unified modular FIR ownership pass (D17.11,
-  D19.8) statically enforces overwrite and whole-store emptiness, local scope-end and shallow-`del`
-  leaks (D17.20), 1-arg span-of-owners `del` and `{Foreign}` `del` rejection (D17.9), use-after-move
-  or `del` and double-`del` (D17.21), view use-after-free and frame escape (D6.7), and
-  definite-`Null` dereferences and calls (D10.5). Four categories stay outside exact static
-  disambiguation or compile-time rejection:
-  1. **Non-owning aliasing (D5.9).** Multiple views can read and write non-owning data concurrently
-     without lifetime annotations or exclusive-borrow restrictions. Only owner-destructive
-     operations invalidate views borrowing an origin.
-  2. **Defined leaks (D10.7).** Cycles of owners, owning globals, and allocations held on paths that
-     call `exit`, `panic`, failed `assert`, or runtime errors are defined leaks until process exit.
-  3. **Undecidable alias shapes (conservative compile-time rejection).** Dynamic-index pool aliasing
-     (`v = pool[i]; del(pool[j]); *v`), loop-allocated heap graph deletion (`Prior(a)` summary
-     nodes), and runtime-selected indirect calls (`D3.10` summary union) cannot be disambiguated
-     exactly without runtime UB or annotations; the FIR analysis conservatively rejects them as
-     compile errors.
-  4. **Foreign lifetime violations (D9.8, D10.7 Case 3).** Opaque C code has no fort body; C-side
-     lifetime errors and C-forged `own` pointers remain under the trusted premise, while `del` on
-     `{Foreign}` origins is rejected statically (D17.9).
+- rule: Fort needs no lifetime annotations. The FIR analysis enforces the obligations of
+  D17.11, including the global exit rule (D17.20). These limits apply.
+  1. Multiple views can read or write the same data as D5.9 permits. A change of an owning
+     slot affects the slot value. A view into an allocation survives a transfer of ownership.
+     It cannot outlive the allocation.
+  2. Cycles can retain allocations. A path with no normal return has no program return check.
+     D10.7 lists the defined leaks. A library can keep owners between calls (D17.20).
+  3. Reject a use when the analysis cannot prove lifetime. Examples include a saved view
+     of the target of `pool[i]` after `del(pool[j])`, an older node in `Prior(a)`, and a call
+     with several possible targets. The risk must concern the viewed storage.
+  4. C code has no fort body. D9.8 and D10.7 retain the trusted premise. The compiler
+     rejects `del` on a possible `Foreign` origin (D17.9).
 
   The full static-versus-runtime boundary matrix stands in `memory-model.md` 8.1.
 - history: Amended 2026-09-29 (T-257): the list held "two `own` copies made through `cast`". A cast
@@ -4566,6 +4577,7 @@ says ownership is "by convention", this section supersedes it.
   analysis now rejects view UAF, frame escape, and all leak obligations at compile time with zero
   `'a` annotations and zero report-only flags, leaving only non-owning aliasing, defined leaks,
   conservative static rejection of undecidable alias shapes, and the FFI trust boundary.
+  Amended 2026-12-21: the earlier text exempted owning globals and gave no transfer exception.
 
 ### D17.20 Leak
 - owner: `memory-model.md` (`move`, `del`, transfer, lending, the overwrite check, the leak rule),
@@ -4585,6 +4597,20 @@ says ownership is "by convention", this section supersedes it.
   end of a `case` clause, or the `return`, `break`, or `continue` that leaves the scope. An exit
   into an abort block has no obligation; the end of a `noreturn` body is an abort block. There is
   one error per location and owner local.
+
+  **Program return (O-end).** On each normal return of the emitted `main`, prove each owner
+  slot in the fixed storage of each global empty. Include runtime globals and globals of linked
+  libraries, also those that only library code reaches. Start with the actual initial facts
+  (D9.11). Compose the effects in D11.6 order. `std.rt.args_init` can fill `std.rt.args_store`.
+  `std.rt.args` lends the argument array. The entry function runs its deferred statements
+  before it returns. Then `std.rt.shutdown` flushes output and releases the array.
+  Check after shutdown, for any normal return status. Report an unproved slot as a leak at
+  program return and name its qualified path. Add no implicit cleanup.
+  A library can retain owners between calls and provide an explicit cleanup function.
+  A library build checks its bodies and exports their requirements and effects. A caller must
+  meet those requirements. A library function cannot assume the initial state at each call.
+  An executable must prove cleanup through the calls it actually makes, including library calls.
+
   Part 2 (O-del). Take `del(p)` where `p` has type `T* own` (of either mutability) and `T` holds
   owners in its fixed storage. The analysis must prove that every inner owner of `*p` holds `Empty`,
   or that `p` itself holds `Empty`. Otherwise the `del` is a compile error at `del`: `leak: cannot
@@ -4594,9 +4620,8 @@ says ownership is "by convention", this section supersedes it.
   `del(s, d)` (D17.9); `del(s)` with one operand on a span of owners and `cast` of a span of owners
   to another element type are compile errors (D17.9). Both Part 1 and Part 2 are unconditional
   compile errors with zero report-only flags (`--leak-report` and `--span-del-report` are retired).
-  A leak through a cycle of owners, a leak of an owner that a global holds, and a leak on a path
-  that calls `exit` or ends in a runtime error, `panic`, or failed `assert` are no errors of this
-  rule. Each is a defined leak until process exit (D10.7).
+  D10.7 gives the separate exceptions for cycles and abnormal termination. Neither permits
+  an occupied global on normal executable return.
   `<place>` is source text and never names a FIR local for fort source; for FIR text with no source
   tree, the message names the FIR place. `del` fixes Part 1 because `del` does nothing on an empty
   owner (D17.9). Moving each inner owner into a local before `del(p)` fixes Part 2.
@@ -4655,6 +4680,7 @@ says ownership is "by convention", this section supersedes it.
   and Tarjan SCC summaries (D17.11, D19.8), retired `--leak-report` and `--span-del-report`, and
   removed Wave 2 leak and aggregate work limits. Before this date, Part 2 started as a report and
   the pass used per-function work cutoffs.
+  Amended 2026-12-21: the earlier text allowed owning globals to remain occupied after shutdown.
 
 ### D17.21 Use after move or del
 - owner: `memory-model.md` (`move`, `del`, transfer, lending, the overwrite check, the leak rule,
@@ -4664,27 +4690,34 @@ says ownership is "by convention", this section supersedes it.
   (`src/fort/fir/owner.ft`) and Tarjan SCC summaries (`src/fort/fir/summary.ft`, D19.8) with zero
   heuristic work cutoffs. D17.11 holds the normative split and the form catalogue. Checked and
   release builds give the same verdict, and `--check` gives it too (D20.1).
-  Each tracked owner slot carries a state in `{Empty, Live, Moved, Freed, MaybeFreed}`. A `move`
-  vacates its source slot to `Moved` (and writes the zero value, D17.6); a `del` vacates its source
-  slot to `Freed` (and writes the zero value, D17.9). Reading or dereferencing a tracked owner while
-  its state can be `Moved`, `Freed`, or `MaybeFreed`, or executing a double `del` on an already
-  freed allocation origin, is a compile error: `use after move or del: '<place>' can be vacated
-  here`, with a note naming the vacating `move`, `del`, or call (`'<op>' is moved here`, `'<op>' is
-  deleted here`, or `'<place>' can change in this call`). A store into the owner slot or a non-null
-  branch edge ends the vacated state.
-  Three operations on a vacated local owner slot remain legal because D17.6 and D17.9 define the
-  zero value they observe: the operand of `move` or `del` (access-path reads such as `p` in
-  `del(p->f)` remain uses), reading `.len` of a span or `string`, and comparing a pointer or `.ptr`
-  against `null`.
+  A local owner includes an owning parameter and the fixed fields and elements of a local.
+  Check the history of each such slot. A whole read includes its component slots.
+  Initialization and a definite assignment set the written slots to `Ready`, even for zero.
+  A `move` sets its source slots to `Moved`. A `del` sets its lvalue to `Deleted`. Both
+  leave `Empty`, even for an already empty operand. Join histories by union. A possible
+  write joins its effects with the old facts. A definite store resets only the slots it
+  covers. A non-null edge excludes vacated alternatives for the tested unchanged value.
+  A null edge alone does not clear history.
+
+  A forbidden read on any possible `Moved` or `Deleted` path is a compile error:
+  `use after move or del: '<place>' can be vacated here`. Name the vacating operation
+  (`'<op>' is moved here`, `'<op>' is deleted here`, or `'<place>' can change in this call`).
+  Permit these observations on the slot itself.
+  - A further `move` gives zero and a further `del` releases nothing. Reading an access path
+    still counts as a use, including `p` in `del(p->f)`.
+  - Reading `.len` gives zero for a span or string.
+  - A comparison of a pointer or `.ptr` with `null` observes the null value.
+  No exception permits a second release through another value. A nonzero release needs a
+  live allocation. Reject it if the allocation can already be free.
+
   Inside one statement, operand reads occur in D6.3 evaluation order: `move` vacates immediately
   after its read, so `take(move(p), *p)` is a compile error, and `defer` statements expand before
   `return` so `defer *p = 0; return p;` is a compile error (D7.8).
-  A view or copy created before `del`, `regrow`, or owner replacement is governed by obligation
-  O-borrow (D17.11, D17.14): using that view after an owner-destructive operation on its origin is a
-  compile error. For an owner in non-local storage whose vacated state cannot be proved statically,
-  a read observes the zero value (D17.6): a dereference is a compile error if proved definite `Null`
-  (D10.5) or `null dereference` if `MaybeNull` (D10.6), an index fails bounds because `.len` is 0,
-  and `del` has no effect (D17.9).
+  A global, a place through a pointer or an element of a span can also be empty. A read
+  through such a path observes the current value, zero after emptying until another store
+  (D10.7). A write, move or deletion through an alias updates the facts of each possible
+  target, including local slots. The null and bounds rules still apply. A view that a
+  previous read produced keeps its own origin (D17.11). Check it at each use.
 - rationale: a `move` or `del` empties its slot (D17.6, D17.9), and reading a vacated owner or a
   view of freed storage is a bug. The unified FIR pass enforces O-use and O-borrow together across
   function boundaries via Tarjan SCC summaries with no heuristic work cutoffs.
@@ -4728,14 +4761,16 @@ says ownership is "by convention", this section supersedes it.
   summaries (D17.11, D19.8), removed the 2^24 work cutoff, and integrated view use-after-free and
   frame escape under O-borrow. Before this date, the pass read no callee summaries and left views
   after free to D10.9 dead storage.
+  Amended 2026-12-21: the earlier text used one slot state for occupancy and past use. It
+  also treated replacement as release and did not define joined histories.
 
 ### D17.22 Static ownership proof
 - owner: `memory-model.md` (2.6), `ownership-proof.md`, `toolchain.md` (build modes).
 - rule: **Superseded.** The Wave 3 whole-program symbolic replay proof and `spec/ownership-proof.md`
   are superseded and retired (`fc0587c05`). Static ownership, borrow-origin, nullability, and bounds
   enforcement now follow the unified modular FIR static analysis specified in D5.1, D5.9, D6.7 to
-  D6.9, D10.5 to D10.7, D17.9 to D17.11, D17.14, D17.20, D17.21, and D19.8, with zero `'a` lifetime
-  annotations, zero report-only flags, and zero heuristic work cutoffs.
+  D6.9, D9.11, D10.5 to D10.7, D17.9 to D17.11, D17.14, D17.20, D17.21 and D19.8.
+  The analysis requires no lifetime annotations, report-only flags or heuristic work limits.
 - rationale: Whole-program symbolic replay from C `main` through startup and shutdown exhausted
   step and identity budgets before reaching user code and hardcoded standard-library allocator
   internals. Modular per-function FIR analysis with recency abstraction and bottom-up Tarjan SCC
@@ -4744,6 +4779,7 @@ says ownership is "by convention", this section supersedes it.
   Amended 2026-12-21: superseded D17.22 and `spec/ownership-proof.md` after reverting the un-wired
   Wave 3 proof engine (`fc0587c05`). Before this date, D17.22 targeted whole-program symbolic proof
   of unique reference writes and normal process-exit global cleanup.
+  Amended 2026-12-21: the earlier list omitted the imported summary rule of D9.11.
 
 ## D18 Float printing in the runtime
 
@@ -5082,26 +5118,28 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   terminators. FIR holds fort types and is not in SSA form. The deferred statements are expanded on
   each path that runs them, and every statement carries its source location. The lowering makes
   every decision that depends on fort meaning and emits every runtime check. The build-mode pass
-  removes the checks the selected mode drops, replaces checks marked `proved_safe` or `NonNull` by
+  removes the checks the selected mode drops, replaces checks marked `proved_safe` by
   `goto`, and rewrites the operations the mode changes. Before the build-mode pass, the unified
   modular FIR static analysis runs on concrete FIR in every mode (`--check`, checked, and
   `--release`) and gives identical verdicts (`fir.md` 11):
-  1. **Ownership, borrow-origin, and null pass** (`src/fort/fir/owner.ft`): recency abstraction
-     (`Current(a)` singleton versus `Prior(a)` summary), origin sets, owner-slot and frame states,
-     nullability `{Null, NonNull, MaybeNull}`, shallow view versus owner-destructive invalidation,
-     `{Foreign}` `del` rejection, and `NonNull` `chk_null` elision (D5.9, D6.7, D10.5, D17.9,
-     D17.11, D17.20, D17.21).
-  2. **Sparse relational OOB and constant-trap pass** (`src/fort/fir/bounds.ft`): non-relational
+  1. **Summaries** (`src/fort/fir/summary.ft`). Lower and verify the unit before analysis.
+     Use checked bodies and validated imports (D9.11). Solve the call graph by strongly
+     connected component, callees first. Iterate each recursive group to a conservative
+     fixed point with the ownership transfer rules (D17.11). Include possible indirect
+     targets and callback dependencies after substitution (D17.11). Do not issue final
+     diagnostics or remove checks on provisional facts.
+  2. **Ownership, borrow-origin and null pass** (`src/fort/fir/owner.ft`). Apply stable
+     summaries, including the range and exit rules (D17.10, D17.20). Check slot occupancy,
+     use history, storage lifetime, foreign releases and nullability (D17.9, D17.11, D17.21).
+     Mark only checks proved `NonNull` for null check removal (D10.5).
+  3. **Sparse relational OOB and constant-trap pass** (`src/fort/fir/bounds.ft`): non-relational
      `i128` intervals and sparse tracked-length difference bounds (`K <= 64`, `L <= 16`, 1-hop
      propagation, 2-step widening), Rules C1 and C2 definite-OOB rejection, `proved_safe` check
      elision, and path-constant `div_zero`, `div_overflow`, `shift`, `overflow`, and `enum` trap
      rejection (D6.8, D6.9, D10.6).
-  3. **Modular bottom-up SCC summaries** (`src/fort/fir/summary.ft`): Tarjan SCC summaries persisted
-     in `summaries/ownership` (D9.11), generalized D17.10 range-loop checks, aliased
-     owner-destructive call rejection, and conservative D3.10 indirect-call summaries.
 
-  All three passes run with zero `'a` lifetime annotations, zero report-only flags, and zero
-  heuristic work cutoffs. The translator maps each FIR construct to LLVM text, chooses the LLVM
+  All three passes run without lifetime annotations, report-only flags or
+  heuristic work limits. The translator maps each FIR construct to LLVM text, chooses the LLVM
   instruction from the fort types, and makes the choices that depend on the target; it does not
   read the build mode. A
   feature of the language that is not in the core of FIR lowers into it, so the translator and the
@@ -5126,6 +5164,7 @@ assembly, survives only in the history of this file and of `toolchain.md`.
   Amended 2026-12-21: replaced the single Wave 2 emptiness pass with the three unified modular FIR
   static analysis passes (`fir/owner.ft`, `fir/bounds.ft`, `fir/summary.ft`) and `proved_safe` /
   `NonNull` check elision in `fir_passes.ft`, running before the build-mode pass in every mode.
+  Amended 2026-12-21: the earlier order checked callers before it computed callee summaries.
 
 ## D20 Editor support
 
@@ -5138,8 +5177,8 @@ language server to use them, while the server itself lands after the bootstrap f
 ### D20.1 The check mode
 - owner: `toolchain.md` (1, 4).
 - rule: `fort --check entry.ft` lexes, parses, resolves the import closure, and checks each module.
-  It also lowers each fort body to FIR, verifies it and runs the emptiness pass of D17.11 on it,
-  so it reports each overwrite error that a build reports.
+  It lowers and verifies each fort body and runs the analyses of D19.8. It checks program
+  return when the module supplies a valid program entry (D17.20).
   It then stops: no LLVM IR, no `--cc`, no temporary directory, so `-o`, `-S`,
   `-c`, `-l`, `--cc` and `-Xcc` are unused as they already are under `-S`. `--target` selects the
   three configuration values of D21.1. An unsupported target is a usage error. Exit 0 when nothing
@@ -5150,6 +5189,7 @@ language server to use them, while the server itself lands after the bootstrap f
   `--check`. The earlier rule named `--target` as unused in this mode.
   Amended 2026-10-22: the user made the overwrite check static, so check mode now lowers each
   body to FIR for the emptiness pass of D17.11.
+  Amended 2026-12-21: the earlier text named only the overwrite analysis.
 
 ### D20.2 The JSON document
 - owner: `toolchain.md` (1, 4).
@@ -5324,9 +5364,23 @@ language server to use them, while the server itself lands after the bootstrap f
 
   The lexer and parser read all branches. They report lexical and syntax errors in any branch.
   The compiler selects branches before module closure construction and ordinary name collection.
-  Later passes inspect only selected branches. The selector does not evaluate a nested `$if` in
+  Later passes inspect only selected branches except for the syntax scan below.
+  The selector does not evaluate a nested `$if` in
   an inactive branch. An inactive branch adds no name, semantic diagnostic, index item, data,
   function, or instruction. `--ast` prints all branches.
+
+  **Unused level-0 `mut` only (D5.1).** Scan parsed inactive syntax, including nested arms,
+  for possible writes or writable address or span formation. This evidence can only suppress
+  the unused-`mut` error on a selected binding. Match the root spelling and lexical scope.
+  Allow parentheses, fields and possible fixed-array elements. Do not follow a dereference
+  or `->`. Use the selected binding's known storage levels. Do no semantic lookup, type
+  checking, condition evaluation or import resolution in an inactive arm. Issue no diagnostic
+  from this scan. It supplies no fact to FIR.
+  A same-name parameter hides the outer spelling in its function. A local hides it from
+  the end of its declaration to the end of its scope. A loop binding hides it within its
+  scope. Apply this masking even where active code would give a shadowing error (D7.9).
+  Scan sibling arms independently. A declaration confined to one arm cannot supply a
+  binding in another. A name in an unrelated function cannot mark a local as used.
 
   A declaration branch contains declarations or nested declaration `$if` forms. A statement
   branch contains statements or nested statement `$if` forms. `$if` is not a field, enum member,
@@ -5337,6 +5391,8 @@ language server to use them, while the server itself lands after the bootstrap f
   large behind a pointer, an array of a struct, and a `void` part of a function type. Now the
   checker alone sizes a type. The target keys of D21.1, as `$cfg(target_arch)`, give the facts
   about the target.
+  Amended 2026-12-21: the earlier text excluded all inspection of inactive syntax after parsing.
+  The exception collects possible uses for D5.1 without semantic analysis.
 
 ### D21.3 Conditional imports
 - owner: `module-system.md` (Import forms and resolution), `grammar.md` (Module structure),

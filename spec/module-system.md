@@ -478,10 +478,9 @@ buffer of fort code through `memcpy`. When C hands the
 memory over for good, its `extern` declares the result `own` (D17.13). The pointer is then the
 owner, and a C function whose declaration takes it as `own`, such as `free`, releases it (D10.3).
 The runtime has its own allocator, so `new`/`del` and C `malloc`/`free` are not interchangeable:
-a `del` of memory from `malloc` is the runtime error `invalid release` (D10.9), and memory from
-`new` that a call gives to the C `free` is a case of the trusted premise (D10.7). The compiler and
-the runtime implement this rule in a later change (D10.3, the user ruling of 2026-11-11: "I don't
-want anything undefined."). A span expression is always a view and a cast never adds `own`
+a `del` of memory from `malloc` is a compile error (D17.9). Giving storage from `new`
+to C `free` violates the trusted premise (D10.7). A span expression is always a view
+and a cast never adds `own`
 (D3.14), so no cast turns C's block into an `own` span. There is no strict-aliasing rule
 (D10.7): memory may be read through any pointer type reached by `cast`. A fort wrapper around a
 C function that fills a buffer and reports its length takes the out-parameter shape
@@ -638,6 +637,11 @@ library `<name>` from the directory `<root>` into the artifact `<name>.flib/` (`
   `fort.owner.prover`, and a whole-program build reaches them through the root `src`.
   `src/lsp` imports its own modules as `lsp.text` and the compiler module as `fort.flt`.
 - A library has no module whose path is `<name>` alone, as `std` is no module (section 3).
+- The artifact includes validated ownership summaries (D9.11, `toolchain.md` 2.2).
+  Use the recorded initial global facts at startup. The zero in an interface declaration
+  does not describe the state at a call. A library can retain owners between calls and
+  supply explicit cleanup. The program must prove its globals and library globals empty
+  on normal return after cleanup (D17.20).
 
 | File under the root `lib/geom` | Module of the library `geom` |
 |--------------------------------|------------------------------|
@@ -1013,8 +1017,8 @@ moves out, the allocation goes, and `list_drop` frees the nodes. A user writes `
 `list.list mut* own l = new(list.list);`, `defer list.list_drop_made(move(l));` and
 `list.list_push(l, 7);`. `new` gives the zero list, as `list_create` does (D10.2), and a call
 takes `l` as a `list.list mut*` (D17.4). A local `list.list mut l` that `list.list_push(&l, 7)`
-takes by address cannot end with `defer list.list_free(&l);`: the compiler reads no callee, and
-the call kills what it knows of `l`, so the exit is the leak error of D17.20. A local named `list`
+takes by address can use `defer list.list_free(&l);`. The summary of `list_free` proves
+that it empties `*l` (D17.11, D17.20). A local named `list`
 would shadow the binding (section 5), hence `l`. `list.list copy = *l;` is an error, because
 copying an owning value requires `move` (D17.7).
 

@@ -58,14 +58,9 @@ library follows:
   that moves `*c` into the `drop` and leaves the zero value; `free` of the zero value is a no-op
   (D17.9). `str_map` keys are borrowed; freeing the container never touches them.
 - **The end of a container.** Each owner of a local container must hold the zero value at each
-  exit of the local, or the exit is a compile error (D17.20). The compiler reads no callee, and
-  a call kills what it knows of each local whose address the function takes (D17.11, kill rule
-  5). So a container that no call takes by address ends with a deferred `strbuf.drop(move(c));`,
-  and a deferred `strbuf.free(&c);` or `strbuf.drop(move(c));` of a container that the function
-  lends to calls is a compile error. A container that the function lends to calls lives in an
-  allocation of `new` and ends through a `drop_made` of the program: the value moves out, the
-  allocation goes, and the `drop` of the container frees the storage. The samples of 2.4, 2.6
-  and 2.7 take this form:
+  exit of the local, or the exit is a compile error (D17.20). Apply the callee summary
+  (D17.11). For example, `defer strbuf.free(&c);` can prove a local buffer empty.
+  The samples of 2.4, 2.6 and 2.7 use a heap container and move it into a drop function.
 
   ```fort
   // Ends a buffer in an allocation of `new` that the caller moves in.
@@ -86,16 +81,11 @@ library follows:
   nothing when the caller initialized the slot.
 - **Accessors return views** (D17.3). Functions named `view` or `bytes`, `sys.args`,
   `str.from_cstr` and every sub-span yield values without `own`; `del` on them does not
-  compile (D17.9). A view into a container is valid until the next mutating call on that
-  container; a view of an owned value is valid until the value is `del`ed or moved away. No
-  compile-time rule checks it (D17.14): after the `del`, the view points at dead storage, and
-  each access through it has a result of D10.9.
-- **The `defer` idiom.** Declare the owning variable empty, defer its release on the next
-  line, then fill it. Put the declaration before the first call of the function, so that no
-  call comes before it on any path. The function takes the address of the slot, and a call
-  kills the fact that such a slot is empty (D17.11, kill rule 5). So a declaration after a
-  call stores into a slot that the compiler cannot prove empty, and that is a compile error.
-  This block shows the correct idiom, with the declaration first:
+  compile (D17.9). A transfer preserves a view of live storage. A mutating call can
+  change the bytes. Use an old view only with proof that the call preserves its storage
+  (D17.11). Obtain a new view after a possible replacement.
+- **The `defer` idiom.** Declare the owning variable empty. Defer its release before
+  the first operation that can fill the slot.
 
   ```fort
   u8 mut@ own mut data = {};
@@ -477,7 +467,7 @@ caller may not write: `libc.read(fd, view.ptr, view.len)` on a `u8@` is
 `free` takes `void* own`, which every result reaches by dropping marks (D3.11, D5.4, D17.13):
 the `own` is erased at the boundary and states C's convention. The pair is not interchangeable
 with `new` and `del` (D10.3): `free` releases what `malloc` and `calloc` gave, and a `del` of that
-storage is the runtime error `invalid release` (D10.9). The pair exists for storage that fort code
+storage is a compile error (D17.9). The pair exists for storage that fort code
 gives to C.
 `calloc` returns zeroed storage for `n` items of `size` bytes, or null. No module of the library
 calls `malloc`, `calloc` or `free`: the runtime has its own allocator, `std.heap` (2.16, D10.9).
@@ -497,8 +487,8 @@ here because the runtime is a module of this library and imports `std.libc` like
 (D13.1); no other module calls them.
 No cast gives a type to the `void*` of `malloc` or `calloc` (D3.14), so fort code gives that
 storage to C and releases it with `libc.free(move(p))`, where the `own` lvalue must be
-moved into the `own` parameter (D6.11) and is left `null` (D17.6). A `del` of it is the runtime
-error `invalid release`, because C gave the storage (D10.3). A program that wants typed
+moved into the `own` parameter (D6.11) and is left `null` (D17.6). The compiler rejects
+`del` on the original C allocation (D10.3). A program that wants typed
 storage uses `new`. C's `memcpy`, `memmove` and `memset` return their `dst` argument, and the
 declarations here give no result: a result would give back the `.ptr` of an empty span as a
 `u8 mut*` to the byte after the span (D3.5), and no code of the six trees used it. A program that
@@ -510,7 +500,7 @@ is what the runtime calls after a runtime error (D11.4). `std.libc` declares no 
 comparator reads each element through a cast from a `void*`, which no cast allows (D3.14), and
 `std.sort` sorts typed spans in fort (2.10). A directory stream of `opendir` and `fdopendir` is an
 allocation of C, so each result says `own`, and `closedir` takes it with `move`; a `del` of it
-is the runtime error `invalid release` (D10.3). A record of `readdir` holds `reclen` bytes, and
+is a compile error (D10.3, D17.9). A record of `readdir` holds `reclen` bytes, and
 its name ends inside them, so a short record does not hold the whole `name` array of a `dirent`.
 `readdir` therefore gives a `dirent_head*`, a view of the fields before the name in storage of C
 that the next `readdir` of the stream can change, or null at the end of the stream and on an
@@ -639,12 +629,12 @@ fn dup2(i32 old_fd, i32 new_fd) i32
 - `write_all`: writes every byte of `buf`, looping over partial writes and retrying `EINTR`.
   Returns `false` on the first error; some bytes may have been written. A `string own s` is
   written as `write_all(fd, cast(s[..], u8@))`, a cast of a view (1.3). Ownership: none.
-- `read_all`: reads `fd` to end of file, adding the bytes to `out` after its current contents,
-  in chunks of at least 4096 bytes placed directly in the buffer's spare room
-  (`out->data[out->len..]`, a view). Returns `false` on a read error with `out->len` restored
-  to its value at entry (the storage may have grown). Ownership: the bytes land in storage
-  `*out` owns; growth replaces that storage, so earlier `view` and `bytes` aliases of `*out`
-  die (2.6).
+- `read_all` appends bytes from `fd` through end of file. Each iteration reserves at
+  least 4096 bytes and takes a writable view `out->data[out->len..]` for that read.
+  The read does not retain the view. The buffer owns the bytes. On a read error,
+  `read_all` restores `out->len` and returns `false`. Even this path can replace the
+  allocation. Reuse an earlier view only with proof of preservation. Otherwise take a
+  new view after the call (D17.11, `memory-model.md` 2.6).
 - `read_file`: `open_read`, `read_all`, `close`. Returns `false` when any step fails, with
   `out->len` restored and `sys.errno()` describing the failing call (`close(2)` leaves `errno`
   alone when it succeeds). On success the contents are `strbuf.bytes(out)` and, as text,
@@ -655,8 +645,8 @@ fn dup2(i32 old_fd, i32 new_fd) i32
   the file's length and an empty file yields a zero-length, non-null allocation (D10.2); on failure
   `*out` is untouched. The callee `del`s `*out` just before the store, because the entry value of
   `*out` is unknown to it (D17.11). So a live slot is freed before the store, and an empty slot
-  (`{}`) frees nothing. Ownership: `*out` is `u8 mut@ own`; the caller releases it with `del`, usually through
-  `defer del(data);` on the `u8 mut@ own mut data` whose address it passed (1.3).
+  (`{}`) frees nothing. The caller owns `*out` of type `u8 mut@ own` and releases it with `del`,
+  usually through `defer del(data);` on the `u8 mut@ own mut data` whose address it passed (1.3).
 - `write_file`: `open_write`, `write_all`, `close`. Returns `true` only when all three succeed.
   Ownership: none.
 - `is_terminal`: `true` when `isatty(3)` says that `fd` names a terminal. Returns `false` with
@@ -904,15 +894,16 @@ b->data = move(bigger);                 // the slot is zero, so the store passes
   struct. Ownership: none.
 - `push`, `push_byte`: append one `char` or one `u8`.
 - `append`, `append_bytes`: append the bytes of `s` or `src`. Precondition: `src` must not
-  alias `b`'s own storage, because growth frees that storage before copying (not detected).
+  alias the buffer when growth can free that storage before the copy. The compiler checks
+  the call with the inferred requirements of the body (D17.11).
 - `append_i64`, `append_u64`: append the decimal text of `v`, `-` first for negatives, with the
   same digits `print` would produce (D11.7). The `i64` minimum is handled through its `u64`
   magnitude with `-%`, so both build modes agree.
 - `clear`: sets `len` to 0 and keeps the storage. `truncate`: sets `len` to the given value;
   panics with `"strbuf.truncate: beyond len"` when it exceeds `b->len`.
 - `view`: `cast(b->data[..b->len], string)`, an alias, not NUL-terminated. `bytes`: the same
-  span as `u8@`. Ownership: views (D17.3), valid until the next mutating call on `*b`; `del`
-  on them does not compile (D17.9).
+  span as `u8@`. These views require live storage (1.3, D17.3). A `del` on a view is an
+  error (D17.9).
 - `take`: an exact-size heap copy of the contents (`result.len == b->len`, not NUL-terminated,
   1.4); then sets `b->len` to 0 and keeps the storage for reuse, so the buffer is empty
   afterwards. Allocates `b->len` bytes: `u8 mut@ own copy = new(u8, b->len);`, `mem.copy`,
@@ -1228,8 +1219,7 @@ fn cmp_u64(u64* a, u64* b) i32
   less for every adjacent pair. The sort is written in fort and makes no C call. The order is
   **not stable**: two elements that the comparator calls equal come out in an unspecified order.
   Each panics with `"sort.sort_i64: null comparator"` or `"sort.sort_u64: null comparator"` when
-  `cmp` is `null`. A call of a null function pointer is the runtime error `null call` (D3.10), and
-  the panic comes before each call: the test
+  `cmp` is `null`. The test precedes any indirect call (D3.10). It
   comes before the count, so a span of 0 or 1 elements with a `null` comparator panics too. A
   span carries its length (D3.5), so the caller cannot pass a count that disagrees with the
   storage, and the parameter `T mut@` says that the elements must be mutable. Ownership: none;
