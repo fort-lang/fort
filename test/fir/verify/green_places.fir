@@ -28,6 +28,8 @@
 //|     let _12: char*;
 //|
 //|     bb0: {
+//|         live(_4);
+//|         live(_5);
 //|         _10 = const i8 0 #1:1 s0;
 //|         _11 = const color 0 #1:1 s0;
 //|         _7 = copy (*_1).0 #2:1 s1;
@@ -73,6 +75,8 @@ fn main.f(_1 (p): pair*, _2 (s): string own, _3 (v): i32@) -> u64 {
     let _12: char*;
 
     bb0: {
+        live(_4);
+        live(_5);
         _10 = const i8 0 #1:1 s0;
         _11 = const color 0 #1:1 s0;
         _7 = copy (*_1).0 #2:1 s1;

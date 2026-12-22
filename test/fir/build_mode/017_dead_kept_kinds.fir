@@ -24,6 +24,7 @@
 //|     let _11: i32;
 //|
 //|     bb0: {
+//|         live(_5);
 //|         _3 = call fn main.five();
 //|         _4 = alloc<u8>(const u64 1);
 //|         _5 = const i32 1;
@@ -54,6 +55,7 @@ fn main.kept(_1 (o): u8 mut* own, _2 (s): u8@) -> void {
     let _11: i32;
 
     bb0: {
+        live(_5);
         _3 = call fn main.five();
         _4 = alloc<u8>(const u64 1);
         _5 = const i32 1;

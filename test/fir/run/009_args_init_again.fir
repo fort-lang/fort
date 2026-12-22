@@ -17,6 +17,9 @@ fn main.main() -> i32 {
     let _5: char* mut*;
 
     bb0: {
+        live(_1);
+        live(_2);
+        live(_3);
         _1 = call fn std.rt.args() #2:1;
         _5 = const null char* mut* #3:1;
         _4 = call fn std.rt.args_init(const i32 0, copy _5) #3:1;

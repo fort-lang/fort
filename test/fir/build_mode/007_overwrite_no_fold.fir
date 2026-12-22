@@ -8,6 +8,8 @@
 //|     let _3 (q): i32 mut* own;
 //|
 //|     bb0: {
+//|         live(_1);
+//|         live(_3);
 //|         _1 = const zero i32 mut* own;
 //|         _3 = const zero i32 mut* own;
 //|         _2 = alloc<i32>(const u64 1);
@@ -24,6 +26,8 @@
 //|     let _4 (q): i32 mut* own;
 //|
 //|     bb0: {
+//|         live(_2);
+//|         live(_4);
 //|         _2 = const zero i32 mut* own;
 //|         _4 = const zero i32 mut* own;
 //|         switch(copy _1) -> [true: bb1, otherwise: bb2];
@@ -48,6 +52,7 @@
 //|     let _3: i32 mut* own;
 //|
 //|     bb0: {
+//|         live(_2);
 //|         _2 = const zero i32 mut* own;
 //|         switch(copy _1) -> [true: bb1, otherwise: bb2];
 //|     }
@@ -75,6 +80,8 @@ fn main.other() -> void {
     let _3 (q): i32 mut* own;
 
     bb0: {
+        live(_1);
+        live(_3);
         _1 = const zero i32 mut* own;
         _3 = const zero i32 mut* own;
         _2 = alloc<i32>(const u64 1);
@@ -93,6 +100,8 @@ fn main.twice(_1 (c): bool) -> void {
     let _4 (q): i32 mut* own;
 
     bb0: {
+        live(_2);
+        live(_4);
         _2 = const zero i32 mut* own;
         _4 = const zero i32 mut* own;
         switch(copy _1) -> [true: bb1, otherwise: bb3];
@@ -122,6 +131,7 @@ fn main.join(_1 (c): bool) -> void {
     let _3: i32 mut* own;
 
     bb0: {
+        live(_2);
         _2 = const zero i32 mut* own;
         switch(copy _1) -> [true: bb1, otherwise: bb2];
     }

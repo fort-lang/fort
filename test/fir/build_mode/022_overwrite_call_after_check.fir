@@ -37,6 +37,7 @@
 //|     let _1 (p): i32 mut* own;
 //|
 //|     bb0: {
+//|         live(_1);
 //|         _1 = const zero i32 mut* own;
 //|         _1 = call fn main.make() #41:1 s0;
 //|         del(move _1);
@@ -66,6 +67,7 @@ fn main.f() -> i32 {
 fn main.k() -> void {
     let _1 (p): i32 mut* own;
     bb0: {
+        live(_1);
         _1 = const zero i32 mut* own;
         check(overwrite: _1) -> bb1 #41:1;
     }

@@ -10,6 +10,7 @@ fn main.f() -> i32 {
     let _2: i32 mut* own;
 
     bb0: {
+        live(_1);
         _1 = alloc<i32>(const u64 1);
         _2 = alloc<i32>(const u64 1);
         check(overwrite: _1) -> bb1;
