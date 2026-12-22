@@ -6,12 +6,8 @@ implements the decisions in `decisions.md`, cited as `(Dn.m)`, and the type gram
 Expression and statement semantics live in `core-language.md`; allocation, in-memory layout of
 values and runtime checks live in `memory-model.md`.
 
-**The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined." A
-fort program has no undefined behavior (D10.7). This document states the end state of that ruling at
-three points: a call of a null function pointer is a runtime error (section 5, D10.6), `regrow` is a
-producer of an `own` span (section 8.3, D12.2), and a `del` of an owner that C gave is a runtime
-error (sections 5 and 11.2, D10.3). The compiler and the runtime implement the three in later
-changes.
+A fort program has no undefined behavior (D10.7). D10.5 and D10.6 separate definite null
+errors from runtime checks. Section 8 gives the rules for ownership and views.
 
 ## 1. Overview
 
@@ -405,8 +401,9 @@ Nested parentheses preserve the type and its existing markers (D3.6).
 Identity is structural over the parameter types, including the mutability levels behind their
 indirections and their `own` marks (D17.1), the
 return type, and whether the function is `noreturn`; `mut` at level 0 of a parameter is ignored
-(D3.10, D5.6). `null` is a valid value; a call of it is the runtime error `null call` in both
-build modes (D10.6). `==` and `!=`
+(D3.10, D5.6). A null function pointer is a valid value. A definite null call is a compile
+error. An unknown target keeps its null check, which reports `null call` only on null
+(D10.5, D10.6). `==` and `!=`
 compare identity. A function-pointer type itself is never `own` (D17.1).
 
 | Types compared                          | Same? | Reason                                  |
@@ -446,11 +443,9 @@ integer to a `void*` (D3.14, D3.11). A `void*` holds no type and no size, so a c
 give a larger type than the storage has, and fort code would reach storage whose address it does
 not hold. A `void*` goes to C, compares with `null` and with another `void*`, and gives its
 address as a `u64`. `void* own` is its owned form (D17.1): `del` accepts it, and it is the type
-C's `malloc` and `free` are declared with (section 11.2). The type check of `del` accepts each
-`void* own`, and the runtime does not: a `del` of storage that C gave is the runtime error
-`invalid release`, and the C function that takes the owner releases it (D10.3). A program that
-wants typed storage
-uses `new` (D10.2).
+C's `malloc` and `free` are declared with (section 11.2). A possible foreign origin makes
+`del` a compile error (D17.9). The matching C function releases the owner (D10.3).
+A program that wants typed storage uses `new` (D10.2).
 
 `void* mut p` and `void mut* p` are two types. The first is a rebindable binding whose target is
 read-only; the second is a fixed binding whose target a callee may write. `void mut*` converts to
@@ -535,10 +530,11 @@ node* own k = m;                     // error: node* own is not node*, and no ca
 
 Everything is immutable unless marked `mut`: variables, parameters, the targets of pointers and
 the elements of spans (D5.1). Struct fields and array elements share the mutability of the value
-that contains them. A level-0 `mut` binding (a local variable, a parameter, or a non-exported
-global) that no operation mutates across all parsed `$if` branches is a compile error (D5.1,
-D21.2). This check honors D17.6 (`move` and `del` on an immutable `own` binding require no level-0
-`mut`) and exempts exported `--lib` globals (D9.11).
+that contains them. An unused level-0 `mut` on a selected local, parameter or non-exported
+global is a compile error (D5.1). A write or a writable address or span of its fixed storage
+counts. Writing through a pointer does not use the binding's level-0 `mut`. Neither `move` nor
+`del` alone needs it (D17.6). Include possible uses from inactive syntax only under D21.2.
+Exported `--lib` globals are exempt (D9.11).
 
 ```fort
 i32 x = 1;
@@ -822,10 +818,10 @@ i32* r = &(1 + 2);                   // error: & requires an lvalue
 ### 7.9 The shallow model
 
 Immutability of a variable never propagates through a pointer or span it contains; the levels
-behind an indirection are fixed by the type alone (D5.9). Non-owning scalar and view aliasing stays
-legal: fort enforces no exclusive-mutable-borrow ban on views and uses zero `'a` lifetime
-annotations (D5.9, D17.14). Only owner-destructive operations (`del`, `regrow`, vacating or
-replacing an owning slot, or ending a frame) invalidate views that borrow that origin (D17.11).
+behind an indirection are fixed by the type alone (D5.9). Views can alias, including writable
+views. An address of an owner slot refers to the slot. A view of the allocation keeps its
+origin when the owner moves. The view needs its own storage live at each use (D17.11).
+No lifetime annotation is necessary (D17.14).
 
 ```fort
 struct node {
@@ -844,8 +840,8 @@ n.next->value = 1;                   // ok: level 1 of the field type is mutable
 ### 8.1 The `own` qualifier
 
 A pointer, `void*`, span or `string` type may be qualified `own` (D17.1): `T* own`, `void* own`,
-`T@ own`, `string own`. The qualifier states that the reference designates the start of a live
-allocation obtained from `new` or `regrow`, or answered by an `extern` whose signature says `own`
+`T@ own`, `string own`. A nonzero owner designates the start of a live allocation
+obtained from `new` or `regrow`, or answered by an `extern` whose signature says `own`
 (D17.13), and that its holder must release it. `del` releases an allocation of `new` or of `regrow`
 (`core-language.md` 8.2), and a C function that takes the owner as `own` releases an allocation
 that C gave (D10.3). It changes nothing at run time: an `own`
@@ -853,17 +849,15 @@ type has the size, alignment, layout, zero value and calling convention of the u
 the mark is erased in generated code. It is part of type identity (section 6): `node* own` and
 `node*` are different types, and so are `fn (node* own) void` and `fn (node*) void`. `own` on a
 scalar, a struct, a fixed array or a function-pointer type is an error; a struct or array
-that contains an `own` reference is an owning aggregate instead (section 8.5). Ownership adds zero
-`'a` lifetime annotations (D17.14). The unified modular FIR ownership pass (`fir.md` 11, D17.11)
-enforces all ownership obligations as compile errors with zero report-only flags and zero heuristic
-work cutoffs: overwrite and whole-store emptiness (D17.11), local scope-end and return leaks
-(D17.20), shallow-`del` and `own`-`cast` inner-owner leaks (D17.20), 1-arg span-of-owners `del` and
-`{Foreign}` `del` rejection (D17.9), use-after-move or `del` and double `del` (D17.21), view
-use-after-free and frame escape under the shallow owner-destructive model (D5.9, D6.7, D17.14), and
-definite-`Null` dereference and call errors (D10.5). For a non-local owner whose vacated state is
-not proved statically, a read observes the zero value (D17.6), so a `MaybeNull` dereference is the
-runtime error `null dereference` (D10.6). Cycles of owners, owning globals, and allocations on
-`exit` or abort paths remain defined leaks (D10.7).
+that contains an `own` reference is an owning aggregate instead (section 8.5).
+
+The FIR analysis tracks occupancy, use history and allocation lifetime separately (D17.11).
+Both `move` and `del` empty the source. Only `del` releases the object. A definite store
+resets the history of the slots it writes. D17.21 specifies legal zero observations.
+The compiler rejects an unproved overwrite, release, escape or lifetime obligation.
+Normal executable return requires empty owning globals after cleanup, including the globals
+of libraries (D17.20). A library can retain an owner between calls. Cycles and abnormal
+termination have separate rules (D10.7). See `memory-model.md` 2.6 and `fir.md` 11.
 
 ```fort
 node mut* own n = new(node);         // an owned node
@@ -1639,7 +1633,7 @@ extern fn malloc(u64 n) void mut* own;
 extern fn free(void* own p) void;
 void mut* own raw = malloc(16);      // ok: the owned result lands
 free(raw);                           // error: 'raw' is an own lvalue; write move(raw)
-free(move(raw));                     // ok; del(raw) is invalid release at run time (D10.3)
+free(move(raw));                     // correct release for a foreign owner (D10.3)
 void* lost = malloc(16);             // error: owning temporary would leak
 ```
 

@@ -11,13 +11,10 @@ and its memory rules are in `memory-model.md`, as are the runtime checks; module
 `extern` are in `module-system.md`. In examples, a
 trailing `// error: ...` comment marks a compile error; runtime errors say so explicitly.
 
-**The state since 2026-11-11.** The user ruled on 2026-11-11: "I don't want anything undefined." A
-fort program has no undefined behavior (D10.7). This document states the end state of that ruling at
-five points: a dereference of `null` and a call of a null function pointer are runtime errors (5.5,
-5.8, D10.6), no option removes a check (5.7, D10.6), a pointer that outlives its storage points at
-dead storage (5.5, D10.9), `regrow` is a universe function (8.2, D12.2), and a store of an aggregate
-reads the whole source before it changes the destination (5.4, D6.3). The compiler and the runtime
-implement the five in later changes.
+Fort has no undefined behavior (D10.7). The compiler checks ownership and view lifetimes
+(D17.11). Unknown null and bounds cases keep runtime checks (D10.6). D10.9 remains in
+force during migration. Section 8.2 specifies `regrow` (D12.2). Section 5.4 specifies
+aggregate stores (D6.3).
 
 ## 2. Lexical structure
 
@@ -330,25 +327,21 @@ fn f(i32 n) void {
 
 ### 3.9 Ownership (D17.1-D17.8, D17.11, D17.14, D17.20)
 
-A pointer, `void*`, span or `string` type may be qualified `own`. An `own` reference designates the
+A pointer, `void*`, span or `string` type may be qualified `own`. A nonzero owner designates the
 start of a live heap allocation, obtained from `new` (5.10) or `regrow` (8.2) or answered by an
 `extern` whose signature says `own` (D17.13). `del` (8.2) frees an allocation of `new` or of
 `regrow`, and a C function that takes the owner as `own` frees an allocation that C gave (D10.3).
 `own` is part of the type, so `node* own`
 and `node*` are different types (`type-system.md` section 8), and it is erased at run time. `own` on
 a non-reference type or on a function-pointer type is an error; a struct or fixed array that
-contains an `own` reference by value is an owning aggregate (below). Ownership is a typing
-discipline, not a linear check: whether every allocation is freed exactly once is not tracked
-(D17.14, D15), and the idiom is `defer del(x);` (6.6). The leak rule of D17.20 is the one
-exception. It covers a named local of `own` reference type or of an owning aggregate type at the
-end of its scope, or such a parameter or temporary at a `return`, that can hold an allocation in
-itself or in an owner of its fixed storage. It also covers a `del` or an
-`own` cast that frees an object whose owners can hold allocations (`memory-model.md` 2.5). A span
-whose elements hold owners ends through `del(s, d)`, which moves each element into a drop
-first (8.2, D17.9). An exit
-of such a local, parameter or temporary that the compiler cannot prove is a compile error. The
-compiler first reports each such `del` and `cast` that it cannot prove and accepts the program; a
-later change makes each of them a compile error.
+contains an `own` reference by value is an owning aggregate (below).
+
+The compiler checks the owner slots of locals, parameters and temporaries at exit.
+It checks the slots of globals after cleanup on normal executable return. This includes
+globals of linked libraries. A library can keep an owner between calls (D17.20).
+Shallow deletion and a cast that hides inner owners need proof that the inner slots are
+empty. A span of owners needs a drop (8.2, D17.9). An unproved obligation is a compile
+error. D10.7 lists the exceptions for cycles and abnormal termination.
 
 **Placement (D17.2).** An `own` follows a `*` or an `@` and marks the reference that suffix
 introduces as owning its target; `string`, a reference without a suffix, takes it directly
@@ -389,10 +382,9 @@ storage holding that reference is immutable. `node mut* own mut@ own` converts t
 `node mut* own mut@` (a view of the owned slots) and to `node*@`, but not to
 `node mut* mut@ own`, whose nodes would belong to nobody once the span is freed, and not to
 `node mut* mut@`, through which a borrowed pointer could be stored into a slot the source still
-sees as owned. Adding
-`own` requires `cast`. Lending never empties the source. The compiler does not track a lent value
-that outlives the allocation: such a value points at dead storage, and each access through it has a
-result of D10.9 (D17.14).
+sees as owned. A cast cannot add `own` (D3.14). Lending never empties the source.
+A view of a slot sees its current value. A view of an allocation survives a transfer
+of ownership. Each view needs its storage live at use (D5.9, D17.11).
 
 **Transfer (D17.5, D17.6).** Copying an `own` lvalue into an `own` place, that is a declaration's
 initializer, an assignment target, an `own` parameter, an `own` field or element of a literal,
@@ -654,11 +646,10 @@ other than `void*` or a function pointer and yields the pointee. There is no poi
 calls yield `own` pointers (3.9). `null` is the zero pointer and function-pointer value (D10.5); it
 has no type of its own: it takes its type from context and is an error where no pointer, `void*` or
 function-pointer type is expected. `== null` and `!= null` are allowed on pointers, `void*` and
-function pointers only; spans and strings compare `.len` or `.ptr`. Dereferencing `null` is the
-runtime error `null dereference` in both build modes (D10.5, D10.6). It covers each place that goes
-through a null pointer, `&p->f` included. A function can return the address of a local or a span of
-a local array, and the compiler does not diagnose it: the local is in frame storage, and the result
-points at dead storage after the return (D10.9, `memory-model.md` 8.2).
+function pointers only. Spans and strings compare `.len` or `.ptr`. A definite null
+dereference is a compile error. Otherwise keep the runtime check unless FIR proves the
+pointer non-null. The check covers `&p->f` too (D10.5, D10.6). A return of a local address
+or a span of a local array is a compile error (D6.7).
 
 ```fort
 i32* a = &(x + 1);        // error: '&' requires an lvalue
@@ -707,11 +698,12 @@ u8 mut* e = new(u8, 8).ptr;  // error: owning temporary would leak (D17.8)
 
 `e[i]`: `e` is a fixed array, span or string; `i` is any integer type or an untyped constant,
 and a negative constant is a compile error (D4.1). Signed indices are sign-extended and unsigned
-ones zero-extended, and one unsigned comparison against the length catches negatives. Every
-index is bounds-checked in every build mode, and the compiler has no option that removes the check
-(D10.6). Out of range is a runtime error
-(`index 5 out of range for length 3`, `memory-model.md` section 6); a constant index out of
-range for a fixed array is a compile error. Indexing a string yields `char`. Pointers cannot be
+ones zero-extended, and one unsigned comparison against the length catches negatives.
+Reject invalid constant indices and bounds on fixed arrays, string literals, zero spans
+and spans from constant `new(T, K)`. FIR also rejects definite failures under C1 and C2
+(`fir.md` 11). Remove only proved-safe checks. Keep runtime checks on unknown cases
+(D6.8, D6.9, D10.6).
+Indexing a string yields `char`. Pointers cannot be
 indexed, not even pointers to arrays: write `(*p)[i]`.
 
 `e[lo..hi]`, `e[lo..]`, `e[..hi]`, `e[..]`: `e` is a fixed array (lvalue only), a span or a
@@ -736,7 +728,7 @@ i32@ t = a[1..3];         // {2, 3}
 i32@ u = t[1..2];         // {3}: bounds are relative to t
 i32@ own o = t[..];       // error: taking a span yields a view; cannot add own
 u8 mut@ k = new(u8, 8)[..4];  // error: owning temporary would leak (D17.8)
-i32@ v = t[2..1];         // runtime error: span bounds 2..1 out of range for length 2
+i32@ v = t[2..1];         // error: lower bound exceeds upper bound
 i32 z = p[0];             // error: pointers cannot be indexed
 i32@ f = p[0..n];         // ok: unchecked view of n elements at p
 i32@ h = p[0..];          // error: a pointer has no length
@@ -752,8 +744,8 @@ ownership of its argument (D6.11, D17.5): an `own` lvalue argument is written `m
 an rvalue, which would leak (D17.8). Fort functions have no defaults, named arguments,
 overloading or variable tails. A C extern with `...` accepts arguments after its fixed prefix
 (D9.8). A function name, a function-pointer-typed expression and a
-qualified name `mod.f` are callable; a call of a null function pointer is the runtime error
-`null call` in both build modes (D3.10, D10.6). A
+qualified name `mod.f` are callable. A definite null call is a compile error. A runtime
+check reports `null call` for a null target of an uncertain call (D3.10, D10.5, D10.6). A
 call statement to a `noreturn` function is a terminating statement (7.3). Arguments and results
 are passed by value (7.1).
 
@@ -1005,9 +997,14 @@ $if (OS == "macos") {
 }
 ```
 
-The parser reads all branches. Later passes inspect only the selected branch. The selector does
-not evaluate a nested `$if` in an inactive branch. An inactive branch adds no name, semantic
-diagnostic, index item, data, function, or instruction.
+The parser reads all branches. Only the selected branch enters semantic analysis.
+The selector does not evaluate a nested `$if` in an inactive branch. An inactive branch
+adds no name, semantic diagnostic, index item, data, function or instruction.
+
+Only the unused level-0 `mut` check can use inactive syntax (D5.1, D21.2). It can suppress
+an error on a selected binding for a possible write or writable address or span. Match the
+lexical root. A same-name parameter, local or loop binding hides it within its scope (3.8).
+Keep sibling arms separate. This scan makes no semantic lookup and reports no error.
 
 ## 6. Statements
 
@@ -1025,14 +1022,14 @@ parse. This removes the "assignment where a comparison was meant" bug class, and
 needed for the value of an assignment.
 
 When `lv` has an `own` reference type, `e` must be an `own` rvalue or `move(x)` (3.9). The store
-is legal only when the compiler proves, inside the function, that `lv` holds the zero value at
+is legal only when the compiler proves that `lv` holds the zero value at
 the store, because the old allocation would leak (D17.11). Otherwise it is a compile error at the
 `=` token, `overwriting owned value: cannot prove '<place>' is empty here`, in every build mode.
 The compiler tests the store after it evaluates `e`. `del` and `move` leave zero behind, so for
 locals `v`, `a` and `b`, `del(v.data); v.data = new(...)` and `a = move(b)` after `move(a)` pass.
 When `lv` has an owning aggregate type, the store needs each `own` reference in the fixed storage
-of `lv` empty (D17.11). The compiler reports such a store that it cannot prove, and a later change
-makes it a compile error.
+of `lv` empty (D17.11). A missing proof is a compile error. A definite store resets the
+history of the slots it writes (D17.21).
 
 ```fort
 i32 x = 1;
@@ -1101,7 +1098,7 @@ order, taken at the start of its iteration. `T` is the element type (`char` for 
 makes the copy assignable without affecting the collection. The loop lends its collection
 (D17.10): an owning span, owning string, or owning fixed array lends its storage
 and never moves its storage. A span or string lends through a header copy without its outermost
-`own`. The checker refuses `del`, assignment, and `move` of the collection or containing storage
+`own`. FIR refuses `del`, `regrow`, assignment and `move` of the collection or containing storage
 inside the body, including operations through aliases. The checker permits a fort call or another
 ownership operation only when it proves that the operation preserves the collection storage.
 Element writes remain legal if they do not invalidate the collection storage.
@@ -1334,8 +1331,7 @@ the parameter types (including pointee mutability), the return type and `noretur
 the identity (D17.1): `fn (node* own) void` and `fn (node*) void` are different types, and so are
 `fn () node mut* own` and `fn () node mut*`. `own` on a function-pointer type itself is an error.
 A function name, or a qualified name `m.f`, used as a value has its function type; `&f` and `*f`
-are errors. `null` is a valid value, and a call of it is the runtime error `null call` (D3.10,
-D10.6). `==` and `!=` compare
+are errors. The null value is legal. Section 5.8 gives the call checks. `==` and `!=` compare
 identity. An unparenthesized function type ends at its return type, so every marker and every
 suffix written after it belongs to that return type: `fn (i32) i32[4]` returns an `i32[4]` and
 `fn (i32) i32*` returns an `i32*`. To mark or to suffix the complete function type, put it in
@@ -1456,22 +1452,17 @@ mutability: an `own` pointer, `void* own`, `own` span or `string own`, as an lva
 rvalue (D17.9, D10.3). On an lvalue, `del` empties the operand as `move` does (3.9), so the
 binding need not be `mut` but a level reached through `*p`, `p->f` or `s[i]` must be; on an
 rvalue it only frees. `del(null)` (the literal adopts `void* own`) and `del` of a zero span or
-string are no-ops, so `del(buf); del(buf);` frees once. A use of a local owner after its `del` is
-a compile error (D17.21). A use of an owner that is no local owner after its `del` reads the zero
-value, so a dereference of it is the runtime error `null dereference` (D10.6). `del` is shallow:
-`del(kids)` on a `node mut* own mut@ own` frees the slots, not the nodes, and `del` of a struct
-or
-array is an error. So `del(p)` of a `T* own` whose `T` holds owners needs each owner of `*p`
-proved empty first (D17.20, `memory-model.md` 2.5). A view, a sub-span, a `.ptr`, a stack
-address, a literal and a `string` that is not `own` are compile errors, because none of them has
-an `own` type. After the `del`, the storage of the allocation is dead: the runtime never gives it
-to another object, and a view that still points at it reads or writes only dead storage (D10.9).
-The runtime has its own allocator, so `new`/`del` and C `malloc`/`free` are not interchangeable
-(D10.3). C memory is owned when its `extern` says `own` (D17.13), and a C function that takes the
-owner as `own`, such as `free`, releases it. A `del` of a pointer that is not `null` and starts no
-live allocation of the runtime is the runtime error `invalid release` (D10.9): an owner that C
-gave, an interior pointer and a pointer to dead storage are such pointers. `regrow` makes the same
-test of the `.ptr` of its operand (D12.2).
+string are no-ops. Thus `del(buf); del(buf);` releases at most one allocation.
+D17.21 permits a further `move` or `del`, a length read or a null comparison on the
+vacated local. Reading an access path still counts as a use. An emptied non-local owner
+holds zero until the next store. The usual null and bounds rules apply (D10.5, D10.6).
+
+A shallow `del(p)` needs proof that the owners in `*p` are empty (D17.20). A view, a
+sub-span, a `.ptr`, a stack address and a literal lack `own`. A struct or array cannot
+take `del`. A later use of a view into released storage is an error (D17.11).
+A possible foreign origin makes `del` a compile error. Use the matching C function for an
+owner from C (D10.3, D17.13). The runtime still checks non-null release addresses for
+`del` and `regrow` (D10.9, D12.2).
 
 `del(s, d)` frees a span of owners: an `own` span whose element type `E` holds an `own` place in
 its fixed storage, such as `node mut* own mut@ own kids` or a span of structs with an `own` field
@@ -1498,8 +1489,7 @@ fn free_sets(set mut@ own sets) void {
 }
 ```
 
-`del(s)` with one operand of a span of owners frees only the storage. The compiler lists each such
-`del` under `--span-del-report` and accepts it for now; a later change makes it an error (D17.9).
+A one-operand `del(s)` on a span of owners is a compile error (D17.9).
 A `cast` that carries `own` from a span of owners to another element type is an error (D17.9,
 D3.14).
 
@@ -1528,7 +1518,8 @@ below `s.len`, the size, the operand, the storage. The operands are evaluated le
 so in `regrow(move(v), v.len * 2)` the count reads the emptied `v`. That count is 0, so the call is
 the runtime error of a count below the length when the span has an element. A count that reads the
 span goes into a local before the call, so the form of doubling has two statements. The ownership
-analysis reads `regrow` as a `move` of `s` and a fresh allocation, with no call (D17.11).
+analysis distinguishes the old element slots from their separately owned children (D17.11).
+Growth ends the old slot storage and preserves the children that the elements transfer.
 
 ```fort
 // i32 mut@ own mut v of 3 elements; u64 cap
