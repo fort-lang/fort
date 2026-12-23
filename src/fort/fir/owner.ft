@@ -73,6 +73,11 @@ fn witness(fir.func* f, slots.event at, bool lifetime, issue mut* item) void {
 }
 
 fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
+    record_for(w, kind, p, cause, p.local);
+}
+
+// A read through an alias has a source expression and a separate owner local.
+fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 local) void {
     result mut* out = w->out;
     if (out == null) {
         return;
@@ -81,7 +86,7 @@ fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
     u32 i = w->site.index;
     diag.loc mut at = report.item_loc(w->f, b, i);
     if (kind == issue_kind.ik_use) {
-        prover.use site = prover.use{.block = b, .index = i, .local = p.local, .read = p};
+        prover.use site = prover.use{.block = b, .index = i, .local = local, .read = p};
         at = report.use_loc(w->f, &site);
     } else if (kind == issue_kind.ik_store || kind == issue_kind.ik_stale) {
         ast.node* assignment = report.find_whole_assign(report.tree_of(w->f), at);
@@ -91,11 +96,11 @@ fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
     }
     for (u64 mut k = 0; k < out->len; k++) {
         issue prior = out->issues[k];
-        if (prior.local == p.local && prior.kind == kind && report.is_same_loc(prior.at, at)) {
+        if (prior.local == local && prior.kind == kind && report.is_same_loc(prior.at, at)) {
             return;
         }
     }
-    issue mut item = issue{.at = at, .local = p.local, .kind = kind};
+    issue mut item = issue{.at = at, .local = local, .kind = kind};
     if (cause.present) {
         witness(w->f, cause, kind != issue_kind.ik_use, &item);
     }
@@ -112,14 +117,25 @@ fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
     out->len += 1;
 }
 
+fn exposed(slots.layout* l, u64 i) bool {
+    slots.slot info = l->items[i];
+    return info.ty->is_own && l->places.locals[cast(info.local, u64)].memory;
+}
+
 fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting) void {
     if (w->out == null) {
         return;
     }
-    for (u64 mut i = src.first; i < src.first + src.count; i++) {
+    bool indirect = src.object == 0 && p.base == fir.base_kind.bk_local
+        && types.type_owner_count(fir.place_type(w->f, p)) > 0;
+    u64 end = indirect ? w->layout->fixed : src.first + src.count;
+    for (u64 mut i = src.first; i < end; i++) {
+        if (indirect && !exposed(w->layout, i)) {
+            continue;
+        }
         slots.fact v = w->state[i];
         if (!observe_zero && w->layout->items[i].local != 0 && v.vacated.present) {
-            record(w, issue_kind.ik_use, p, v.vacated);
+            record_for(w, issue_kind.ik_use, p, v.vacated, w->layout->items[i].local);
         }
         if (v.released.present) {
             record(w, deleting ? issue_kind.ik_release : issue_kind.ik_stale, p, v.released);
@@ -145,7 +161,9 @@ fn resolve(walk* w, fir.place p) slots.target {
             base.proj_len = i;
             read(w, d, base, false, false);
             if (d.count != 1 || d.weak) {
-                return slots.target{};
+                d = slots.target{};
+                t = part;
+                continue;
             }
             d = w->state[d.first].to;
             if (pj.kind == fir.proj_kind.pj_index) {
@@ -154,13 +172,15 @@ fn resolve(walk* w, fir.place p) slots.target {
             }
             u64 size = slots.width(l, part);
             if (d.object == 0 || d.count < size) {
-                return slots.target{};
-            }
-            if (!d.weak && (size != 0 || d.count == 0)) {
+                d = slots.target{};
+            } else if (!d.weak && (size != 0 || d.count == 0)) {
                 d.count = size;
             }
-        } else if (d.weak) {
-            // A dynamic element can be any member of the remaining range.
+        } else if (d.object == 0 || d.weak) {
+            // A scalar field such as .len reads no reference in a dynamic element.
+            if (types.type_pointer_count(part) == 0) {
+                d.count = 0;
+            }
         } else if (pj.kind == fir.proj_kind.pj_index) {
             u64 mut k = 0;
             if (!slots.index_of(l, pj.index, &k) || k >= t->len) {
@@ -212,11 +232,11 @@ fn invalidate(walk* w, slots.fact v) void {
         slots.fact mut* other = &w->state[i];
         bool unknown = other->to.object == 0 || v.to.object == 0;
         bool loan = !w->layout->items[i].ty->is_own;
-        bool frame = other->to.object > 0 && other->to.object <= w->f->locals.len;
         // Two owner slots can hold one origin on opposite paths. A move preserves
         // exclusivity. Only a duplicate can still own it on the releasing path.
         bool duplicate = ((other->flags | v.flags) & slots.DUPLICATE) != 0;
-        bool same = (loan || duplicate) && !frame && (unknown || other->to.object == v.to.object);
+        bool same = (loan || duplicate) && !other->to.frame
+            && (unknown || other->to.object == v.to.object);
         if (same && (other->flags & slots.OCCUPIED) != 0) {
             other->released = slots.first(other->released, w->site);
         }
@@ -237,7 +257,8 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
         slots.fact mut v = slots.input(slots.target{});
         if (src.object != 0 && !src.weak && i < src.count) {
             v = w->state[src.first + i];
-        } else if (src.weak) {
+        } else if (src.weak && src.count != 0) {
+            v = slots.fact{};
             for (u64 mut j = 0; j < src.count; j++) {
                 v = slots.join(v, w->state[src.first + j]);
             }
@@ -252,17 +273,19 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
         slots.fact empty = slots.fact{.flags = slots.EMPTY | history, .vacated = w->site};
         replace(w, src, empty);
         if (src.object == 0 && o.place.base == fir.base_kind.bk_local) {
-            affect_exposed(w, empty);
+            affect_exposed(w, empty, false);
         }
     }
 }
 
 // An indirect update with no unique target can reach any address-taken local.
-fn affect_exposed(walk* w, slots.fact v) void {
+fn affect_exposed(walk* w, slots.fact v, bool release) void {
     slots.layout* l = w->layout;
     for (u64 mut i = 0; i < l->fixed; i++) {
-        slots.slot info = l->items[i];
-        if (info.ty->is_own && l->places.locals[cast(info.local, u64)].memory) {
+        if (exposed(l, i)) {
+            if (release) {
+                invalidate(w, w->state[i]);
+            }
             slots.merge(&w->state[i], v);
         }
     }
@@ -311,17 +334,24 @@ fn release_value(walk* w, fir.statement* s, slots.fact v) void {
 
 // Without a summary the call can release a transferred allocation. A writable argument
 // can also expose the slot itself. Neither effect establishes an empty destination.
-fn call_effect(walk* w, slots.fact arg, bool take) void {
+fn call_effect(walk* w, slots.fact arg, bool take, types.node* t) void {
     if (take) {
         invalidate(w, arg);
     }
     slots.target d = arg.to;
+    slots.fact mut v = slots.input(slots.target{});
+    v.flags |= slots.MOVED | slots.DELETED;
+    v.vacated = w->site;
+    bool typed = t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span;
+    bool aggregate = t->kind == types.type_kind.k_struct || t->kind == types.type_kind.k_array;
+    bool writable = typed ? t->is_mut && types.type_owner_count(t->elem) > 0
+        : aggregate || t->is_mut;
+    if (d.object == 0 && (d.frame || writable) && (arg.flags & slots.OCCUPIED) != 0) {
+        affect_exposed(w, v, true);
+    }
     for (u64 mut i = d.first; i < d.first + d.count; i++) {
         if (w->layout->items[i].ty->is_own) {
             invalidate(w, w->state[i]);
-            slots.fact mut v = slots.input(slots.target{});
-            v.flags |= slots.MOVED | slots.DELETED;
-            v.vacated = w->site;
             slots.merge(&w->state[i], v);
         }
     }
@@ -345,9 +375,10 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
         w->site.operand = place.NO_LOCAL;
         for (u32 mut i = 0; i < r.ops_len; i++) {
             fir.operand o = fir.rvalue_operand(w->f, r, i);
-            u64 n = slots.width(w->layout, fir.operand_type(w->f, o));
+            types.node* t = fir.operand_type(w->f, o);
+            u64 n = slots.width(w->layout, t);
             for (u64 mut j = 0; j < n; j++) {
-                call_effect(w, values[at + j], o.kind == fir.operand_kind.ok_move);
+                call_effect(w, values[at + j], o.kind == fir.operand_kind.ok_move, t);
             }
             at += n;
         }
@@ -456,13 +487,29 @@ fn initialize(slots.layout* l, slots.fact mut@ entry) void {
     }
 }
 
+// Copying or inverting a flag cannot change the slot that supplied the test.
+fn only_flags(place.survey* c, u32 b, u32 start) bool {
+    for (u32 mut i = start; i < fir.block_statement_count(c->f, b); i++) {
+        fir.statement* s = fir.block_statement(c->f, b, i);
+        if (s->kind != fir.stmt_kind.st_assign || !place.is_flag(c, fir.operand_copy(s->place))) {
+            return false;
+        }
+        fir.rvalue r = s->value;
+        if ((r.kind != fir.rvalue_kind.rv_not && r.kind != fir.rvalue_kind.rv_use)
+            || !place.is_flag(c, fir.rvalue_operand(c->f, r, 0))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // A branch refines the tested value only while it remains unchanged. A null edge
 // preserves the vacating operation. The opposite edge can only carry a ready value.
 fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
     place.test mut edge = place.test{};
     slots.target mut d = slots.target{};
     if (place.find_test(&w->layout->places, b, &edge)
-        && edge.index + 1 == fir.block_statement_count(w->f, b)) {
+        && only_flags(&w->layout->places, b, edge.index + 1)) {
         d = resolve(w, edge.place);
     }
     bool refine = d.count == 1 && !d.weak;
@@ -479,7 +526,7 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
                 v.to = slots.target{};
                 v.released = slots.event{};
             } else {
-                v.flags = slots.OCCUPIED | slots.READY;
+                v.flags = slots.OCCUPIED | slots.READY | (v.flags & slots.DUPLICATE);
                 v.vacated = slots.event{};
             }
         }
