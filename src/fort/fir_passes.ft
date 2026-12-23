@@ -61,7 +61,8 @@ struct mask_table {
 /// Rewrites `f` for the build mode. `verdicts` supplies overwrite facts for the unchanged `f`.
 /// Every mode removes each `check(overwrite: p)` that `verdicts` proves, and each other one stays.
 /// `release` removes the checks of the kinds `overflow` and `shift`.
-/// Every other check and every `fail` stays. The pass then removes
+/// Both modes remove bounds and span checks with a proof. All failures stay.
+/// The pass then removes
 /// each pure assignment to a temporary that nothing uses, folds the store after a removed
 /// overwrite check, merges the continuation of each removed check into the block of the check,
 /// and numbers the blocks again in ascending order.
@@ -111,7 +112,8 @@ fn remove_checks(fir.func mut* f, bool release, prover.proof* verdicts,
         fir.terminator t = fir.block_at(f, b)->term;
         bool overwrite = t.kind == fir.term_kind.tk_check_overwrite;
         bool remove = overwrite ? prover.is_proved(verdicts, b) :
-            t.kind == fir.term_kind.tk_check && fir.term_removable(t.check, release);
+            fir.proved_guard(&t)
+            || (t.kind == fir.term_kind.tk_check && fir.term_removable(t.check, release));
         if (remove) {
             u64 at = cast(b, u64);
             done[at].removed = true;

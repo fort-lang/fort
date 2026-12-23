@@ -1,0 +1,236 @@
+/// Collects the verified functions of one compilation unit before analysis and rewriting.
+
+import fort.ast;
+import fort.check;
+import fort.diag;
+import fort.fir;
+import fort.fir.owner;
+import fort.fir.release;
+import fort.fir_lower;
+import fort.fir_passes;
+import fort.fir_verify;
+import fort.gen;
+import fort.modules;
+import fort.owner.prover;
+import fort.owner.report;
+import fort.owner.summary;
+import fort.session;
+import std.strbuf;
+
+struct options {
+    bool release;
+    bool build;
+    bool leak_report;
+    bool whole_store_report;
+    owner.candidate mut* candidate;
+}
+
+struct unit {
+    fir.module bodies;
+    u64 selected;
+    bool ready;
+}
+
+fn drop_made(unit mut* own p) void {
+    fir.module_drop(move(p->bodies));
+    del(p);
+}
+
+fn lower_error(session.session mut* s, string name, fir_lower.report* why) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    if (why->entry.len > 0) {
+        strbuf.append(&text, "the runtime `std.rt` has no entry `");
+        strbuf.append(&text, why->entry);
+        if (why->signature) {
+            strbuf.append(&text, "` with the parameters that `");
+        } else {
+            strbuf.append(&text, "`, which `");
+        }
+        strbuf.append(&text, name);
+        strbuf.append(&text, "` needs");
+    } else {
+        strbuf.append(&text, "cannot lower `");
+        strbuf.append(&text, name);
+        strbuf.append(&text, "` to FIR: the lowering does not support the node `");
+        strbuf.append(&text, ast.ast_kind_name(why->kind));
+        strbuf.push(&text, '`');
+    }
+    diag.error(session.diags(s), why->at, strbuf.view(&text));
+}
+
+fn add(unit mut* u, fir.func mut* f) void {
+    fir_verify.verify(f, null);
+    fir.module_add_function(&u->bodies, move(*f));
+}
+
+// One slot per selected declaration. Only a failed lowering sets the symbol.
+struct failure {
+    ast.sym* sym;
+    fir_lower.report why;
+}
+
+fn lower(check.checker mut* ck, ast.node* decl, unit mut* u, failure mut* failed) void {
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    if (!fir_lower.lower_function(ck, decl, f, &failed->why)) {
+        failed->sym = decl->sym;
+        return;
+    }
+    add(u, f);
+}
+
+// Collect reports and summaries on the original blocks. Defer diagnostics until after proof.
+fn check_body(session.session mut* s, fir.func* f, prover.proof* verdicts, options opts,
+              summary.graph mut* calls, strbuf.str_buf mut* leaks) bool {
+    if (opts.leak_report) {
+        report.write_inners(f, verdicts, s, leaks);
+    }
+    if (opts.whole_store_report) {
+        report.write_wholes(f, verdicts, s, leaks);
+    }
+    if (prover.has_error(verdicts)) {
+        return false;
+    }
+    if (calls != null) {
+        summary.add(calls, f, verdicts->inner_work);
+    }
+    return true;
+}
+
+fn runtime_entries(session.session mut* s, fir.func* f, fir_verify.runtime* rt) bool {
+    fir.check_kind mut missing = fir.check_kind.chk_overflow;
+    if (fir_verify.runtime_holds(f, rt, &missing)) {
+        return true;
+    }
+    fir_lower.report why = fir_lower.report{.at = f->sym->node->name_loc,
+        .entry = fir.check_entry(missing), .signature = true};
+    lower_error(s, f->sym->name, &why);
+    return false;
+}
+
+// Walk declarations in order. A failed lowering has no body or proof. Keep the notes of
+// each ownership error with that error, even when a note points to an earlier statement.
+fn diagnostics(session.session mut* s, unit* u, failure@ failures, prover.proof@ proofs,
+               fir_verify.runtime mut* rt, options opts) bool {
+    fir_verify.excuse_mode(rt, opts.release);
+    bool mut ok = true;
+    u64 mut i = 0;
+    for (u64 mut d = 0; d < failures.len; d++) {
+        failure* failed = &failures[d];
+        if (failed->sym != null) {
+            lower_error(s, failed->sym->name, &failed->why);
+            ok = false;
+            continue;
+        }
+        fir.func* f = fir.module_function_at(&u->bodies, i);
+        prover.proof* verdicts = &proofs[i];
+        i += 1;
+        if (!runtime_entries(s, f, rt)) {
+            ok = false;
+        }
+        if (!prover.has_error(verdicts)) {
+            continue;
+        }
+        report.write(f, verdicts, s);
+        report.write_leaks(f, verdicts, s);
+        report.write_uses(f, verdicts, s);
+        ok = false;
+    }
+    return ok;
+}
+
+fn rewrite(fir.func mut* f, bool release, prover.proof* verdicts, fir_verify.runtime* rt) void {
+    fir_passes.build_mode(f, release, verdicts);
+    fir_verify.runtime strict = fir_verify.unexcused(rt);
+    fir_verify.verify(f, &strict);
+}
+
+fn drop_proofs(prover.proof mut@ own items) void {
+    for (u64 mut i = 0; i < items.len; i++) {
+        prover.drop(move(items[i]));
+    }
+    del(items);
+}
+
+fn process(check.checker mut* ck, unit mut* u, options opts, summary.graph mut* calls,
+           strbuf.str_buf mut* leaks, failure@ failures) bool {
+    u64 count = fir.module_function_count(&u->bodies);
+    bool mut proved = u->selected == count;
+    bool draining = check.drain_count(ck) > 0;
+    release.table mut* own drops = release.make();
+    defer release.drop_made(move(drops));
+    if (draining || opts.candidate != null) {
+        for (u64 mut i = 0; i < count; i++) {
+            release.scan(drops, fir.module_function_at(&u->bodies, i));
+        }
+        release.solve(drops);
+    }
+    if (opts.candidate != null) {
+        opts.candidate->selected = u->selected;
+    }
+    prover.proof mut@ own proofs = new(prover.proof, count);
+    defer drop_proofs(move(proofs));
+    for (u64 mut i = 0; i < count; i++) {
+        fir.func* f = fir.module_function_at(&u->bodies, i);
+        prover.proof mut* own verdicts = prover.prove_made(f);
+        defer prover.drop_made(move(verdicts));
+        if (opts.candidate != null) {
+            owner.visit(opts.candidate, drops, i, f, verdicts);
+        }
+        // A diagnostic needs the full proof. A rewrite needs only the overwrite bits.
+        if (!check_body(ck->sess, f, verdicts, opts, calls, leaks)) {
+            proved = false;
+            proofs[i] = move(*verdicts);
+        } else if (opts.build) {
+            proofs[i] = prover.proof{.proved = move(verdicts->proved)};
+        }
+    }
+    if (proved && calls != null) {
+        summary.solve(calls, summary.WORK_LIMIT);
+    }
+    fir_verify.runtime mut rt = fir_verify.runtime_of(ck);
+    if (!diagnostics(ck->sess, u, failures, proofs, &rt, opts)) {
+        proved = false;
+    }
+    if (draining) {
+        if (release.report(drops, ck, session.diags(ck->sess)) > 0) {
+            proved = false;
+        }
+    }
+    if (opts.candidate != null && (opts.candidate->visited != u->selected
+        || opts.candidate->errors != 0 || opts.candidate->unresolved != 0)) {
+        return false;
+    }
+    if (!proved) {
+        return false;
+    }
+    if (opts.build) {
+        for (u64 mut i = 0; i < count; i++) {
+            rewrite(&u->bodies.funcs.items[i], opts.release, &proofs[i], &rt);
+        }
+        u->ready = true;
+    }
+    return true;
+}
+
+// Collect in emission order. Only take pointers into the vector after the last append.
+fn run(check.checker mut* ck, modules.module_set* set, unit mut* u, options opts,
+       summary.graph mut* calls) bool {
+    gen.node_ref_vec mut decls = gen.node_ref_vec{};
+    defer del(decls.items);
+    fir_lower.program_functions(set, &decls);
+    u->selected = decls.len;
+    failure mut@ own failures = new(failure, decls.len);
+    defer del(failures);
+    for (u64 mut i = 0; i < decls.len; i++) {
+        lower(ck, gen.refs_at(&decls, i), u, &failures[i]);
+    }
+    strbuf.str_buf mut leaks = strbuf.create();
+    defer del(leaks.data);
+    bool ok = process(ck, u, opts, calls, &leaks, failures);
+    if ((opts.leak_report || opts.whole_store_report) && (ok || opts.candidate == null)) {
+        print(strbuf.view(&leaks));
+    }
+    return ok;
+}

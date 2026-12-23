@@ -499,6 +499,11 @@ set(FORT_MODULE_TEST_COMMAND
     --verify-ir
     -j "${FORT_LANG_JOBS}"
 )
+# The fort CI job checks the analysis entry even when the module shards run separately.
+add_test(NAME fir-analysis COMMAND ${FORT_MODULE_TEST_COMMAND} fir_analysis_test.ft)
+set_tests_properties(fir-analysis PROPERTIES
+    LABELS "fort;unit"
+    ENVIRONMENT "${FORT_SANITIZER_TEST_ENV}")
 # The corpus runs as FORT_MODULE_SHARDS tests, fort-modules-<k>-of-<n>. Each one
 # passes `--shard k/n`, and the parts are disjoint and hold each test once. The
 # label `modules` lets the CI job `modules` run one part on a runner of its own.

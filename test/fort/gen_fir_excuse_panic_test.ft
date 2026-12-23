@@ -4,17 +4,17 @@
 //! stderr: fir.verify: V7 a kind with no runtime entry: main.f bb0 statement 0 (s1)
 //! stdout:
 //| the check is excused before the pass
-/// Checks that gen_fir.check_fir runs the verifier after the build-mode pass with no kind
+/// Checks that analysis.rewrite runs the verifier after the build-mode pass with no kind
 /// excused (spec/fir.md 9.8, rule V7): a check that the pass keeps needs its runtime entry. The
 /// runtime here lacks `fail_overflow` and excuses its kind, as `--release` does, while the
-/// emitter runs in the default mode, whose pass keeps the overflow check. The verifier before the
+/// rewrite runs in the default mode, whose pass keeps the overflow check. The verifier before the
 /// pass accepts the check; the verifier after it stops the compiler with the V7 text.
 import fort.fir;
 import fir_env;
 import fort.fir_parse;
 import fort.fir_verify;
-import fort.gen;
-import fort.gen_fir;
+import fort.fir.analysis;
+import fort.owner.prover;
 import std.strbuf;
 
 string[9] TEXT = {
@@ -28,13 +28,6 @@ string[9] TEXT = {
     "    }\n",
     "}\n",
 };
-
-// gen_fir.check_fir on the first function of `m`. The test lends `m` to each call, so the use rule
-// of `move` and `del` (D17.21) asks a proof of each read of `m` after the call; this read stands in
-// a frame of its own.
-fn check_first(gen.emitter mut* g, fir_verify.runtime* rt, fir.module mut* m) void {
-    gen_fir.check_fir(g, rt, &m->funcs.items[0]);
-}
 
 fn main() i32 {
     strbuf.str_buf mut text = strbuf.create();
@@ -54,8 +47,8 @@ fn main() i32 {
     fir_verify.violation mut v = fir_verify.violation{};
     assert(!fir_verify.find_violation(fir.module_function_at(m, 0), &rt, &v));
     println("the check is excused before the pass");
-    gen.emitter mut* own g = gen.make(&e->c.m.s, gen.gen_options{});
-    defer gen.drop_made(move(g));
-    check_first(g, &rt, m);
+    prover.proof mut* own p = prover.prove_made(fir.module_function_at(m, 0));
+    defer prover.drop_made(move(p));
+    analysis.rewrite(&m->funcs.items[0], false, p, &rt);
     return 0;
 }

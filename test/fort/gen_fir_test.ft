@@ -118,8 +118,7 @@ string[7] FIR_HELPER = {
 
 // The lowering refuses `helper`, whose print needs a runtime function that the empty runtime
 // lacks. The function is a compile error that names the missing function, and no text: the
-// program fails, and no other path writes the function (spec/fir.md 9.8). `id` stands as the
-// translator writes it.
+// program fails before the translator writes any definition.
 fn a_print_with_no_runtime_function_is_an_error_and_writes_no_text() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
@@ -128,8 +127,8 @@ fn a_print_with_no_runtime_function_is_an_error_and_writes_no_text() void {
     assert(gen_env.errors(e) == 1);
     assert(e->g.failed);
     string got = gen_env.funcs(e);
-    gen_env.expect_text(definition(got, "id"), gen_env.join_lines(e, FIR_ID[..]));
-    assert(str.find(got, "main.helper") < 0);
+    assert(got == "");
+    assert(gen_env.module_text(e) == "");
 }
 
 // With the runtime of lower_env in the closure, the lowering supports every function of PATHS
@@ -170,7 +169,7 @@ fn a_check_with_no_runtime_entry_is_an_error() void {
     assert(gen_env.errors(e) == 1);
     assert(str.find(gen_env.funcs(e), "main.add") < 0);
     assert(e->g.functions == 2);
-    assert(e->g.lowered == 1);
+    assert(e->g.lowered == 0);
 }
 
 // Under --release the build-mode pass removes the overflow check of `add`, so the module calls
@@ -210,7 +209,7 @@ fn each_mode_excuses_only_the_kinds_that_it_removes() void {
     assert(gen_env.errors(r) == 1);
     string released = gen_env.funcs(r);
     assert(str.find(released, "main.at\"") < 0);
-    assert(str.find(definition(released, "sh"), "fail_shift") < 0);
+    assert(released == "");
     gen_env.env mut* own n = gen_env.make_with(gen.gen_options{false, ""});
     defer gen_env.drop_made(move(n));
     assert(emit(n, INDEX_SHIFT[..], false) == false);
@@ -231,7 +230,7 @@ fn release_needs_the_bounds_entry() void {
     defer gen_env.drop_made(move(e));
     assert(!emit(e, INDEX_SHIFT[..], false));
     assert(gen_env.errors(e) == 1);
-    assert(e->g.lowered == 2);
+    assert(e->g.lowered == 0);
     string text = gen_env.funcs(e);
     assert(gen_env.said(e, " has no entry `fail_bounds` with the parameters that `at` needs"));
     assert(str.find(text, "fail_shift") < 0);
@@ -261,13 +260,12 @@ fn a_construct_that_the_lowering_refuses_is_an_error(gen_env.env mut* e) void {
     assert(gen_env.errors(e) == 1);
     assert(str.find(gen_env.funcs(e), "main.f\"") < 0);
     assert(e->g.functions == 3);
-    assert(e->g.lowered == 2);
+    assert(e->g.lowered == 0);
 }
 
 // `stop` ends in a `fail(panic)` and `drop` holds a `check(overwrite)` at the declaration of an
 // owning local. The empty runtime lacks the entry of `panic`, so `stop` is a compile error. The
-// overwrite check names no runtime entry, and the emptiness pass proves it, so the emitter writes
-// `drop` (spec/fir.md 8, 11).
+// overwrite check needs no runtime entry. With `stop` absent the two remaining functions pass.
 string[10] ENTRIES = {
     "fn stop() void {\n",
     "    panic(\"stop\");\n",
@@ -286,15 +284,53 @@ fn a_fail_with_no_runtime_entry_is_an_error_and_an_overwrite_check_needs_none() 
     defer gen_env.drop_made(move(e));
     assert(!emit(e, ENTRIES[..], false));
     assert(e->g.functions == 3);
-    assert(e->g.lowered == 2);
+    assert(e->g.lowered == 0);
     assert(gen_env.errors(e) == 1);
     assert(gen_env.said(e, "has no entry `panic` with the parameters that `stop` needs"));
     assert(!gen_env.said(e, "fail_overwrite"));
     string text = gen_env.funcs(e);
-    assert(str.find(text, "main.stop") < 0);
-    assert(str.find(definition(text, "drop"), "store ptr null") >= 0);
-    assert(str.find(text, "fail_overwrite") < 0);
-    assert(str.find(definition(text, "main"), "%result") >= 0);
+    assert(text == "");
+    gen_env.env mut* own ok = gen_env.make();
+    defer gen_env.drop_made(move(ok));
+    assert(emit(ok, ENTRIES[3..], false));
+    string good = gen_env.funcs(ok);
+    assert(str.find(definition(good, "drop"), "store ptr null") >= 0);
+    assert(str.find(good, "fail_overwrite") < 0);
+    assert(str.find(definition(good, "main"), "%result") >= 0);
+}
+
+// The drain needs the later drop for the proof. Only the drain goes into the output.
+fn a_drain_uses_the_drop_body_for_analysis(gen_env.env mut* e) void {
+    string[4] src = {
+        "struct cell { i32 mut* own p; }\n",
+        "fn main() i32 { return 0; }\n",
+        "fn drain(cell mut@ own s) void { del(s, cell_drop); }\n",
+        "fn cell_drop(cell c) void { del(c.p); }\n",
+    };
+    assert(gen_env.open_module(e, gen_env.join_lines(e, src[..])));
+    string got = gen_env.emit_function(e, "drain");
+    assert(gen_env.errors(e) == 0 && !e->g.failed);
+    assert(e->g.functions == 1 && e->g.lowered == 1);
+    assert(got == definition(got, "drain"));
+    i64 drop = str.find(got, "call void @\"main.cell_drop\"(ptr ");
+    assert(drop >= 0 && str.find(got, "call void @\"std.rt.release\"(") > drop);
+    gen_env.expect_blocks(e, got);
+}
+
+// A drop that calls an extern stops output even when the test asks for main alone.
+fn a_failed_drain_stops_other_definitions(gen_env.env mut* e) void {
+    string[5] src = {
+        "import extern; extern fn abs(i32 n) i32;\n",
+        "struct cell { i32 mut* own p; }\n",
+        "fn main() i32 { return 0; }\n",
+        "fn drain(cell mut@ own s) void { del(s, cell_drop); }\n",
+        "fn cell_drop(cell c) void { i32 n = abs(-1); del(c.p); }\n",
+    };
+    assert(gen_env.open_module(e, gen_env.join_lines(e, src[..])));
+    assert(gen_env.emit_function(e, "main") == "");
+    assert(gen_env.errors(e) == 1 && e->g.failed);
+    assert(e->g.functions == 1 && e->g.lowered == 0);
+    assert(gen_env.said(e, "'cell_drop' calls the extern 'abs' here"));
 }
 
 // A designated literal and a positional one of a struct with seven padding bytes after `a`.
@@ -354,8 +390,8 @@ fn the_counts_are_the_definitions_and_those_that_the_translator_wrote() void {
     defer gen_env.drop_made(move(e));
     assert(!emit(e, PATHS[..], false));
     assert(e->g.functions == 3);
-    assert(e->g.lowered == 2);
-    assert(str.find(gen_env.module_text(e), "define dso_local i32 @main(") >= 0);
+    assert(e->g.lowered == 0);
+    assert(gen_env.module_text(e) == "");
 }
 
 // A function with no body is no definition, and neither is an `extern fn`: a module of `main`
@@ -387,7 +423,9 @@ fn the_counts_start_at_zero() void {
     assert(e->g.functions == 0);
     assert(e->g.lowered == 0);
     assert(!e->g.failed);
+    check_env.reopen(&e->c);
     gen.gen_init(&e->g, &e->c.m.s, gen.gen_options{});
+    assert(gen_env.open_module(e, "fn main() i32 { return 0; }\n"));
     gen_env.emit_function(e, "main");
     assert(!e->g.failed);
     assert(str.find(gen_env.funcs(e), "define dso_local i32 @\"main.main\"() #0 {\n") >= 0);
@@ -542,6 +580,8 @@ fn main() i32 {
     release_needs_the_bounds_entry();
     gen_env.run(a_construct_that_the_lowering_refuses_is_an_error);
     a_fail_with_no_runtime_entry_is_an_error_and_an_overwrite_check_needs_none();
+    gen_env.run(a_drain_uses_the_drop_body_for_analysis);
+    gen_env.run(a_failed_drain_stops_other_definitions);
     a_designated_literal_zeroes_its_padding();
     println("functions ok");
     the_counts_are_the_definitions_and_those_that_the_translator_wrote();

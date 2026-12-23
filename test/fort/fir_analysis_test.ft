@@ -1,0 +1,699 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| closure ok
+//| locals ok
+//| runtime ok
+//| libraries ok
+//| unresolved ok
+/// Compare the staged check of local owners with the production checks on real driver inputs.
+import capture;
+import fort.diag;
+import fort.driver;
+import fort.fir;
+import fort.fir.owner;
+import fort.owner.prover;
+import fort.owner.report;
+import std.io;
+import std.os;
+import std.str;
+import std.strbuf;
+import std.sys;
+
+struct counts {
+    u64 functions;
+    u64 calls;
+    u64 unresolved;
+    u64 errors;
+    u64 differences;
+    u64 guards;
+    u32 line;
+    u32 col;
+}
+
+struct groups {
+    counts rt;
+    counts helper;
+    counts spare;
+    counts entry;
+}
+
+fn group(groups mut* g, string name) counts mut* {
+    if (name == "std.rt") {
+        return &g->rt;
+    }
+    if (name == "helper" || name == "std.helper") {
+        return &g->helper;
+    }
+    if (name == "std.spare") {
+        return &g->spare;
+    }
+    assert(name == "main");
+    return &g->entry;
+}
+
+// Match the reported local and source position. Repeated expansions of a defer count once.
+fn differences(fir.func* f, owner.result* r, prover.proof* p) u64 {
+    if (p->use_unproved == 0) {
+        return r->len;
+    }
+    diag.loc mut@ own locs = new(diag.loc, p->uses.len);
+    defer del(locs);
+    u64 mut extra = r->len;
+    u64 mut missed = 0;
+    for (u64 mut i = 0; i < p->uses.len; i++) {
+        prover.use* u = &p->uses[i];
+        if (u->proved) {
+            continue;
+        }
+        locs[i] = report.use_loc(f, u);
+        if (report.is_use_repeated(p, locs, i)) {
+            continue;
+        }
+        bool mut found = false;
+        for (u64 mut k = 0; k < r->len; k++) {
+            owner.issue item = r->issues[k];
+            if (item.local == u->local && report.is_same_loc(item.at, locs[i])) {
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            extra -= 1;
+        } else {
+            missed += 1;
+        }
+    }
+    return extra + missed;
+}
+
+fn measure(fir.func* f, owner.result* r, prover.proof* p) void {
+    println(f->sym->owner->name, " ", r->calls, " ", r->unresolved, " ", r->len, " ",
+            differences(f, r, p));
+}
+
+groups mut seen = groups{};
+
+fn compare(fir.func* f, owner.result* r, prover.proof* p) void {
+    string name = f->sym->owner->name;
+    u64 diff = differences(f, r, p);
+    counts mut* c = group(&seen, name);
+    c->functions += 1;
+    c->calls += r->calls;
+    c->unresolved += r->unresolved;
+    c->errors += r->len;
+    c->differences += diff;
+    if (r->len > 0) {
+        diag.loc at = r->issues[0].at;
+        if (name == "helper") {
+            assert(at.file == "helper.ft");
+        } else if (name == "main") {
+            assert(at.file == "main.ft");
+        }
+        c->line = at.line;
+        c->col = at.col;
+    }
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        if (fir.block_at(f, b)->term.kind == fir.term_kind.tk_check_overwrite) {
+            c->guards += 1;
+        }
+    }
+}
+
+fn write_lines(string path, string@ lines) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    for (u64 mut i = 0; i < lines.len; i++) {
+        strbuf.append(&b, lines[i]);
+        strbuf.push(&b, '\n');
+    }
+    write_file(path, strbuf.view(&b));
+}
+
+fn write_file(string path, string text) void {
+    assert(io.write_file(path, cast(text, u8@)));
+}
+
+fn invoke(string@ args, owner.candidate mut* trial, i32 want) void {
+    i32 out = capture.begin(io.STDOUT, "out.txt");
+    i32 err = capture.begin(io.STDERR, "err.txt");
+    i32 status = driver.run_with(args, trial);
+    capture.end(io.STDERR, err);
+    capture.end(io.STDOUT, out);
+    string own errors = capture.text("err.txt");
+    defer del(errors);
+    if (status != want || (status == 0 && errors.len > 0)) {
+        eprintln(errors);
+    }
+    assert(status == want);
+    if (status == 0) {
+        assert(errors.len == 0);
+    } else {
+        string own text = capture.text("out.txt");
+        defer del(text);
+        assert(text.len == 0);
+    }
+}
+
+fn check(string@ args, i32 want, u64 selected, u64 visited, u64 unresolved, u64 errors)
+    groups {
+    seen = groups{};
+    owner.candidate mut c = owner.candidate{.compare = compare};
+    invoke(args, &c, want);
+    groups g = seen;
+    assert(c.selected == selected && c.visited == visited);
+    assert(c.unresolved == unresolved && c.errors == errors);
+    assert(g.rt.functions + g.helper.functions + g.spare.functions + g.entry.functions == visited);
+    assert(g.rt.differences == 0 && g.helper.differences == 0);
+    assert(g.spare.differences == 0 && g.entry.differences == 0);
+    return g;
+}
+
+// The forward call spans at least one growth of the function vector. The program does not
+// call probe. It must still have a verified body, in the original order, in all modes.
+fn write_helper(bool bad) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "fn probe(i32 mut* own input) i32 {\n");
+    strbuf.append(&b, "    i32 mut* own p = move(input);\n");
+    strbuf.append(&b, "    i32 mut* own q = move(p);\n");
+    strbuf.append(&b, bad ? "    i32 v = *p;\n" : "    i32 v = *q;\n");
+    strbuf.append(&b, "    del(q);\n    return v;\n}\n");
+    strbuf.append(&b, "fn first() i32 { return last(); }\n");
+    for (u64 mut i = 0; i < 17; i++) {
+        strbuf.append(&b, "fn pad");
+        strbuf.append_u64(&b, i);
+        strbuf.append(&b, "() i32 { return 0; }\n");
+    }
+    strbuf.append(&b, "$if (true) { fn last() i32 { return 7; } } else {\n");
+    strbuf.append(&b, "    fn ignored(fn () i32 f) i32 { return f(); }\n}\n");
+    write_file("helper.ft", strbuf.view(&b));
+}
+
+fn closure_mode(string@ args, bool bad, string expected) void {
+    groups g = check(args, bad ? 1 : 0, 22, 22, 0, bad ? 1 : 0);
+    assert(g.rt.functions == 1 && g.rt.calls == 0);
+    assert(g.helper.functions == 20 && g.helper.calls == 1);
+    assert(g.entry.functions == 1 && g.entry.calls == 1);
+    assert(g.helper.guards > 0);
+    string own text = capture.text("out.txt");
+    defer del(text);
+    if (bad) {
+        assert(g.helper.errors == 1 && g.helper.line == 4 && g.helper.col == 14);
+        string own errors = capture.text("err.txt");
+        defer del(errors);
+        assert(errors == expected);
+    } else if (args[1] == "--check") {
+        assert(text.len == 0);
+    } else if (args[1] == "-S") {
+        assert(str.find(text, "define dso_local i32 @\"helper.first\"(") >= 0);
+        assert(str.find(text, "call i32 @\"helper.last\"(") >= 0);
+    } else {
+        assert(str.find(text, "fn helper.first(") >= 0);
+        assert(str.find(text, "fn helper.last(") > str.find(text, "fn helper.first("));
+        assert((str.find(text, "check(overwrite: ") >= 0) == (args[1] == "--fir"));
+    }
+}
+
+fn closure(bool bad) void {
+    write_file("main.ft", "import helper;\nfn main() i32 { return helper.first(); }\n");
+    write_helper(bad);
+    string[3] plain = {"fort", "--check", "main.ft"};
+    invoke(plain[..], null, bad ? 1 : 0);
+    string own expected = capture.text("err.txt");
+    defer del(expected);
+    if (bad) {
+        assert(str.find(expected, "helper.ft:4:14: error: use after move or del:") >= 0);
+        assert(str.find(expected, "helper.ft:3:22: note: 'p' is moved here") >= 0);
+    }
+    closure_mode(plain[..], bad, expected);
+    string[4] after = {"fort", "--fir-after=build-mode", "main.ft", "--release"};
+    closure_mode(after[..3], bad, expected);
+    closure_mode(after[..], bad, expected);
+    string[3] lower = {"fort", "--fir", "main.ft"};
+    closure_mode(lower[..], bad, expected);
+    string[6] ir = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    closure_mode(ir[..5], bad, expected);
+    closure_mode(ir[..], bad, expected);
+}
+
+fn locals() void {
+    string[3] args = {"fort", "--check", "main.ft"};
+    // Only the left path vacates the owner. The join must keep that possibility.
+    string[7] join = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    if (flag) { del(p); }",
+        "    i32 v = *p;",
+        "    del(p);",
+        "    return v;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", join[..]);
+    groups joined = check(args[..], 1, 3, 3, 0, 1);
+    assert(joined.entry.errors == 1 && joined.entry.line == 3 && joined.entry.col == 14);
+
+    // The second argument reads the owner that the first argument just moved.
+    string[5] order = {
+        "fn take(i32 mut* own x, i32 v) i32 { del(x); return v; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return take(move(p), *p);",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", order[..]);
+    groups ordered = check(args[..], 1, 4, 4, 0, 1);
+    assert(ordered.entry.calls == 1 && ordered.entry.line == 3 && ordered.entry.col == 27);
+
+    // A back edge from the delete reaches the first read on the second iteration.
+    string[9] repeat = {
+        "fn probe(i32 mut* own p, bool flag) void {",
+        "    while (flag) {",
+        "        i32 v = *p;",
+        "        del(p);",
+        "        if (v == 0) { break; }",
+        "    }",
+        "    del(p);",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", repeat[..]);
+    groups loop = check(args[..], 1, 3, 3, 0, 1);
+    assert(loop.entry.line == 3 && loop.entry.col == 18);
+
+    // A null test is permitted. A store to the whole local ends the state.
+    string[9] fill = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own q = move(p);",
+        "    bool empty = p == null;",
+        "    p = move(q);",
+        "    i32 v = *p;",
+        "    del(p);",
+        "    return empty ? v : 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", fill[..]);
+    groups ready = check(args[..], 0, 3, 3, 0, 0);
+    assert(ready.entry.functions == 2 && ready.entry.guards > 0);
+
+    // Production knows that the non-null edge excludes the deletion. The staged rule
+    // keeps that path. Only the internal run must fail, with one extra issue in main.
+    string[6] guarded = {
+        "fn probe(i32 mut* own p) i32 {",
+        "    del(p);",
+        "    if (p != null) { return *p; }",
+        "    return 0;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", guarded[..]);
+    string[3] dump = {"fort", "--fir", "main.ft"};
+    invoke(dump[..], null, 0);
+    seen = groups{};
+    owner.candidate mut c = owner.candidate{.compare = compare};
+    invoke(dump[..], &c, 1);
+    assert(c.visited == 3 && c.errors == 1 && c.unresolved == 0);
+    assert(seen.entry.differences == 1 && seen.rt.differences == 0);
+    assert(seen.entry.line == 3 && seen.entry.col == 30);
+
+    // A front-end refusal cannot leave the counts of a previous run on the same observer.
+    write_file("main.ft", "fn main() i32 { return true; }\n");
+    invoke(args[..], &c, 1);
+    assert(c.selected == 0 && c.visited == 0 && c.errors == 0 && c.unresolved == 0);
+}
+
+// The production check follows both edges even when the switch operand is constant.
+// Keep its diagnostic. The candidate checks the state at the read on reachable paths.
+fn read_after_branch(string@ source, bool vacated) void {
+    write_lines("main.ft", source);
+    string[3] args = {"fort", "--check", "main.ft"};
+    seen = groups{};
+    owner.candidate mut c = owner.candidate{.compare = compare};
+    invoke(args[..], &c, 1);
+    assert(c.selected == 3 && c.visited == 3 && c.unresolved == 0);
+    assert(seen.rt.errors == 0 && seen.rt.differences == 0);
+    assert(seen.entry.functions == 2 && seen.entry.errors == c.errors);
+    string own errors = capture.text("err.txt");
+    defer del(errors);
+    assert(str.find(errors, "main.ft:3:14: error: use after move or del: 'p'") >= 0);
+    if (vacated) {
+        assert(c.errors == 1 && seen.entry.differences == 0);
+        assert(seen.entry.line == 3 && seen.entry.col == 14);
+    } else {
+        assert(c.errors == 0 && seen.entry.differences == 1);
+    }
+}
+
+fn deletion_path(string branch, bool reaches) void {
+    string[7] source = {
+        "fn probe(i32 mut* own p) i32 {",
+        branch,
+        "    i32 v = *p;",
+        "    del(p);",
+        "    return v;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    read_after_branch(source[..], reaches);
+}
+
+fn constant_edges() void {
+    deletion_path("    if (false) { del(p); }", false);
+    deletion_path("    if (true) { del(p); }", true);
+    deletion_path("    if (true) { } else { del(p); }", false);
+    deletion_path("    while (false) { del(p); }", false);
+    // Two labels share an arm. The second label selects it. A miss selects the default.
+    deletion_path("    switch (2) { case 1, 2: del(p); default: }", true);
+    deletion_path("    switch (3) { case 1, 2: del(p); default: }", false);
+    deletion_path("    switch (2) { case 1, 2: default: del(p); }", false);
+    deletion_path("    switch (3) { case 1, 2: default: del(p); }", true);
+
+    // Both ends of the false edge are reachable. Only the path that refills p can run.
+    string[7] refill = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own q = move(p); if (true) { p = move(q); } del(q);",
+        "    i32 v = *p;",
+        "    del(p);",
+        "    return v;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    read_after_branch(refill[..], false);
+}
+
+// A null test can read the fixed pointer field of a vacated span or string. The order
+// of the operands makes no difference. A read through a vacated pointer still fails.
+fn null_tests() void {
+    string[11] fixed = {
+        "fn moved(u8 mut@ own s) bool {",
+        "    u8 mut@ own t = move(s);",
+        "    bool empty = s.ptr == null;",
+        "    del(t);",
+        "    return empty;",
+        "}",
+        "fn deleted(string own s) bool {",
+        "    del(s);",
+        "    return null == s.ptr;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", fixed[..]);
+    string[3] args = {"fort", "--check", "main.ft"};
+    groups allowed = check(args[..], 0, 4, 4, 0, 0);
+    assert(allowed.entry.functions == 3 && allowed.entry.errors == 0);
+    string[5] through = {
+        "fn deleted(i32** own p) bool {",
+        "    del(p);",
+        "    return *p == null;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", through[..]);
+    groups refused = check(args[..], 1, 3, 3, 0, 1);
+    assert(refused.entry.line == 3 && refused.entry.col == 13);
+}
+
+// A comparison with another pointer reads the field. Report the start of that operand.
+fn field_reads() void {
+    string[3] args = {"fort", "--check", "main.ft"};
+    string[4] deleted = {
+        "fn probe(u8 mut@ own s, u8 mut@ v) bool {",
+        "    del(s);",
+        "    return s.ptr == v.ptr;",
+        "}",
+    };
+    write_lines("main.ft", deleted[..]);
+    groups left = check(args[..], 1, 2, 2, 0, 1);
+    assert(left.entry.errors == 1 && left.entry.line == 3 && left.entry.col == 12);
+
+    string[5] moved = {
+        "fn probe(string own s, string v) bool {",
+        "    string own keep = move(s);",
+        "    del(keep);",
+        "    return v.ptr != s.ptr;",
+        "}",
+    };
+    write_lines("main.ft", moved[..]);
+    groups right = check(args[..], 1, 2, 2, 0, 1);
+    assert(right.entry.errors == 1 && right.entry.line == 4 && right.entry.col == 21);
+}
+
+// A missing entry stops both runs unless the requested stage removes the overflow guard.
+fn dump_guard(string@ args, string expected) void {
+    i32 status = expected.len == 0 ? 0 : 1;
+    invoke(args, null, status);
+    string own production = capture.text("err.txt");
+    defer del(production);
+    assert(production == expected);
+    check(args, status, 2, 2, 0, 0);
+    string own actual = capture.text("err.txt");
+    defer del(actual);
+    assert(actual == expected);
+    if (status == 0) {
+        string own text = capture.text("out.txt");
+        defer del(text);
+        assert(str.find(text, " = add(copy ") >= 0);
+        assert(str.find(text, "overflow") < 0);
+    }
+}
+
+fn runtime() void {
+    write_file("main.ft", "fn main() i32 { i32 n = 0; return n + 1; }\n");
+    string[4] args = {"fort", "--check", "main.ft", "--release"};
+    groups checked = check(args[..3], 1, 2, 2, 0, 0);
+    assert(checked.entry.functions == 1);
+    string own err = capture.text("err.txt");
+    defer del(err);
+    assert(str.find(err, "main.ft:1:4: error: the runtime `std.rt` has no entry `fail_overflow`")
+           >= 0);
+    groups released = check(args[..], 0, 2, 2, 0, 0);
+    assert(released.entry.functions == 1);
+
+    string[3] modes = {"--fir", "--fir-after=lower", "--fir-after=build-mode"};
+    for (string mode : modes) {
+        string[4] argv = {"fort", mode, "main.ft", "--release"};
+        dump_guard(argv[..3], err);
+        dump_guard(argv[..], mode == "--fir-after=build-mode" ? "" : err);
+    }
+
+    // A failed lowering counts as a selected function, never as a verified one.
+    write_file("main.ft", "fn main() i32 { println(1); return 0; }\n");
+    string[3] dump = {"fort", "--fir", "main.ft"};
+    groups partial = check(dump[..], 1, 2, 1, 0, 0);
+    assert(partial.rt.functions == 1 && partial.entry.functions == 0);
+}
+
+fn bad_signature(string@ args, string stub, string expected) void {
+    write_file("std/rt.ft", stub);
+    invoke(args, null, 1);
+    string own err = capture.text("err.txt");
+    defer del(err);
+    assert(str.find(err, "main.ft:1:4: error: the runtime `std.rt` has no entry") == 0);
+    assert(str.find(err, expected) >= 0);
+    check(args, 1, 2, 2, 0, 0);
+    string own candidate = capture.text("err.txt");
+    defer del(candidate);
+    assert(candidate == err);
+}
+
+// Release removes the overflow guard but keeps the division guard and the panic.
+fn signatures() void {
+    string[4] args = {"fort", "--fir-after=build-mode", "--release", "main.ft"};
+    write_file("main.ft", "fn main() i32 { u32 n = 1; u32 x = (n + 1) / n; return 0; }\n");
+    string[7] bad = {
+        "fn fail_div_zero(i64 file, u32 line, u32 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(u8* file, u32 line, u32 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(char mut* file, u32 line, u32 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(char* own file, u32 line, u32 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(char* file, i32 line, u32 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(char* file, u32 line, u64 col) noreturn { while (true) { } }",
+        "fn fail_div_zero(char* file, u32 line, u32 col) void { }",
+    };
+    for (string stub : bad) {
+        bad_signature(args[..], stub, "`fail_div_zero` with the parameters that `main` needs");
+    }
+    write_file("std/rt.ft",
+               "fn fail_div_zero(char* file, u32 line, u32 col) noreturn { while (true) { } }");
+    check(args[..], 0, 2, 2, 0, 0);
+    string own text = capture.text("out.txt");
+    defer del(text);
+    assert(str.find(text, ", div_zero)") >= 0 && str.find(text, "overflow") < 0);
+
+    // The location starts after the reported message.
+    write_file("main.ft", "fn main() i32 { panic(\"bad\"); }\n");
+    string want = "`panic` with the parameters that `main` needs";
+    bad_signature(args[..],
+        "fn panic(string msg, char* file, u32 line, i32 col) noreturn { while (true) { } }", want);
+    bad_signature(args[..],
+        "fn panic(string own msg, char* file, u32 line, u32 col) noreturn { while (true) { } }",
+        want);
+    write_file("std/rt.ft",
+               "fn panic(string msg, char* file, u32 line, u32 col) noreturn { while (true) { } }");
+    check(args[..], 0, 2, 2, 0, 0);
+    write_file("std/rt.ft", "fn helper_rt() i32 { return 0; }\n");
+}
+
+// A failed lowering between two bodies must keep its place. Each note follows its error,
+// even when the note points to an earlier column.
+fn diagnostic_order() void {
+    string[4] lines = {
+        "fn add(i32 n) i32 { return n + 1; }",
+        "fn use(u8* own p) u8 { del(p); return *p; }",
+        "fn main() i32 { println(1); return 0; }",
+        "fn both(i32 n, u8* own q) i32 { del(q); return n + cast(*q, i32); }",
+    };
+    write_lines("main.ft", lines[..]);
+    string[7] headers = {
+        "main.ft:1:4: error: the runtime `std.rt` has no entry `fail_overflow`",
+        "main.ft:2:40: error: use after move or del: 'p'",
+        "main.ft:2:24: note: 'p' is deleted here",
+        "main.ft:3:25: error: the runtime `std.rt` has no entry `print_i64`",
+        "main.ft:4:4: error: the runtime `std.rt` has no entry `fail_overflow`",
+        "main.ft:4:58: error: use after move or del: 'q'",
+        "main.ft:4:33: note: 'q' is deleted here",
+    };
+    string[5] modes = {"--check", "--fir", "--fir-after=lower", "--fir-after=build-mode", "-S"};
+    for (string mode : modes) {
+        string[3] args = {"fort", mode, "main.ft"};
+        invoke(args[..], null, 1);
+        string own err = capture.text("err.txt");
+        defer del(err);
+        i64 mut last = -1;
+        for (string header : headers) {
+            i64 at = str.find(err, header);
+            assert(at > last);
+            last = at;
+        }
+        check(args[..], 1, 5, 4, 0, 2);
+        string own candidate = capture.text("err.txt");
+        defer del(candidate);
+        assert(candidate == err);
+        assert(!os.can_access("main.ll", 0));
+    }
+}
+
+// The compiler and the archiver write simple stand-ins for the object and the archive.
+// The library tests exercise clang and ar with the same driver.
+fn libraries() void {
+    write_file("cc.sh", "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\necho obj > \"$2\"\n");
+    write_file("ar.sh", "#!/bin/sh\nprintf '!<arch>\\n' > \"$2\"\ncat \"$3\" >> \"$2\"\n");
+    assert(os.set_mode("cc.sh", 0o755));
+    assert(os.set_mode("ar.sh", 0o755));
+    string[3] helper = {
+        "i32 VALUE = 7;",
+        "fn first() i32 { return later(); }",
+        "fn later() i32 { return VALUE; }",
+    };
+    write_lines("std/helper.ft", helper[..]);
+    write_file("std/spare.ft", "fn unused() i32 { return 0; }\n");
+    string[13] lib = {"fort", "--cc", "./cc.sh", "--ar", "./ar.sh", "--lib", "std", "std",
+                      "-o", "std.flib", "--cache-stats", "--cache-dir", "cold"};
+    invoke(lib[..11], null, 0);
+    invoke(lib[..11], null, 0);
+    string own stats = capture.text("out.txt");
+    defer del(stats);
+    assert(str.starts_with(stats, "cache hit library std "));
+    string own manifest = capture.text("std.flib/manifest");
+    defer del(manifest);
+
+    // The comparison visits the full unit even on a warm cache. It writes the artifact
+    // with the same manifest. It must neither report a hit nor create a cold cache.
+    groups g = check(lib[..11], 0, 4, 4, 0, 0);
+    string own warm = capture.text("out.txt");
+    defer del(warm);
+    assert(warm.len == 0);
+    groups fresh = check(lib[..], 0, 4, 4, 0, 0);
+    assert(fresh.helper.functions == 2 && !os.can_access("cold", 0));
+    string own cold = capture.text("out.txt");
+    defer del(cold);
+    assert(cold.len == 0);
+    string own built = capture.text("std.flib/manifest");
+    defer del(built);
+    assert(built == manifest);
+    assert(g.rt.functions == 1 && g.spare.functions == 1);
+    assert(g.helper.functions == 2 && g.helper.calls == 1 && g.helper.unresolved == 0);
+    assert(os.can_access("std.flib/interface.ft", 0));
+    string[5] summaries = {"fort", "--lib", "std", "std", "--emit-summaries"};
+    groups listed = check(summaries[..], 0, 4, 4, 0, 0);
+    assert(listed.helper.calls == 1);
+    string own table = capture.text("out.txt");
+    defer del(table);
+    assert(table == "fort-summaries 1\nlibrary std\n");
+
+    // The interface has no selected definition. An imported constant needs no call.
+    write_file("main.ft", "import std.helper;\nfn main() i32 { return helper.VALUE; }\n");
+    string[7] use = {"fort", "--use", "std=std.flib", "main.ft", "-S", "-o", "-"};
+    groups constant = check(use[..], 0, 1, 1, 0, 0);
+    assert(constant.entry.functions == 1 && constant.helper.functions == 0);
+
+    // An imported declaration does not provide a body for the staged proof.
+    write_file("main.ft", "import std.helper;\nfn main() i32 { return helper.first(); }\n");
+    invoke(use[..], null, 0);
+    groups imported = check(use[..], 1, 1, 1, 1, 0);
+    assert(imported.entry.calls == 1 && imported.entry.unresolved == 1);
+    string[5] object = {"fort", "--use", "std=std.flib", "main.ft", "-c"};
+    groups blocked = check(object[..], 1, 1, 1, 1, 0);
+    assert(blocked.entry.unresolved == 1 && !os.can_access("main.o", 0));
+}
+
+fn unresolved() void {
+    string[3] calls = {
+        "import extern;",
+        "extern fn abs(i32 x) i32;",
+        "fn main() i32 { return abs(1); }",
+    };
+    write_lines("main.ft", calls[..]);
+    string[3] lower = {"fort", "--fir-after=build-mode", "main.ft"};
+    invoke(lower[..], null, 0);
+    groups foreign = check(lower[..], 1, 2, 2, 1, 0);
+    assert(foreign.entry.calls == 1 && foreign.entry.unresolved == 1);
+    string[4] doc = {"fort", "--check", "--json", "main.ft"};
+    groups blocked = check(doc[..], 1, 2, 2, 1, 0);
+    assert(blocked.entry.unresolved == 1);
+
+    write_file("main.ft",
+               "fn apply(fn () i32 f) i32 { return f(); }\nfn main() i32 { return 0; }\n");
+    groups indirect = check(lower[..], 1, 3, 3, 1, 0);
+    assert(indirect.entry.calls == 1 && indirect.entry.unresolved == 1);
+
+    write_file("std/spare.ft", "fn apply(fn () i32 f) i32 { return f(); }\n");
+    string[6] lib = {"fort", "--lib", "std", "std", "-o", "missing.flib"};
+    groups incomplete = check(lib[..], 1, 4, 4, 1, 0);
+    assert(incomplete.spare.unresolved == 1 && incomplete.helper.unresolved == 0);
+    assert(!os.can_access("missing.flib", 0));
+    string[5] surface = {"fort", "--lib", "std", "std", "--emit-interface"};
+    groups hidden = check(surface[..], 1, 4, 4, 1, 0);
+    assert(hidden.spare.calls == 1);
+}
+
+fn main(string@ args) i32 {
+    // A development run can give this binary the arguments of a compiler check.
+    if (args.len > 1) {
+        owner.candidate mut c = owner.candidate{.compare = measure};
+        i32 status = driver.run_with(args, &c);
+        println("selected ", c.selected, " visited ", c.visited, " unresolved ", c.unresolved,
+                " errors ", c.errors);
+        return status;
+    }
+    assert(sys.set_env("FORT_STD_DIR", "std"));
+    assert(os.make_dir("std", 0o700));
+    write_file("std/rt.ft", "fn helper_rt() i32 { return 0; }\n");
+    closure(false);
+    closure(true);
+    println("closure ok");
+    locals();
+    constant_edges();
+    null_tests();
+    field_reads();
+    println("locals ok");
+    runtime();
+    signatures();
+    diagnostic_order();
+    println("runtime ok");
+    libraries();
+    println("libraries ok");
+    unresolved();
+    println("unresolved ok");
+    return 0;
+}

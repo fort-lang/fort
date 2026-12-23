@@ -4,7 +4,7 @@
     "`del` and the two lists of `del` calls in src/fort/check.ft, the mark of an expression in",
     "parentheses (src/fort/parser.ft), which a drop may not carry, the drain that",
     "src/fort/fir_lower.ft writes, the events, the walk and the errors of",
-    "src/fort/fir/release.ft, the bit in a build (src/fort/gen_fir.ft), under --check and under",
+    "src/fort/fir/release.ft, the bit in src/fort/fir/analysis.ft for a build, --check and",
     "--fir, and the option --span-del-report (src/fort/driver.ft). Each row breaks one rule. The",
     "first stage runs the module suites of the checker, the lowering and the bit, which hold the",
     "count and the position of each error and the FIR of each drain. The second runs the driver",
@@ -30,6 +30,7 @@
     "The fail tests 100 to 107 of test/lang/fail/ownership hold the goldens."
   ],
   "sources": [
+    "src/fort/fir/analysis.ft",
     "src/fort/check.ft",
     "src/fort/fir_lower.ft",
     "src/fort/fir/release.ft",
@@ -39,7 +40,7 @@
     "src/fort/check_stmt.ft"
   ],
   "binary": "build/Linux/debug/fort",
-  "build": "sleep 2 && touch src/fort/check.ft src/fort/fir_lower.ft src/fort/fir/release.ft src/fort/gen_fir.ft src/fort/driver.ft src/fort/parser.ft src/fort/check_stmt.ft && cmake --build build/Linux/debug --target fort",
+  "build": "sleep 2 && touch src/fort/fir/analysis.ft src/fort/check.ft src/fort/fir_lower.ft src/fort/fir/release.ft src/fort/gen_fir.ft src/fort/driver.ft src/fort/parser.ft src/fort/check_stmt.ft && cmake --build build/Linux/debug --target fort",
   "stages": [
     {
       "name": "the module suites of the drain",
@@ -204,16 +205,16 @@
     },
     {
       "decision": "D17.9-build",
-      "file": "src/fort/gen_fir.ft",
-      "old": "    if (check.drain_count(ck) > 0) {\n        fp.drops = drops;\n    }",
-      "new": "    if (false) {\n        fp.drops = drops;\n    }",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "    bool draining = check.drain_count(ck) > 0;",
+      "new": "    bool draining = check.drain_count(ck) > 0 && !opts.build;",
       "what": "a build decides no drop"
     },
     {
       "decision": "D17.9-check",
-      "file": "src/fort/driver.ft",
-      "old": "    bool draining = check.drain_count(&an->ck) > 0;",
-      "new": "    bool draining = false;",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "    bool draining = check.drain_count(ck) > 0;",
+      "new": "    bool draining = check.drain_count(ck) > 0 && opts.build;",
       "what": "--check decides no drop"
     },
     {
@@ -246,16 +247,16 @@
     },
     {
       "decision": "D17.9-check-verdict",
-      "file": "src/fort/driver.ft",
-      "old": "        if (release.report(drops, &an->ck, session.diags(s)) > 0) {\n            proved = false;\n        }",
-      "new": "        if (release.report(drops, &an->ck, session.diags(s)) > 0) {\n            proved = proved;\n        }",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "        if (release.report(drops, ck, session.diags(ck->sess)) > 0) {",
+      "new": "        if (release.report(drops, ck, session.diags(ck->sess)) > 0 && opts.build) {",
       "what": "--check reports a drop that is not release-only but keeps its verdict"
     },
     {
       "decision": "D17.9-build-verdict",
-      "file": "src/fort/gen_fir.ft",
-      "old": "        if (release.report(fp.drops, ck, session.diags(g->sess)) > 0) {\n            g->failed = true;\n        }",
-      "new": "        if (release.report(fp.drops, ck, session.diags(g->sess)) > 0) {\n            g->failed = g->failed;\n        }",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "        if (release.report(drops, ck, session.diags(ck->sess)) > 0) {",
+      "new": "        if (release.report(drops, ck, session.diags(ck->sess)) > 0 && !opts.build) {",
       "what": "a build reports a drop that is not release-only but writes its output"
     },
     {
@@ -275,15 +276,15 @@
     {
       "decision": "D17.9-fir",
       "file": "src/fort/driver.ft",
-      "old": "    bool scanning = check.drain_count(&an->ck) > 0;",
-      "new": "    bool scanning = false;",
+      "old": "    bool proved = fir_analysis.run(&an->ck, &an->set, &an->unit, mode, calls);",
+      "new": "    if (opts->fir) {\n        an->ck.drains.len = 0;\n    }\n    bool proved = fir_analysis.run(&an->ck, &an->set, &an->unit, mode, calls);",
       "what": "--fir and --fir-after decide no drop"
     },
     {
       "decision": "D17.9-fir-verdict",
       "file": "src/fort/driver.ft",
-      "old": "        proved = proved && broken == 0;",
-      "new": "        proved = proved || broken == 0;",
+      "old": "    return proved ? EXIT_OK : EXIT_COMPILE_ERROR;",
+      "new": "    if (opts->fir && check.drain_count(&an->ck) > 0) {\n        return EXIT_OK;\n    }\n    return proved ? EXIT_OK : EXIT_COMPILE_ERROR;",
       "what": "--fir reports a drop that is not release-only but writes the FIR"
     },
     {

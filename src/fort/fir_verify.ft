@@ -106,6 +106,7 @@ string V6_REGROW = "a regrow of a span that no move carries";
 string V7_ARGUMENTS = "a call with the wrong count of arguments";
 string V7_ARGUMENT = "an argument does not agree with its parameter";
 string V7_AGGREGATE = "an aggregate argument that is not a place";
+string V7_OVERWRITE = "an overwrite check after the build-mode pass";
 string V7_NO_ENTRY = "a kind with no runtime entry";
 string V7_ENTRY = "a runtime entry that does not fit its kind";
 string V7_REPORTED_COUNT = "the wrong count of reported operands";
@@ -120,15 +121,12 @@ string V13_UNASSIGNED = "a read of a temporary before an assignment of it";
 
 // ---- the runtime entries ---------------------------------------------------------------------
 
-/// The runtime entry of each check kind, as the checker checked it in `std.rt`, in the order of
-/// `fir.check_kind`. An entry that the closure does not hold is null, and V7 reports a `check` or
-/// a `fail` of that kind. The kind `overwrite` has no entry, and `check(overwrite: p)` needs none
-/// at any point (spec/fir.md 10, V7). `excused` marks each kind whose checks the build-mode pass
-/// of the selected mode removes (excuse_mode). Before that pass, V7 accepts a `check` of such a
-/// kind with no fitting entry, because the pass removes it. A `fail` is never excused. After the
-/// pass the verifier runs with no kind excused (unexcused), so a check that the pass keeps needs
-/// its entry.
+/// The checked entries in `std.rt`, in the order of `fir.check_kind`.
+/// Before rewriting, `excused` permits missing entries for checks that the selected mode
+/// removes. Failures always need their entries. After rewriting, no check is excused and
+/// no overwrite check can remain.
 struct runtime {
+    bool rewritten;
     ast.sym*[CHECK_KINDS] entry;
     bool[CHECK_KINDS] excused;
 }
@@ -160,6 +158,7 @@ fn runtime_of(check.checker* ck) runtime {
 /// (fir.term_removable), so that V7 and runtime_holds excuse a missing entry of that kind on a
 /// `check`.
 fn excuse_mode(runtime mut* rt, bool release) void {
+    rt->rewritten = false;
     u64 mut k = 0;
     while (k < CHECK_KINDS) {
         rt->excused[k] = fir.term_removable(cast(k, fir.check_kind), release);
@@ -169,7 +168,7 @@ fn excuse_mode(runtime mut* rt, bool release) void {
 
 /// `rt` with no kind excused: what the verifier reads after the build-mode pass.
 fn unexcused(runtime* rt) runtime {
-    runtime mut out = runtime{};
+    runtime mut out = runtime{.rewritten = true};
     u64 mut k = 0;
     while (k < CHECK_KINDS) {
         out.entry[k] = rt->entry[k];
@@ -185,7 +184,7 @@ fn excuses(runtime* rt, fir.terminator* t) bool {
 }
 
 /// Whether `rt` holds a runtime entry that fits the kind of each `check` and `fail` of `f` that
-/// the build-mode pass keeps. It tests entry_fits for each kind that `rt` does not excuse. A
+/// the build-mode pass keeps. It skips proved guards and checks that the mode removes. A
 /// `check(overwrite: p)` needs no entry. Rule V7 refuses `f` when it does not, and *missing then
 /// gives the first kind with no fitting entry in block order. Only a closure whose `std.rt` is a
 /// stub, as in a test, or comes from an old standard directory lacks one.
@@ -196,7 +195,8 @@ fn runtime_holds(fir.func* f, runtime* rt, fir.check_kind mut* missing) bool {
         fir.term_kind k = bl->term.kind;
         bool reports = k == fir.term_kind.tk_check || k == fir.term_kind.tk_fail;
         fir.check_kind kind = bl->term.check;
-        if (bl->terminated && reports && !excuses(rt, &bl->term)
+        bool removed = !rt->rewritten && fir.proved_guard(&bl->term);
+        if (bl->terminated && reports && !removed && !excuses(rt, &bl->term)
             && !entry_fits(rt, kind, f->tt)) {
             *missing = kind;
             return false;
@@ -206,8 +206,8 @@ fn runtime_holds(fir.func* f, runtime* rt, fir.check_kind mut* missing) bool {
     return true;
 }
 
-/// Whether `rt` holds the runtime entry of `kind` with the parameters that V7 requires: the
-/// operands that fir.check_reported gives, then the file, the line and the column.
+/// The translator calls a noreturn function with the reported operands and the location.
+/// Require the declared types, including the reference marks (spec/toolchain.md 5.1).
 fn entry_fits(runtime* rt, fir.check_kind kind, types.table mut* tt) bool {
     ast.sym* entry = rt->entry[cast(kind, u64)];
     if (entry == null) {
@@ -215,17 +215,21 @@ fn entry_fits(runtime* rt, fir.check_kind kind, types.table mut* tt) bool {
     }
     u32 count = fir.check_reported_count(kind);
     types.node* ft = entry->ty;
-    if (ft->params.len != cast(count, u64) + LOCATION_PARAMS) {
+    u64 file = cast(count, u64);
+    if (!ft->is_noreturn || ft->params.len != file + LOCATION_PARAMS) {
         return false;
     }
     u32 mut k = 0;
     while (k < count) {
-        if (!types_agree(ft->params[cast(k, u64)], fir.check_reported(kind, k, tt))) {
+        if (!types.type_equal(ft->params[cast(k, u64)], fir.check_reported(kind, k, tt))) {
             return false;
         }
         k += 1;
     }
-    return true;
+    types.node* path = ft->params[file];
+    return path->kind == types.type_kind.k_ptr && !path->is_mut && !path->is_own
+        && is_char(path->elem) && is_prim(ft->params[file + 1], prim.prim_kind.prim_u32)
+        && is_prim(ft->params[file + 2], prim.prim_kind.prim_u32);
 }
 
 // ---- agreement and the type classes ------------------------------------------------------
@@ -233,7 +237,7 @@ fn entry_fits(runtime* rt, fir.check_kind kind, types.table mut* tt) bool {
 /// Whether the fort types `a` and `b` agree: they are equal after `mut` and `own` are removed at
 /// every storage level. A function type agrees only with an equal one, because the
 /// marks of its parameters and of its result belong to its identity and to no storage level.
-/// Every rule of this module that compares two types calls this function.
+/// Use this test for operand agreement. Runtime declarations require exact types.
 fn types_agree(types.node* a, types.node* b) bool {
     return types.type_same_shape(a, b);
 }
@@ -1039,32 +1043,24 @@ fn v7_statement(walk mut* w, fir.statement* s, u32 b, u32 i) bool {
     return true;
 }
 
-// V7 for a `check` or a `fail`. The runtime entry of its kind exists. It takes the operands that
-// fir.check_reported gives, then the file, the line and the column. The reported operands agree
-// with those parameters, and a reported operand of an aggregate type, the message of `panic`, is a
-// place, as an aggregate argument of a `call` is: the translator passes its address.
-// A `check` of a kind that `excused` marks needs no fitting entry.
+// Check operand shapes against the kind, even before a proof decides if the entry is needed.
 fn v7_reported(walk mut* w, fir.terminator* t, u32 b, u32 position) bool {
-    if (excuses(w->rt, t) && !entry_fits(w->rt, t->check, w->f->tt)) {
-        // the build-mode pass removes the check, so no call of the entry reaches the module
-        return true;
-    }
-    ast.sym* entry = w->rt->entry[cast(t->check, u64)];
-    if (entry == null) {
-        return fail(w, RULE_V7, V7_NO_ENTRY, b, position);
-    }
-    if (!entry_fits(w->rt, t->check, w->f->tt)) {
-        return fail(w, RULE_V7, V7_ENTRY, b, position);
+    if (w->rt != null && !excuses(w->rt, t)) {
+        if (w->rt->entry[cast(t->check, u64)] == null) {
+            return fail(w, RULE_V7, V7_NO_ENTRY, b, position);
+        }
+        if (!entry_fits(w->rt, t->check, w->f->tt)) {
+            return fail(w, RULE_V7, V7_ENTRY, b, position);
+        }
     }
     u32 count = fir.check_reported_count(t->check);
-    types.node* ft = entry->ty;
     if (t->args_len != count) {
         return fail(w, RULE_V7, V7_REPORTED_COUNT, b, position);
     }
     u32 mut k = 0;
     while (k < count) {
         fir.operand arg = fir.operand_at(w->f, t->args_first + k);
-        types.node* param = ft->params[cast(k, u64)];
+        types.node* param = fir.check_reported(t->check, k, w->f->tt);
         if (!types_agree(param, fir.operand_type(w->f, arg))) {
             return fail(w, RULE_V7, V7_REPORTED, b, position);
         }
@@ -1076,9 +1072,11 @@ fn v7_reported(walk mut* w, fir.terminator* t, u32 b, u32 position) bool {
     return true;
 }
 
-// V7 for a terminator. A `check(overwrite: p)` names no runtime entry, so V7 accepts it in every
-// mode, before and after the build-mode pass (spec/fir.md 10).
+// A proof must remove each overwrite check before translation.
 fn v7_terminator(walk mut* w, fir.terminator* t, u32 b, u32 position) bool {
+    if (t->kind == fir.term_kind.tk_check_overwrite && w->rt != null && w->rt->rewritten) {
+        return fail(w, RULE_V7, V7_OVERWRITE, b, position);
+    }
     if (t->kind == fir.term_kind.tk_check || t->kind == fir.term_kind.tk_fail) {
         return v7_reported(w, t, b, position);
     }
@@ -1526,10 +1524,8 @@ fn test_rule(walk mut* w, u32 rule) bool {
     return true;
 }
 
-/// Tests the rules V1 to V13 on `f` and returns true with the first violation in *out when `f`
-/// breaks one. `rt` gives the runtime entries that V7 reads.
-// The local rules run first, then the flow rules V9, V11, V12 and V13, each group in number
-// order. So a flow rule reads a function that keeps every local rule.
+/// Returns true on the first violation and writes it to `out`.
+/// Pass null for `rt` before proof to defer only the runtime entry checks.
 fn find_violation(fir.func* f, runtime* rt, violation mut* out) bool {
     walk mut w = walk{.f = f, .rt = rt};
     bool mut ok = test_rule(&w, RULE_V1) && test_rule(&w, RULE_V2) && test_rule(&w, RULE_V3)
