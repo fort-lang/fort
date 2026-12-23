@@ -333,6 +333,13 @@ fn a_failed_drain_stops_other_definitions(gen_env.env mut* e) void {
     assert(gen_env.said(e, "'cell_drop' calls the extern 'abs' here"));
 }
 
+// The functions of the stub runtime lower_env.RUNTIME: `fail_overflow`, `fail_shift`,
+// `fail_div_zero`, `fail_div_overflow`, `fail_bounds`, `fail_span`, `fail_null`,
+// `fail_alloc_count`, `fail_enum`, `assert_fail`, `panic`, `str_eq`, `print_i64`, `print_u64`,
+// `print_bool`, `print_char`, `print_ptr`, `print_str`, `print_enum`, `print_f32` and
+// `print_f64`. A change of the stub changes this count.
+u64 STUB_FUNCTIONS = 21;
+
 // A designated literal and a positional one of a struct with seven padding bytes after `a`.
 string[16] LITERALS = {
     "struct pair {\n",
@@ -357,12 +364,15 @@ string[16] LITERALS = {
 // destination with `llvm.memset`, the padding included, and stores the named field alone. A
 // positional literal that a function returns is `aggregate zeroed` too, because no store gave the
 // padding of `_0` a value: the memset comes first and each field follows. A positional literal
-// into a place that holds a value stores each field and writes no memset.
+// into a place that holds a value stores each field and writes no memset. The store through `p`
+// takes a null check, so the module needs the runtime entry `fail_null` of the stub runtime.
 fn a_designated_literal_zeroes_its_padding() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    assert(emit(e, LITERALS[..], false));
-    assert(e->g.lowered == 4);
+    assert(emit(e, LITERALS[..], true));
+    // The translator writes the 4 functions of LITERALS and the 21 of the stub runtime.
+    assert(e->g.functions == 4 + STUB_FUNCTIONS);
+    assert(e->g.lowered == 4 + STUB_FUNCTIONS);
     string text = gen_env.funcs(e);
     string named = definition(text, "named");
     string memset = "call void @llvm.memset.p0.i64(ptr align 8 %ret.sret, i8 0, i64 16, i1 false)";

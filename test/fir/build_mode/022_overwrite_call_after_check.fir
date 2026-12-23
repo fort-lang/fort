@@ -17,12 +17,17 @@
 //|     let _0: i32;
 //|     let _1: sbox mut* own;
 //|     let _2: i32 mut* own;
+//|     let _3: bool;
 //|
 //|     bb0: {
 //|         _1 = alloc<sbox>(const u64 1);
-//|         check(overwrite: (*_1).0) -> bb1 #31:1 s0;
+//|         _3 = eq(copy _1, const null sbox mut* own) #31:1 s0;
+//|         check(copy _3, null, const false) -> bb1 #31:1 s0;
 //|     }
 //|     bb1: {
+//|         check(overwrite: (*_1).0) -> bb2 #31:1 s0;
+//|     }
+//|     bb2: {
 //|         (*_1).0 = call fn main.fill(copy _1) #31:1 s0;
 //|         _2 = move (*_1).0;
 //|         del(move _2);
@@ -50,11 +55,16 @@
 fn main.f() -> i32 {
     let _1: sbox mut* own;
     let _2: i32 mut* own;
+    let _3: bool;
     bb0: {
         _1 = alloc<sbox>(const u64 1);
-        check(overwrite: (*_1).0) -> bb1 #31:1;
+        _3 = eq(copy _1, const null sbox mut* own) #31:1;
+        check(copy _3, null, const false) -> bb1 #31:1;
     }
     bb1: {
+        check(overwrite: (*_1).0) -> bb2 #31:1;
+    }
+    bb2: {
         (*_1).0 = call fn main.fill(copy _1) #31:1;
         _2 = move (*_1).0;
         del(move _2);

@@ -826,12 +826,78 @@ fn end_fresh(fir.operand o, fir_flow.bits mut* fresh) void {
     }
 }
 
+// The items of block `b` of `f` that its null check adds: its test and its terminator, 2 when
+// the block ends in a null check (fir.null_test), and else 0. A null check adds no work: no
+// count of the work takes its test, its terminator, its block or its temporary (D17.11,
+// spec/fir.md 11).
+fn null_items(fir.func* f, u32 b) u64 {
+    fir.place mut p = fir.place{};
+    if (fir.null_test(f, b, &p)) {
+        return 2;
+    }
+    return 0;
+}
+
+/// Whether block `b` of `f` ends in a null check (fir.null_test), and its continuation in *out. A
+/// fixpoint walks the continuation with the block of its check, so the null check adds no walk.
+fn null_continuation(fir.func* f, u32 b, u32 mut* out) bool {
+    fir.place mut p = fir.place{};
+    if (!fir.null_test(f, b, &p)) {
+        return false;
+    }
+    *out = fir.block_at(f, b)->term.target;
+    return true;
+}
+
+/// Whether block `b` of `f` is the continuation of a null check: its one predecessor in `pt` ends
+/// in a null check whose continuation is `b` (null_continuation).
+fn after_null_check(fir.func* f, fir.pred_table* pt, u32 b) bool {
+    u32 mut next = 0;
+    return fir.pred_count(pt, b) == 1 && null_continuation(f, fir.pred_at(pt, b, 0), &next)
+        && next == b;
+}
+
+// Marks in `tests` the temporary of the test of each null check of `f`, and returns the count of
+// the null checks.
+fn mark_null_tests(fir.func* f, fir_flow.bits mut* tests) u64 {
+    u64 mut checks = 0;
+    u32 mut b = 0;
+    while (b < fir.block_count(f)) {
+        if (null_items(f, b) > 0) {
+            checks += 1;
+            fir_flow.bits_set(tests, fir.block_at(f, b)->term.cond.place.local);
+        }
+        b += 1;
+    }
+    return checks;
+}
+
+// Whether `s` is the test of a `check` of the kind `null` (spec/fir.md 8): the one store of a
+// temporary `_f` whose block ends in the null check of fir.null_test, the one definition of the
+// form, with `_f` as its condition. The lowering puts this test before each place through `p`.
+fn is_null_check(survey* c, fir.statement* s) bool {
+    if (s->kind != fir.stmt_kind.st_assign || !is_local(s->place)) {
+        return false;
+    }
+    u32 n = s->place.local;
+    local_info* l = &c->locals[cast(n, u64)];
+    fir.place mut p = fir.place{};
+    return fir.local_at(c->f, n)->kind == fir.local_kind.lk_temp && l->assigns == 1
+        && fir.null_test(c->f, l->def_block, &p)
+        && fir.block_at(c->f, l->def_block)->term.cond.place.local == n;
+}
+
 // The effect of the right side of the statement `s` on the fresh set: each operand that copies
 // or moves a local as a whole, and each `addr` or `slice` that names a place of a local, other
 // than the store of a held address or of the address of a whole store, ends the freshness of that
 // local. Only its check and its stores read such an address, and it is no memory, so no call, no
-// other store and no operand gets its value.
+// other store and no operand gets its value. The test of a `check` of the kind `null` ends no
+// freshness (is_null_check): it is a part of the place through the pointer, which ends none, and
+// its result is a `bool`, which holds no address.
 fn apply_fresh_reads(survey* c, fir.statement* s, fir_flow.bits mut* fresh) void {
+    if (is_null_check(c, s)) {
+        return;
+    }
     fir.operand mut o = fir.operand{};
     u32 mut i = 0;
     while (fir.stmt_reads(c->f, s, i, &o)) {

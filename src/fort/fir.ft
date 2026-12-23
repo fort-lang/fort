@@ -825,6 +825,15 @@ fn operand_at(func* f, u32 i) operand {
     return f->ops.items[cast(i, u64)];
 }
 
+/// Replaces operand `i` of the vector of `f` with `o`. The function panics when `i` is at or past
+/// the count.
+fn operand_set(func mut* f, u32 i, operand o) void {
+    if (cast(i, u64) >= f->ops.len) {
+        panic("fir.operand_set: index out of range");
+    }
+    f->ops.items[cast(i, u64)] = o;
+}
+
 /// Returns operand `i` of `r`. The function panics when `i` is at or past the count.
 fn rvalue_operand(func* f, rvalue r, u32 i) operand {
     if (i >= r.ops_len) {
@@ -1507,6 +1516,7 @@ enum check_kind {
     chk_div_overflow,
     chk_bounds,
     chk_span,
+    chk_null,
     chk_alloc_count,
     chk_overwrite,
     chk_enum,
@@ -1756,6 +1766,34 @@ fn read_term_args(func* f, read_cursor mut* c, terminator* t) void {
     }
 }
 
+/// Whether block `b` of `f` ends in a null check that follows its test: the last statement is
+/// `_f = eq(copy p, const null T)` and the terminator is `check(copy _f, null, c)`. *out is `p`.
+/// The continuation of the check has no other predecessor (V11), so `p` is not null at its start
+/// (spec/fir.md 8). The rule V17 and the work of the proof of D17.11 read this form.
+fn null_test(func* f, u32 b, place mut* out) bool {
+    terminator* t = &block_at(f, b)->term;
+    u32 count = block_statement_count(f, b);
+    if (t->kind != term_kind.tk_check || t->check != check_kind.chk_null || count == 0
+        || t->cond.kind != operand_kind.ok_copy || t->cond.place.base != base_kind.bk_local
+        || t->cond.place.proj_len != 0) {
+        return false;
+    }
+    statement* s = block_statement(f, b, count - 1);
+    if (s->kind != stmt_kind.st_assign || s->value.kind != rvalue_kind.rv_eq
+        || s->place.base != base_kind.bk_local || s->place.proj_len != 0
+        || s->place.local != t->cond.place.local) {
+        return false;
+    }
+    operand tested = rvalue_operand(f, s->value, 0);
+    operand none = rvalue_operand(f, s->value, 1);
+    if (tested.kind != operand_kind.ok_copy || none.kind != operand_kind.ok_const
+        || none.value.kind != const_kind.ck_null) {
+        return false;
+    }
+    *out = tested.place;
+    return true;
+}
+
 /// Whether `t` ends the program: a `fail`, a `trap` or an `unreachable`.
 fn term_is_abort(terminator* t) bool {
     return t->kind == term_kind.tk_fail || t->kind == term_kind.tk_trap
@@ -1764,7 +1802,7 @@ fn term_is_abort(terminator* t) bool {
 
 /// Whether a build mode removes a check of `kind`. Every mode removes `overwrite` when the
 /// emptiness pass proves the check, which fir_passes.build_mode reads (spec/fir.md 11).
-/// `release` removes `overflow` and `shift`. Both modes keep `bounds` and `span`.
+/// `release` removes `overflow` and `shift`. Both modes keep `bounds`, `span` and `null` (D10.6).
 fn term_removable(check_kind kind, bool release) bool {
     switch (kind) {
     case check_kind.chk_overwrite:
@@ -1773,8 +1811,9 @@ fn term_removable(check_kind kind, bool release) bool {
         return release;
     case check_kind.chk_bounds, check_kind.chk_span:
         return false;
-    case check_kind.chk_div_zero, check_kind.chk_div_overflow, check_kind.chk_alloc_count,
-        check_kind.chk_enum, check_kind.chk_user, check_kind.chk_panic:
+    case check_kind.chk_div_zero, check_kind.chk_div_overflow, check_kind.chk_null,
+        check_kind.chk_alloc_count, check_kind.chk_enum, check_kind.chk_user,
+        check_kind.chk_panic:
         return false;
     }
 }
@@ -1801,6 +1840,8 @@ fn check_entry(check_kind kind) string {
         return "fail_bounds";
     case check_kind.chk_span:
         return "fail_span";
+    case check_kind.chk_null:
+        return "fail_null";
     case check_kind.chk_alloc_count:
         return "fail_alloc_count";
     case check_kind.chk_overwrite:
@@ -1818,6 +1859,7 @@ fn check_entry(check_kind kind) string {
 enum reported_form {
     rf_i64,
     rf_u64,
+    rf_bool, // the operation of a `null` check: true for a call
     rf_text, // a `bytes` operand, `char*`
     rf_string, // a place of type `string`, which the call passes as one hidden pointer
 }
@@ -1845,6 +1887,9 @@ fn check_reported_forms(check_kind kind, reported_form mut@ out) u32 {
         out[1] = reported_form.rf_i64;
         out[2] = reported_form.rf_u64;
         return 3;
+    case check_kind.chk_null:
+        out[0] = reported_form.rf_bool;
+        return 1;
     case check_kind.chk_alloc_count:
         out[0] = reported_form.rf_i64;
         return 1;
@@ -1877,6 +1922,8 @@ fn check_reported(check_kind kind, u32 i, types.table mut* tt) types.node* {
         return types.type_prim(tt, prim.prim_kind.prim_i64);
     case reported_form.rf_u64:
         return types.type_prim(tt, prim.prim_kind.prim_u64);
+    case reported_form.rf_bool:
+        return types.type_prim(tt, prim.prim_kind.prim_bool);
     case reported_form.rf_text:
         types.node* ch = types.type_prim(tt, prim.prim_kind.prim_char);
         return types.type_ptr(tt, ch, false, false);
@@ -1970,8 +2017,11 @@ fn block_append(func mut* f, u32 b, statement s) void {
 fn block_insert(func mut* f, u32 b, u32 at, statement s) void {
     block mut* bl = block_mut(f, b);
     u64 before = cast(at, u64);
-    if (before > bl->statements.len || bl->statements.len >= U32_LIMIT) {
+    if (before > bl->statements.len) {
         panic("fir.block_insert: invalid statement position");
+    }
+    if (bl->statements.len >= U32_LIMIT) {
+        panic("fir.block_insert: too many statements");
     }
     statements_reserve(&bl->statements);
     u64 mut i = bl->statements.len;
@@ -1991,6 +2041,31 @@ fn block_set_terminator(func mut* f, u32 b, terminator t) void {
     }
     bl->term = t;
     bl->terminated = true;
+}
+
+/// Moves statements `at` and on of block `b` and its terminator into a new block, and returns the
+/// number of the new block. Block `b` then ends after statement `at - 1` and has no terminator.
+/// The function panics when `at` is past the count of the statements of `b`.
+fn block_split(func mut* f, u32 b, u32 at) u32 {
+    u32 count = block_statement_count(f, b);
+    if (at > count) {
+        panic("fir.block_split: index out of range");
+    }
+    u32 next = block_new(f);
+    u32 mut i = at;
+    while (i < count) {
+        block_append(f, next, *block_statement(f, b, i));
+        i += 1;
+    }
+    block mut* from = block_mut(f, b);
+    from->statements.len = cast(at, u64);
+    terminator t = from->term;
+    bool terminated = from->terminated;
+    from->terminated = false;
+    if (terminated) {
+        block_set_terminator(f, next, t);
+    }
+    return next;
 }
 
 /// Returns statement `i` of block `b`. The function panics when `i` is at or past the count.

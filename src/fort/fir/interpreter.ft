@@ -1795,6 +1795,10 @@ fn assign(machine mut* it, u64 k, fir.statement* s) void {
     if (has_ended(it)) {
         return;
     }
+    if (s->value.kind == fir.rvalue_kind.rv_eq) {
+        // the test of a `check` of the kind `null`: a `bool` keeps no tag (shadow.mark)
+        it->sh.compared = tg;
+    }
     u64 dest = place_address(it, k, s->place, &dt);
     if (!has_ended(it)) {
         store(it, dest, size_of(ty), v);
@@ -2249,6 +2253,24 @@ fn fail_check(machine mut* it, u64 k, fir.terminator* t) void {
     }
 }
 
+// Whether the condition of the `check` `t`, the terminator of the block of frame `k`, is the
+// result of the last statement of that block, an `eq`: `_f = eq(a, b)` and `check(copy _f, ...)`.
+// No item runs between the two, so `sh.compared` holds the tag of the operands of that `eq`. The
+// lowering writes each `check` of the kind `null` in this form (spec/fir.md 8).
+fn follows_its_test(machine* it, u64 k, fir.terminator* t) bool {
+    fir.func* f = it->frames.items[k].f;
+    u32 b = it->frames.items[k].block;
+    u32 n = fir.block_statement_count(f, b);
+    if (n == 0 || t->cond.kind != fir.operand_kind.ok_copy || t->cond.place.proj_len != 0
+        || t->cond.place.base != fir.base_kind.bk_local) {
+        return false;
+    }
+    fir.statement* s = fir.block_statement(f, b, n - 1);
+    return s->kind == fir.stmt_kind.st_assign && s->value.kind == fir.rvalue_kind.rv_eq
+        && s->place.proj_len == 0 && s->place.base == fir.base_kind.bk_local
+        && s->place.local == t->cond.place.local;
+}
+
 // Runs the terminator `t` of frame `k` (spec/fir.md 8).
 fn terminate(machine mut* it, u64 k, fir.terminator* t) void {
     fir.func* f = it->frames.items[k].f;
@@ -2282,6 +2304,9 @@ fn terminate(machine mut* it, u64 k, fir.terminator* t) void {
             return;
         }
         if (failed) {
+            if (t->check == fir.check_kind.chk_null && follows_its_test(it, k, t)) {
+                shadow.fail_null(&it->sh);
+            }
             fail_check(it, k, t);
         } else {
             go(it, k, t->target);

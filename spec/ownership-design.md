@@ -809,8 +809,8 @@ property of the compiler.
   5.1, and 6 items 14 to 22), and each call keeps its contract because the compiler makes its
   arguments. A file name, a type name, the name of an enum member and the text of an `assert` are
   constants with a NUL that the compiler emits, for `fail_overflow`, `fail_shift`, `fail_div_zero`,
-  `fail_div_overflow`, `fail_bounds`, `fail_span`, `fail_alloc_count`, `fail_enum`, `alloc`,
-  `assert_fail` and the table of `print_enum`. The compiler emits no call of `fail_begin`,
+  `fail_div_overflow`, `fail_bounds`, `fail_span`, `fail_null`, `fail_alloc_count`, `fail_enum`,
+  `alloc`, `assert_fail` and the table of `print_enum`. The compiler emits no call of `fail_begin`,
   `fail_runtime` or `fail_overwrite`: `std.rt` calls the first two with the file name that it got,
   and two tests of `test/lang/run`, trusted modules, call the third by name. `panic` takes the
   `string` of its message and a file name of that kind. `str_eq` takes the `.ptr` and the `.len` of

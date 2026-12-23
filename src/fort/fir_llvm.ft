@@ -78,7 +78,7 @@ struct overflow_note {
 }
 
 /// The translator of one function. `cont_of[b]` is one more than the number of the block whose
-/// overflow check continues at `b`, and 0 when no such check exists. `pending` is the note that
+/// check continues at `b`, and 0 when no such check exists. `pending` is the note that
 /// the first assignment of the block being translated may reuse. `fail_label[b]` is the label of
 /// the failure block that block `b` makes, and 0 when `b` makes none.
 struct translator {
@@ -259,7 +259,7 @@ fn open(gen.emitter mut* g, fir.func* f) translator {
 }
 
 // Fills the tables of the translator of `f` that open makes: the storage of each local, the
-// continuation of each overflow check, and the failure label of each block. The result of open is
+// continuation of each check, and the failure label of each block. The result of open is
 // no local owner here.
 fn fill_tables(fir.func* f, local_state mut@ locals, u32 mut@ cont_of, u64 mut@ fail_label) void {
     u64 n = locals.len;
@@ -281,7 +281,7 @@ fn fill_tables(fir.func* f, local_state mut@ locals, u32 mut@ cont_of, u64 mut@ 
     while (b < fir.block_count(f)) {
         fir.block* bl = fir.block_at(f, b);
         bool check = bl->terminated && bl->term.kind == fir.term_kind.tk_check;
-        if (check && bl->term.check == fir.check_kind.chk_overflow) {
+        if (check) {
             cont_of[cast(bl->term.target, u64)] = b + 1;
         }
         b += 1;
@@ -1253,19 +1253,32 @@ fn slice_ptr_into(translator mut* t, fir.rvalue r, fir.place dst) void {
 }
 
 // Follow whole pointer copies to an address of a distinct local alloca. Other statements must
-// leave the pointer slot intact. Each step stays in this block and precedes the read it proves.
+// leave the pointer slot intact. A null check writes only its flag. V11 gives its continuation
+// one predecessor. Count the test against the same scan limit as a copy.
 fn distinct_indirect_source(translator* t, fir.place p) bool {
     if (p.base != fir.base_kind.bk_local || p.proj_len != 1 ||
         fir.place_projection(t->f, p, 0).kind != fir.proj_kind.pj_deref) {
         return false;
     }
     u32 mut n = p.local;
+    u32 mut b = t->block;
     u32 mut i = t->statement;
     u32 mut steps = 0;
-    while (i > 0 && steps < MOVE_SCAN_LIMIT) {
+    while (steps < MOVE_SCAN_LIMIT) {
+        if (i == 0) {
+            u32 from = t->cont_of[cast(b, u64)];
+            fir.place mut tested = {};
+            if (from == 0 || b == 0 || !fir.null_test(t->f, from - 1, &tested)) {
+                return false;
+            }
+            b = from - 1;
+            i = fir.block_statement_count(t->f, b) - 1;
+            steps += 1;
+            continue;
+        }
         i -= 1;
         steps += 1;
-        fir.statement* s = fir.block_statement(t->f, t->block, i);
+        fir.statement* s = fir.block_statement(t->f, b, i);
         if (s->kind == fir.stmt_kind.st_live || s->kind == fir.stmt_kind.st_dead) {
             if (s->local == n) {
                 return false;
@@ -1481,7 +1494,7 @@ fn begin_block(translator mut* t, u32 b) void {
     t->block = b;
     t->pending = overflow_note{};
     u32 from = t->cont_of[cast(b, u64)];
-    if (from == 0) {
+    if (from == 0 || fir.block_at(t->f, from - 1)->term.check != fir.check_kind.chk_overflow) {
         return;
     }
     overflow_note* n = &t->notes[cast(from - 1, u64)];
@@ -1559,6 +1572,8 @@ fn entry_of(fir.check_kind kind) runtime_sig.rt_entry {
         return runtime_sig.rt_entry.rt_fail_bounds;
     case fir.check_kind.chk_span:
         return runtime_sig.rt_entry.rt_fail_span;
+    case fir.check_kind.chk_null:
+        return runtime_sig.rt_entry.rt_fail_null;
     case fir.check_kind.chk_alloc_count:
         return runtime_sig.rt_entry.rt_fail_alloc_count;
     case fir.check_kind.chk_overwrite:
@@ -1587,7 +1602,8 @@ fn add_reported(translator mut* t, fir.terminator* term, gen.gen_args mut* args)
             }
             gen.gen_args_add(args, h.addr);
         } else {
-            gen.gen_args_add(args, operand_value(t, o));
+            // a narrow operand, the `bool` of `fail_null`, carries its attribute (item 8)
+            gen.gen_args_add_ext(args, operand_value(t, o), gen.gen_ext_attr(ty));
         }
         k += 1;
     }

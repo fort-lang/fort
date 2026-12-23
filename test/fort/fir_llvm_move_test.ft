@@ -166,7 +166,7 @@ fn a_move_into_its_own_place_keeps_the_value() void {
 fn a_move_through_two_pointers() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[13] want = {
+    string[19] want = {
         "entry:",
         "  %h.0 = alloca ptr, align 8",
         "  %g.1 = alloca ptr, align 8",
@@ -174,12 +174,18 @@ fn a_move_through_two_pointers() void {
         "  store ptr %h.in, ptr %h.0, align 8",
         "  store ptr %g.in, ptr %g.1, align 8",
         "  %t0 = load ptr, ptr %h.0, align 8",
-        "  %t1 = load ptr, ptr %g.1, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t1, \\",
-        "i64 16, i1 false)",
-        "  call void @llvm.memset.p0.i64(ptr align 8 %t1, i8 0, i64 16, i1 false)",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t0, ptr align 8 %tmp0, \\",
-        "i64 16, i1 false)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %h.0, align 8",
+        "  %t3 = load ptr, ptr %g.1, align 8",
+        "  %t4 = icmp eq ptr %t3, null",
+        "",
+        "L2:",
+        "  %t5 = load ptr, ptr %g.1, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t5, i64 16, i1 false)",
+        "  call void @llvm.memset.p0.i64(ptr align 8 %t5, i8 0, i64 16, i1 false)",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t2, ptr align 8 %tmp0, i64 16, i1 false)",
     };
     llvm_env.expect(e, llvm_env.lowered(e, MOVES[..], "mh", pass_env.CHECKED), want[..]);
 }
@@ -208,13 +214,17 @@ fn a_cast_of_a_move() void {
 fn a_copy_through_a_pointer_into_the_result() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[6] want = {
+    string[10] want = {
         "entry:",
         "  %p.0 = alloca ptr, align 8",
         "  store ptr %p.in, ptr %p.0, align 8",
         "  %t0 = load ptr, ptr %p.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %ret.sret, ptr align 8 %t0, \\",
-        "i64 16, i1 false)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %p.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %ret.sret, ptr align 8 %t2, i64 16, \\",
+        "i1 false)",
     };
     llvm_env.expect(e, llvm_env.lowered(e, MOVES[..], "swap", pass_env.CHECKED), want[..]);
 }
@@ -246,15 +256,19 @@ fn a_delete_frees_and_zeroes() void {
     };
     llvm_env.expect(e, llvm_env.lowered(e, MOVES[..], "ds", pass_env.CHECKED), ds[..]);
     // a field reached through a pointer is zeroed at the address that the load read
-    string[8] df = {
+    string[12] df = {
         "entry:",
         "  %h.0 = alloca ptr, align 8",
         "  store ptr %h.in, ptr %h.0, align 8",
         "  %t0 = load ptr, ptr %h.0, align 8",
-        "  %t1 = getelementptr inbounds %struct.main.holder, ptr %t0, i32 0, i32 0",
-        "  %t2 = load ptr, ptr %t1, align 8",
-        "  call void @\"std.rt.release\"(ptr %t2, ptr @.file.0, i32 30, i32 5)",
-        "  store ptr null, ptr %t1, align 8",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %h.0, align 8",
+        "  %t3 = getelementptr inbounds %struct.main.holder, ptr %t2, i32 0, i32 0",
+        "  %t4 = load ptr, ptr %t3, align 8",
+        "  call void @\"std.rt.release\"(ptr %t4, ptr @.file.0, i32 30, i32 5)",
+        "  store ptr null, ptr %t3, align 8",
     };
     llvm_env.expect(e, llvm_env.lowered(e, MOVES[..], "df", pass_env.CHECKED), df[..]);
 }

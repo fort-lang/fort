@@ -302,7 +302,8 @@ place lends it (D17.4).
   hi)` of a fixed array gives a `mut` span. `mut` appears only on a slice of a fixed-array
   place. A slice of a span place or a `string` place keeps the `mut` of that place, and a
   `string` place gives a `string`.
-- `slice_ptr(a, lo, hi)`: the span `a[lo..hi]` of the pointer `a`, with no check (D6.9).
+- `slice_ptr(a, lo, hi)`: the span `a[lo..hi]` of the pointer `a`, with no check of the bounds
+  (D6.9). The `check` of the kind `null` of `a` stands before it (section 8).
 - `alloc<T>(n)`: `std.rt.alloc` of `n` elements of `T`, where `n` has type `u64`; `T mut* own`
   (item 17). `T` is neither `void` nor a span (D10.2).
 - `regrow<T>(s, n)`: new storage of `n` elements of `T` that takes the elements of the span `s`
@@ -429,7 +430,7 @@ Rules:
   Those reads are uses. A `return` reads `_0` unless `_0` is `void`. The reads come
   in evaluation order, each index local before its place, and the pointers of a destination come
   after the right side, where the translator computes that address (12.5). A `move` and a `del`
-  empty the place after the read (section 6). Rules V12 and V13 test these reads.
+  empty the place after the read (section 6). Rules V12 to V15 test these reads.
 
 ## 8. Terminators
 
@@ -474,11 +475,22 @@ adds from the location of the terminator (D11.4). The lowering computes the cond
 
 A `check` of the kind `null` stands before each evaluation of a place that goes through a pointer,
 and before each call through a function value (D10.5, D10.6). An `addr` and a `slice` of such a
-place take it too, also when they read no storage. Its condition is `eq` of the pointer against
-`null`. The entry `fail_null` writes `null dereference` for a place and `null call` for a call
-(D11.4). An `index` on a span or a `string` takes no `check` of this kind: a header whose pointer is
-`null` is the zero value, whose length is 0, so its `bounds` check fails. A `del` of `null` takes
-none, because it has no effect (D17.9).
+place take it too, also when they read no storage. A `slice_ptr` takes it on its pointer, for an
+empty range too, because its span names the storage behind the pointer (D10.6). Its condition is
+`eq` of the pointer against `null`. The entry `fail_null` writes `null dereference` for a place and
+`null call` for a call (D11.4). An `index` on a span or a `string` takes no `check` of this kind: a
+header whose pointer is `null` is the zero value, whose length is 0, so its `bounds` check fails. A
+`del` of `null` takes none, because it has no effect (D17.9). A `del` of a place that goes through
+a pointer takes the check of that pointer, as each evaluation of such a place does.
+
+The test and its check have one form. The last statement of the block is
+`_f = eq(copy p, const null T)`, where `_f` is a temporary and `p` is the place of the pointer or
+of the function value, of type `T`. The terminator of the block is
+`check(copy _f, null, const false) -> bb` for a pointer and `check(copy _f, null, const true) -> bb`
+for a function value. Both stand at one location: the `*` or the `->` of a dereference, the `[` of
+a span of a pointer, and the `(` of a call. Rule V17 checks this form (section 10). The interpreter
+uses it to detect `use after move`. The lowering first stores a constant pointer or function value
+in a temporary. Thus `p` is always a place.
 
 Each `check` terminator carries a `proved_safe` flag (default false). The FIR ownership pass sets
 `proved_safe` on `null` checks proved `NonNull` (D10.5), and the FIR bounds pass sets `proved_safe`
@@ -618,11 +630,46 @@ If a later call argument emits setup before the call, hold the pending callee op
 earlier arguments before that setup. Hold copies and moves in source order. A constant
 assignment to a fixed temporary does not require an earlier operand to be held.
 
+A null check can lose its fact before the item that uses its place (rule V17, section 10): a later
+part of the source statement calls a function, or a `move` operand empties the place. The lowering
+keeps no list of those cases. After it lowers a function, it asks V17 for each use with no fact
+(`repair_null_checks` and `fir_verify.null_sites_of`). One walk of V17 finds them all: after such a
+use, the walk goes on as if a check stood there. The repair has two steps, and V17 walks the
+function once before each:
+
+- The lowering splits each item with a use and with a `move` operand before an operand that reads
+  a place in reach of a writer. Only such an item ends a fact inside it before a use. The item
+  becomes one assignment for each such operand, in the order of evaluation, and then the item,
+  which reads their temporaries: `_t = copy p` with the lent type of `p`, or `_t = move q`, as the
+  materialization rule writes them. The callee of a call through a value comes first, then the
+  operands from left to right (D6.3). A constant and a temporary of fixed storage stay in the
+  item. A terminator and a `del` end no fact before their uses. A call, an `alloc` and a `regrow`
+  end facts after their operands, and the lowering holds the address of a destination through a
+  pointer before each right side that contains a writer.
+- The lowering writes a null check of the place of each use with no fact right before its item,
+  in the order of the uses, the last item first. Each check takes the location of the check that
+  the lowering wrote for the same place and the same source statement.
+
+After the first step, no use in an item comes after a `move`, so a fact that holds at the start
+of an item holds at each use in it, and the second step leaves no use with no fact. So in
+`take(move(n->next), n->next->value)` the read of `n->next->value` goes into its own assignment
+after `_t = move n->next`, and the null check of `n->next` before it finds the null that the
+`move` left. The ownership pass rejects a definite null use (D10.5, D17.21). For an unknown
+pointer, a null value at run time causes the error `null dereference` (D10.6). In
+`take(move(t->child->next), t->child->value)` the read of `t->child->value` takes a check of
+`t->child` again after the `move`, and it finds the pointer that the `move` left.
+
 - **A folded constant**: `const`.
 - **A name**: the place `_n` or `global m.NAME`; a function name is `const fn m.f`.
 - **`a.f`, `p->f`, `s.len`, `s.ptr`**: the projections `.k` and `(*p).k`. The checker folds
   `.len` of a fixed array.
-- **`*p`**: `(*_p)`, where `_p` holds the value of `p`.
+- **`*p`**: `_f = eq(copy _p, const null T)` and `check(copy _f, null, const false) -> bb`, then
+  the place `(*_p)` in `bb`, where `_p` holds the value of `p` (section 8, D10.6). `_p` is the
+  place of `p` when `p` designates storage, and a temporary when `p` is an operation or a folded
+  constant. The check stands at the `*`, and the check of `p->f` at the `->`. Each dereference of a
+  place takes its own check, so `**pp` takes two. The check stands where D6.3 evaluates the
+  place: for the target of an assignment before the right side, and for `a` of `a[i]` before `i`. A
+  compound assignment evaluates its place once and takes one check (D6.3).
 - **`&lv`**: `addr(p)`.
 - **`a[i]`**: `_i = cast<u64>(i)`, where the cast sign-extends a signed index, so that a negative
   index fails the one unsigned compare (D6.8); `_f = ge(copy _i, len)`; `check(copy _f, bounds,
@@ -635,8 +682,10 @@ assignment to a fixed temporary does not require an earlier operand to be held.
   cast<u64>(hi)` as for an index, with `0` and the length for an absent bound; `_f = or(gt(copy
   _lo, copy _hi), gt(copy _hi, len))`; `check(copy _f, span, cast<i64>(copy _lo), cast<i64>(copy
   _hi), len)`; then `slice(a, copy _lo, copy _hi)` into the destination (item 16). When a bound
-  contains a writer, the place of `a` is held as for an index (D6.3). On a pointer:
-  `slice_ptr(a, lo, hi)` with no check (D6.9). A stored span or `string` header is read after
+  contains a writer, the place of `a` is held as for an index (D6.3). On a pointer: the value of
+  `a` goes into a temporary `_a`, the bounds follow, then `_f = eq(copy _a, const null T)` and
+  `check(copy _f, null, const false) -> bb` at the `[`, then `slice_ptr(copy _a, lo, hi)` in `bb`,
+  with no check of the bounds (D6.9, D10.6). A stored span or `string` header is read after
   the explicit bounds. An absent upper bound uses the length from that read (D6.3).
 - **`-x`**: `sub(const 0, x)` with the overflow check for an integer; `fneg(x)` for a float.
   `!x` and `~x`: `not`.
@@ -676,12 +725,17 @@ assignment to a fixed temporary does not require an earlier operand to be held.
   unsigned type. Then `_p = regrow<T>(move _s, copy _c)`, `_u = cast<u64>(copy _c)` for a signed
   count, and `dst = aggregate T mut@ own(move _p, copy _u)`. The lowering adds no `check`. Each
   statement carries the location of the name `regrow`, which a runtime error reports (D11.4).
-- **A call**: the callee first when it is a value (D6.3), then each argument left to right into
-  an operand under the materialization rule, then `call`. An owning value in a temporary enters
-  an `own` parameter as `move _t`; an owning place enters a parameter that does not own as `copy
-  p` (D17.4, D17.5). An argument of an aggregate type is always a place: a string constant or a
-  literal goes into a temporary first (D19.3, rule V7). A `noreturn` callee ends the block with
-  `trap` after the call. The lowerer records source argument locations for proof diagnostics.
+- **A call**: the callee first when it is a value (D6.3), then each argument left to right into an
+  operand under the materialization rule, then `call`. A callee that is a value takes `_f =
+  eq(copy c, const null T)` and `check(copy _f, null, const true) -> bb` at the `(`, after the
+  arguments and right before the `call` (section 8, D10.5). So each argument runs before the error
+  `null call`. A module constant that holds a function is `global m.NAME`, a value, and takes the
+  check. A callee that the lowering holds in a temporary is tested there. An owning value in a
+  temporary enters an `own` parameter as `move _t`; an owning place enters a parameter that does
+  not own as `copy p` (D17.4, D17.5). An argument of an aggregate type is always a place: a string
+  constant or a literal goes into a temporary first (D19.3, rule V7). A `noreturn` callee ends the
+  block with `trap` after the call. The lowerer records source argument locations for proof
+  diagnostics.
 - **`move(lv)`**: the operand `move p`.
 - **`del(e)`**: `del(move p)` for a place (`ANN_LVALUE`); for an rvalue, `_t = e` then
   `del(move _t)`. When the lowering of `e` already put the owning value in a temporary, that
@@ -930,6 +984,10 @@ locals and assigned aggregate results at each join. The entry starts empty. Othe
 full. A block with no path from the entry cannot remove a fact. The dataflow follows all edges,
 including those that V9 prunes on a constant `switch`.
 
+For V12 to V15, the verifier needs a bit at block entry only for a local that some block
+reads before it sets or clears that bit. The verifier checks other reads from the effects
+in the same block.
+
 V9 closes the termination gap of section 1. The direct path wrote `unreachable` at the end of a
 body because `check_terminates` said that the body terminates, and the translator writes the
 `unreachable` that the lowering puts there for the same reason. With V9, a disagreement is an
@@ -943,6 +1001,53 @@ it. The implementation must measure V9 over the corpus before it trusts the rule
 
 Use the checked declaration in `std/rt.ft` as the source of the fort type of each
 runtime call (open question 2).
+
+**V17: the null rule.** A null check comes before each use of a pointer or of a function value
+that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
+
+- **The uses.** Three forms need a fact. Each `deref` projection of a place that an item
+  evaluates needs the fact of the place before that projection: the pointer that it reads. An
+  item evaluates the place of each `copy` and `move` operand, of an `addr`, of a `slice`, of the
+  destination of an assignment, of a `del` and of `check(overwrite: p)`. The callee of a `call`
+  through a value needs the fact of its place. The first operand of `slice_ptr` needs the fact of
+  its place. A `field` projection reads no pointer. An `index` projection on a span or a `string`
+  needs none, because its `bounds` check fails for a null header (section 8). A `regrow` needs
+  none for the pointer of its span either: a null header has the length 0, and the entry
+  `std.rt.regrow` takes it as no storage (D12.2).
+- **The fact.** A block gives the fact of the place `p` at its end when its last statement is
+  `_f = eq(copy p, const null T)`, where `_f` is a whole local, and its terminator is
+  `check(copy _f, null, c)`. The continuation of a `check` has one predecessor (V11), so `p` is
+  not null there. `c` is `const true` when `p` has a function type and `const false` for each
+  other type. A check of this form with another `c` is a violation: it would report the wrong
+  operation. A use needs the fact of the same place: the same base and the same projections.
+- **The end of a fact.** A write to fixed storage of a local, a part of the local included, ends
+  each fact whose place reads that local as its base or as an index. A `move` operand and a `del`
+  write their place, and `live` and `dead` of a local end each fact that reads it. A fact is
+  loose when its place designates no fixed storage, as a place of a global and a place behind a
+  pointer do, or when it reads a local whose address an `addr` or a `slice` of a fixed array
+  takes. A call, an `alloc`, a `regrow`, a `del`, a write to a place
+  that designates no fixed storage, and a write to a local whose address the function takes end
+  each loose fact: a callee or a pointer can reach that storage.
+- **The values that are never null.** Two values need no fact. The first is a temporary whose
+  address no statement takes and whose each assignment is `_n = addr(p)`: the address of a place
+  is not null, and the evaluation of `p` took its own checks. The second is a callee `const fn
+  m.f`. The list has no other member: a parameter, a named local, a global and the result of an
+  `alloc` take the check. A constant `null T` or `zero T` as the callee of a call through a
+  value or as the pointer of `slice_ptr` is a violation.
+- **The dataflow.** The verifier tests V17 with a forward dataflow over the blocks: the set of
+  facts, joined by intersection. `bb0` starts with the empty set and every other block with the
+  set of all facts, so a block that no edge reaches passes, as in V13. V17 follows every edge.
+- **The texts that the rule skips.** The rule holds for each function that the lowering made, in
+  each build, before and after each rewriting pass. A FIR text that a module test of the
+  compiler parses skips it when the test says so (`runtime.null_exempt`): those texts test
+  another rule and carry no null checks. A FIR test of `test/fir` with the pass `verify` takes
+  the rule.
+
+The verifier reports `a deref with no null check of its pointer before it`, `a call of a value
+with no null check of it before it`, `a slice_ptr with no null check of its pointer before it` or
+`a null check that reports the other operation`. V17 checks the lowering before any proof can
+remove a check. If a pass replaces a proved check with `goto`, verification after that pass needs
+the proof of the same fact. An unproved check must stay in both build modes (D10.6).
 
 ## 11. Passes
 
@@ -1277,9 +1382,11 @@ order of `toolchain.md` 6 item 22.
   starts no live allocation of `calloc` is a fault, because C defines no result for it.
 - A run ends with the return of the function that it runs, an `exit`, an `abort`, a `trap`, an
   `outside`, or a fault: an operation for which the interpreter has no storage, such as a load
-  through null or outside each range that the run holds. In the end state a load through null
-  fails its `check` of the kind `null` (section 8), and a load or a store in the storage of a
-  frame that ended has a result of D10.9. Later changes of the interpreter implement those two.
+  through null or outside each range that the run holds. A load through null in a function that
+  the lowering made fails its `check` of the kind `null` first (section 8): the run writes the line
+  of `fail_null` and ends with `abort`, as the compiled program does. A load through null in a FIR
+  text with no such check is still a fault. In the end state a load or a store in the storage of a
+  frame that ended has a result of D10.9. A later change of the interpreter implements that.
 - The shadow state `fir.shadow` (`src/fort/fir/shadow.ft`) observes each run and changes none of its
   outcome. It tracks owner slots and the source of each view. The event kinds are
   `overwrite`, `leak`, `leak at exit`, `double release`, `invalid release`, `use after release`,
@@ -1301,9 +1408,14 @@ order of `toolchain.md` 6 item 22.
   stands in an allocation with the plain form. A run gives each of the two lines once at most, the
   line of a cycle last. A `leak` stands at the item where the owner count became 0, and an
   event inside the `std.rt.release` of a `del` stands at the `del`. A `use after scope` of a frame
-  that returned stands before the fault that ends the run, and a `use after move` before the
-  fault `null dereference`. A `double release` and an `invalid release` stand before the runtime
-  error `invalid release`, which ends the run with `abort`. A `use after release` ends no run.
+  that returned stands before the fault that ends the run. A `use after move` stands at the `check`
+  of the kind `null` that fails on the null that a vacated slot gave, before the line `null
+  dereference` or `null call` of the runtime entry. The run reads the tag of the pointer at the
+  test of the check, so it reports the event only for a check whose condition is the result of the
+  last statement of its block, an `eq` (section 8). A load through such a null with no check
+  before it reports the event before its fault. A `double release` and an `invalid release` stand
+  before the runtime error `invalid release`, which ends the run with `abort`. A `use after
+  release` ends no run.
 
 `fort --fir-run` runs a program with it, and the pass `run` of a FIR test runs a function or a
 program (`toolchain.md` 1, 16.3). `fort --fir-run --fir-events` writes the events to stderr after
@@ -1363,7 +1475,9 @@ does not read the tree and it does not read the build mode.
   The translator writes a reused slot early only when it proves both conditions.
   The source cannot overlap the slot. The remaining argument evaluation cannot observe the slot.
   A whole move from distinct fixed local storage gives the first proof.
-  An indirect move can also give that proof from a local address and copy chain in the same block.
+  An indirect move can also give that proof from a local address and a chain of pointer copies.
+  The translator can follow that chain back across a null check of section 8. The check writes
+  only its Boolean flag. Its continuation has one predecessor (V11).
   The translator checks the setup and call operands for reads through aliases.
   Pure scalar operations use the same check on their operands.
   It can follow a forward check when V11 gives its continuation one predecessor.
@@ -1629,6 +1743,8 @@ fn main.f(_1 (c): bool) -> i32 {
     let _0: i32;
     let _2 (p): i32 mut* own #2:18;
     let _3: i32 mut* own #2:22;           // the value of new(i32)
+    let _4: bool #7:5;                    // the null test of *p = 7
+    let _5: bool #8:12;                   // the null test of return *p
 
     bb0: {
         _2 = const zero i32 mut* own #2:18 s0;
@@ -1647,7 +1763,15 @@ fn main.f(_1 (c): bool) -> i32 {
         return #5:9 s4;
     }
     bb3: {
+        _4 = eq(copy _2, const null i32 mut* own) #7:5 s6;
+        check(copy _4, null, const false) -> bb4 #7:5 s6;
+    }
+    bb4: {
         (*_2) = const i32 7 #7:8 s6;
+        _5 = eq(copy _2, const null i32 mut* own) #8:12 s7;
+        check(copy _5, null, const false) -> bb5 #8:12 s7;
+    }
+    bb5: {
         _0 = copy (*_2) #8:12 s7;
         del(move _2) #3:11 exit 8:5 s8;
         dead(_2) #8:5 s7;
@@ -1664,8 +1788,10 @@ read only by `s1`. In every build mode, the ownership pass proves the check: the
 zeroes `_2`, and no operation changes `_2` before the check. The
 build-mode pass then turns the `check` into `goto bb1` (section 11). It folds `_3 =
 alloc<i32>(const u64 1)` and `_2 = move _3` into `_2 = alloc<i32>(const u64 1)`, at the location
-of the `alloc`, and merges `bb1` into `bb0`, so `bb2` and `bb3` become `bb1` and `bb2`. After the
-fold no statement names `_3`, so `_3` gets no storage (12.1).
+of the `alloc`, and merges `bb1` into `bb0`, so `bb2` to `bb5` become `bb1` to `bb4`. After the
+fold no statement names `_3`, so `_3` gets no storage (12.1). Each `*p` takes its own `check` of
+the kind `null` at the `*` (section 8). The ownership pass can prove both from the allocation.
+The build-mode pass removes each proved check in both modes (section 11).
 
 ## 14. Flow analyses on FIR
 
