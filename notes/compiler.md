@@ -1634,6 +1634,11 @@ came here.
   or deletion of a named local owner or parameter. A whole store ends that state.
   For a constant switch, `fir.owner.keep_selected` keeps only the edge that V9 selects
   in the candidate's predecessor table. A dynamic null test keeps both paths.
+  A constant failed assertion contributes no successor. A dynamic assertion can succeed.
+  The lowering sets `statement.drain` on the initial move of an lvalue and on the final
+  release of `del(s, d)`. Preserve both marks through block copies and merges.
+  The final release alone has the same operands as `del(s)`. The candidate needs the mark
+  to distinguish these operations (`test/fort/fir_lower_own_test.ft`).
   A missing body, an unresolved call or a failed check stops this run before output
   (`test/fort/fir_analysis_test.ft`).
   The candidate also runs `fir.bounds.prove` on each verified body before `runtime_holds`.
