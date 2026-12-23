@@ -405,16 +405,18 @@ fn transfer(walk mut* w, u32 b, slots.fact@ input) void {
     }
     fir.func* f = w->f;
     u32 count = fir.block_statement_count(f, b);
+    fir.terminator* t = &fir.block_at(f, b)->term;
     for (u32 mut i = 0; i < count; i++) {
         w->site = slots.event{.block = b, .index = i, .present = true};
         fir.statement* s = fir.block_statement(f, b, i);
         switch (s->kind) {
-        case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
-            slots.target d = w->layout->locals[cast(s->local, u64)];
-            if (s->kind == fir.stmt_kind.st_dead) {
+        case fir.stmt_kind.st_live:
+            // The entry stores zero once. A loop can reach this declaration again.
+        case fir.stmt_kind.st_dead:
+            if (!fir.term_is_abort(t)) {
+                slots.target d = w->layout->locals[cast(s->local, u64)];
                 check_empty(w, d, fir.place_local(s->local), issue_kind.ik_exit);
             }
-            replace(w, d, slots.zero());
         case fir.stmt_kind.st_del:
             slots.fact[1] mut value = {};
             load(w, fir.operand_move(s->place), value[..], true, true);
@@ -424,7 +426,6 @@ fn transfer(walk mut* w, u32 b, slots.fact@ input) void {
         }
     }
     w->site = slots.event{.block = b, .index = count};
-    fir.terminator* t = &fir.block_at(f, b)->term;
     fir.operand mut o = fir.operand{};
     for (u32 mut i = 0; place.find_operand(f, t, i, &o); i++) {
         load(w, o, w->state[..0], false, false);
