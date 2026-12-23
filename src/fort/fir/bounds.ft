@@ -42,6 +42,14 @@ struct local {
     u64 version;
     value result;
     test predicate;
+    bool has_unsigned;
+    value original;
+}
+
+struct pair {
+    u32 left;
+    u32 right;
+    u64 slot;
 }
 
 struct input {
@@ -60,6 +68,8 @@ struct state {
     u64 rows;
     u64 columns;
     u64 slots;
+    pair[INDICES] pairs;
+    u64 count;
     iv.range mut@ limits;
     iv.range mut@ facts;
     iv.range mut@ saved;
@@ -148,6 +158,11 @@ fn init(state mut* s) void {
             }
         }
     }
+    // Each control pair uses one slot. All possible differences of 64-bit
+    // operands fit between -2^65 and 2^65. Unused slots stay at these limits.
+    for (u64 mut i = s->slots + s->rows * s->columns + 1; i < s->limits.len; i++) {
+        s->limits[i] = iv.closed(iv.number{-2, 0}, iv.number{2, 0});
+    }
     for (u32 mut b = 0; b < fir.block_count(s->f); b++) {
         fir.terminator* t = &fir.block_at(s->f, b)->term;
         u32 mut to = 0;
@@ -172,7 +187,7 @@ fn point(u64 n) value {
 
 fn unknown(prim.prim_kind kind) value {
     if (kind == prim.prim_kind.prim_void) {
-        return value{.span = iv.range{iv.number{-1, 0}, iv.number{1, 0}}};
+        return value{.span = iv.closed(iv.number{-1, 0}, iv.number{1, 0})};
     }
     return value{.span = iv.limits(kind)};
 }
@@ -202,6 +217,11 @@ fn read(state* s, u32 id) value {
         x.base = id;
         x.version = recent ? v->version : 0;
         x.offset = iv.number{};
+    } else {
+        u64 slot = s->locals[cast(x.base, u64)].slot;
+        if (slot != 0) {
+            x.span = iv.intersect(x.span, iv.sum(s->facts[slot], iv.point(x.offset)));
+        }
     }
     return x;
 }
@@ -249,6 +269,24 @@ fn negate(iv.range x) iv.range {
     return iv.difference(iv.range{}, x);
 }
 
+// Allocate keys on demand. Once assigned, a key keeps the same two controls
+// through all visits. Earlier inputs already hold the unconstrained difference.
+fn pair_slot(state mut* s, u32 left, u32 right) u64 {
+    for (u64 mut i = 0; i < s->count; i++) {
+        pair p = s->pairs[i];
+        if (p.left == left && p.right == right) {
+            return p.slot;
+        }
+    }
+    if (s->count == s->rows) {
+        return 0;
+    }
+    u64 at = s->slots + s->rows * s->columns + 1 + s->count;
+    s->pairs[s->count] = pair{left, right, at};
+    s->count += 1;
+    return at;
+}
+
 // Each matrix cell bounds both directions of x - length. Two rows can use one
 // common length. Do not close the matrix under transitivity.
 fn difference(state* s, value x, value y) iv.range {
@@ -269,6 +307,14 @@ fn difference(state* s, value x, value y) iv.range {
         return iv.intersect(d, iv.difference(off, s->facts[cell(s, b->row, a->column)]));
     }
     if (a->row != 0 && b->row != 0) {
+        for (u64 mut i = 0; i < s->count; i++) {
+            pair p = s->pairs[i];
+            if (p.left == x.base && p.right == y.base) {
+                d = iv.intersect(d, iv.sum(off, s->facts[p.slot]));
+            } else if (p.left == y.base && p.right == x.base) {
+                d = iv.intersect(d, iv.difference(off, s->facts[p.slot]));
+            }
+        }
         for (u64 mut j = 1; j <= s->columns; j++) {
             iv.range left = s->facts[cell(s, a->row, j)];
             iv.range right = s->facts[cell(s, b->row, j)];
@@ -294,6 +340,12 @@ fn write(state mut* s, u32 id, value x, test guard) void {
                 .version = h->epoch == s->epoch ? h->version : 0};
             s->facts[at] = difference(s, x, len);
         }
+        for (u64 mut i = 0; i < s->count; i++) {
+            pair p = s->pairs[i];
+            if (p.left == id || p.right == id) {
+                s->facts[p.slot] = s->limits[p.slot];
+            }
+        }
     } else if (v->column != 0) {
         for (u64 mut i = 1; i <= s->rows; i++) {
             u64 at = cell(s, i, v->column);
@@ -307,6 +359,7 @@ fn write(state mut* s, u32 id, value x, test guard) void {
     v->epoch = s->epoch;
     v->result = x;
     v->predicate = guard;
+    v->has_unsigned = false;
 }
 
 fn narrow(state mut* s, u64 at, iv.range x) void {
@@ -331,7 +384,20 @@ fn constrain(state mut* s, value x, value y, iv.range d) void {
             iv.range adjusted = iv.sum(d, iv.point(iv.sub(y.offset, x.offset)));
             if (b->column != 0) {
                 narrow(s, cell(s, a->row, b->column), adjusted);
+                for (u64 mut i = 0; i < s->count; i++) {
+                    pair p = s->pairs[i];
+                    if (p.left == x.base || p.right == x.base) {
+                        u32 peer = p.left == x.base ? p.right : p.left;
+                        u64 row = s->locals[cast(peer, u64)].row;
+                        iv.range delta = s->facts[p.slot];
+                        iv.range gap = p.left == x.base ? negate(delta) : delta;
+                        narrow(s, cell(s, row, b->column), iv.sum(gap, adjusted));
+                    }
+                }
             } else if (b->row != 0 && x.base != y.base) {
+                if (x.base < y.base) {
+                    narrow(s, pair_slot(s, x.base, y.base), adjusted);
+                }
                 for (u64 mut j = 1; j <= s->columns; j++) {
                     iv.range other = s->facts[cell(s, b->row, j)];
                     narrow(s, cell(s, a->row, j), iv.sum(adjusted, other));
@@ -349,12 +415,7 @@ fn permitted(fir.rvalue_kind op, iv.range d, bool yes) iv.range {
         if (yes == (op == fir.rvalue_kind.rv_eq)) {
             return iv.intersect(d, iv.range{});
         }
-        if (iv.equal(d.lo, z)) {
-            r.lo = iv.unsigned(1);
-        }
-        if (iv.equal(d.hi, z)) {
-            r.hi = iv.signed(-1);
-        }
+        r.excludes_zero = true;
     case fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_ge:
         if (yes == (op == fir.rvalue_kind.rv_lt)) {
             r.hi = iv.min(d.hi, iv.signed(-1));
@@ -370,7 +431,7 @@ fn permitted(fir.rvalue_kind op, iv.range d, bool yes) iv.range {
     default:
         break;
     }
-    return r;
+    return iv.normalized(r);
 }
 
 fn refine(state mut* s, comparison c, bool yes) void {
@@ -422,7 +483,7 @@ fn either(state* s, test left, test right, value x, value y, test mut* guard) va
             }
         }
     }
-    return value{.span = iv.range{iv.max(x.span.lo, y.span.lo), iv.max(x.span.hi, y.span.hi)}};
+    return value{.span = iv.closed(iv.max(x.span.lo, y.span.lo), iv.max(x.span.hi, y.span.hi))};
 }
 
 fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) value {
@@ -436,6 +497,10 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
         return x;
     }
     if (r.kind == fir.rvalue_kind.rv_cast) {
+        local* v = &s->locals[cast(source(s, a), u64)];
+        if (target == prim.prim_kind.prim_u64 && v->epoch == s->epoch && v->has_unsigned) {
+            return v->original;
+        }
         return converted(x, target);
     }
     if (r.ops_len < 2) {
@@ -513,6 +578,20 @@ fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
         fir.operand arg = fir.rvalue_operand(s->f, r, i);
         if (arg.kind == fir.operand_kind.ok_move) {
             write(s, source(s, arg), point(0), test{});
+        }
+    }
+    // An unsigned allocation count passes through i64 before its conversion
+    // back to u64. No bit changes, even if the signed interval would split.
+    local mut* dst = &s->locals[cast(id, u64)];
+    if (id != 0 && !dst->exposed && dst->kind == prim.prim_kind.prim_i64
+        && r.kind == fir.rvalue_kind.rv_cast) {
+        fir.operand arg = fir.rvalue_operand(s->f, r, 0);
+        if (kind_of(fir.operand_type(s->f, arg)) == prim.prim_kind.prim_u64) {
+            value original = operand(s, arg);
+            write(s, id, x, guard);
+            dst->has_unsigned = true;
+            dst->original = original;
+            return errors;
         }
     }
     write(s, id, x, guard);
@@ -825,7 +904,7 @@ fn prove(fir.func mut* f, diag.sink mut* out) u64 {
     defer del(blocks);
     state mut s = state{.f = f, .locals = locals, .blocks = blocks};
     identify(&s);
-    u64 width = 1 + s.slots + s.rows * s.columns;
+    u64 width = 1 + s.slots + s.rows * (s.columns + 1);
     iv.range mut@ own limits = new(iv.range, width);
     defer del(limits);
     iv.range mut@ own facts = new(iv.range, width);
