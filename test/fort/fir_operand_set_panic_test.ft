@@ -1,0 +1,33 @@
+//! run
+//! flags: -I ../../src
+//! abort
+//! stderr: panic: fir.operand_set: index out of range
+//! stdout:
+//| 0
+/// Checks the bound of fir.operand_set: a new function has no operand, so operand 0 is past the
+/// count.
+import fort.fir;
+import fort.prim;
+import fort.types;
+
+fn main() i32 {
+    // `tt` lives in an allocation, so that the leak rule proves its end: no call changes the
+    // pointer, and drop_made holds each release once.
+    types.table mut* own tt = types.table_make();
+    defer types.table_drop_made(move(tt));
+    types.node* i32t = types.type_prim(tt, prim.prim_kind.prim_i32);
+    types.node*[1] params = {i32t};
+    types.node* fnty = types.type_fn(tt, i32t, params[..], false);
+    fir.func mut* own f = fir.func_make();
+    *f = fir.func_new(tt, null, fnty);
+    defer fir.func_drop_made(move(f));
+    set_past_the_count(f);
+    return 0;
+}
+
+// Replaces operand 0 of `f`. The reads through `f` stand in a function that takes it as a
+// parameter (D17.21).
+fn set_past_the_count(fir.func mut* f) void {
+    println(f->ops.len);
+    fir.operand_set(f, 0, fir.operand{});
+}

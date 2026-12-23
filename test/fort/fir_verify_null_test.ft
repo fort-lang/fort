@@ -1,0 +1,1101 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| deref ok
+//| call ok
+//| slice_ptr ok
+//| ends ok
+//| held ok
+//| flow ok
+//| tests ok
+//| exempt ok
+//| site ok
+/// Checks the rule V17 of the FIR verifier: a null check comes before each `deref`, each call of
+/// a value and each `slice_ptr` (spec/fir.md 10). Each clause has a function that breaks it and a
+/// function on the edge that keeps it. A case parses a FIR text against PRELUDE.
+import fort.fir;
+import fort.fir_verify;
+import lower_env;
+import pass_env;
+
+u64 PRELUDE_LINES = 32;
+
+string[PRELUDE_LINES] PRELUDE = {
+    "struct pair {",
+    "    i32 a;",
+    "    u64 b;",
+    "}",
+    "struct holder {",
+    "    u8 mut* own p;",
+    "    u64 n;",
+    "}",
+    "struct ops {",
+    "    fn (i32) i32 run;",
+    "}",
+    "struct both {",
+    "    i32 mut* own p;",
+    "    i32 v;",
+    "}",
+    "struct rev {",
+    "    i32 v;",
+    "    i32 mut* own p;",
+    "}",
+    "struct two {",
+    "    i32 mut* a;",
+    "    i32 mut* b;",
+    "}",
+    "fn twice(i32 x) i32 {",
+    "    return x;",
+    "}",
+    "fn nothing() void {",
+    "}",
+    "i32 mut total = 0;",
+    "i32 mut* TARGET = &total;",
+    "fn poke(i32 mut* mut* pp) void {",
+    "}",
+};
+
+// Parses the function whose text is `header`, the lines `body` and the closing brace, and returns
+// whether the verifier finds a violation, which it writes to *v. `exempt` gives the `null_exempt`
+// of the runtime. The textual form needs no line break, so a line of `body` holds the `let` lines
+// or one or more blocks. The text must parse with no diagnostic.
+fn verdict(lower_env.env mut* e, string header, string@ body, bool exempt,
+           fir_verify.violation mut* v) bool {
+    string mut@ own text = new(string, body.len + 2);
+    defer del(text);
+    text[0] = header;
+    u64 mut i = 0;
+    while (i < body.len) {
+        text[i + 1] = body[i];
+        i += 1;
+    }
+    text[body.len + 1] = "}";
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text);
+    defer fir.module_drop_made(move(m));
+    e->rt.null_exempt = exempt;
+    return fir_verify.find_violation(fir.module_function_at(m, 0), &e->rt, v);
+}
+
+// Writes the violation `v` and the lines `body` to stderr.
+fn show(fir_verify.violation* v, string@ body) void {
+    eprintln("V", v->rule, " ", v->what, ": bb", v->block, " item ", v->position);
+    u64 mut i = 0;
+    while (i < body.len) {
+        eprintln(body[i]);
+        i += 1;
+    }
+}
+
+// Holds that the function keeps every rule.
+fn green(lower_env.env mut* e, string header, string@ body) void {
+    fir_verify.violation mut v = fir_verify.violation{};
+    if (verdict(e, header, body, false, &v)) {
+        show(&v, body);
+        panic("fir_verify_null_test.green: a violation");
+    }
+}
+
+// Holds that the first violation of the function is `what` of V17 at item `position` of block
+// `block`. The terminator of a block has the position of the statement count.
+fn red(lower_env.env mut* e, string header, string@ body, string what, u32 block,
+       u32 position) void {
+    fir_verify.violation mut v = fir_verify.violation{};
+    if (!verdict(e, header, body, false, &v)) {
+        show(&v, body);
+        panic("fir_verify_null_test.red: no violation");
+    }
+    if (v.rule != fir_verify.RULE_V17 || v.what != what || v.block != block
+        || v.position != position) {
+        show(&v, body);
+        panic("fir_verify_null_test.red: another violation");
+    }
+}
+
+// ---- the headers and the null checks -------------------------------------------------------
+
+string PTR = "fn main.f(_1 (p): i32 mut*) -> i32 {";
+string PTR_PTR = "fn main.g(_1 (pp): i32 mut* mut*) -> i32 {";
+string PAIR = "fn main.h(_1 (p): pair mut*) -> i32 {";
+string HOLDER = "fn main.d(_1 (h): holder mut*) -> i32 {";
+string VALUE = "fn main.k(_1 (run): fn (i32) i32) -> i32 {";
+string OPS = "fn main.m(_1 (o): ops*) -> i32 {";
+string OWNER = "fn main.n(_1 (p): i32 mut* own) -> i32 {";
+string ARRAY = "fn main.q(_1 (a): i32[4]*, _2 (i): u64) -> i32 {";
+string TWO_PTR = "fn main.t(_1 (p): i32 mut*, _2 (q): i32 mut*) -> i32 {";
+string BYTES = "fn main.sp(_1 (p): u8*) -> u64 {";
+string GLOBAL = "fn main.gl() -> i32 {";
+string ARMS = "fn main.c(_1 (p): i32 mut*, _2 (c): bool) -> i32 {";
+string ELEMENTS = "fn main.s(_1 (v): i32 mut*@, _2 (i): u64) -> i32 {";
+string FIELDS = "fn main.tw(_1 (t): two) -> i32 {";
+string FLAGS = "fn main.w(_1 (p): bool*) -> i32 {";
+string COUNTS = "fn main.x(_1 (p): i64*) -> i32 {";
+string TEXTS = "fn main.z(_1 (s): string*) -> i32 {";
+string SPAN = "fn main.v(_1 (v): i32@, _2 (i): u64) -> i32 {";
+
+// The flag `_2` of most cases.
+string FLAG = "let _2: bool;";
+
+// The null check of the parameter `_1` of PTR with the flag `_2`.
+string CHECK_PTR =
+    "bb0: { _2 = eq(copy _1, const null i32 mut*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of PTR_PTR with the flag `_2`, in two lines.
+string TEST_OUTER = "bb0: { _2 = eq(copy _1, const null i32 mut* mut*);";
+string THEN_BB1 = "check(copy _2, null, const false) -> bb1; }";
+
+// The null check of `(*_1)` of PTR_PTR with the flag `_3`, in bb1.
+string CHECK_INNER =
+    "bb1: { _3 = eq(copy (*_1), const null i32 mut*); check(copy _3, null, const false) -> bb2; }";
+
+// The null check of the parameter `_1` of PAIR with the flag `_2`.
+string CHECK_PAIR =
+    "bb0: { _2 = eq(copy _1, const null pair mut*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of HOLDER with the flag `_2`.
+string CHECK_HOLDER =
+    "bb0: { _2 = eq(copy _1, const null holder mut*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of ARRAY with the flag `_3`.
+string CHECK_ARRAY =
+    "bb0: { _3 = eq(copy _1, const null i32[4]*); check(copy _3, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of VALUE with the flag `_2`. It reports a call.
+string CHECK_VALUE =
+    "bb0: { _2 = eq(copy _1, const null fn (i32) i32); check(copy _2, null, const true) -> bb1; }";
+
+// The null check of the parameter `_1` of OPS with the flag `_2`.
+string CHECK_OPS =
+    "bb0: { _2 = eq(copy _1, const null ops*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the field `(*_1).0` of OPS with the flag `_3`, in bb1 and in two lines. It
+// reports a call.
+string TEST_RUN = "bb1: { _3 = eq(copy (*_1).0, const null fn (i32) i32);";
+string CALL_THEN_BB2 = "check(copy _3, null, const true) -> bb2; }";
+
+// The null check of the parameter `_1` of OWNER with the flag `_2`.
+string CHECK_OWNER =
+    "bb0: { _2 = eq(copy _1, const null i32 mut* own); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of BYTES with the flag `_2`.
+string CHECK_BYTES =
+    "bb0: { _2 = eq(copy _1, const null u8*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the parameter `_1` of FLAGS with the flag `_2`.
+string CHECK_FLAGS =
+    "bb0: { _2 = eq(copy _1, const null bool*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the field `_1.0` of FIELDS with the flag `_2`.
+string CHECK_FIELD =
+    "bb0: { _2 = eq(copy _1.0, const null i32 mut*); check(copy _2, null, const false) -> bb1; }";
+
+// The null check of the global TARGET with the flag `_1`, in two lines.
+string TEST_GLOBAL = "bb0: { _1 = eq(copy global main.TARGET, const null i32 mut*);";
+string GLOBAL_THEN_BB1 = "check(copy _1, null, const false) -> bb1; }";
+
+// ---- a deref ------------------------------------------------------------------------------------
+
+// Each item that evaluates a place with a `deref` needs the fact of the pointer: a load, a store, a
+// field, the address of a field, an element, a slice, a `del`, the place of an overwrite check and
+// an argument of a call.
+fn a_deref_needs_its_null_check(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    // a load
+    string[1] t1 = {"bb0: { _0 = copy (*_1); return; }"};
+    red(e, PTR, t1[..], d, 0, 0);
+    string[3] t2 = {FLAG, CHECK_PTR, "bb1: { _0 = copy (*_1); return; }"};
+    green(e, PTR, t2[..]);
+    // a store, at its statement and not at the one before it
+    string[1] t3 = {"bb0: { _0 = const i32 0; (*_1) = const i32 1; return; }"};
+    red(e, PTR, t3[..], d, 0, 1);
+    string[3] t4 = {FLAG, CHECK_PTR, "bb1: { (*_1) = const i32 1; _0 = const i32 0; return; }"};
+    green(e, PTR, t4[..]);
+    // a field
+    string[1] t5 = {"bb0: { _0 = copy (*_1).0; return; }"};
+    red(e, PAIR, t5[..], d, 0, 0);
+    string[3] t6 = {FLAG, CHECK_PAIR, "bb1: { _0 = copy (*_1).0; return; }"};
+    green(e, PAIR, t6[..]);
+    string[1] t7 = {"bb0: { (*_1).0 = const i32 1; _0 = const i32 0; return; }"};
+    red(e, PAIR, t7[..], d, 0, 0);
+    // the address of a field: `&p->b` reads `p` and no memory
+    string[2] t8 = {
+        "let _2: bool; let _3: u64*;",
+        "bb0: { _3 = addr((*_1).1); _0 = const i32 0; return; }",
+    };
+    red(e, PAIR, t8[..], d, 0, 0);
+    string[3] t9 = {
+        "let _2: bool; let _3: u64*;",
+        CHECK_PAIR,
+        "bb1: { _3 = addr((*_1).1); _0 = const i32 0; return; }",
+    };
+    green(e, PAIR, t9[..]);
+    // an element of an array behind a pointer, and a slice of it
+    string[1] t10 = {"bb0: { _0 = copy (*_1)[_2]; return; }"};
+    red(e, ARRAY, t10[..], d, 0, 0);
+    string[3] t11 = {"let _3: bool;", CHECK_ARRAY, "bb1: { _0 = copy (*_1)[_2]; return; }"};
+    green(e, ARRAY, t11[..]);
+    string[2] t12 = {
+        "let _3: bool; let _4: i32@;",
+        "bb0: { _4 = slice((*_1), const u64 0, const u64 2); _0 = const i32 0; return; }",
+    };
+    red(e, ARRAY, t12[..], d, 0, 0);
+    string[3] t13 = {
+        "let _3: bool; let _4: i32@;",
+        CHECK_ARRAY,
+        "bb1: { _4 = slice((*_1), const u64 0, const u64 2); _0 = const i32 0; return; }",
+    };
+    green(e, ARRAY, t13[..]);
+    // a `del`
+    string[1] t14 = {"bb0: { del(move (*_1).0); _0 = const i32 0; return; }"};
+    red(e, HOLDER, t14[..], d, 0, 0);
+    string[3] t15 = {FLAG, CHECK_HOLDER, "bb1: { del(move (*_1).0); _0 = const i32 0; return; }"};
+    green(e, HOLDER, t15[..]);
+    // the place of an overwrite check: the terminator has the position of the statement count
+    string[3] t16 = {
+        "let _2: bool; let _3: u8 mut* own;",
+        "bb0: { _3 = alloc<u8>(const u64 1); check(overwrite: (*_1).0) -> bb1; }",
+        "bb1: { (*_1).0 = move _3; _0 = const i32 0; return; }",
+    };
+    red(e, HOLDER, t16[..], d, 0, 1);
+    string[4] t17 = {
+        "let _2: bool; let _3: u8 mut* own;",
+        CHECK_HOLDER,
+        "bb1: { _3 = alloc<u8>(const u64 1); check(overwrite: (*_1).0) -> bb2; }",
+        "bb2: { (*_1).0 = move _3; _0 = const i32 0; return; }",
+    };
+    green(e, HOLDER, t17[..]);
+    // an argument of a call
+    string[1] t18 = {"bb0: { _0 = call fn main.twice(copy (*_1)); return; }"};
+    red(e, PTR, t18[..], d, 0, 0);
+    string[3] t19 = {FLAG, CHECK_PTR, "bb1: { _0 = call fn main.twice(copy (*_1)); return; }"};
+    green(e, PTR, t19[..]);
+}
+
+// The operand of a `switch`, the tested operand and a reported operand of a `check`, and the
+// reported operand of a `fail` evaluate their places too.
+fn a_terminator_needs_the_null_check_of_its_operands(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[3] t20 = {
+        "bb0: { switch(copy (*_1)) -> [true: bb2, otherwise: bb1]; }",
+        "bb1: { goto bb2; }",
+        "bb2: { _0 = const i32 0; return; }",
+    };
+    red(e, FLAGS, t20[..], d, 0, 0);
+    string[5] t21 = {
+        FLAG,
+        CHECK_FLAGS,
+        "bb1: { switch(copy (*_1)) -> [true: bb2, otherwise: bb3]; }",
+        "bb2: { _0 = const i32 0; return; }",
+        "bb3: { goto bb2; }",
+    };
+    green(e, FLAGS, t21[..]);
+    string[2] t22 = {
+        "bb0: { check(copy (*_1), user, const bytes \"x\") -> bb1; }",
+        "bb1: { _0 = const i32 0; return; }",
+    };
+    red(e, FLAGS, t22[..], d, 0, 0);
+    string[4] t23 = {
+        FLAG,
+        CHECK_FLAGS,
+        "bb1: { check(copy (*_1), user, const bytes \"x\") -> bb2; }",
+        "bb2: { _0 = const i32 0; return; }",
+    };
+    green(e, FLAGS, t23[..]);
+    // a reported operand of a check
+    string[3] t24 = {
+        "let _2: bool; let _3: bool;",
+        "bb0: { _3 = const false; check(copy _3, bounds, copy (*_1), const u64 1) -> bb1; }",
+        "bb1: { _0 = const i32 0; return; }",
+    };
+    red(e, COUNTS, t24[..], d, 0, 1);
+    string[4] t25 = {
+        "let _2: bool; let _3: bool;",
+        "bb0: { _2 = eq(copy _1, const null i64*); check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _3 = const false; check(copy _3, bounds, copy (*_1), const u64 1) -> bb2; }",
+        "bb2: { _0 = const i32 0; return; }",
+    };
+    green(e, COUNTS, t25[..]);
+    // the message of a panic
+    string[1] t26 = {"bb0: { fail(panic, copy (*_1)); }"};
+    red(e, TEXTS, t26[..], d, 0, 0);
+    string[3] t27 = {
+        FLAG,
+        "bb0: { _2 = eq(copy _1, const null string*); check(copy _2, null, const false) -> bb1; }",
+        "bb1: { fail(panic, copy (*_1)); }",
+    };
+    green(e, TEXTS, t27[..]);
+}
+
+// A place with two `deref` projections needs the fact of each pointer, and the check of one pointer
+// is no check of another. An element of a span needs no fact: its bounds check stands for the null
+// check (spec/fir.md 8).
+fn each_pointer_of_a_place_needs_its_own_check(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[4] t28 = {FLAG, TEST_OUTER, THEN_BB1, "bb1: { _0 = copy (*(*_1)); return; }"};
+    red(e, PTR_PTR, t28[..], d, 1, 0);
+    string[5] t29 = {
+        "let _2: bool; let _3: bool;",
+        TEST_OUTER,
+        THEN_BB1,
+        CHECK_INNER,
+        "bb2: { _0 = copy (*(*_1)); return; }",
+    };
+    green(e, PTR_PTR, t29[..]);
+    // the test of the inner pointer reads through the outer one
+    string[4] t30 = {
+        FLAG,
+        "bb0: { _2 = eq(copy (*_1), const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*(*_1)); return; }",
+    };
+    red(e, PTR_PTR, t30[..], d, 0, 0);
+    // the check of `_2` is no check of `_1`
+    string[4] t31 = {
+        "let _3: bool;",
+        "bb0: { _3 = eq(copy _2, const null i32 mut*); check(copy _3, null, const false) -> bb1;",
+        "}",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t31[..], d, 1, 0);
+    // the check of one field is no check of another
+    string[3] t32 = {FLAG, CHECK_FIELD, "bb1: { _0 = copy (*_1.0); return; }"};
+    green(e, FIELDS, t32[..]);
+    string[3] t33 = {FLAG, CHECK_FIELD, "bb1: { _0 = copy (*_1.1); return; }"};
+    red(e, FIELDS, t33[..], d, 1, 0);
+    // an element of a span
+    string[1] t34 = {"bb0: { _0 = copy _1[_2]; return; }"};
+    green(e, SPAN, t34[..]);
+}
+
+// ---- a call of a value --------------------------------------------------------------------------
+
+// A call of a value needs the fact of the value. A callee that is a constant function needs none,
+// and a constant that can be null has none.
+fn a_call_of_a_value_needs_its_null_check(lower_env.env mut* e) void {
+    string c = fir_verify.V17_CALL;
+    string[1] t35 = {"bb0: { _0 = call copy _1(const i32 1); return; }"};
+    red(e, VALUE, t35[..], c, 0, 0);
+    string[3] t36 = {FLAG, CHECK_VALUE, "bb1: { _0 = call copy _1(const i32 1); return; }"};
+    green(e, VALUE, t36[..]);
+    // a constant callee
+    string[1] t37 = {"bb0: { _0 = call const fn main.twice(const i32 1); return; }"};
+    green(e, VALUE, t37[..]);
+    string[1] t38 = {"bb0: { _0 = call const null fn (i32) i32(const i32 1); return; }"};
+    red(e, VALUE, t38[..], c, 0, 0);
+    string[1] t39 = {"bb0: { _0 = call const zero fn (i32) i32(const i32 1); return; }"};
+    red(e, VALUE, t39[..], c, 0, 0);
+    // a call of a function by its name needs no fact
+    string[1] t40 = {"bb0: { _0 = call fn main.twice(const i32 1); return; }"};
+    green(e, VALUE, t40[..]);
+    // a temporary that holds a function value is no held address
+    string[2] t41 = {
+        "let _2: fn (i32) i32;",
+        "bb0: { _2 = copy _1; _0 = call copy _2(const i32 1); return; }",
+    };
+    red(e, VALUE, t41[..], c, 0, 1);
+}
+
+// The callee `(*_1).0` reads through `_1` and then calls the field: it needs both facts. The fact
+// of the field reads memory, so a call ends it.
+fn a_callee_behind_a_pointer_needs_both_checks(lower_env.env mut* e) void {
+    string c = fir_verify.V17_CALL;
+    string d = fir_verify.V17_DEREF;
+    string[1] t42 = {"bb0: { _0 = call copy (*_1).0(const i32 1); return; }"};
+    red(e, OPS, t42[..], c, 0, 0);
+    string[3] t43 = {FLAG, CHECK_OPS, "bb1: { _0 = call copy (*_1).0(const i32 1); return; }"};
+    red(e, OPS, t43[..], c, 1, 0);
+    string[4] t44 = {
+        FLAG,
+        "bb0: { _2 = eq(copy (*_1).0, const null fn (i32) i32);",
+        "check(copy _2, null, const true) -> bb1; }",
+        "bb1: { _0 = call copy (*_1).0(const i32 1); return; }",
+    };
+    red(e, OPS, t44[..], d, 0, 0);
+    string[5] t45 = {
+        "let _2: bool; let _3: bool; let _4: i32;",
+        CHECK_OPS,
+        TEST_RUN,
+        CALL_THEN_BB2,
+        "bb2: { _0 = call copy (*_1).0(const i32 1); return; }",
+    };
+    green(e, OPS, t45[..]);
+    string[6] t46 = {
+        "let _2: bool; let _3: bool; let _4: i32;",
+        CHECK_OPS,
+        TEST_RUN,
+        CALL_THEN_BB2,
+        "bb2: { _4 = call copy (*_1).0(const i32 1); _0 = call copy (*_1).0(const i32 2); return;",
+        "}",
+    };
+    red(e, OPS, t46[..], c, 2, 1);
+}
+
+// A null check reports its operation: `const true` for a function value and `const false` for each
+// other place.
+fn a_null_check_reports_its_operation(lower_env.env mut* e) void {
+    string r = fir_verify.V17_REPORTED;
+    string[4] t47 = {
+        FLAG,
+        "bb0: { _2 = eq(copy _1, const null fn (i32) i32);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = call copy _1(const i32 1); return; }",
+    };
+    red(e, VALUE, t47[..], r, 0, 1);
+    string[3] t48 = {
+        FLAG,
+        "bb0: { _2 = eq(copy _1, const null i32 mut*); check(copy _2, null, const true) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, PTR, t48[..], r, 0, 1);
+    // a reported operand that is no constant
+    string[4] t49 = {
+        "let _2: bool; let _3: bool;",
+        "bb0: { _3 = const false; _2 = eq(copy _1, const null i32 mut*);",
+        "check(copy _2, null, copy _3) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, PTR, t49[..], r, 0, 2);
+}
+
+// ---- slice_ptr ----------------------------------------------------------------------------------
+
+// `slice_ptr` uses its first operand as a pointer, for an empty range too.
+fn a_slice_ptr_needs_its_null_check(lower_env.env mut* e) void {
+    string s = fir_verify.V17_SLICE_PTR;
+    string[2] t50 = {
+        "let _2: bool; let _3: u8@;",
+        "bb0: { _3 = slice_ptr(copy _1, const u64 0, const u64 2); _0 = copy _3.1; return; }",
+    };
+    red(e, BYTES, t50[..], s, 0, 0);
+    string[2] t51 = {
+        "let _2: bool; let _3: u8@;",
+        "bb0: { _3 = slice_ptr(copy _1, const u64 0, const u64 0); _0 = copy _3.1; return; }",
+    };
+    red(e, BYTES, t51[..], s, 0, 0);
+    string[3] t52 = {
+        "let _2: bool; let _3: u8@;",
+        CHECK_BYTES,
+        "bb1: { _3 = slice_ptr(copy _1, const u64 0, const u64 2); _0 = copy _3.1; return; }",
+    };
+    green(e, BYTES, t52[..]);
+    string[3] t53 = {
+        "let _2: bool; let _3: u8@;",
+        "bb0: { _3 = slice_ptr(const null u8*, const u64 0, const u64 0); _0 = copy _3.1; return;",
+        "}",
+    };
+    red(e, BYTES, t53[..], s, 0, 0);
+}
+
+// ---- where a fact ends --------------------------------------------------------------------------
+
+// A write to a local ends each fact that reads the local: an assignment, a `move` operand, a
+// `live`, a `dead`, and a write to the index of an element. A write to a part of the local ends the
+// fact of another part too.
+fn a_write_to_the_local_ends_its_fact(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[4] t54 = {
+        "let _3: bool; let _4: i32 mut*;",
+        "bb0: { _4 = copy _1; _3 = eq(copy _4, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_4); return; }",
+    };
+    green(e, TWO_PTR, t54[..]);
+    string[4] t55 = {
+        "let _3: bool; let _4: i32 mut*;",
+        "bb0: { _4 = copy _1; _3 = eq(copy _4, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _4 = copy _2; _0 = copy (*_4); return; }",
+    };
+    red(e, TWO_PTR, t55[..], d, 1, 1);
+    // a `move` operand empties its place
+    string[3] t56 = {
+        "let _2: bool; let _3: i32 mut* own;",
+        CHECK_OWNER,
+        "bb1: { _0 = copy (*_1); _3 = move _1; del(move _3); return; }",
+    };
+    green(e, OWNER, t56[..]);
+    string[3] t57 = {
+        "let _2: bool; let _3: i32 mut* own;",
+        CHECK_OWNER,
+        "bb1: { _3 = move _1; _0 = copy (*_1); del(move _3); return; }",
+    };
+    red(e, OWNER, t57[..], d, 1, 1);
+    // a `del` empties its place
+    string[3] t58 = {FLAG, CHECK_OWNER, "bb1: { del(move _1); _0 = copy (*_1); return; }"};
+    red(e, OWNER, t58[..], d, 1, 1);
+    // the operands of one rvalue run in order: a `move` ends the fact for a later operand
+    string[4] t59 = {
+        "let _2: bool; let _3: both; let _4: rev; let _5: i32 mut* own;",
+        CHECK_OWNER,
+        "bb1: { _3 = aggregate zeroed both(move _1, copy (*_1)); _5 = move _3.0; del(move _5);",
+        "_0 = const i32 0; return; }",
+    };
+    red(e, OWNER, t59[..], d, 1, 0);
+    string[4] t60 = {
+        "let _2: bool; let _3: both; let _4: rev; let _5: i32 mut* own;",
+        CHECK_OWNER,
+        "bb1: { _4 = aggregate zeroed rev(copy (*_1), move _1); _5 = move _4.1; del(move _5);",
+        "_0 = const i32 0; return; }",
+    };
+    green(e, OWNER, t60[..]);
+    // `dead` ends the storage of a named local, and `live` starts it again
+    string[4] t61 = {
+        "let _2: bool; let _3 (q): i32 mut*;",
+        "bb0: { live(_3); _3 = copy _1; _2 = eq(copy _3, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_3); dead(_3); return; }",
+    };
+    green(e, PTR, t61[..]);
+    string[4] t62 = {
+        "let _2: bool; let _3 (q): i32 mut*;",
+        "bb0: { live(_3); _3 = copy _1; _2 = eq(copy _3, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { dead(_3); _0 = copy (*_3); return; }",
+    };
+    // V14 reports the dead local first. Check the loss of its null fact separately.
+    fir_verify.violation mut v = fir_verify.violation{};
+    assert(verdict(e, PTR, t62[..], false, &v));
+    assert(v.rule == fir_verify.RULE_V14 && v.block == 1 && v.position == 1);
+    fir_verify.null_site mut site = fir_verify.null_site{};
+    assert(site_of(e, PTR, t62[..], &site));
+    assert(site.found && site.block == 1 && site.position == 1 && site.place.local == 3);
+    string[4] t63 = {
+        "let _2: bool; let _3 (q): i32 mut*;",
+        "bb0: { live(_3); _3 = copy _1; _2 = eq(copy _3, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { live(_3); _0 = copy (*_3); return; }",
+    };
+    red(e, PTR, t63[..], d, 1, 1);
+    // the index of an element
+    string[4] t64 = {
+        "let _3: bool; let _4: u64;",
+        "bb0: { _4 = copy _2; _3 = eq(copy _1[_4], const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1[_4]); return; }",
+    };
+    green(e, ELEMENTS, t64[..]);
+    string[4] t65 = {
+        "let _3: bool; let _4: u64;",
+        "bb0: { _4 = copy _2; _3 = eq(copy _1[_4], const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _4 = const u64 0; _0 = copy (*_1[_4]); return; }",
+    };
+    red(e, ELEMENTS, t65[..], d, 1, 1);
+    // a part of the local
+    string[4] t66 = {
+        "let _2: bool; let _3: two;",
+        "bb0: { _3 = copy _1; _2 = eq(copy _3.0, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_3.0); return; }",
+    };
+    green(e, FIELDS, t66[..]);
+    string[4] t67 = {
+        "let _2: bool; let _3: two;",
+        "bb0: { _3 = copy _1; _2 = eq(copy _3.0, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _3.1 = copy _3.0; _0 = copy (*_3.0); return; }",
+    };
+    red(e, FIELDS, t67[..], d, 1, 1);
+}
+
+// The fact of a place that reads memory is loose: a call, an `alloc`, a `del` and a write through a
+// pointer end it. A write to a local whose address no statement takes does not.
+fn a_loose_fact_ends_at_a_call_and_at_a_write_to_memory(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[5] t68 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        TEST_OUTER,
+        THEN_BB1,
+        CHECK_INNER,
+        "bb2: { _6 = const i32 1; _0 = copy (*(*_1)); return; }",
+    };
+    green(e, PTR_PTR, t68[..]);
+    string[5] t69 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        TEST_OUTER,
+        THEN_BB1,
+        CHECK_INNER,
+        "bb2: { _4 = call fn main.nothing(); _0 = copy (*(*_1)); return; }",
+    };
+    red(e, PTR_PTR, t69[..], d, 2, 1);
+    string[5] t70 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        TEST_OUTER,
+        THEN_BB1,
+        CHECK_INNER,
+        "bb2: { _5 = alloc<u8>(const u64 1); _0 = copy (*(*_1)); del(move _5); return; }",
+    };
+    red(e, PTR_PTR, t70[..], d, 2, 1);
+    string[5] t71 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        TEST_OUTER,
+        THEN_BB1,
+        CHECK_INNER,
+        "bb2: { (*(*_1)) = const i32 1; _0 = copy (*(*_1)); return; }",
+    };
+    red(e, PTR_PTR, t71[..], d, 2, 1);
+    // a `del` frees storage
+    string[5] t72 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        "bb0: { _5 = alloc<u8>(const u64 1); _2 = eq(copy _1, const null i32 mut* mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        CHECK_INNER,
+        "bb2: { del(move _5); _0 = copy (*(*_1)); return; }",
+    };
+    red(e, PTR_PTR, t72[..], d, 2, 1);
+    string[5] t73 = {
+        "let _2: bool; let _3: bool; let _4: void; let _5: u8 mut* own; let _6: i32;",
+        "bb0: { _5 = alloc<u8>(const u64 1); _2 = eq(copy _1, const null i32 mut* mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        CHECK_INNER,
+        "bb2: { _0 = copy (*(*_1)); del(move _5); return; }",
+    };
+    green(e, PTR_PTR, t73[..]);
+    // the fact of the local `_1`, whose address no statement takes, stays after each of them
+    string[4] t74 = {
+        "let _2: bool; let _3: void; let _4: u8 mut* own;",
+        CHECK_PTR,
+        "bb1: { _3 = call fn main.nothing(); _4 = alloc<u8>(const u64 1); del(move _4);",
+        "(*_1) = const i32 1; _0 = copy (*_1); return; }",
+    };
+    green(e, PTR, t74[..]);
+}
+
+// The fact of a global is loose, and so is the fact of a local whose address a statement takes: a
+// pointer can reach the storage. A write to such a local ends each loose fact.
+fn a_fact_of_reachable_storage_is_loose(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[4] t75 = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _0 = copy (*global main.TARGET); return; }",
+    };
+    green(e, GLOBAL, t75[..]);
+    string[4] t76 = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _2 = call fn main.nothing(); _0 = copy (*global main.TARGET); return; }",
+    };
+    red(e, GLOBAL, t76[..], d, 1, 1);
+    // a `regrow` releases storage, as a `del` does, so it ends each loose fact
+    string[5] t76a = {
+        "let _1: bool; let _2: u8 mut@ own; let _3: u8 mut* own;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _2 = const zero u8 mut@ own; _3 = regrow<u8>(move _2, const u64 4);",
+        "_0 = copy (*global main.TARGET); return; }",
+    };
+    red(e, GLOBAL, t76a[..], d, 1, 2);
+    string[4] t77 = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { global main.total = const i32 1; _0 = copy (*global main.TARGET); return; }",
+    };
+    red(e, GLOBAL, t77[..], d, 1, 1);
+    // an assignment evaluates its rvalue first: the call ends the fact of the destination
+    string[5] t78 = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { (*global main.TARGET) = call fn main.twice(const i32 1); _0 = const i32 0;",
+        "return; }",
+    };
+    red(e, GLOBAL, t78[..], d, 1, 0);
+    string[3] t79 = {
+        FLAG,
+        CHECK_PTR,
+        "bb1: { (*_1) = call fn main.twice(const i32 1); _0 = const i32 0; return; }",
+    };
+    green(e, PTR, t79[..]);
+    // a local whose address an `addr` takes
+    string[4] t80 = {
+        "let _3: bool; let _4: i32 mut*; let _5: i32 mut* mut*; let _6: void;",
+        "bb0: { _4 = copy _1; _5 = addr mut(_4); _3 = eq(copy _4, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_4); return; }",
+    };
+    green(e, TWO_PTR, t80[..]);
+    string[4] t81 = {
+        "let _3: bool; let _4: i32 mut*; let _5: i32 mut* mut*; let _6: void;",
+        "bb0: { _4 = copy _1; _5 = addr mut(_4); _3 = eq(copy _4, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _6 = call fn main.poke(copy _5); _0 = copy (*_4); return; }",
+    };
+    red(e, TWO_PTR, t81[..], d, 1, 1);
+    // the fact of an element is loose when an `addr` takes the address of its index local
+    string[6] t82 = {
+        "let _2: bool; let _3: i32 mut*[2]; let _4: u64; let _5: u64 mut*; let _6: void;",
+        "let _7: u64;",
+        "bb0: { _3 = const zero i32 mut*[2]; _4 = const u64 0; _5 = addr mut(_4);",
+        "_7 = const u64 0;",
+        "_2 = eq(copy _3[_4], const null i32 mut*); check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_3[_4]); return; }",
+    };
+    green(e, PTR, t82[..]);
+    string[6] t83 = {
+        "let _2: bool; let _3: i32 mut*[2]; let _4: u64; let _5: u64 mut*; let _6: void;",
+        "let _7: u64;",
+        "bb0: { _3 = const zero i32 mut*[2]; _4 = const u64 0; _5 = addr mut(_4);",
+        "_7 = const u64 0;",
+        "_2 = eq(copy _3[_4], const null i32 mut*); check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _6 = call fn main.nothing(); _0 = copy (*_3[_4]); return; }",
+    };
+    red(e, PTR, t83[..], d, 1, 1);
+    string[6] t84 = {
+        "let _2: bool; let _3: i32 mut*[2]; let _4: u64; let _5: u64 mut*; let _6: void;",
+        "let _7: u64;",
+        "bb0: { _3 = const zero i32 mut*[2]; _4 = const u64 0; _5 = addr mut(_7);",
+        "_7 = const u64 0;",
+        "_2 = eq(copy _3[_4], const null i32 mut*); check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _6 = call fn main.nothing(); _0 = copy (*_3[_4]); return; }",
+    };
+    green(e, PTR, t84[..]);
+    // a write to a local whose address a `slice` of a fixed array takes ends each loose fact
+    string[6] t85 = {
+        "let _2: bool; let _3: bool; let _4: i32[4]; let _5: i32@; let _6: i32[4]; let _7: i32@;",
+        "bb0: { _4 = const zero i32[4]; _5 = slice(_4, const u64 0, const u64 1);",
+        "_6 = const zero i32[4]; _2 = eq(copy _1, const null i32 mut* mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        CHECK_INNER,
+        "bb2: { _4 = const zero i32[4]; _0 = copy (*(*_1)); return; }",
+    };
+    red(e, PTR_PTR, t85[..], d, 2, 1);
+    string[6] t86 = {
+        "let _2: bool; let _3: bool; let _4: i32[4]; let _5: i32@; let _6: i32[4]; let _7: i32@;",
+        "bb0: { _4 = const zero i32[4]; _5 = slice(_4, const u64 0, const u64 1);",
+        "_6 = const zero i32[4]; _2 = eq(copy _1, const null i32 mut* mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        CHECK_INNER,
+        "bb2: { _6 = const zero i32[4]; _0 = copy (*(*_1)); return; }",
+    };
+    green(e, PTR_PTR, t86[..]);
+    // a `slice` of a span copies the header and takes no address
+    string[6] t87 = {
+        "let _2: bool; let _3: bool; let _4: i32[4]; let _5: i32@; let _6: i32[4]; let _7: i32@;",
+        "bb0: { _5 = const zero i32@; _2 = eq(copy _1, const null i32 mut* mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        CHECK_INNER,
+        "bb2: { _7 = slice(_5, const u64 0, const u64 0); _5 = copy _7; _0 = copy (*(*_1));",
+        "return; }",
+    };
+    green(e, PTR_PTR, t87[..]);
+}
+
+// ---- a temporary that is never null -------------------------------------------------------------
+
+// A temporary whose each assignment is `addr(p)` and whose address no statement takes is never null
+// and needs no fact. A named local, a temporary with another assignment and a temporary whose
+// address a statement takes need one.
+fn a_held_address_needs_no_check(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[3] t88 = {
+        "let _2: i32 mut*; let _3 (n): i32;",
+        "bb0: { live(_3); _3 = const i32 1; _2 = addr mut(_3); (*_2) = const i32 2;",
+        "_0 = copy (*_2); return; }",
+    };
+    green(e, PTR, t88[..]);
+    // a store through the temporary writes no part of it
+    string[3] t89 = {
+        "let _2: pair mut*; let _3 (n): pair;",
+        "bb0: { live(_3); _3 = const zero pair; _2 = addr mut(_3); (*_2).0 = const i32 2;",
+        "_0 = copy (*_2).0; return; }",
+    };
+    green(e, PTR, t89[..]);
+    string[3] t90 = {
+        "let _2: i32 mut*; let _3 (n): i32;",
+        "bb0: { live(_3); _3 = const i32 1; _2 = addr mut(_3); _2 = copy _1;",
+        "_0 = copy (*_2); return; }",
+    };
+    red(e, PTR, t90[..], d, 0, 4);
+    string[3] t91 = {
+        "let _2: i32 mut*; let _3 (n): i32; let _4: i32 mut* mut*;",
+        "bb0: { live(_3); _3 = const i32 1; _2 = addr mut(_3); _4 = addr mut(_2);",
+        "_0 = copy (*_2); return; }",
+    };
+    red(e, PTR, t91[..], d, 0, 4);
+    string[3] t92 = {
+        "let _2 (r): i32 mut*; let _3 (n): i32;",
+        "bb0: { live(_2); live(_3); _3 = const i32 1; _2 = addr mut(_3);",
+        "_0 = copy (*_2); return; }",
+    };
+    red(e, PTR, t92[..], d, 0, 4);
+    // a pointer in a field of the storage that a held temporary points to needs its own fact
+    string[2] t92a = {
+        "let _2: two mut*; let _3 (n): two;",
+        "bb0: { live(_3); _3 = const zero two; _2 = addr mut(_3); _0 = copy (*(*_2).1); return; }",
+    };
+    red(e, PTR, t92a[..], d, 0, 3);
+    string[4] t92b = {
+        "let _2: two mut*; let _3 (n): two; let _4: bool;",
+        "bb0: { live(_3); _3 = const zero two; _2 = addr mut(_3);",
+        "_4 = eq(copy (*_2).1, const null i32 mut*); check(copy _4, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*(*_2).1); return; }",
+    };
+    green(e, PTR, t92b[..]);
+}
+
+// ---- the flow -----------------------------------------------------------------------------------
+
+// A check comes before the use on each path: the facts join by intersection. A block that no edge
+// reaches keeps the rule.
+fn a_check_comes_before_the_use_on_each_path(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    string[5] t93 = {
+        "let _3: bool; let _4: bool; let _5: i32 mut*;",
+        "bb0: { switch(copy _2) -> [true: bb1, otherwise: bb3]; }",
+        "bb1: { _3 = eq(copy _1, const null i32 mut*); check(copy _3, null, const false) -> bb2;",
+        "}",
+        "bb2: { goto bb4; } bb3: { goto bb4; } bb4: { _0 = copy (*_1); return; }",
+    };
+    red(e, ARMS, t93[..], d, 4, 0);
+    string[8] t94 = {
+        "let _3: bool; let _4: bool; let _5: i32 mut*;",
+        "bb0: { switch(copy _2) -> [true: bb1, otherwise: bb3]; }",
+        "bb1: { _3 = eq(copy _1, const null i32 mut*); check(copy _3, null, const false) -> bb2;",
+        "}",
+        "bb2: { goto bb5; }",
+        "bb3: { _4 = eq(copy _1, const null i32 mut*); check(copy _4, null, const false) -> bb4;",
+        "}",
+        "bb4: { goto bb5; } bb5: { _0 = copy (*_1); return; }",
+    };
+    green(e, ARMS, t94[..]);
+    // a loop keeps the fact of a local that it does not write
+    string[6] t95 = {
+        "let _3: bool; let _4: bool; let _5: i32 mut*;",
+        "bb0: { _5 = copy _1; _3 = eq(copy _5, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { goto bb2; }",
+        "bb2: { _0 = copy (*_5); switch(copy _2) -> [true: bb2, otherwise: bb3]; } bb3: { return;",
+        "}",
+    };
+    green(e, ARMS, t95[..]);
+    // the back edge carries the write to the use
+    string[6] t96 = {
+        "let _3: bool; let _4: bool; let _5: i32 mut*;",
+        "bb0: { _5 = copy _1; _3 = eq(copy _5, const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { goto bb2; }",
+        "bb2: { _0 = copy (*_5); _5 = copy _1; switch(copy _2) -> [true: bb2, otherwise: bb3]; }",
+        "bb3: { return; }",
+    };
+    red(e, ARMS, t96[..], d, 2, 0);
+    // a block that no edge reaches, after the check of its place in another block
+    string[3] t97 = {
+        FLAG,
+        CHECK_PTR,
+        "bb1: { _0 = const i32 0; return; } bb2: { _0 = copy (*_1); return; }",
+    };
+    green(e, PTR, t97[..]);
+    // the fact starts at the end of the block of the check, not in it
+    string[4] t98 = {
+        "let _2: bool; let _3: i32;",
+        "bb0: { _3 = copy (*_1); _2 = eq(copy _1, const null i32 mut*);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _0 = copy _3; return; }",
+    };
+    red(e, PTR, t98[..], d, 0, 0);
+}
+
+// ---- the shape of a null check ------------------------------------------------------------------
+
+// Only a check that follows its test gives a fact: the last statement of the block is `_f = eq(copy
+// p, const null T)`, and the terminator is `check(copy _f, null, c)`.
+fn only_a_check_that_follows_its_test_gives_a_fact(lower_env.env mut* e) void {
+    string d = fir_verify.V17_DEREF;
+    // a statement between the test and the check
+    string[4] t99 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, const null i32 mut*); _4 = const false;",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t99[..], d, 1, 0);
+    // the check tests another flag
+    string[4] t100 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _4 = const false; _3 = eq(copy _1, const null i32 mut*);",
+        "check(copy _4, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t100[..], d, 1, 0);
+    // `null` is the first operand of the test
+    string[4] t101 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(const null i32 mut*, copy _1); check(copy _3, null, const false) -> bb1;",
+        "}",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t101[..], d, 1, 0);
+    // the test is no `eq`
+    string[4] t102 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = ne(copy _1, const null i32 mut*); check(copy _3, null, const false) -> bb1;",
+        "}",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t102[..], d, 1, 0);
+    // the test compares two pointers
+    string[3] t103 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, copy _2); check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t103[..], d, 1, 0);
+    // the test compares with `zero T`, which the lowering does not write
+    string[4] t104 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, const zero i32 mut*); check(copy _3, null, const false) -> bb1;",
+        "}",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t104[..], d, 1, 0);
+    // a check of another kind
+    string[4] t105 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, const null i32 mut*);",
+        "check(copy _3, user, const bytes \"x\") -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t105[..], d, 1, 0);
+    // a `switch` on the test is no check
+    string[5] t106 = {
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, const null i32 mut*);",
+        "switch(copy _3) -> [true: bb2, otherwise: bb1]; }",
+        "bb1: { _0 = copy (*_1); return; }",
+        "bb2: { trap; }",
+    };
+    red(e, TWO_PTR, t106[..], d, 1, 0);
+    // a block with no statement that ends in a null check of a constant
+    string[2] t107 = {
+        "bb0: { check(const false, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }",
+    };
+    red(e, TWO_PTR, t107[..], d, 1, 0);
+}
+
+// ---- the exemption -----------------------------------------------------------------------------
+
+// A runtime with `null_exempt` set skips the rule: a person wrote the text for a test of another
+// rule. The lowering of a source applies the rule again.
+fn an_exempt_runtime_skips_the_rule(lower_env.env mut* e) void {
+    fir_verify.violation mut v = fir_verify.violation{};
+    string[1] load = {"bb0: { _0 = copy (*_1); return; }"};
+    string[1] call = {"bb0: { _0 = call copy _1(const i32 1); return; }"};
+    assert(!verdict(e, PTR, load[..], true, &v));
+    assert(!verdict(e, VALUE, call[..], true, &v));
+    assert(verdict(e, PTR, load[..], false, &v));
+    assert(v.rule == fir_verify.RULE_V17);
+    assert(verdict(e, PTR, load[..], true, &v) == false);
+    assert(e->rt.null_exempt);
+    // The first verifier pass has no runtime table. It must still apply V17.
+    string[3] text = {PTR, load[0], "}"};
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text[..]);
+    defer fir.module_drop_made(move(m));
+    assert(fir_verify.find_violation(fir.module_function_at(m, 0), null, &v));
+    assert(v.rule == fir_verify.RULE_V17);
+    string[3] source = {"fn f(i32* p) i32 {", "    return *p;", "}"};
+    string lowered = lower_env.lower(e, source[..], "f");
+    assert(lowered.len > 0);
+    assert(!e->rt.null_exempt);
+}
+
+// ---- the site of the first use with no fact ----------------------------------------------------
+
+// The first use with no fact of the function that `header` and `body` give, as
+// fir_verify.null_site_of finds it, in *out. False when the function keeps V17.
+fn site_of(lower_env.env mut* e, string header, string@ body, fir_verify.null_site mut* out)
+    bool {
+    string mut@ own text = new(string, body.len + 2);
+    defer del(text);
+    text[0] = header;
+    u64 mut i = 0;
+    while (i < body.len) {
+        text[i + 1] = body[i];
+        i += 1;
+    }
+    text[body.len + 1] = "}";
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text);
+    defer fir.module_drop_made(move(m));
+    return fir_verify.null_site_of(fir.module_function_at(m, 0), out);
+}
+
+// null_site_of gives the item, the place and the kind of the first use with no fact: after a call
+// that ended a loose fact, in a destination, inside an item whose `move` operand ended the fact, a
+// call of a value, a constant that can be null, and none for a function that keeps the rule.
+fn the_site_names_the_first_use(lower_env.env mut* e) void {
+    fir_verify.null_site mut site = fir_verify.null_site{};
+    string[4] after_call = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _2 = call fn main.nothing(); _0 = copy (*global main.TARGET); return; }",
+    };
+    assert(site_of(e, GLOBAL, after_call[..], &site));
+    assert(site.found && site.block == 1 && site.position == 1);
+    assert(!site.call && !site.constant);
+    assert(site.place.base == fir.base_kind.bk_global && site.place.proj_len == 0);
+    string[4] store = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _2 = call fn main.nothing(); (*global main.TARGET) = const i32 1; return; }",
+    };
+    assert(site_of(e, GLOBAL, store[..], &site));
+    assert(site.found && site.position == 1 && site.place.base == fir.base_kind.bk_global);
+    string[4] moved = {
+        "let _2: bool; let _3: both; let _4: rev; let _5: i32 mut* own;",
+        CHECK_OWNER,
+        "bb1: { _3 = aggregate zeroed both(move _1, copy (*_1)); _5 = move _3.0; del(move _5);",
+        "_0 = const i32 0; return; }",
+    };
+    assert(site_of(e, OWNER, moved[..], &site));
+    assert(site.found && site.block == 1 && site.position == 0);
+    assert(site.place.base == fir.base_kind.bk_local);
+    assert(site.place.local == 1 && site.place.proj_len == 0);
+    string[1] call = {"bb0: { _0 = call copy _1(const i32 1); return; }"};
+    assert(site_of(e, VALUE, call[..], &site));
+    assert(site.found && site.call && !site.constant && site.place.local == 1);
+    string[1] constant = {"bb0: { _0 = call const null fn (i32) i32(const i32 1); return; }"};
+    assert(site_of(e, VALUE, constant[..], &site));
+    assert(site.found && site.constant);
+    string[4] kept = {
+        "let _1: bool; let _2: void;",
+        TEST_GLOBAL,
+        GLOBAL_THEN_BB1,
+        "bb1: { _0 = copy (*global main.TARGET); return; }",
+    };
+    assert(!site_of(e, GLOBAL, kept[..], &site));
+}
+
+fn main() i32 {
+    lower_env.env mut* own e = lower_env.make();
+    a_deref_needs_its_null_check(e);
+    a_terminator_needs_the_null_check_of_its_operands(e);
+    each_pointer_of_a_place_needs_its_own_check(e);
+    println("deref ok");
+    a_call_of_a_value_needs_its_null_check(e);
+    a_callee_behind_a_pointer_needs_both_checks(e);
+    a_null_check_reports_its_operation(e);
+    println("call ok");
+    a_slice_ptr_needs_its_null_check(e);
+    println("slice_ptr ok");
+    a_write_to_the_local_ends_its_fact(e);
+    a_loose_fact_ends_at_a_call_and_at_a_write_to_memory(e);
+    a_fact_of_reachable_storage_is_loose(e);
+    println("ends ok");
+    a_held_address_needs_no_check(e);
+    println("held ok");
+    a_check_comes_before_the_use_on_each_path(e);
+    println("flow ok");
+    only_a_check_that_follows_its_test_gives_a_fact(e);
+    println("tests ok");
+    an_exempt_runtime_skips_the_rule(e);
+    println("exempt ok");
+    the_site_names_the_first_use(e);
+    println("site ok");
+    lower_env.drop_made(move(e));
+    return 0;
+}

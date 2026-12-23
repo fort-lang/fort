@@ -2,7 +2,7 @@
 /// statement. `verify_report` writes the violation and returns.
 //
 // The local rules run first in number order. The flow rules share one predecessor table.
-// The last three rules share one intersection and report the first missing fact in item order.
+// Rules V13 to V15 share one intersection and report the first missing fact in item order.
 // The first violation stops the walk. So a rule reads what the rules before it guarantee: V2
 // reads the terminator that V1 found, V4 reads the place types that V3 found well formed, and V6
 // and V7 read the rvalue types and the callee types that V4 found well formed. The flow rules
@@ -35,7 +35,7 @@ u32 RULE_V14 = 14;
 u32 RULE_V15 = 15;
 
 // The count of the check kinds, chk_overflow to chk_panic.
-u64 CHECK_KINDS = 11;
+u64 CHECK_KINDS = 12;
 
 // A runtime entry takes a file, a line and a column after the operands that a check reports.
 u64 LOCATION_PARAMS = 3;
@@ -123,10 +123,12 @@ string V15_UNASSIGNED = "a use of an aggregate result before a whole store";
 /// Before rewriting, `excused` permits missing entries for checks that the selected mode
 /// removes. Failures always need their entries. After rewriting, no check is excused and
 /// no overwrite check can remain.
+/// Only text fixtures can set null_exempt to skip V17.
 struct runtime {
     bool rewritten;
     ast.sym*[CHECK_KINDS] entry;
     bool[CHECK_KINDS] excused;
+    bool null_exempt;
 }
 
 /// Finds the runtime entry of each check kind among the symbols of `ck`: the function of the
@@ -172,6 +174,7 @@ fn unexcused(runtime* rt) runtime {
         out.entry[k] = rt->entry[k];
         k += 1;
     }
+    out.null_exempt = rt->null_exempt;
     return out;
 }
 
@@ -1412,12 +1415,104 @@ fn missing_value(walk mut* w, effect ef, u32 b) bool {
     return fail(w, RULE_V13, V13_UNASSIGNED, b, ef.position);
 }
 
-// Scan each block in item order from the set at its entry.
-fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dataflow mut* d) bool {
+u32 NO_DENSE = 4294967295;
+
+// Number a local if a block reads it before an effect in the block sets or clears its bit.
+// Only these locals need a bit at block entry. Give all other locals NO_DENSE.
+fn flow_plan(effects* e, u32 rule, u32 blocks, u32 mut@ dense) u32 {
+    u32 mut@ own seen = new(u32, dense.len);
+    u64 mut i = 0;
+    while (i < dense.len) {
+        dense[i] = NO_DENSE;
+        i += 1;
+    }
+    u32 mut count = 0;
+    u32 mut b = 0;
+    while (b < blocks) {
+        u64 mut k = e->first[cast(b, u64)];
+        while (k < e->first[cast(b, u64) + 1]) {
+            effect ef = e->items[k];
+            u64 t = cast(ef.local, u64);
+            if (effect_decides(rule, ef.kind)) {
+                seen[t] = b + 1;
+            } else if (ef.kind == effect_kind.ef_read && seen[t] != b + 1 && dense[t] == NO_DENSE) {
+                dense[t] = count;
+                count += 1;
+            }
+            k += 1;
+        }
+        b += 1;
+    }
+    del(seen);
+    return count;
+}
+
+// The effects of `e` on the locals that `dense` numbers, each with its number in place of
+// its local, for transfer_sets.
+fn dense_effects(effects* e, u32@ dense, u32 blocks) effects {
+    effects mut out = effects{};
+    out.first = new(u64, cast(blocks, u64) + 1);
+    fill_dense(e, dense, blocks, &out);
+    return out;
+}
+
+// Fills `out` for dense_effects. The caller keeps `out`, so it is no local owner here.
+fn fill_dense(effects* e, u32@ dense, u32 blocks, effects mut* out) void {
+    u32 mut b = 0;
+    while (b < blocks) {
+        out->first[cast(b, u64)] = out->len;
+        u64 mut k = e->first[cast(b, u64)];
+        while (k < e->first[cast(b, u64) + 1]) {
+            effect ef = e->items[k];
+            u32 d = dense[cast(ef.local, u64)];
+            if (d != NO_DENSE) {
+                effect_push(out, ef.kind, d, ef.position);
+            }
+            k += 1;
+        }
+        b += 1;
+    }
+    out->first[cast(blocks, u64)] = out->len;
+}
+
+// Test each block from its entry set. V12 takes the union of moves. V13 to V15 take the
+// intersection of assignments and active lives. Report the first bad read in item order.
+fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule) bool {
+    bool intersect = rule == RULE_V13;
+    u32 n = fir.block_count(w->f);
+    u32 mut@ own dense = new(u32, cast(fir.local_count(w->f), u64));
+    defer del(dense);
+    u32 count = flow_plan(e, rule, n, dense);
+    fir_flow.join_kind mut join = fir_flow.join_kind.join_union;
+    if (intersect) {
+        join = fir_flow.join_kind.join_intersect;
+    }
+    fir_flow.dataflow mut* own d = fir_flow.dataflow_make(count, join, no_transfer);
+    defer fir_flow.dataflow_drop_made(move(d));
+    if (intersect) {
+        fir_flow.bits_fill(&d->init);
+    }
+    effects mut* own de = new(effects);
+    *de = dense_effects(e, dense, n);
+    bool ok = solve_flow(w, pt, e, de, rule, dense, d);
+    del(de->items);
+    del(de->first);
+    del(de);
+    return ok;
+}
+
+// The dataflow and the walk of test_flow, with the numbers `dense` and the effects `de` of the
+// followed locals. The caller keeps them, so they are no local owners here.
+fn solve_flow(walk mut* w, fir.pred_table* pt, effects* e, effects* de, u32 rule, u32@ dense,
+              fir_flow.dataflow mut* d) bool {
     u32 n = fir.block_count(w->f);
     // `at` comes first, so that its `del` runs after the calls of the next deferred block
     fir_flow.bits mut at = fir_flow.bits_new(d->count);
     defer del(at.words);
+    u32 mut@ own stamp = new(u32, dense.len);
+    defer del(stamp);
+    bool mut@ own value = new(bool, dense.len);
+    defer del(value);
     fir_flow.bits mut@ own gens = new(fir_flow.bits, cast(n, u64));
     fir_flow.bits mut@ own kills = new(fir_flow.bits, cast(n, u64));
     defer {
@@ -1430,7 +1525,7 @@ fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dat
         del(gens);
         del(kills);
     }
-    transfer_sets(e, rule, n, d->count, gens, kills);
+    transfer_sets(de, rule, n, d->count, gens, kills);
     fir_flow.dataflow_forward_sets(w->f, pt, d, gens, kills);
     u32 mut b = 0;
     while (b < n) {
@@ -1438,16 +1533,22 @@ fn test_flow(walk mut* w, fir.pred_table* pt, effects* e, u32 rule, fir_flow.dat
         u64 mut k = e->first[cast(b, u64)];
         while (k < e->first[cast(b, u64) + 1]) {
             effect ef = e->items[k];
+            u64 t = cast(ef.local, u64);
+            u32 dn = dense[t];
             if (ef.kind == effect_kind.ef_read) {
-                bool held = fir_flow.bits_get(&at, ef.local);
+                bool mut held = value[t] && stamp[t] == b + 1;
+                if (dn != NO_DENSE && stamp[t] != b + 1) {
+                    held = fir_flow.bits_get(&at, dn);
+                }
                 if (rule == RULE_V12 && held) {
                     return fail(w, RULE_V12, V12_MOVED, b, ef.position);
                 }
                 if (rule == RULE_V13 && !held) {
                     return missing_value(w, ef, b);
                 }
-            } else {
-                apply_effect(rule, ef, &at);
+            } else if (effect_decides(rule, ef.kind)) {
+                stamp[t] = b + 1;
+                value[t] = effect_adds(rule, ef.kind);
             }
             k += 1;
         }
@@ -1462,22 +1563,13 @@ fn no_transfer(fir.func* f, u32 b, fir_flow.bits mut* set) void {
 
 // V12: the emptied temporaries, joined by union from empty sets, because V12 holds on any path.
 fn v12_moves(walk mut* w, fir.pred_table* pt, effects* e) bool {
-    fir_flow.dataflow mut* own d = fir_flow.dataflow_make(fir.local_count(w->f),
-                                                          fir_flow.join_kind.join_union,
-                                                          no_transfer);
-    defer fir_flow.dataflow_drop_made(move(d));
-    return test_flow(w, pt, e, RULE_V12, d);
+    return test_flow(w, pt, e, RULE_V12);
 }
 
 // V13 to V15 intersect the sets of initialized locals. The entry starts empty and each other
 // block starts full. The dataflow follows both edges of a constant switch.
 fn initialized_locals(walk mut* w, fir.pred_table* pt, effects* e) bool {
-    fir_flow.dataflow mut* own d = fir_flow.dataflow_make(fir.local_count(w->f),
-                                                          fir_flow.join_kind.join_intersect,
-                                                          no_transfer);
-    defer fir_flow.dataflow_drop_made(move(d));
-    fir_flow.bits_fill(&d->init);
-    return test_flow(w, pt, e, RULE_V13, d);
+    return test_flow(w, pt, e, RULE_V13);
 }
 
 // ---- the rules in order --------------------------------------------------------------------
@@ -1547,6 +1639,7 @@ fn test_rule(walk mut* w, u32 rule) bool {
     return true;
 }
 
+// V17 runs last and uses the same predecessor table.
 /// Returns true on the first violation and writes it to `out`.
 /// Pass null for `rt` before proof to defer only the runtime entry checks.
 fn find_violation(fir.func* f, runtime* rt, violation mut* out) bool {
@@ -1564,6 +1657,7 @@ fn find_violation(fir.func* f, runtime* rt, violation mut* out) bool {
             del(e.items);
             del(e.first);
         }
+        ok = ok && ((rt != null && rt->null_exempt) || v17_null_checks(&w, &pt, null, null));
         del(pt.first);
         del(pt.preds);
     }
@@ -1618,4 +1712,614 @@ fn verify(fir.func* f, runtime* rt) void {
         panic(strbuf.view(&text));
     }
     del(text.data);
+}
+
+// ---- V17 -----------------------------------------------------------------------------------
+
+/// The rule of this section: a null check comes before each use of a pointer or of a function
+/// value that needs one (spec/fir.md 8 and 10).
+u32 RULE_V17 = 17;
+
+string V17_DEREF = "a deref with no null check of its pointer before it";
+string V17_CALL = "a call of a value with no null check of it before it";
+string V17_SLICE_PTR = "a slice_ptr with no null check of its pointer before it";
+string V17_REPORTED = "a null check that reports the other operation";
+
+// One fact of V17: the pointer or the function value in `place` is not null. `loose` says that
+// the place reads storage that a call or a write through a pointer can change: the place reads
+// memory to find its storage, or it reads a global or a local whose address the function takes.
+struct null_fact {
+    fir.place place;
+    bool loose;
+}
+
+// What V17 reads of one function. `items[..len]` holds one fact for each place that a null check
+// of the function tests, and `items.len` is the capacity. `taken` holds each local whose address
+// an `addr` or a `slice` takes. `held` holds each temporary that is never null: no statement
+// takes its address, and each assignment of it is `_n = addr(p)`. `read` holds each local that a
+// fact reads as its base or as an index. `loose` holds the number of each loose fact.
+struct null_facts {
+    fir.func* f;
+    null_fact mut@ own items;
+    u64 len;
+    fir_flow.bits mut* taken;
+    fir_flow.bits mut* held;
+    fir_flow.bits mut* read;
+    fir_flow.bits mut* loose;
+}
+
+// The walk of V17 over the items of one block. `at` holds the facts that hold before the next
+// item, and `ended` each fact that an item of the block ended. With `tests` set, the first use
+// with no fact is the violation `what` at `position`, and `broken` says that the walk found one;
+// `site` then describes it (null_site). With `sites` set,
+// the walk does not stop at a use with no fact: it appends the site of each one to `sites`, with
+// the block `block`, and goes on as if a check had given the fact there, so that the next use of
+// the same place in the item or after it finds the fact unless an item ends it again.
+struct null_walk {
+    null_facts* facts;
+    fir_flow.bits mut* at;
+    fir_flow.bits mut* ended;
+    bool tests;
+    bool broken;
+    string what;
+    u32 position;
+    null_site site;
+    null_sites mut* sites;
+    u32 block;
+}
+
+/// The uses with no null check that one walk of V17 finds (null_sites_of), in block order and in
+/// item order within a block. `items[..len]` holds them, and `items.len` is the capacity.
+struct null_sites {
+    null_site mut@ own items;
+    u64 len;
+}
+
+// Appends `site` to `list`, growing as fir.grown_capacity says.
+fn null_sites_push(null_sites mut* list, null_site site) void {
+    if (list->len == list->items.len) {
+        u64 cap = fir.grown_capacity(list->items.len, "fir_verify.null_sites_push: overflow");
+        null_site mut@ own bigger = new(null_site, cap);
+        u64 mut i = 0;
+        while (i < list->len) {
+            bigger[i] = list->items[i];
+            i += 1;
+        }
+        del(list->items);
+        list->items = move(bigger);
+    }
+    list->items[list->len] = site;
+    list->len += 1;
+}
+
+/// The first use of V17 with no null check before it (null_site_of). `place` holds the pointer or
+/// the function value of the use, and `call` says that the use calls it. `constant` says that the
+/// use is a constant that can be null, which no check can repair. `found` says that the walk found
+/// such a use, and not another violation of V17.
+struct null_site {
+    bool found;
+    u32 block;
+    u32 position;
+    fir.place place;
+    bool call;
+    bool constant;
+}
+
+// Whether a projection of `kind` reads a pointer that needs a null check. A `deref` does. A field
+// reads no pointer. An index on a span or a `string` reads the pointer of the header: its bounds
+// check stands for the null check, because the length of a null span is 0 (spec/fir.md 8).
+fn needs_null_check(fir.proj_kind kind) bool {
+    switch (kind) {
+    case fir.proj_kind.pj_deref:
+        return true;
+    case fir.proj_kind.pj_field, fir.proj_kind.pj_index:
+        return false;
+    }
+}
+
+// Whether a constant of `kind` can be null: `null`, and `zero T`, which is null for a pointer
+// type and for a function type.
+fn constant_can_be_null(fir.const_kind kind) bool {
+    switch (kind) {
+    case fir.const_kind.ck_null, fir.const_kind.ck_zero:
+        return true;
+    case fir.const_kind.ck_int, fir.const_kind.ck_bool, fir.const_kind.ck_float,
+         fir.const_kind.ck_string, fir.const_kind.ck_bytes, fir.const_kind.ck_enum_table,
+         fir.const_kind.ck_fn:
+        return false;
+    }
+}
+
+// Fills `taken` and `held` of null_facts for `f`. An `addr` of fixed storage and a `slice` of a
+// fixed array in fixed storage take the address of the base local. A `slice` of a span or of a
+// `string` copies the header and takes no address.
+fn null_roles(fir.func* f, fir_flow.bits mut* taken, fir_flow.bits mut* held) void {
+    u32 mut n = 0;
+    while (n < fir.local_count(f)) {
+        if (fir.local_at(f, n)->kind == fir.local_kind.lk_temp) {
+            fir_flow.bits_set(held, n);
+        }
+        n += 1;
+    }
+    u32 mut b = 0;
+    while (b < fir.block_count(f)) {
+        u32 count = fir.block_statement_count(f, b);
+        u32 mut i = 0;
+        while (i < count) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            i += 1;
+            if (s->kind != fir.stmt_kind.st_assign) {
+                continue;
+            }
+            fir.rvalue r = s->value;
+            bool is_addr = r.kind == fir.rvalue_kind.rv_addr;
+            bool of_array = r.kind == fir.rvalue_kind.rv_slice
+                && fir.place_type(f, r.place)->kind == types.type_kind.k_array;
+            if ((is_addr || of_array) && fir.place_fixed(f, r.place)) {
+                fir_flow.bits_set(taken, r.place.local);
+            }
+            // a store through the pointer of a temporary writes no part of the temporary
+            fir.place dst = s->place;
+            if (fir.place_fixed(f, dst) && !(is_addr && dst.proj_len == 0)) {
+                fir_flow.bits_clear(held, dst.local);
+            }
+        }
+        b += 1;
+    }
+    fir_flow.bits_subtract(held, taken);
+}
+
+// Whether the null check `t` of the place `p` reports its operation: `const true` for a function
+// value, whose use is a call, and `const false` for each other place (spec/fir.md 8). V7 holds
+// that the check reports one `bool`.
+fn reports_operation(fir.func* f, fir.terminator* t, fir.place p) bool {
+    fir.operand reported = fir.operand_at(f, t->args_first);
+    bool call = fir.place_type(f, p)->kind == types.type_kind.k_fn;
+    return reported.kind == fir.operand_kind.ok_const
+        && reported.value.kind == fir.const_kind.ck_bool
+        && consts.cv_eq(reported.value.value, consts.cv_from_bool(call));
+}
+
+// Whether the place `p` reads the local `n`: as its base or as the index of an element.
+fn place_reads_local(fir.func* f, fir.place p, u32 n) bool {
+    if (p.base == fir.base_kind.bk_local && p.local == n) {
+        return true;
+    }
+    u32 mut i = 0;
+    while (i < p.proj_len) {
+        fir.projection pj = fir.place_projection(f, p, i);
+        if (pj.kind == fir.proj_kind.pj_index && pj.index == n) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// The number of the fact of `facts` whose place is `p`, or `facts->len` when no fact has it.
+fn null_fact_of(null_facts* facts, fir.place p) u64 {
+    if (p.base == fir.base_kind.bk_local && !fir_flow.bits_get(facts->read, p.local)) {
+        return facts->len;
+    }
+    u64 mut k = 0;
+    while (k < facts->len) {
+        if (fir.is_same_place(facts->f, facts->items[k].place, p)) {
+            return k;
+        }
+        k += 1;
+    }
+    return facts->len;
+}
+
+// Appends the fact of the place `p` to `facts`, growing as fir.grown_capacity says, and marks in
+// `read` each local that `p` reads.
+fn null_fact_push(null_facts mut* facts, fir.place p) void {
+    if (facts->len == facts->items.len) {
+        u64 cap = fir.grown_capacity(facts->items.len, "fir_verify.null_fact_push: overflow");
+        null_fact mut@ own bigger = new(null_fact, cap);
+        u64 mut i = 0;
+        while (i < facts->len) {
+            bigger[i] = facts->items[i];
+            i += 1;
+        }
+        del(facts->items);
+        facts->items = move(bigger);
+    }
+    fir.func* f = facts->f;
+    bool mut loose = !fir.place_fixed(f, p);
+    if (p.base == fir.base_kind.bk_local) {
+        fir_flow.bits_set(facts->read, p.local);
+        loose = loose || fir_flow.bits_get(facts->taken, p.local);
+    }
+    u32 mut i = 0;
+    while (i < p.proj_len) {
+        fir.projection pj = fir.place_projection(f, p, i);
+        if (pj.kind == fir.proj_kind.pj_index) {
+            fir_flow.bits_set(facts->read, pj.index);
+            loose = loose || fir_flow.bits_get(facts->taken, pj.index);
+        }
+        i += 1;
+    }
+    facts->items[facts->len] = null_fact{p, loose};
+    facts->len += 1;
+}
+
+// Collects in `facts` one fact for each place that a null check of the function tests. A check
+// that does not report its operation is the violation, and the function then returns false.
+fn collect_null_facts(walk mut* w, null_facts mut* facts) bool {
+    u32 mut b = 0;
+    while (b < fir.block_count(w->f)) {
+        fir.place mut p = fir.place{};
+        if (fir.null_test(w->f, b, &p)) {
+            if (!reports_operation(w->f, &fir.block_at(w->f, b)->term, p)) {
+                return fail(w, RULE_V17, V17_REPORTED, b, fir.block_statement_count(w->f, b));
+            }
+            if (null_fact_of(facts, p) == facts->len) {
+                null_fact_push(facts, p);
+            }
+        }
+        b += 1;
+    }
+    return true;
+}
+
+// Ends each loose fact: a call, an `alloc`, a `del` or a write to storage that a pointer can
+// reach ran.
+fn end_loose(null_walk mut* nw) void {
+    fir_flow.bits_subtract(nw->at, nw->facts->loose);
+    fir_flow.bits_union(nw->ended, nw->facts->loose);
+}
+
+// Ends each fact that reads the local `n`, whose value changes.
+fn end_local(null_walk mut* nw, u32 n) void {
+    null_facts* facts = nw->facts;
+    if (!fir_flow.bits_get(facts->read, n)) {
+        return;
+    }
+    u64 mut k = 0;
+    while (k < facts->len) {
+        if (place_reads_local(facts->f, facts->items[k].place, n)) {
+            fir_flow.bits_clear(nw->at, cast(k, u32));
+            fir_flow.bits_set(nw->ended, cast(k, u32));
+        }
+        k += 1;
+    }
+}
+
+// A write to the place `p`, or the emptying of it. A write to fixed storage of a local ends each
+// fact that reads the local, a part of the local included. A write to each other place, and a
+// write to a local whose address the function takes, ends each loose fact as well, because a
+// pointer can reach the storage.
+fn null_write(null_walk mut* nw, fir.place p) void {
+    if (fir.place_fixed(nw->facts->f, p)) {
+        end_local(nw, p.local);
+        if (!fir_flow.bits_get(nw->facts->taken, p.local)) {
+            return;
+        }
+    }
+    end_loose(nw);
+}
+
+// A use of the pointer or the function value in `p` that needs the fact of `p`. A temporary of
+// `held` is never null and needs none.
+fn null_need(null_walk mut* nw, fir.place p, string what, u32 position) void {
+    null_facts* facts = nw->facts;
+    if (!nw->tests || nw->broken) {
+        return;
+    }
+    if (p.base == fir.base_kind.bk_local && p.proj_len == 0
+        && fir_flow.bits_get(facts->held, p.local)) {
+        return;
+    }
+    u64 k = null_fact_of(facts, p);
+    if (k < facts->len && fir_flow.bits_get(nw->at, cast(k, u32))) {
+        return;
+    }
+    null_site site = null_site{
+        .found = true,
+        .block = nw->block,
+        .position = position,
+        .place = p,
+        .call = what == V17_CALL,
+    };
+    if (nw->sites != null) {
+        null_sites_push(nw->sites, site);
+        if (k < facts->len) {
+            fir_flow.bits_set(nw->at, cast(k, u32));
+        }
+        return;
+    }
+    nw->broken = true;
+    nw->what = what;
+    nw->position = position;
+    nw->site = site;
+}
+
+// The evaluation of the place `p`: each pointer that a `deref` of `p` reads needs its fact.
+fn null_place(null_walk mut* nw, fir.place p, u32 position) void {
+    u32 mut i = 0;
+    while (i < p.proj_len) {
+        if (needs_null_check(fir.place_projection(nw->facts->f, p, i).kind)) {
+            fir.place mut prefix = p;
+            prefix.proj_len = i;
+            null_need(nw, prefix, V17_DEREF, position);
+        }
+        i += 1;
+    }
+}
+
+// The read of the operand `o`: the evaluation of its place, and then the emptying of the place
+// of a `move`.
+fn null_operand(null_walk mut* nw, fir.operand o, u32 position) void {
+    if (o.kind == fir.operand_kind.ok_const) {
+        return;
+    }
+    null_place(nw, o.place, position);
+    if (o.kind == fir.operand_kind.ok_move) {
+        null_write(nw, o.place);
+    }
+}
+
+// The operand `o`, whose value the item uses as a pointer or calls: a constant that can be null
+// is the violation `what`, and a place needs its fact.
+fn null_value(null_walk mut* nw, fir.operand o, string what, u32 position) void {
+    if (o.kind != fir.operand_kind.ok_const) {
+        null_need(nw, o.place, what, position);
+    } else if (constant_can_be_null(o.value.kind) && nw->tests && !nw->broken) {
+        null_site site = null_site{.found = true, .block = nw->block, .position = position,
+                                   .constant = true};
+        if (nw->sites != null) {
+            null_sites_push(nw->sites, site);
+            return;
+        }
+        nw->broken = true;
+        nw->what = what;
+        nw->position = position;
+        nw->site = site;
+    }
+}
+
+// The reads of the operands of `r`, in order.
+fn null_operands(null_walk mut* nw, fir.rvalue r, u32 position) void {
+    u32 mut k = 0;
+    while (k < r.ops_len) {
+        null_operand(nw, fir.rvalue_operand(nw->facts->f, r, k), position);
+        k += 1;
+    }
+}
+
+// The callee of the call `r`. A call through a value reads the callee before the arguments, and
+// the value needs its fact. A call of a function or of an `extern fn` names its callee.
+fn null_callee(null_walk mut* nw, fir.rvalue r, u32 position) void {
+    switch (r.callee) {
+    case fir.callee_kind.cl_value:
+        null_value(nw, r.callee_op, V17_CALL, position);
+        null_operand(nw, r.callee_op, position);
+    case fir.callee_kind.cl_fn, fir.callee_kind.cl_extern:
+        return;
+    }
+}
+
+// The evaluation of the rvalue `r`, in the order of fir.stmt_walk. An `addr` and a `slice`
+// evaluate their place. A `slice_ptr` uses its first operand as a pointer. A call, an `alloc` and
+// a `regrow` end each loose fact after their operands. A `regrow` reads the pointer of its span
+// operand as an index does: a null header has the length 0 (spec/fir.md 8).
+fn null_rvalue(null_walk mut* nw, fir.rvalue r, u32 position) void {
+    switch (r.kind) {
+    case fir.rvalue_kind.rv_use, fir.rvalue_kind.rv_add, fir.rvalue_kind.rv_sub,
+         fir.rvalue_kind.rv_mul, fir.rvalue_kind.rv_add_overflows,
+         fir.rvalue_kind.rv_sub_overflows, fir.rvalue_kind.rv_mul_overflows,
+         fir.rvalue_kind.rv_div, fir.rvalue_kind.rv_rem, fir.rvalue_kind.rv_and,
+         fir.rvalue_kind.rv_or, fir.rvalue_kind.rv_xor, fir.rvalue_kind.rv_not,
+         fir.rvalue_kind.rv_shl, fir.rvalue_kind.rv_shr, fir.rvalue_kind.rv_fadd,
+         fir.rvalue_kind.rv_fsub, fir.rvalue_kind.rv_fmul, fir.rvalue_kind.rv_fdiv,
+         fir.rvalue_kind.rv_fneg, fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne,
+         fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt,
+         fir.rvalue_kind.rv_ge, fir.rvalue_kind.rv_cast, fir.rvalue_kind.rv_aggregate:
+        null_operands(nw, r, position);
+    case fir.rvalue_kind.rv_addr, fir.rvalue_kind.rv_slice:
+        null_place(nw, r.place, position);
+        null_operands(nw, r, position);
+    case fir.rvalue_kind.rv_slice_ptr:
+        null_value(nw, fir.rvalue_operand(nw->facts->f, r, 0), V17_SLICE_PTR, position);
+        null_operands(nw, r, position);
+    case fir.rvalue_kind.rv_alloc, fir.rvalue_kind.rv_regrow:
+        null_operands(nw, r, position);
+        end_loose(nw);
+    case fir.rvalue_kind.rv_call:
+        null_callee(nw, r, position);
+        null_operands(nw, r, position);
+        end_loose(nw);
+    }
+}
+
+// The statement `s` at `position`. An assignment evaluates its rvalue, then the place of its
+// destination, and then writes it. A `del` evaluates its place, empties it and frees storage.
+// `live` and `dead` start and end the storage of a local.
+fn null_statement(null_walk mut* nw, fir.statement* s, u32 position) void {
+    switch (s->kind) {
+    case fir.stmt_kind.st_assign:
+        null_rvalue(nw, s->value, position);
+        null_place(nw, s->place, position);
+        null_write(nw, s->place);
+    case fir.stmt_kind.st_del:
+        null_place(nw, s->place, position);
+        null_write(nw, s->place);
+        end_loose(nw);
+    case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
+        end_local(nw, s->local);
+    }
+}
+
+// The reads of the reported operands of the `check` or the `fail` `t`.
+fn null_reported(null_walk mut* nw, fir.terminator* t, u32 position) void {
+    u32 mut k = 0;
+    while (k < t->args_len) {
+        null_operand(nw, fir.operand_at(nw->facts->f, t->args_first + k), position);
+        k += 1;
+    }
+}
+
+// The terminator `t` at `position`: the reads of its operands, and the evaluation of the place of
+// `check(overwrite: p)`.
+fn null_terminator(null_walk mut* nw, fir.terminator* t, u32 position) void {
+    switch (t->kind) {
+    case fir.term_kind.tk_switch:
+        null_operand(nw, t->cond, position);
+    case fir.term_kind.tk_check:
+        null_operand(nw, t->cond, position);
+        null_reported(nw, t, position);
+    case fir.term_kind.tk_fail:
+        null_reported(nw, t, position);
+    case fir.term_kind.tk_check_overwrite:
+        null_place(nw, t->place, position);
+    case fir.term_kind.tk_goto, fir.term_kind.tk_return, fir.term_kind.tk_trap,
+         fir.term_kind.tk_unreachable:
+        return;
+    }
+}
+
+// Walks the items of block `b` in order. A block that ends in a null check that follows its test
+// gives the fact of the tested place at its end.
+fn null_block(null_walk mut* nw, u32 b) void {
+    fir.func* f = nw->facts->f;
+    u32 count = fir.block_statement_count(f, b);
+    u32 mut i = 0;
+    while (i < count) {
+        null_statement(nw, fir.block_statement(f, b, i), i);
+        i += 1;
+    }
+    null_terminator(nw, &fir.block_at(f, b)->term, count);
+    fir.place mut p = fir.place{};
+    if (fir.null_test(f, b, &p)) {
+        fir_flow.bits_set(nw->at, cast(null_fact_of(nw->facts, p), u32));
+    }
+}
+
+// Runs the dataflow `d` of V17 over `facts` and then tests each block from its in-set, in block
+// order. The transfer of a block removes the facts that its items end and adds the facts that
+// hold at its end.
+fn test_null_facts(walk mut* w, fir.pred_table* pt, null_facts* facts, fir_flow.dataflow mut* d,
+                   null_site mut* site, null_sites mut* list) bool {
+    u32 n = fir.block_count(w->f);
+    // `ended` comes first, so that its `del` runs after the calls of the next deferred block
+    fir_flow.bits mut ended = fir_flow.bits_new(d->count);
+    defer del(ended.words);
+    fir_flow.bits mut at = fir_flow.bits_new(d->count);
+    defer del(at.words);
+    fir_flow.bits mut@ own gens = new(fir_flow.bits, cast(n, u64));
+    fir_flow.bits mut@ own kills = new(fir_flow.bits, cast(n, u64));
+    defer {
+        u64 mut i = 0;
+        while (i < gens.len) {
+            fir_flow.bits_free(&gens[i]);
+            fir_flow.bits_free(&kills[i]);
+            i += 1;
+        }
+        del(gens);
+        del(kills);
+    }
+    u32 mut b = 0;
+    while (b < n) {
+        gens[cast(b, u64)] = fir_flow.bits_new(d->count);
+        kills[cast(b, u64)] = fir_flow.bits_new(d->count);
+        null_walk mut nw = null_walk{.facts = facts, .at = &gens[cast(b, u64)],
+                                     .ended = &kills[cast(b, u64)]};
+        null_block(&nw, b);
+        b += 1;
+    }
+    fir_flow.dataflow_forward_sets(w->f, pt, d, gens, kills);
+    b = 0;
+    while (b < n) {
+        fir_flow.bits_copy(&at, &d->ins[cast(b, u64)]);
+        null_walk mut nw = null_walk{.facts = facts, .at = &at, .ended = &ended, .tests = true,
+                                     .sites = list, .block = b};
+        null_block(&nw, b);
+        if (nw.broken) {
+            if (site != null) {
+                *site = nw.site;
+            }
+            return fail(w, RULE_V17, nw.what, b, nw.position);
+        }
+        b += 1;
+    }
+    if (list != null && list->len > 0) {
+        null_site first = list->items[0];
+        return fail(w, RULE_V17, V17_DEREF, first.block, first.position);
+    }
+    return true;
+}
+
+// V17: the facts of the null checks, joined by intersection, because a check must come before a
+// use on each path. `bb0` starts empty and every other block full, so a block that no edge
+// reaches keeps the rule, as in V13. A fact starts at the end of the block of its null check. It
+// ends at a write to a local that its place reads, and a loose fact ends at each call, `alloc`
+// and `del` and at each write to storage that a pointer can reach.
+fn v17_null_checks(walk mut* w, fir.pred_table* pt, null_site mut* site, null_sites mut* list)
+    bool {
+    u32 count = fir.local_count(w->f);
+    fir_flow.bits mut taken = fir_flow.bits_new(count);
+    defer del(taken.words);
+    fir_flow.bits mut held = fir_flow.bits_new(count);
+    defer del(held.words);
+    fir_flow.bits mut read = fir_flow.bits_new(count);
+    defer del(read.words);
+    null_roles(w->f, &taken, &held);
+    null_facts mut facts = null_facts{.f = w->f, .taken = &taken, .held = &held, .read = &read};
+    defer del(facts.items);
+    return collect_null_facts(w, &facts) && flow_null_facts(w, pt, &facts, site, list);
+}
+
+/// Whether `f` breaks V17, and the first use with no null check before it in *out (null_site). The
+/// lowering reads it to write the null checks that the rule finds missing (fir_lower). The other
+/// rules hold for `f`, so the predecessor table builds.
+fn null_site_of(fir.func* f, null_site mut* out) bool {
+    runtime rt = runtime{};
+    walk mut w = walk{.f = f, .rt = &rt};
+    fir.pred_table mut pt = fir.func_predecessors(f);
+    defer {
+        del(pt.first);
+        del(pt.preds);
+    }
+    *out = null_site{};
+    return !v17_null_checks(&w, &pt, out, null);
+}
+
+/// Whether `f` breaks V17, and each use with no null check in `out`, which the call empties first
+/// (null_sites). One walk finds them all: after a use with no fact, the walk goes on as if a check
+/// stood there. A violation of V17 that is no such use leaves `out` empty. The lowering repairs
+/// each use of the list (fir_lower).
+fn null_sites_of(fir.func* f, null_sites mut* out) bool {
+    runtime rt = runtime{};
+    walk mut w = walk{.f = f, .rt = &rt};
+    fir.pred_table mut pt = fir.func_predecessors(f);
+    defer {
+        del(pt.first);
+        del(pt.preds);
+    }
+    out->len = 0;
+    return !v17_null_checks(&w, &pt, null, out);
+}
+
+// The dataflow and the test of v17_null_checks over the collected `facts`. The caller keeps the
+// facts, so they are no local owner here.
+fn flow_null_facts(walk mut* w, fir.pred_table* pt, null_facts mut* facts, null_site mut* site,
+                   null_sites mut* list) bool {
+    u32 count = cast(facts->len, u32);
+    fir_flow.bits mut loose = fir_flow.bits_new(count);
+    defer del(loose.words);
+    u32 mut k = 0;
+    while (k < count) {
+        if (facts->items[cast(k, u64)].loose) {
+            fir_flow.bits_set(&loose, k);
+        }
+        k += 1;
+    }
+    facts->loose = &loose;
+    fir_flow.dataflow mut* own d = fir_flow.dataflow_make(count,
+                                                          fir_flow.join_kind.join_intersect,
+                                                          no_transfer);
+    defer fir_flow.dataflow_drop_made(move(d));
+    fir_flow.bits_fill(&d->init);
+    return test_null_facts(w, pt, facts, d, site, list);
 }

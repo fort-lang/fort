@@ -173,7 +173,9 @@ struct event_vec {
 /// the last value that a load gave or an rvalue made, and `place` the tag of the last address. The
 /// `nargs` arguments of the extern that runs have the values `arg_values` and the tags `args`. A
 /// record of `entries` holds the start of a local of a frame that stands and, as its owner, the id
-/// of the entry whose address the run took; `ids` counts the ids.
+/// of the entry whose address the run took; `ids` counts the ids. `compared` is the tag of the
+/// operands of the last `eq` that ran: a `bool` keeps no tag, and the `check` of the kind `null`
+/// after the `eq` reads the tag of its pointer there (fail_null).
 struct state {
     bool reporting;
     ast.sym* quiet;
@@ -182,6 +184,7 @@ struct state {
     diag.loc exit_at;
     tag value;
     tag place;
+    tag compared;
     range_vec allocations;
     range_vec ended;
     range_vec deads;
@@ -696,6 +699,15 @@ fn access(state mut* sh, u64 addr, u64 len, bool found, bool low) void {
         report(sh, event_kind.ev_use_after_release, p);
     } else if (!low && has_dead(&sh->ended, addr, len)) {
         report(sh, event_kind.ev_use_after_scope, p);
+    }
+}
+
+/// A `check` of the kind `null` that failed on a pointer whose `eq` ran last, so that `compared`
+/// holds its tag: the event `use after move` when a vacated slot gave the null
+/// (spec/ownership-design.md 3.4). A null that no vacated slot gave is no event.
+fn fail_null(state mut* sh) void {
+    if (sh->compared.f.kind == tag_kind.tg_moved) {
+        report(sh, event_kind.ev_use_after_move, sh->compared);
     }
 }
 

@@ -26,10 +26,20 @@
 //|     let _10: i8;
 //|     let _11: color;
 //|     let _12: char*;
+//|     let _13: bool;
+//|     let _14: bool;
 //|
 //|     bb0: {
 //|         live(_4);
 //|         live(_5);
+//|         _13 = eq(copy _1, const null pair*) #1:1 s0;
+//|         check(copy _13, null, const false) -> bb1 #1:1 s0;
+//|     }
+//|     bb1: {
+//|         _14 = eq(copy _5.0, const null u8 mut* own) #1:1 s0;
+//|         check(copy _14, null, const false) -> bb2 #1:1 s0;
+//|     }
+//|     bb2: {
 //|         _10 = const i8 0 #1:1 s0;
 //|         _11 = const color 0 #1:1 s0;
 //|         _7 = copy (*_1).0 #2:1 s1;
@@ -44,25 +54,26 @@
 //|         _0 = copy _5.1 #11:1 s10;
 //|         _7 = copy global main.LIMIT #12:1 s11;
 //|         _0 = copy global main.origin.1 #13:1 s12;
-//|         switch(copy _9) -> [u8 0: bb1, u8 255: bb1, otherwise: bb1] #14:1 s13;
-//|     }
-//|     bb1: {
-//|         switch(copy _10) -> [i8 -128: bb2, i8 127: bb2, otherwise: bb2] #15:1 s14;
-//|     }
-//|     bb2: {
-//|         switch(copy _8) -> [char 0: bb3, char 255: bb3, otherwise: bb3] #16:1 s15;
+//|         switch(copy _9) -> [u8 0: bb3, u8 255: bb3, otherwise: bb3] #14:1 s13;
 //|     }
 //|     bb3: {
-//|         switch(copy _11) -> [color 0: bb4, color 1: bb4, otherwise: bb4] #17:1 s16;
+//|         switch(copy _10) -> [i8 -128: bb4, i8 127: bb4, otherwise: bb4] #15:1 s14;
 //|     }
 //|     bb4: {
+//|         switch(copy _8) -> [char 0: bb5, char 255: bb5, otherwise: bb5] #16:1 s15;
+//|     }
+//|     bb5: {
+//|         switch(copy _11) -> [color 0: bb6, color 1: bb6, otherwise: bb6] #17:1 s16;
+//|     }
+//|     bb6: {
 //|         return #18:1 s17;
 //|     }
 //| }
 // V3 and V4 on the edges: each projection on each type it applies to, the last field of a
 // struct, a span and a string, a global and a field of a global, the u64 index, and the switch
 // arms at the ends of the ranges of u8, i8, char and an enum. Each temporary has an assignment
-// before its first read (V13).
+// before its first read (V13). A null check of `_1` and of `_5.0` comes before each `deref` of
+// the two (V17).
 fn main.f(_1 (p): pair*, _2 (s): string own, _3 (v): i32@) -> u64 {
     let _4 (a): i32[4];
     let _5 (h): holder;
@@ -73,10 +84,20 @@ fn main.f(_1 (p): pair*, _2 (s): string own, _3 (v): i32@) -> u64 {
     let _10: i8;
     let _11: color;
     let _12: char*;
+    let _13: bool;
+    let _14: bool;
 
     bb0: {
         live(_4);
         live(_5);
+        _13 = eq(copy _1, const null pair*) #1:1 s0;
+        check(copy _13, null, const false) -> bb1 #1:1 s0;
+    }
+    bb1: {
+        _14 = eq(copy _5.0, const null u8 mut* own) #1:1 s0;
+        check(copy _14, null, const false) -> bb2 #1:1 s0;
+    }
+    bb2: {
         _10 = const i8 0 #1:1 s0;
         _11 = const color 0 #1:1 s0;
         _7 = copy (*_1).0 #2:1 s1;
@@ -91,18 +112,18 @@ fn main.f(_1 (p): pair*, _2 (s): string own, _3 (v): i32@) -> u64 {
         _0 = copy _5.1 #11:1 s10;
         _7 = copy global main.LIMIT #12:1 s11;
         _0 = copy global main.origin.1 #13:1 s12;
-        switch(copy _9) -> [u8 0: bb1, u8 255: bb1, otherwise: bb1] #14:1 s13;
-    }
-    bb1: {
-        switch(copy _10) -> [i8 -128: bb2, i8 127: bb2, otherwise: bb2] #15:1 s14;
-    }
-    bb2: {
-        switch(copy _8) -> [char 0: bb3, char 255: bb3, otherwise: bb3] #16:1 s15;
+        switch(copy _9) -> [u8 0: bb3, u8 255: bb3, otherwise: bb3] #14:1 s13;
     }
     bb3: {
-        switch(copy _11) -> [color 0: bb4, color 1: bb4, otherwise: bb4] #17:1 s16;
+        switch(copy _10) -> [i8 -128: bb4, i8 127: bb4, otherwise: bb4] #15:1 s14;
     }
     bb4: {
+        switch(copy _8) -> [char 0: bb5, char 255: bb5, otherwise: bb5] #16:1 s15;
+    }
+    bb5: {
+        switch(copy _11) -> [color 0: bb6, color 1: bb6, otherwise: bb6] #17:1 s16;
+    }
+    bb6: {
         return #18:1 s17;
     }
 }
