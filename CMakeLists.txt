@@ -884,6 +884,28 @@ set_tests_properties(stack_depth PROPERTIES
     LABELS "fort;integration"
     ENVIRONMENT "${FORT_SANITIZER_TEST_ENV};PYTHONDONTWRITEBYTECODE=1")
 
+# Check the selection rules even after an inventory update.
+add_test(NAME ownership-inventory-probes
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_inventory_probes.py")
+set_tests_properties(ownership-inventory-probes PROPERTIES
+    LABELS "fort;unit"
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+# Compare the ownership tests and mutation keys with the recorded inventory.
+add_test(NAME ownership-inventory
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_inventory_test.py")
+set_tests_properties(ownership-inventory PROPERTIES
+    LABELS "fort;integration"
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1")
+
+# Compare the static verdict and the interpreter events for each generated program.
+add_test(NAME ownership-comparison
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/ownership_comparison_test.py"
+            --fort "${FORT_COMPILER_BINARY}" --std-dir "${FORT_STD_DIR}")
+set_tests_properties(ownership-comparison PROPERTIES
+    LABELS "fort;integration"
+    ENVIRONMENT "${FORT_SANITIZER_TEST_ENV};PYTHONDONTWRITEBYTECODE=1")
+
 # Hold the static overwrite rule against the programs that trapped at run time before it: each
 # one fails to compile at its old site, with the same diagnostics in every build mode.
 add_test(NAME overwrite_oracle

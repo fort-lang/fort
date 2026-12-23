@@ -66,6 +66,18 @@ bullet at a time and without a rewrite.
   own, that type needed 1792 KB in a darwin debug build. The unit tests of the tools
   (`lang_selftest`, `fort_lint_selftest`, `mutate_selftest`) went on 2026-09-26. On linux each
   target runs as `tools/vm <target>`.
+- **Ownership inventory**. The `ownership-inventory` integration test compares test inputs
+  and expected results with `test/ownership_inventory.txt`. It records the suites in
+  `test/fort/owner`, the fixtures in `test/ownership_proof` and the overwrite oracle cases.
+  It also records generator seeds, expected verdicts, failure events and mutation keys.
+  The suites run the checks. A matching inventory alone cannot establish a verdict.
+  In mixed suites, matches on names, calls, embedded programs and diagnostics give additional
+  coverage. These matches can miss cases or include unrelated code. An import records a
+  dependency. It does not identify which tests exercise an ownership rule.
+  The `ownership-inventory-probes` unit test changes temporary copies of selected inputs.
+  It checks which edits must change the inventory and which must leave it unchanged.
+  Before you update the baseline, run `python3 -B test/ownership_inventory_test.py --list`
+  and review the added and removed records.
 - **GitHub PR CI supplies the merge gate** (2026-10-01; T-306).
   `.github/workflows/ci.yml` runs on PRs against the repository.
   The gate `ci-status` requires `bootstrap0`, `fort` and `darwin` to pass.
