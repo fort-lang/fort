@@ -233,7 +233,7 @@ fn the_result_address_comes_after_the_arguments() void {
 fn a_call_through_a_pointer_writes_its_type() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[19] want = {
+    string[37] want = {
         "define dso_local i32 @\"main.through\"(ptr %op.in, ptr %mk.in) #0 {",
         "entry:",
         "  %result = alloca i32, align 4",
@@ -245,14 +245,32 @@ fn a_call_through_a_pointer_writes_its_type() void {
         "  store ptr %mk.in, ptr %mk.1, align 8",
         "  call void @llvm.memset.p0.i64(ptr align 8 %r.2, i8 0, i64 16, i1 false)",
         "  %t0 = load ptr, ptr %mk.1, align 8",
-        "  call void (ptr, i32) %t0(ptr sret(%struct.main.pair) %r.2, i32 3)",
-        "  %t1 = load ptr, ptr %op.0, align 8",
-        "  %t2 = getelementptr inbounds %struct.main.pair, ptr %r.2, i32 0, i32 0",
-        "  %t3 = load i32, ptr %t2, align 4",
-        "  %t4 = call i32 (i32, i32) %t1(i32 %t3, i32 4)",
-        "  store i32 %t4, ptr %result, align 4",
-        "  %t5 = load i32, ptr %result, align 4",
-        "  ret i32 %t5",
+        "  %t1 = icmp eq ptr %t0, null",
+        "  br i1 %t1, label %L3, label %L1",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %mk.1, align 8",
+        "  call void (ptr, i32) %t2(ptr sret(%struct.main.pair) %r.2, i32 3)",
+        "  %t3 = load ptr, ptr %op.0, align 8",
+        "  %t4 = icmp eq ptr %t3, null",
+        "  br i1 %t4, label %L4, label %L2",
+        "",
+        "L2:",
+        "  %t5 = load ptr, ptr %op.0, align 8",
+        "  %t6 = getelementptr inbounds %struct.main.pair, ptr %r.2, i32 0, i32 0",
+        "  %t7 = load i32, ptr %t6, align 4",
+        "  %t8 = call i32 (i32, i32) %t5(i32 %t7, i32 4)",
+        "  store i32 %t8, ptr %result, align 4",
+        "  %t9 = load i32, ptr %result, align 4",
+        "  ret i32 %t9",
+        "",
+        "L3:",
+        "  call void @\"std.rt.fail_null\"(i1 zeroext true, ptr @.file.0, i32 30, i32 16)",
+        "  unreachable",
+        "",
+        "L4:",
+        "  call void @\"std.rt.fail_null\"(i1 zeroext true, ptr @.file.0, i32 31, i32 14)",
+        "  unreachable",
     };
     string[1] tail = {"}"};
     string got = llvm_env.lowered_whole(e, SOURCE[..], "through", pass_env.CHECKED);
@@ -305,9 +323,9 @@ fn a_held_owning_argument_uses_one_copy_slot(bool indirect) void {
         assert(str.find(got, "%tmp0 = alloca %fort.span") >= 0);
         assert(str.find(got, "%tmp1") < 0);
         i64 copy_at = str.find(got, indirect ?
-            "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t0" :
+            "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t2" :
             "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %s.in");
-        i64 clear_at = str.find(got, indirect ? "@llvm.memset.p0.i64(ptr align 8 %t0" :
+        i64 clear_at = str.find(got, indirect ? "@llvm.memset.p0.i64(ptr align 8 %t2" :
             "@llvm.memset.p0.i64(ptr align 8 %s.in");
         i64 cast_at = str.find(got, "zext i16");
         i64 call_at = str.find(got, "call void @\"main.eat\"(ptr %tmp0, i32 ");
@@ -437,8 +455,8 @@ fn an_unknown_argument_source_keeps_a_private_slot() void {
         assert(str.find(got, "%tmp0 = alloca %fort.span") >= 0);
         assert(str.find(got, "%tmp1 = alloca %fort.span") >= 0);
         assert(str.find(got, "%tmp2") < 0);
-        i64 hold_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %t0");
-        i64 clear_at = str.find(got, "@llvm.memset.p0.i64(ptr align 8 %t0");
+        i64 hold_at = str.find(got, "@llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %t2");
+        i64 clear_at = str.find(got, "@llvm.memset.p0.i64(ptr align 8 %t2");
         i64 cast_at = str.find(got, "zext i16");
         i64 last_at = str.find(got, "load i32, ptr %last.2");
         i64 store_at = str.find(got,

@@ -38,7 +38,7 @@ string[9] WORKED = {
 fn the_folded_temporary_of_the_worked_example_has_no_storage() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[27] want = {
+    string[35] want = {
         "entry:",
         "  %result = alloca i32, align 4",
         "  %c.0 = alloca i8, align 1",
@@ -59,12 +59,20 @@ fn the_folded_temporary_of_the_worked_example_has_no_storage() void {
         "",
         "L2:",
         "  %t3 = load ptr, ptr %p.1, align 8",
-        "  store i32 7, ptr %t3, align 4",
-        "  %t4 = load ptr, ptr %p.1, align 8",
-        "  %t5 = load i32, ptr %t4, align 4",
-        "  store i32 %t5, ptr %result, align 4",
+        "  %t4 = icmp eq ptr %t3, null",
+        "",
+        "L3:",
+        "  %t5 = load ptr, ptr %p.1, align 8",
+        "  store i32 7, ptr %t5, align 4",
         "  %t6 = load ptr, ptr %p.1, align 8",
-        "  call void @\"std.rt.release\"(ptr %t6, ptr @.file.0, i32 3, i32 11)",
+        "  %t7 = icmp eq ptr %t6, null",
+        "",
+        "L4:",
+        "  %t8 = load ptr, ptr %p.1, align 8",
+        "  %t9 = load i32, ptr %t8, align 4",
+        "  store i32 %t9, ptr %result, align 4",
+        "  %t10 = load ptr, ptr %p.1, align 8",
+        "  call void @\"std.rt.release\"(ptr %t10, ptr @.file.0, i32 3, i32 11)",
         "  store ptr null, ptr %p.1, align 8",
     };
     pass_env.mode[2] modes = {pass_env.CHECKED, pass_env.RELEASE};
@@ -74,11 +82,14 @@ fn the_folded_temporary_of_the_worked_example_has_no_storage() void {
         fir.func mut* own f = fir.func_make();
         *f = llvm_env.lower(e, WORKED[..], "f", m);
         defer fir.func_drop_made(move(f));
-        assert(fir.local_count(f) == 4);
+        assert(fir.local_count(f) == 6);
         assert(llvm_env.storage_of(f, 0) == fir_llvm.storage.sk_result);
         assert(llvm_env.storage_of(f, 1) == fir_llvm.storage.sk_param);
         assert(llvm_env.storage_of(f, 2) == fir_llvm.storage.sk_named);
         assert(llvm_env.storage_of(f, 3) == fir_llvm.storage.sk_none);
+        // the flags of the two null checks of `p` (spec/fir.md 8)
+        assert(llvm_env.storage_of(f, 4) == fir_llvm.storage.sk_register);
+        assert(llvm_env.storage_of(f, 5) == fir_llvm.storage.sk_register);
         llvm_env.expect(e, llvm_env.translate(e, f), want[..]);
     }
 }
@@ -782,16 +793,20 @@ string[42] PLACES = {
 fn a_field_through_a_pointer() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[9] want = {
+    string[13] want = {
         "entry:",
         "  %result = alloca i64, align 8",
         "  %p.0 = alloca ptr, align 8",
         "  store i64 0, ptr %result, align 8",
         "  store ptr %p.in, ptr %p.0, align 8",
         "  %t0 = load ptr, ptr %p.0, align 8",
-        "  %t1 = getelementptr inbounds %struct.main.pair, ptr %t0, i32 0, i32 1",
-        "  %t2 = load i64, ptr %t1, align 8",
-        "  store i64 %t2, ptr %result, align 8",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %p.0, align 8",
+        "  %t3 = getelementptr inbounds %struct.main.pair, ptr %t2, i32 0, i32 1",
+        "  %t4 = load i64, ptr %t3, align 8",
+        "  store i64 %t4, ptr %result, align 8",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "field", pass_env.CHECKED), want[..]);
 }
@@ -848,15 +863,19 @@ fn an_index_on_a_span() void {
 fn a_deref() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[8] want = {
+    string[12] want = {
         "entry:",
         "  %result = alloca i32, align 4",
         "  %p.0 = alloca ptr, align 8",
         "  store i32 0, ptr %result, align 4",
         "  store ptr %p.in, ptr %p.0, align 8",
         "  %t0 = load ptr, ptr %p.0, align 8",
-        "  %t1 = load i32, ptr %t0, align 4",
-        "  store i32 %t1, ptr %result, align 4",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %p.0, align 8",
+        "  %t3 = load i32, ptr %t2, align 4",
+        "  store i32 %t3, ptr %result, align 4",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "get", pass_env.CHECKED), want[..]);
 }
@@ -905,33 +924,41 @@ fn a_global() void {
 fn a_bool_field_stores_and_loads_through_i8() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[12] want = {
+    string[16] want = {
         "entry:",
         "  %f.0 = alloca ptr, align 8",
         "  %v.1 = alloca i8, align 1",
         "  store ptr %f.in, ptr %f.0, align 8",
         "  %t0 = zext i1 %v.in to i8",
         "  store i8 %t0, ptr %v.1, align 1",
-        "  %t1 = load i8, ptr %v.1, align 1",
-        "  %t2 = trunc i8 %t1 to i1",
-        "  %t3 = load ptr, ptr %f.0, align 8",
-        "  %t4 = getelementptr inbounds %struct.main.flags, ptr %t3, i32 0, i32 0",
-        "  %t5 = zext i1 %t2 to i8",
-        "  store i8 %t5, ptr %t4, align 1",
+        "  %t1 = load ptr, ptr %f.0, align 8",
+        "  %t2 = icmp eq ptr %t1, null",
+        "",
+        "L1:",
+        "  %t3 = load i8, ptr %v.1, align 1",
+        "  %t4 = trunc i8 %t3 to i1",
+        "  %t5 = load ptr, ptr %f.0, align 8",
+        "  %t6 = getelementptr inbounds %struct.main.flags, ptr %t5, i32 0, i32 0",
+        "  %t7 = zext i1 %t4 to i8",
+        "  store i8 %t7, ptr %t6, align 1",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "set", pass_env.CHECKED), want[..]);
-    string[11] load = {
+    string[15] load = {
         "entry:",
         "  %result = alloca i8, align 1",
         "  %f.0 = alloca ptr, align 8",
         "  store i8 0, ptr %result, align 1",
         "  store ptr %f.in, ptr %f.0, align 8",
         "  %t0 = load ptr, ptr %f.0, align 8",
-        "  %t1 = getelementptr inbounds %struct.main.flags, ptr %t0, i32 0, i32 0",
-        "  %t2 = load i8, ptr %t1, align 1",
-        "  %t3 = trunc i8 %t2 to i1",
-        "  %t4 = zext i1 %t3 to i8",
-        "  store i8 %t4, ptr %result, align 1",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %f.0, align 8",
+        "  %t3 = getelementptr inbounds %struct.main.flags, ptr %t2, i32 0, i32 0",
+        "  %t4 = load i8, ptr %t3, align 1",
+        "  %t5 = trunc i8 %t4 to i1",
+        "  %t6 = zext i1 %t5 to i8",
+        "  store i8 %t6, ptr %result, align 1",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "on", pass_env.CHECKED), load[..]);
 }
@@ -942,7 +969,7 @@ fn a_bool_field_stores_and_loads_through_i8() void {
 fn projections_chain_in_order() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[16] want = {
+    string[20] want = {
         "entry:",
         "  %result = alloca i32, align 4",
         "  %p.0 = alloca ptr, align 8",
@@ -950,27 +977,35 @@ fn projections_chain_in_order() void {
         "  store i32 0, ptr %result, align 4",
         "  store ptr %p.in, ptr %p.0, align 8",
         "  store i64 %i.in, ptr %i.1, align 8",
-        "  %t0 = load i64, ptr %i.1, align 8",
-        "  %t1 = icmp uge i64 %t0, 2",
+        "  %t0 = load ptr, ptr %p.0, align 8",
+        "  %t1 = icmp eq ptr %t0, null",
         "",
         "L1:",
-        "  %t2 = load ptr, ptr %p.0, align 8",
-        "  %t3 = getelementptr inbounds [2 x %struct.main.pair], ptr %t2, i64 0, i64 %t0",
-        "  %t4 = getelementptr inbounds %struct.main.pair, ptr %t3, i32 0, i32 0",
-        "  %t5 = load i32, ptr %t4, align 4",
-        "  store i32 %t5, ptr %result, align 4",
+        "  %t2 = load i64, ptr %i.1, align 8",
+        "  %t3 = icmp uge i64 %t2, 2",
+        "",
+        "L2:",
+        "  %t4 = load ptr, ptr %p.0, align 8",
+        "  %t5 = getelementptr inbounds [2 x %struct.main.pair], ptr %t4, i64 0, i64 %t2",
+        "  %t6 = getelementptr inbounds %struct.main.pair, ptr %t5, i32 0, i32 0",
+        "  %t7 = load i32, ptr %t6, align 4",
+        "  store i32 %t7, ptr %result, align 4",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "deep", pass_env.CHECKED), want[..]);
-    string[9] header = {
+    string[13] header = {
         "entry:",
         "  %result = alloca i64, align 8",
         "  %s.0 = alloca ptr, align 8",
         "  store i64 0, ptr %result, align 8",
         "  store ptr %s.in, ptr %s.0, align 8",
         "  %t0 = load ptr, ptr %s.0, align 8",
-        "  %t1 = getelementptr inbounds %fort.span, ptr %t0, i32 0, i32 1",
-        "  %t2 = load i64, ptr %t1, align 8",
-        "  store i64 %t2, ptr %result, align 8",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %s.0, align 8",
+        "  %t3 = getelementptr inbounds %fort.span, ptr %t2, i32 0, i32 1",
+        "  %t4 = load i64, ptr %t3, align 8",
+        "  store i64 %t4, ptr %result, align 8",
     };
     llvm_env.expect(e, llvm_env.lowered(e, PLACES[..], "header", pass_env.CHECKED), header[..]);
 }

@@ -43,6 +43,7 @@ struct map {
     u64 work;
     bool on;
     fir_flow.bits mut@ own ins;
+    bool mut@ own tests;
 }
 
 /// Frees the vectors of a map.
@@ -55,6 +56,7 @@ fn drop(map mut m) void {
         b += 1;
     }
     del(m.ins);
+    del(m.tests);
 }
 
 /// The map of the function of the survey `c`, after owner.place.mark_memory, with no state yet:
@@ -68,8 +70,11 @@ fn make(place.survey* c, u64 units) map {
     u32 n = fir.local_count(f);
     u64 mut borrows = 0;
     u64 mut frames = 0;
-    count_locals(c, &borrows, &frames);
     map mut m = map{.f = f};
+    del(m.tests);
+    m.tests = new(bool, cast(n, u64));
+    mark_tests(f, m.tests);
+    count_locals(c, m.tests, &borrows, &frames);
     // with no frame, no kill rule reads the map
     if (frames == 0) {
         return m;
@@ -86,18 +91,33 @@ fn make(place.survey* c, u64 units) map {
     m.borrow_rank = new(u32, cast(n, u64));
     del(m.frame_rank);
     m.frame_rank = new(u32, cast(n, u64));
-    fill_ranks(c, m.borrow_rank, m.frame_rank);
+    fill_ranks(c, m.tests, m.borrow_rank, m.frame_rank);
     m.work = 0;
     return m;
 }
 
-// Counts the borrow locals and the frames of the survey `c`, for make. The result of make is no
-// local owner here.
-fn count_locals(place.survey* c, u64 mut* borrows, u64 mut* frames) void {
+// Sets tests[n] for the temporary `n` of the test of each null check of `f`, for make. The
+// result of make is no local owner here.
+fn mark_tests(fir.func* f, bool mut@ tests) void {
+    fir_flow.bits mut marked = fir_flow.bits_new(fir.local_count(f));
+    defer del(marked.words);
+    place.mark_null_tests(f, &marked);
+    u32 mut k = 0;
+    while (k < fir.local_count(f)) {
+        tests[cast(k, u64)] = fir_flow.bits_get(&marked, k);
+        k += 1;
+    }
+}
+
+// Counts the borrow locals and the frames of the survey `c`, for make: the temporary of the test
+// of a null check (`tests`) is neither. The result of make is no local owner here.
+fn count_locals(place.survey* c, bool@ tests, u64 mut* borrows, u64 mut* frames) void {
     u32 n = fir.local_count(c->f);
     u32 mut k = 0;
     while (k < n) {
-        if (!c->locals[cast(k, u64)].memory) {
+        if (tests[cast(k, u64)]) {
+            // no origin
+        } else if (!c->locals[cast(k, u64)].memory) {
             *borrows += 1;
         } else if (!place.is_aggregate_result(c->f, k)) {
             *frames += 1;
@@ -109,14 +129,16 @@ fn count_locals(place.survey* c, u64 mut* borrows, u64 mut* frames) void {
 // Gives each borrow local of the survey `c` its rank in `borrow_rank` and each frame its rank in
 // `frame_rank`, and NO_RANK to each other local, for make. The result of make is no local owner
 // here.
-fn fill_ranks(place.survey* c, u32 mut@ borrow_rank, u32 mut@ frame_rank) void {
+fn fill_ranks(place.survey* c, bool@ tests, u32 mut@ borrow_rank, u32 mut@ frame_rank) void {
     u32 mut next_borrow = 0;
     u32 mut next_frame = 0;
     u64 mut k = 0;
     while (k < borrow_rank.len) {
         borrow_rank[k] = NO_RANK;
         frame_rank[k] = NO_RANK;
-        if (!c->locals[k].memory) {
+        if (tests[k]) {
+            // no origin
+        } else if (!c->locals[k].memory) {
             borrow_rank[k] = next_borrow;
             next_borrow += 1;
         } else if (!place.is_aggregate_result(c->f, cast(k, u32))) {
@@ -320,13 +342,19 @@ fn apply_reads(map* m, fir.statement* s, fir_flow.bits mut* state, fir_flow.bits
     }
 }
 
+// Whether `d` is the whole temporary of the test of a null check, whose store has no effect.
+fn is_test_store(map* m, fir.place d) bool {
+    return d.base == fir.base_kind.bk_local && d.proj_len == 0 && m->tests[cast(d.local, u64)];
+}
+
 /// The effect on `state` of the store of the statement `s`, after its kill rules. A store into
 /// the whole of a borrow local sets its origins to those of the value, and a store into a part of
-/// it adds them. A store into any other place exposes each frame that the value borrows.
+/// it adds them. A store into any other place exposes each frame that the value borrows. The store
+/// of the test of a null check has no effect (is_test_store).
 /// `scratch` is a set of origins (origins), which the call overwrites.
 fn apply_store(map* m, fir.statement* s, fir_flow.bits mut* state, fir_flow.bits mut* scratch)
     void {
-    if (s->kind != fir.stmt_kind.st_assign) {
+    if (s->kind != fir.stmt_kind.st_assign || is_test_store(m, s->place)) {
         return;
     }
     fir_flow.bits_clear_all(scratch);
@@ -384,6 +412,8 @@ fn can_be(map* m, fir_flow.bits* state, place.path q, u32 x) bool {
 /// in the order of its number and then each successor of a block whose state at its end changed,
 /// first in first out, as fir_flow does. Each transfer of a block charges its statements and its
 /// terminator times the bits of the state. When the charge passes WORK_LIMIT, the map stays off.
+/// The transfer of a block that ends in a null check goes on into its continuation, whose one
+/// predecessor it is, so the null check adds no transfer to the fixpoint (place.null_continuation).
 fn run(map mut* m, fir.pred_table* pt) void {
     fir.func* f = m->f;
     if (m->borrow_rank.len == 0) {
@@ -416,36 +446,48 @@ fn run(map mut* m, fir.pred_table* pt) void {
     while (b < n) {
         m->ins[cast(b, u64)] = fir_flow.bits_new(m->count);
         outs[cast(b, u64)] = fir_flow.bits_new(m->count);
-        ring[cast(b, u64)] = b;
-        fir_flow.bits_set(&listed, b);
-        len += 1;
+        // the continuation of a null check is walked with the block of the check
+        if (!place.after_null_check(f, pt, b)) {
+            ring[len] = b;
+            fir_flow.bits_set(&listed, b);
+            len += 1;
+        }
         b += 1;
     }
     while (len > 0) {
-        u32 at = ring[head];
+        u32 mut at = ring[head];
         head = (head + 1) % size;
         len -= 1;
         fir_flow.bits_clear(&listed, at);
-        u32 count = fir.block_statement_count(f, at);
-        m->work = types.capped_sum(m->work, types.capped_product(cast(count, u64) + 1,
-                                                                 cast(m->count, u64)));
-        if (m->work > WORK_LIMIT) {
-            return;
-        }
-        fir_flow.bits mut* in = &m->ins[cast(at, u64)];
-        fir_flow.bits_clear_all(in);
-        u32 mut p = 0;
-        while (p < fir.pred_count(pt, at)) {
-            fir_flow.bits_union(in, &outs[cast(fir.pred_at(pt, at, p), u64)]);
-            p += 1;
-        }
-        fir_flow.bits_copy(&next, in);
-        u32 mut i = 0;
-        while (i < count) {
-            fir.statement* s = fir.block_statement(f, at, i);
-            apply_reads(m, s, &next, &scratch);
-            apply_store(m, s, &next, &scratch);
-            i += 1;
+        u32 mut next_block = 0;
+        while (true) {
+            u32 count = fir.block_statement_count(f, at);
+            // the test and the terminator of a null check count 0 (place.null_items)
+            u64 items = cast(count, u64) + 1 - place.null_items(f, at);
+            m->work = types.capped_sum(m->work, types.capped_product(items, cast(m->count, u64)));
+            if (m->work > WORK_LIMIT) {
+                return;
+            }
+            fir_flow.bits mut* in = &m->ins[cast(at, u64)];
+            fir_flow.bits_clear_all(in);
+            u32 mut p = 0;
+            while (p < fir.pred_count(pt, at)) {
+                fir_flow.bits_union(in, &outs[cast(fir.pred_at(pt, at, p), u64)]);
+                p += 1;
+            }
+            fir_flow.bits_copy(&next, in);
+            u32 mut i = 0;
+            while (i < count) {
+                fir.statement* s = fir.block_statement(f, at, i);
+                apply_reads(m, s, &next, &scratch);
+                apply_store(m, s, &next, &scratch);
+                i += 1;
+            }
+            if (!place.null_continuation(f, at, &next_block)) {
+                break;
+            }
+            fir_flow.bits_copy(&outs[cast(at, u64)], &next);
+            at = next_block;
         }
         if (!fir_flow.bits_equal(&next, &outs[cast(at, u64)])) {
             fir_flow.bits_copy(&outs[cast(at, u64)], &next);

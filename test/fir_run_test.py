@@ -286,6 +286,36 @@ PINNED_DIFFERENCES = {
     ),
 }
 
+# Six programs: the function `use` of each loads through an owner field of a local of
+# `main` after its `move`, which is the runtime error `null dereference` (D10.6, D17.6).
+USE_AFTER_MOVE = "a load through an owner field after its move"
+USE_AFTER_MOVE_EVENT = (
+    "fort: event use after move in %s.use at %s through moved %s.main _1 by a callee"
+)
+
+
+# One program loads through an owner field after its `del`, which leaves `null` as a `move` does
+# (D10.6, D17.6). The interpreter names the event `use after move` for both.
+USE_AFTER_DEL = "a load through an owner field after its del"
+
+
+def use_after_move(path, position, defect=USE_AFTER_MOVE):
+    """The row of EXPECTED_EVENTS for the program `path` whose load stands at `position`."""
+    module = pathlib.PurePosixPath(path).stem
+    return path, (defect, [USE_AFTER_MOVE_EVENT % (module, position, module)])
+
+
+EXPECTED_EVENTS.update(
+    [
+        use_after_move("run/errors/083_owner_after_move.ft", "24:19"),
+        use_after_move("run/errors/084_owner_moved_in_an_earlier_operand.ft", "24:39"),
+        use_after_move("run/errors/089_owner_after_del.ft", "20:19", USE_AFTER_DEL),
+        use_after_move("run/errors/091_move_between_two_reads.ft", "25:56"),
+        use_after_move("run/errors/092_move_then_read_two_levels_down.ft", "27:53"),
+        use_after_move("run/modes/048_owner_after_move_release.ft", "24:19"),
+        use_after_move("run/modes/049_owner_moved_in_an_earlier_operand_release.ft", "24:39"),
+    ]
+)
 # The longest run of a program under the interpreter in a debug build in the Linux VM was 70 s
 # (run/stdlib/095_rt_round_trip_floats.ft), so a program gets more time than the corpus gives.
 TIMEOUT = 300.0

@@ -8,6 +8,8 @@
 //|     let _0: i32;
 //|     let _2 (p): i32 mut* own #2:18;
 //|     let _3: i32 mut* own #2:22;
+//|     let _4: bool #7:5;
+//|     let _5: bool #8:12;
 //|
 //|     bb0: {
 //|         _2 = const zero i32 mut* own #2:18 s0;
@@ -26,7 +28,15 @@
 //|         return #5:9 s4;
 //|     }
 //|     bb3: {
+//|         _4 = eq(copy _2, const null i32 mut* own) #7:5 s6;
+//|         check(copy _4, null, const false) -> bb4 #7:5 s6;
+//|     }
+//|     bb4: {
 //|         (*_2) = const i32 7 #7:8 s6;
+//|         _5 = eq(copy _2, const null i32 mut* own) #8:12 s7;
+//|         check(copy _5, null, const false) -> bb5 #8:12 s7;
+//|     }
+//|     bb5: {
 //|         _0 = copy (*_2) #8:12 s7;
 //|         del(move _2) #3:11 exit 8:5 s8;
 //|         dead(_2) #8:5 s7;
@@ -39,6 +49,8 @@ fn main.f(_1 (c): bool) -> i32 {
     let _0: i32;
     let _2 (p): i32 mut* own #2:18;
     let _3: i32 mut* own #2:22;
+    let _4: bool #7:5;
+    let _5: bool #8:12;
 
     bb0: {
         _2 = const zero i32 mut* own #2:18 s0;
@@ -57,7 +69,15 @@ fn main.f(_1 (c): bool) -> i32 {
         return #5:9 s4;
     }
     bb3: {
+        _4 = eq(copy _2, const null i32 mut* own) #7:5 s6;
+        check(copy _4, null, const false) -> bb4 #7:5 s6;
+    }
+    bb4: {
         (*_2) = const i32 7 #7:8 s6;
+        _5 = eq(copy _2, const null i32 mut* own) #8:12 s7;
+        check(copy _5, null, const false) -> bb5 #8:12 s7;
+    }
+    bb5: {
         _0 = copy (*_2) #8:12 s7;
         del(move _2) #3:11 exit 8:5 s8;
         dead(_2) #8:5 s7;

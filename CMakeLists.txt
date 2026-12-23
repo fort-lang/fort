@@ -899,6 +899,19 @@ set_tests_properties(overwrite_oracle PROPERTIES
     LABELS "fort;integration"
     ENVIRONMENT "${FORT_SANITIZER_TEST_ENV};PYTHONDONTWRITEBYTECODE=1")
 
+# Hold the split of the null check repair (spec/fir.md 9.4): each sequence of 1 to 4 operands of 5
+# forms, as the arguments of a call and as the members of a literal, in 3 build modes and under
+# `--fir-run`, with a valid pointer and with a null one.
+add_test(NAME null-split
+    COMMAND "${FORT_PYTHON3}" "${FORT_TEST_DIR}/null_split_test.py"
+            --fort "${FORT_COMPILER_BINARY}" --std-dir "${FORT_STD_DIR}"
+            --cc "${FORT_TARGET_CC_PATH}" --target "${FORT_TARGET_TRIPLE}" -j "${FORT_LANG_JOBS}"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+set_tests_properties(null-split PROPERTIES
+    LABELS "fort;integration"
+    PROCESSORS ${FORT_LANG_JOBS}
+    ENVIRONMENT "${FORT_SANITIZER_TEST_ENV};PYTHONDONTWRITEBYTECODE=1")
+
 # Hold the sites of --leak-report, part 2 of the leak rule, in the test trees (test/fort with its
 # support modules, test/lsp, test/library and test/lang) for the Linux and the Darwin target, and
 # each run of the report at no error, with a control program at one site. Part 1 is a compile

@@ -851,9 +851,9 @@ two's complement; "masked" means `count & (width - 1)`. No build mode emits a ru
 store into an `own` place: the FIR ownership pass proves each one at compile time with zero
 report-only flags (D17.11). Programs must not rely on wrapping or trapping for correctness (D11.1);
 the wrapping operators exist for code that needs wrap-around in both modes. `p[lo..hi]` on a raw
-pointer is never checked (D6.9): a range beyond the object is a case of the trusted premise
-(D10.7). D10.9 remains active until a separate change after migration and regression tests
-(`memory-model.md` 8.2).
+pointer has no bounds check (D6.9). A range beyond the object is a case of the trusted premise
+(D10.7). The pointer still needs the null check for `MaybeNull` (D10.6). D10.9 remains active
+until a separate change after migration and regression tests (`memory-model.md` 8.2).
 
 ## 4. Diagnostics
 
@@ -1098,17 +1098,17 @@ each entry point that it calls with the `declare` lines of `module-system.md` 10
 ### 5.1 Entry points
 
 **The state since 2026-11-11.** D10.3, D10.6, D10.9 and D12.2 change four points of this section.
-The first two points and the entry of `regrow` of the fourth point are implemented, and the text
-below describes them. The compiler and the runtime implement the third point and the frame storage
-of the fourth in later changes. Until then, the text below describes the `std.rt` of that date for
-those two. First, the runtime has its own allocator: `alloc`, `release` and `free` do not call
-`calloc` and `free` of C, and the runtime never gives dead storage to another object (D10.9).
-Second, the entry `release` takes the position of its `del` and reports `invalid release` for a
-pointer that is not `null` and starts no live allocation of the runtime (D10.9, D11.4). The entry
-has a new name because the compiler that builds this one still emits a call of `free` with one
-argument: `free` stays for that compiler, and it reports `invalid release` with no position of a
-`del`. Third, `std.rt` gets the entry of the check kind `null`, `fn fail_null(bool call, char* file,
-u32 line, u32 col) noreturn` (`spec/fir.md` 8). Fourth, `std.rt` gets an entry for `regrow`, which
+The first three points and the entry of `regrow` of the fourth point are implemented, and the text
+below describes them. The compiler and the runtime implement the frame storage of the fourth point
+in a later change. Until then, the text below describes the `std.rt` of that date for it. First,
+the runtime has its own allocator: `alloc`, `release` and `free` do not call `calloc` and `free` of
+C, and the runtime never gives dead storage to another object (D10.9). Second, the entry `release`
+takes the position of its `del` and reports `invalid release` for a pointer that is not `null` and
+starts no live allocation of the runtime (D10.9, D11.4). The entry has a new name because the
+compiler that builds this one still emits a call of `free` with one argument: `free` stays for that
+compiler, and it reports `invalid release` with no position of a `del`. Third, `std.rt` has the
+entry of the check kind `null`, `fn fail_null(bool call, char* file, u32 line, u32 col) noreturn`
+(`spec/fir.md` 8), and the list below gives it. Fourth, `std.rt` gets an entry for `regrow`, which
 makes its five tests inside the runtime (D12.2, D19.6), and the runtime gives and releases the frame
 storage of a run (D10.9). `regrow` stores the zero value into each owner slot of each old element
 before it releases the old storage (D12.2). The runtime makes these stores, in `regrow_move`, from
@@ -1196,9 +1196,12 @@ fn str_eq(char* a, u64 a_len, char* b, u64 b_len) bool;
 // `MIN / -1` and `MIN % -1`; `fail_alloc_count` is `new(T, n)` with a negative
 // signed `n`; `fail_enum` is the default a switch over an enum with no `default`
 // clause is given (D7.7), where `type_name` is the enum's name, and it is
-// emitted in both build modes.
+// emitted in both build modes. `fail_null` is a place through a null pointer
+// when `call` is false, and a call through a null function value when `call`
+// is true (D10.6).
 fn fail_bounds(i64 index, u64 len, char* file, u32 line, u32 col) noreturn;
 fn fail_span(i64 lo, i64 hi, u64 len, char* file, u32 line, u32 col) noreturn;
+fn fail_null(bool call, char* file, u32 line, u32 col) noreturn;
 fn fail_overflow(char* file, u32 line, u32 col) noreturn;
 fn fail_shift(i64 count, char* type_name, char* file, u32 line, u32 col) noreturn;
 fn fail_div_zero(char* file, u32 line, u32 col) noreturn;
@@ -1289,6 +1292,8 @@ are those of 5.1, in `std.rt`:
 |-----------------------|--------------------------------------------------------------|
 | `fail_bounds`         | `runtime error: index 5 out of range for length 3`           |
 | `fail_span`           | `runtime error: span bounds 2..7 out of range for length 3`  |
+| `fail_null`, a place  | `runtime error: null dereference`                            |
+| `fail_null`, a call   | `runtime error: null call`                                   |
 | `fail_overflow`       | `runtime error: integer overflow`                            |
 | `fail_shift`          | `runtime error: shift count 64 out of range for i64`         |
 | `fail_div_zero`       | `runtime error: division by zero`                            |
@@ -1309,12 +1314,10 @@ Mac arm64 raises SIGTRAP with no message.
 `free` writes the line of `release` after `<runtime>:0:0: ` (5.1). The line `out of memory` of
 `alloc` also reports the end of the address range of the allocator (D10.9 rule 5).
 
-The changes that implement D10.6 and D12.2 add three lines (5.1, the state since 2026-11-11):
+The change that implements D12.2 adds one line (5.1, the state since 2026-11-11):
 
 | Source                | Line after `<file>:<line>:<col>: ` (D11.4)     |
 |-----------------------|------------------------------------------------|
-| `fail_null`, a place  | `runtime error: null dereference`              |
-| `fail_null`, a call   | `runtime error: null call`                     |
 | the entry of `regrow` | `runtime error: regrow count 2 below length 3` |
 
 The entry of `regrow` also writes the line `runtime error: invalid release`, for an operand that is
@@ -1745,6 +1748,17 @@ emitter's text is a change here.
     A span expression checks both bounds with one branch (`icmp ugt i64 %hi, %len`,
     `icmp ugt i64 %lo, %hi`, `or i1`) into `std.rt.fail_span(i64 %lo, i64 %hi, i64 %len, ...)`. A
     fixed array's length is an `i64` literal. No option removes these branches (D10.6).
+
+    A null check compares the pointer or the function value with `null` and branches into
+    `std.rt.fail_null(i1 zeroext <call>, ...)`, where `<call>` is `true` for a call through a
+    function value (D10.5, D10.6, `fir.md` 8). The `bool` carries `zeroext`, as each narrow
+    argument does (item 8). Both build modes keep this check for a `MaybeNull` pointer.
+
+    ```llvm
+      %t6 = load ptr, ptr %p.1, align 8
+      %t7 = icmp eq ptr %t6, null
+      br i1 %t7, label %L5, label %L3
+    ```
 
 17. **`new` and `del`** (D10.2, D10.3, D17.9).
 

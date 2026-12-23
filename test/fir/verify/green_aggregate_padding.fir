@@ -18,10 +18,15 @@
 //|     let _0: void;
 //|     let _3 (h): holed #2:11;
 //|     let _4: outer;
+//|     let _5: bool;
 //|
 //|     bb0: {
 //|         live(_3) #2:11 s1;
 //|         _3 = aggregate holed(const u8 1, copy _2) #2:15 s1;
+//|         _5 = eq(copy _1, const null holed mut*) #3:10 s2;
+//|         check(copy _5, null, const false) -> bb1 #3:10 s2;
+//|     }
+//|     bb1: {
 //|         (*_1) = aggregate holed(const u8 2, copy _2) #3:10 s2;
 //|         global main.kept = aggregate holed(const u8 3, copy _2) #4:12 s3;
 //|         _4 = const zero outer #5:5 s4;
@@ -58,14 +63,19 @@
 // named local, whose `live` gives each byte the value 0 (D10.1), through a pointer, into a global
 // and into a part of a temporary that a whole store wrote. `aggregate zeroed` is legal into a
 // whole temporary and into the whole `_0`. A type with no padding, a span header among them, needs
-// no mark in any place.
+// no mark in any place. The write through `_1` takes its null check first (V17).
 fn main.places(_1 (p): holed mut*, _2 (b): u64) -> void {
     let _3 (h): holed #2:11;
     let _4: outer;
+    let _5: bool;
 
     bb0: {
         live(_3) #2:11 s1;
         _3 = aggregate holed(const u8 1, copy _2) #2:15 s1;
+        _5 = eq(copy _1, const null holed mut*) #3:10 s2;
+        check(copy _5, null, const false) -> bb1 #3:10 s2;
+    }
+    bb1: {
         (*_1) = aggregate holed(const u8 2, copy _2) #3:10 s2;
         global main.kept = aggregate holed(const u8 3, copy _2) #4:12 s3;
         _4 = const zero outer #5:5 s4;

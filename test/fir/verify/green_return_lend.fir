@@ -14,8 +14,13 @@
 //|     let _0: u8@;
 //|     let _2: u8@ #3:12;
 //|     let _3: void;
+//|     let _4: bool #3:13;
 //|
 //|     bb0: {
+//|         _4 = eq(copy _1, const null buf*) #3:13 s2;
+//|         check(copy _4, null, const false) -> bb1 #3:13 s2;
+//|     }
+//|     bb1: {
 //|         _2 = copy (*_1).0 #3:12 s2;
 //|         _3 = call fn main.note() #2:11 exit 3:5 s3;
 //|         _0 = copy _2 #3:5 s2;
@@ -28,8 +33,13 @@
 fn main.get(_1 (b): buf*) -> u8@ {
     let _2: u8@ #3:12;
     let _3: void;
+    let _4: bool #3:13;
 
     bb0: {
+        _4 = eq(copy _1, const null buf*) #3:13 s2;
+        check(copy _4, null, const false) -> bb1 #3:13 s2;
+    }
+    bb1: {
         _2 = copy (*_1).0 #3:12 s2;
         _3 = call fn main.note() #2:11 exit 3:5 s3;
         _0 = copy _2 #3:5 s2;
