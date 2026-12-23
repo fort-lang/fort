@@ -115,17 +115,25 @@ fn transfer(fir.func* f, u32 b, fir_flow.bits mut* moved) void {
     walk(f, b, moved, null);
 }
 
-// Keep only the edge that V9 selects for each constant switch (spec/fir.md 14).
-// Other terminators keep all their targets. The verifier still needs the original edges.
+// The verifier needs the original edges. Filter the predecessor table for the proof only.
+// A constant switch selects one target. A failed assertion has no successor.
 fn keep_selected(fir.func* f, fir.pred_table mut* pt) void {
     u32 n = fir.block_count(f);
     u32 mut@ own targets = new(u32, cast(n, u64));
     defer del(targets);
     for (u32 mut b = 0; b < n; b++) {
         fir.terminator* t = &fir.block_at(f, b)->term;
-        bool fixed = t->kind == fir.term_kind.tk_switch
-            && t->cond.kind == fir.operand_kind.ok_const;
-        targets[cast(b, u64)] = fixed ? fir_verify.selected_target(f, t) : fir_flow.NO_EDGE;
+        u64 at = cast(b, u64);
+        targets[at] = fir_flow.NO_EDGE;
+        if (t->cond.kind != fir.operand_kind.ok_const) {
+            continue;
+        }
+        if (t->kind == fir.term_kind.tk_switch) {
+            targets[at] = fir_verify.selected_target(f, t);
+        } else if (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_user
+                   && fir_verify.switch_value(t->cond.value).mag == 0) {
+            targets[at] = n;
+        }
     }
     // Compact each row in place. The write index never passes the current read index.
     u32 mut next = 0;
