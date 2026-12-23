@@ -1,0 +1,258 @@
+/// Describes the reference slots of one verified FIR function.
+/// A slot holds the current value and the history of its storage.
+
+import fort.consts;
+import fort.fir;
+import fort.owner.place;
+import fort.types;
+
+u8 EMPTY = 1;
+u8 OCCUPIED = 2;
+u8 READY = 4;
+u8 MOVED = 8;
+u8 DELETED = 16;
+u8 DUPLICATE = 32;
+
+// A target names a range of reference slots. Keep the object number even for a scalar
+// target with no reference slots. An unknown target has object number zero.
+struct target {
+    u64 object;
+    u64 first;
+    u64 count;
+    bool weak;
+}
+
+// Zero denotes no event. An operand identifies the source of a move inside a literal.
+struct event {
+    u32 block;
+    u32 index;
+    u32 operand;
+    bool present;
+}
+
+struct fact {
+    u8 flags;
+    target to;
+    event vacated;
+    event released;
+}
+
+fn zero() fact {
+    return fact{.flags = EMPTY | READY};
+}
+
+fn input(target to) fact {
+    return fact{.flags = EMPTY | OCCUPIED | READY, .to = to};
+}
+
+fn is_same(target a, target b) bool {
+    return a.object == b.object && a.first == b.first && a.count == b.count && a.weak == b.weak;
+}
+
+fn is_same_event(event a, event b) bool {
+    return a.present == b.present && a.block == b.block && a.index == b.index
+        && a.operand == b.operand;
+}
+
+fn first(event a, event b) event {
+    if (!a.present || !b.present) {
+        return a.present ? a : b;
+    }
+    if (a.block != b.block) {
+        return a.block < b.block ? a : b;
+    }
+    if (a.index != b.index) {
+        return a.index < b.index ? a : b;
+    }
+    return a.operand < b.operand ? a : b;
+}
+
+// Zero supplies no origin. Distinct nonzero targets lose the proof of a unique address.
+// Keep a witness for each failed lifetime or history proof, independent of edge order.
+fn join(fact a, fact b) fact {
+    fact mut v = a;
+    v.flags |= b.flags;
+    if ((a.flags & OCCUPIED) == 0) {
+        v.to = b.to;
+    } else if ((b.flags & OCCUPIED) != 0 && !is_same(a.to, b.to)) {
+        v.to = target{};
+    }
+    v.vacated = first(a.vacated, b.vacated);
+    v.released = first(a.released, b.released);
+    return v;
+}
+
+fn merge(fact mut* into, fact incoming) bool {
+    fact v = join(*into, incoming);
+    bool changed = v.flags != into->flags || !is_same(v.to, into->to)
+        || !is_same_event(v.vacated, into->vacated)
+        || !is_same_event(v.released, into->released);
+    *into = v;
+    return changed;
+}
+
+// A nonzero local identifies fixed storage. A pointer parameter or allocation can also
+// supply the storage of one pointee. Follow further pointers through their stored values.
+struct slot {
+    types.node* ty;
+    u32 local;
+    target pointee;
+}
+
+struct layout {
+    place.survey places;
+    target mut@ own locals;
+    slot mut@ own items;
+    u64 len;
+    u64 fixed;
+    u64 mut@ own keys;
+    u64 key_count;
+}
+
+fn drop_made(layout mut* own p) void {
+    layout held = move(*p);
+    del(p);
+    place.drop(move(held.places));
+    del(held.locals);
+    del(held.items);
+    del(held.keys);
+}
+
+// Give each constant index a distinct slot. One further element represents all other
+// indices. The order of keys is numeric so a fixed array literal uses the same layout.
+fn add_key(layout mut* l, u64 k) void {
+    u64 mut i = 0;
+    while (i < l->key_count && l->keys[i] < k) {
+        i += 1;
+    }
+    if (i < l->key_count && l->keys[i] == k) {
+        return;
+    }
+    for (u64 mut j = l->key_count; j > i; j -= 1) {
+        l->keys[j] = l->keys[j - 1];
+    }
+    l->keys[i] = k;
+    l->key_count += 1;
+}
+
+fn index_of(layout* l, u32 n, u64 mut* value) bool {
+    place.key k = l->places.locals[cast(n, u64)].source;
+    return k.kind == place.key_kind.kk_constant && consts.cv_to_u64(k.value, value);
+}
+
+fn collect_keys(layout mut* l) void {
+    fir.func* f = l->places.f;
+    u64 mut literal = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind == fir.stmt_kind.st_assign && s->value.kind == fir.rvalue_kind.rv_aggregate
+                && s->value.ty->kind == types.type_kind.k_array && s->value.ty->len > literal) {
+                literal = s->value.ty->len;
+            }
+        }
+    }
+    del(l->keys);
+    l->keys = new(u64, literal + f->projs.len);
+    for (u64 mut i = 0; i < literal; i++) {
+        l->keys[i] = i;
+    }
+    l->key_count = literal;
+    for (u64 mut i = 0; i < f->projs.len; i++) {
+        fir.projection pj = f->projs.items[i];
+        u64 mut k = 0;
+        if (pj.kind == fir.proj_kind.pj_index && index_of(l, pj.index, &k)) {
+            add_key(l, k);
+        }
+    }
+}
+
+fn rank(layout* l, u64 index) u64 {
+    u64 mut k = 0;
+    while (k < l->key_count && l->keys[k] < index) {
+        k += 1;
+    }
+    return k;
+}
+
+fn elements(layout* l, types.node* t) u64 {
+    u64 named = rank(l, t->len);
+    return named == t->len ? named : named + 1;
+}
+
+fn width(layout* l, types.node* t) u64 {
+    if (types.type_pointer_count(t) == 0) {
+        return 0;
+    }
+    if (t->kind == types.type_kind.k_array) {
+        return elements(l, t) * width(l, t->elem);
+    }
+    if (t->kind == types.type_kind.k_struct) {
+        return before(l, t, fir.struct_field_count(t));
+    }
+    return 1;
+}
+
+fn before(layout* l, types.node* t, u32 field) u64 {
+    u64 mut n = 0;
+    for (u32 mut i = 0; i < field; i++) {
+        n += width(l, fir.struct_field_type(t, i));
+    }
+    return n;
+}
+
+fn append(layout mut* l, types.node* t, u32 local) void {
+    if (types.type_pointer_count(t) == 0) {
+        return;
+    }
+    if (t->kind == types.type_kind.k_array) {
+        u64 n = elements(l, t);
+        for (u64 mut i = 0; i < n; i++) {
+            append(l, t->elem, local);
+        }
+    } else if (t->kind == types.type_kind.k_struct) {
+        for (u32 mut i = 0; i < fir.struct_field_count(t); i++) {
+            append(l, fir.struct_field_type(t, i), local);
+        }
+    } else {
+        if (l->len == l->items.len) {
+            u64 cap = fir.grown_capacity(l->len, "fir.slots: too many reference slots");
+            slot mut@ own items = new(slot, cap);
+            for (u64 mut i = 0; i < l->len; i++) {
+                items[i] = l->items[i];
+            }
+            del(l->items);
+            l->items = move(items);
+        }
+        l->items[l->len] = slot{.ty = t, .local = local};
+        l->len += 1;
+    }
+}
+
+fn make(fir.func* f) layout mut* own {
+    layout mut* own l = new(layout);
+    u64 n = f->locals.len;
+    l->locals = new(target, n);
+    l->places.f = f;
+    l->places.locals = new(place.local_info, n);
+    l->places.first_source = new(u32, n);
+    place.count_stores(&l->places);
+    place.mark_memory(&l->places);
+    place.mark_sources(&l->places);
+    collect_keys(l);
+    for (u64 mut i = 0; i < n; i++) {
+        u64 start = l->len;
+        append(l, f->locals.items[i].ty, cast(i, u32));
+        l->locals[i] = target{i + 1, start, l->len - start, false};
+    }
+    l->fixed = l->len;
+    for (u64 mut i = 0; i < l->fixed; i++) {
+        types.node* t = l->items[i].ty;
+        u64 start = l->len;
+        if (t->kind == types.type_kind.k_ptr) {
+            append(l, t->elem, 0);
+        }
+        l->items[i].pointee = target{n + i + 1, start, l->len - start, false};
+    }
+    return l;
+}

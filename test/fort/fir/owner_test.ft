@@ -1,0 +1,1009 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| joins ok
+//| reads ok
+//| stores ok
+//| exits ok
+//| releases ok
+//| evaluation ok
+/// Compare local ownership verdicts on the same verified source in three driver modes.
+
+import capture;
+import fort.driver;
+import fort.fir;
+import fort.fir.owner;
+import fort.owner.prover;
+import lower_env;
+import std.io;
+import std.os;
+import std.str;
+import std.strbuf;
+import std.sys;
+
+struct observation {
+    u64 bodies;
+    u64 errors;
+    u64 production;
+    owner.issue_kind kind;
+    u32 line;
+    u32 col;
+    prover.operation_kind op;
+    u32 origin_line;
+    u32 origin_col;
+}
+
+observation mut seen = observation{};
+
+fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
+    if (f->sym->owner->name == "std.rt") {
+        assert(r->len == 0);
+        return;
+    }
+    seen.bodies += 1;
+    if (prover.has_error(old)) {
+        seen.production += 1;
+    }
+    for (u64 mut i = 0; i < r->len; i++) {
+        owner.issue v = r->issues[i];
+        assert(v.at.file == "main.ft");
+        if (v.operation != prover.operation_kind.op_none) {
+            assert(v.origin.file == v.at.file);
+        }
+        if (seen.errors == 0) {
+            seen.kind = v.kind;
+            seen.line = v.at.line;
+            seen.col = v.at.col;
+            seen.op = v.operation;
+            seen.origin_line = v.origin.line;
+            seen.origin_col = v.origin.col;
+        }
+        seen.errors += 1;
+    }
+}
+
+fn write(string path, string@ lines, bool entry) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    for (u64 mut i = 0; i < lines.len; i++) {
+        strbuf.append(&b, lines[i]);
+        strbuf.push(&b, '\n');
+    }
+    if (entry) {
+        strbuf.append(&b, "fn main() i32 { return 0; }\n");
+    }
+    assert(io.write_file(path, cast(strbuf.view(&b), u8@)));
+}
+
+fn show(observation v) void {
+    eprintln(v.errors, " errors, first ", v.kind, " at ", v.line, ":", v.col,
+             " from ", v.op, " at ", v.origin_line, ":", v.origin_col);
+}
+
+fn try_mode(string@ args, observation want, bool broken_drop) void {
+    seen = observation{};
+    owner.candidate mut c = owner.candidate{.compare = inspect};
+    i32 fd = capture.begin(io.STDOUT, "out.txt");
+    i32 err = capture.begin(io.STDERR, "err.txt");
+    i32 status = driver.run_with(args, &c);
+    capture.end(io.STDERR, err);
+    capture.end(io.STDOUT, fd);
+    string own errors = capture.text("err.txt");
+    defer del(errors);
+    string own output = capture.text("out.txt");
+    defer del(output);
+    bool mut matches = seen.bodies >= 2 && c.selected == c.visited && c.unresolved == 0
+        && c.errors == want.errors && seen.errors == want.errors;
+    if (want.errors > 0) {
+        matches = matches && seen.kind == want.kind && seen.line == want.line
+            && seen.col == want.col && seen.op == want.op
+            && seen.origin_line == want.origin_line && seen.origin_col == want.origin_col;
+    }
+    bool reject = want.errors > 0 || broken_drop || seen.production > 0;
+    if (!matches || status != (reject ? 1 : 0)) {
+        string own program = capture.text("main.ft");
+        defer del(program);
+        eprintln(program);
+        eprintln(errors);
+        show(seen);
+        show(want);
+        panic("unexpected owner result");
+    }
+    if (broken_drop) {
+        assert(str.find(errors, "cannot drop the elements") >= 0);
+        assert(str.find(errors, "it is not release-only") >= 0);
+    }
+    if (reject || args[1] == "--check") {
+        assert(output.len == 0);
+    } else {
+        assert(output.len > 0 && errors.len == 0);
+    }
+}
+
+fn modes(string@ source, observation want, bool broken_drop) void {
+    write("main.ft", source, true);
+    string[3] check = {"fort", "--check", "main.ft"};
+    string[6] build = {"fort", "-S", "-o", "-", "main.ft", "--release"};
+    try_mode(check[..], want, broken_drop);
+    try_mode(build[..5], want, broken_drop);
+    try_mode(build[..], want, broken_drop);
+}
+
+fn accept(string@ source) void {
+    modes(source, observation{}, false);
+}
+
+fn reject(string@ source, owner.issue_kind kind, u32 line, u32 col) void {
+    observation want = observation{.errors = 1, .kind = kind, .line = line, .col = col};
+    modes(source, want, false);
+}
+
+fn read_error(string@ source, u32 line, u32 col, prover.operation_kind op, u32 x, u32 y) void {
+    observation want = observation{.errors = 1, .kind = owner.issue_kind.ik_use, .line = line,
+        .col = col, .op = op, .origin_line = x, .origin_col = y};
+    modes(source, want, false);
+}
+
+fn stale(string@ source, u32 line, u32 col, prover.operation_kind op, u32 x, u32 y) void {
+    observation want = observation{.errors = 1, .kind = owner.issue_kind.ik_stale, .line = line,
+        .col = col, .op = op, .origin_line = x, .origin_col = y};
+    modes(source, want, false);
+}
+
+// Both joins have Empty and Occupied. The move keeps the former referent live.
+// A release instead invalidates the value that the earlier copy saved.
+fn join_order(bool left) void {
+    string branch = left ? "    if (flag) {" : "    if (flag) { } else {";
+    string[9] deleted = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        branch,
+        "        del(p);",
+        "    }",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+        "",
+    };
+    read_error(deleted[..], 5, 14, prover.operation_kind.op_del, 3, 9);
+    string[10] moved = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    i32 mut* own mut q = null;",
+        branch,
+        "        q = move(p);",
+        "    }",
+        "    i32 n = *p;",
+        "    del(q);",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(moved[..], 6, 14, prover.operation_kind.op_move, 4, 13);
+    string[11] loan = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    i32* v = p;",
+        "    i32 mut* own mut q = null;",
+        branch,
+        "        q = move(p);",
+        "    }",
+        "    i32 n = *v;",
+        "    del(q);",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    accept(loan[..]);
+    string[9] saved = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    i32* v = p;",
+        branch,
+        "        del(p);",
+        "    }",
+        "    i32 n = *v;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    stale(saved[..], 6, 13, prover.operation_kind.op_del, 4, 9);
+    string[8] occupied = {
+        "fn probe(i32 mut* own mut p, bool flag) void {",
+        branch,
+        "        del(p);",
+        "    }",
+        "    p = null;",
+        "    del(p);",
+        "}",
+        "",
+    };
+    reject(occupied[..], owner.issue_kind.ik_store, 5, 7);
+    string[7] end = {
+        "fn probe(i32 mut* own p, bool flag) void {",
+        branch,
+        "        del(p);",
+        "    }",
+        "    return;",
+        "}",
+        "",
+    };
+    reject(end[..], owner.issue_kind.ik_exit, 5, 5);
+}
+
+fn joins() void {
+    join_order(true);
+    join_order(false);
+    string[11] vacated = {
+        "fn probe(i32 mut* own mut p, bool flag) i32 {",
+        "    if (flag) {",
+        "        del(p);",
+        "    } else {",
+        "        i32 mut* own other = move(p);",
+        "        del(other);",
+        "    }",
+        "    p = new(i32);",
+        "    del(p);",
+        "    return 1;",
+        "}",
+    };
+    accept(vacated[..]);
+    string[9] either = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    if (flag) {",
+        "        del(p);",
+        "    } else {",
+        "        i32 mut* own other = move(p);",
+        "        del(other);",
+        "    }",
+        "    return *p;",
+        "}",
+    };
+    read_error(either[..], 8, 13, prover.operation_kind.op_del, 3, 9);
+    string[7] live_edge = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    if (flag) { del(p); }",
+        "    if (p == null) { return 0; }",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    accept(live_edge[..]);
+    string[6] null_edge = {
+        "fn probe(i32 mut* own p, bool flag) i32 {",
+        "    if (flag) { del(p); }",
+        "    if (p == null) { return *p; }",
+        "    del(p);",
+        "    return 0;",
+        "}",
+    };
+    read_error(null_edge[..], 3, 30, prover.operation_kind.op_del, 2, 17);
+    string[8] span_edge = {
+        "fn probe(u8 mut@ own p, bool flag) u64 {",
+        "    if (flag) { del(p); }",
+        "    if (null == p.ptr) { return 0; }",
+        "    u8@ v = p;",
+        "    u64 n = v.len;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    accept(span_edge[..]);
+    string[7] loop = {
+        "fn probe(i32 mut* own mut p, bool flag) void {",
+        "    while (flag) {",
+        "        del(p);",
+        "        p = new(i32);",
+        "    }",
+        "    del(p);",
+        "}",
+    };
+    accept(loop[..]);
+}
+fn reads() void {
+    string[8] transfer = {
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* saved = p;",
+        "    i32 mut* own q = move(p);",
+        "    *q = 19;",
+        "    i32 n = *saved;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    accept(transfer[..]);
+    string[6] before = {
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32 mut* own q = move(p);",
+        "    i32 n = *p;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    read_error(before[..], 3, 14, prover.operation_kind.op_move, 2, 22);
+    string[6] after = {
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* saved = p;",
+        "    i32 mut* own q = move(p);",
+        "    del(q);",
+        "    return *saved;",
+        "}",
+    };
+    stale(after[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+    string[9] zero = {
+        "fn probe(i32 mut* own mut p) bool {",
+        "    i32 mut* own q = move(p);",
+        "    i32 mut* own z = move(p);",
+        "    del(p);",
+        "    del(p);",
+        "    del(q);",
+        "    del(z);",
+        "    return null == p;",
+        "}",
+    };
+    accept(zero[..]);
+    string[8] span = {
+        "fn probe(u8 mut@ own s) bool {",
+        "    u8 mut@ own v = move(s);",
+        "    u64 n = s.len;",
+        "    bool empty = s.ptr == null;",
+        "    del(v);",
+        "    del(s);",
+        "    return s.len == n && empty;",
+        "}",
+    };
+    accept(span[..]);
+    string[7] text = {
+        "fn probe(string own s) bool {",
+        "    del(s);",
+        "    u64 n = s.len;",
+        "    bool empty = null == s.ptr;",
+        "    del(s);",
+        "    return empty && n == 0;",
+        "}",
+    };
+    accept(text[..]);
+    string[5] whole = {
+        "fn probe(string own s) u64 {",
+        "    del(s);",
+        "    string v = s;",
+        "    return v.len;",
+        "}",
+    };
+    read_error(whole[..], 3, 16, prover.operation_kind.op_del, 2, 5);
+    string[6] direct = {
+        "struct box { i32 mut* own data; }",
+        "fn probe(box mut* own p) void {",
+        "    del(p->data);",
+        "    del(p);",
+        "    del(p->data);",
+        "}",
+    };
+    read_error(direct[..], 5, 9, prover.operation_kind.op_del, 4, 5);
+    string[5] alias = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own mut* a = &p;",
+        "    del(*a);",
+        "    return *p;",
+        "}",
+    };
+    read_error(alias[..], 4, 13, prover.operation_kind.op_del, 3, 5);
+    string[5] slot = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own mut* a = &p;",
+        "    del(p);",
+        "    return **a;",
+        "}",
+    };
+    read_error(slot[..], 4, 13, prover.operation_kind.op_del, 3, 5);
+    string[8] refill = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own mut* a = &p;",
+        "    del(p);",
+        "    p = new(i32);",
+        "    i32 n = **a;",
+        "    del(*a);",
+        "    return n;",
+        "}",
+    };
+    accept(refill[..]);
+    string[8] refill_view = {
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32* saved = p;",
+        "    del(p);",
+        "    p = new(i32);",
+        "    i32 n = *saved;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    stale(refill_view[..], 5, 13, prover.operation_kind.op_del, 3, 5);
+    string[4] deferred = {
+        "fn probe(i32 mut* own p) i32 mut* own {",
+        "    defer *p = 0;",
+        "    return p;",
+        "}",
+    };
+    read_error(deferred[..], 2, 12, prover.operation_kind.op_move, 3, 5);
+}
+
+fn stores() void {
+    string[4] nonzero = {
+        "fn probe(i32 mut* own mut p) void {",
+        "    p = new(i32);",
+        "    del(p);",
+        "}",
+    };
+    reject(nonzero[..], owner.issue_kind.ik_store, 2, 7);
+    string[5] count = {
+        "fn probe() void {",
+        "    i32 mut@ own mut s = new(i32, 0);",
+        "    s = new(i32, 1);",
+        "    del(s);",
+        "}",
+    };
+    reject(count[..], owner.issue_kind.ik_store, 3, 7);
+    string[6] length = {
+        "fn probe(u8 mut@ own mut s) void {",
+        "    if (s.len == 0) {",
+        "        s = new(u8, 1);",
+        "    }",
+        "    del(s);",
+        "}",
+    };
+    reject(length[..], owner.issue_kind.ik_store, 3, 11);
+    string[6] pointer = {
+        "fn probe(u8 mut@ own mut s) void {",
+        "    if (s.ptr == null) {",
+        "        s = new(u8, 1);",
+        "    }",
+        "    del(s);",
+        "}",
+    };
+    accept(pointer[..]);
+    string[6] field = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut p) void {",
+        "    del(p.a);",
+        "    p.b = null;",
+        "    del(p.b);",
+        "}",
+    };
+    reject(field[..], owner.issue_kind.ik_store, 4, 9);
+    string[7] sibling = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut p) i32 {",
+        "    del(p.a);",
+        "    i32 n = *p.b;",
+        "    del(p.b);",
+        "    return n;",
+        "}",
+    };
+    accept(sibling[..]);
+    string[8] wrong = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut p) i32 {",
+        "    del(p.a);",
+        "    p.b = move(p.b);",
+        "    i32 n = *p.a;",
+        "    del(p.b);",
+        "    return n;",
+        "}",
+    };
+    read_error(wrong[..], 5, 14, prover.operation_kind.op_del, 3, 5);
+    string[6] swap = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut p) void {",
+        "    p = pair{move(p.b), move(p.a)};",
+        "    del(p.a);",
+        "    del(p.b);",
+        "}",
+    };
+    accept(swap[..]);
+    string[6] partial = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut p) void {",
+        "    p = pair{move(p.b), null};",
+        "    del(p.a);",
+        "    del(p.b);",
+        "}",
+    };
+    reject(partial[..], owner.issue_kind.ik_store, 3, 7);
+    string[6] inner = {
+        "struct cell { i32 mut* own a; }",
+        "struct pair { cell l; cell r; }",
+        "fn probe(pair mut p) void {",
+        "    del(p.l.a);",
+        "    p = pair{};",
+        "}",
+    };
+    reject(inner[..], owner.issue_kind.ik_store, 5, 7);
+    string[8] omitted = {
+        "struct cell { i32 mut* own a; }",
+        "struct pair { cell l; cell r; }",
+        "fn probe() void {",
+        "    pair mut p = pair{.r = cell{new(i32)}};",
+        "    p.l = cell{new(i32)};",
+        "    del(p.l.a);",
+        "    del(p.r.a);",
+        "}",
+    };
+    accept(omitted[..]);
+    string[7] array = {
+        "fn probe() void {",
+        "    i32 mut* own[3] mut p = {};",
+        "    p[2] = new(i32);",
+        "    p[1] = new(i32);",
+        "    del(p[1]);",
+        "    del(p[2]);",
+        "}",
+    };
+    accept(array[..]);
+    string[6] array_bad = {
+        "fn probe() void {",
+        "    i32 mut* own[3] mut p = {};",
+        "    p[2] = new(i32);",
+        "    del(p[1]);",
+        "    p[2] = null;",
+        "}",
+    };
+    reject(array_bad[..], owner.issue_kind.ik_store, 5, 10);
+    string[7] heap = {
+        "struct cell { i32 mut* own a; }",
+        "fn probe() void {",
+        "    cell mut* own p = new(cell);",
+        "    p->a = new(i32);",
+        "    p->a = null;",
+        "    del(p);",
+        "}",
+    };
+    reject(heap[..], owner.issue_kind.ik_store, 5, 10);
+    string[7] through = {
+        "struct cell { i32 mut* own a; }",
+        "fn probe(cell mut* p) void {",
+        "    del(p->a);",
+        "    p->a = new(i32);",
+        "    del(p->a);",
+        "    p->a = null;",
+        "}",
+    };
+    accept(through[..]);
+    string[4] parameter = {
+        "struct cell { i32 mut* own a; }",
+        "fn probe(cell mut* p) void {",
+        "    p->a = new(i32);",
+        "}",
+    };
+    reject(parameter[..], owner.issue_kind.ik_store, 3, 10);
+}
+
+
+fn exits() void {
+    string[2] param = {
+        "fn probe(i32 mut* own p) void {",
+        "}",
+    };
+    reject(param[..], owner.issue_kind.ik_exit, 2, 1);
+    string[4] local = {
+        "fn probe() void {",
+        "    i32 mut* own p = new(i32);",
+        "    return;",
+        "}",
+    };
+    reject(local[..], owner.issue_kind.ik_exit, 3, 5);
+    string[5] empty = {
+        "fn probe() void {",
+        "    i32 mut* own p = null;",
+        "    i32 mut@ own s = {};",
+        "    string own text = {};",
+        "}",
+    };
+    accept(empty[..]);
+    string[5] one = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair v) void {",
+        "    del(v.b);",
+        "    return;",
+        "}",
+    };
+    reject(one[..], owner.issue_kind.ik_exit, 4, 5);
+    string[4] both = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair v) void {",
+        "    return;",
+        "}",
+    };
+    reject(both[..], owner.issue_kind.ik_exit, 3, 5);
+    string[6] branch = {
+        "fn probe(i32 mut* own p, bool test) void {",
+        "    if (test) {",
+        "        return;",
+        "    }",
+        "    del(p);",
+        "}",
+    };
+    reject(branch[..], owner.issue_kind.ik_exit, 3, 9);
+    string[6] scope = {
+        "fn probe(bool test) void {",
+        "    if (test) {",
+        "        i32 mut* own p = new(i32);",
+        "    }",
+        "    return;",
+        "}",
+    };
+    reject(scope[..], owner.issue_kind.ik_exit, 4, 5);
+    string[6] loop = {
+        "fn probe(bool test) void {",
+        "    while (test) {",
+        "        i32 mut* own p = new(i32);",
+        "        continue;",
+        "    }",
+        "}",
+    };
+    reject(loop[..], owner.issue_kind.ik_exit, 4, 9);
+    string[6] break_out = {
+        "fn probe(bool test) void {",
+        "    while (test) {",
+        "        i32 mut* own p = new(i32);",
+        "        break;",
+        "    }",
+        "}",
+    };
+    reject(break_out[..], owner.issue_kind.ik_exit, 4, 9);
+    string[7] clean = {
+        "fn probe(bool test) void {",
+        "    while (test) {",
+        "        i32 mut* own p = new(i32);",
+        "        defer del(p);",
+        "        if (test) { break; }",
+        "    }",
+        "}",
+    };
+    accept(clean[..]);
+    string[5] delay = {
+        "fn probe(i32 mut* own p, bool early) i32 {",
+        "    defer del(p);",
+        "    if (early) { return 1; }",
+        "    return *p;",
+        "}",
+    };
+    accept(delay[..]);
+    string[3] failed = {
+        "fn probe(i32 mut* own p) void {",
+        "    assert(false);",
+        "}",
+    };
+    accept(failed[..]);
+    string[3] possible = {
+        "fn probe(i32 mut* own p, bool test) void {",
+        "    assert(test);",
+        "}",
+    };
+    reject(possible[..], owner.issue_kind.ik_exit, 3, 1);
+    string[3] abort = {
+        "fn probe(i32 mut* own p) void {",
+        "    panic(\"stop\");",
+        "}",
+    };
+    accept(abort[..]);
+    string[4] give = {
+        "fn probe(i32 mut* own p) i32 mut* own {",
+        "    defer del(p);",
+        "    return p;",
+        "}",
+    };
+    accept(give[..]);
+    string[3] array = {
+        "fn probe(i32 mut* own[2] p) void {",
+        "    del(p[1]);",
+        "}",
+    };
+    reject(array[..], owner.issue_kind.ik_exit, 3, 1);
+}
+
+fn releases() void {
+    string[6] shallow = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() void {",
+        "    box mut* own b = new(box);",
+        "    b->p = new(i32);",
+        "    del(b);",
+        "}",
+    };
+    reject(shallow[..], owner.issue_kind.ik_inner, 5, 5);
+    string[4] incoming = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    del(b);",
+        "}",
+    };
+    reject(incoming[..], owner.issue_kind.ik_inner, 3, 5);
+    string[6] clear = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    del(b->p);",
+        "    del(b);",
+        "    del(b);",
+        "}",
+    };
+    accept(clear[..]);
+    string[6] guard = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    if (b == null) { del(b); return; }",
+        "    del(b->p);",
+        "    del(b);",
+        "}",
+    };
+    accept(guard[..]);
+    string[5] sibling = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe(pair mut* own p) void {",
+        "    del(p->b);",
+        "    del(p);",
+        "}",
+    };
+    reject(sibling[..], owner.issue_kind.ik_inner, 4, 5);
+    string[7] moving = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    box mut* own other = move(b);",
+        "    del(other->p);",
+        "    del(b);",
+        "    del(other);",
+        "}",
+    };
+    accept(moving[..]);
+    string[6] moved_inner = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    box value = move(*b);",
+        "    del(b);",
+        "    del(value.p);",
+        "}",
+    };
+    accept(moved_inner[..]);
+    string[5] cast_bad = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    void* own raw = cast(move(b), void* own);",
+        "    del(raw);",
+        "}",
+    };
+    reject(cast_bad[..], owner.issue_kind.ik_inner, 3, 21);
+    string[6] cast_clean = {
+        "struct box { i32 mut* own p; }",
+        "fn probe(box mut* own b) void {",
+        "    del(b->p);",
+        "    void* own raw = cast(move(b), void* own);",
+        "    del(raw);",
+        "}",
+    };
+    accept(cast_clean[..]);
+    string[5] cast_new = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() void {",
+        "    void* own raw = cast(new(box), void* own);",
+        "    del(raw);",
+        "}",
+    };
+    accept(cast_new[..]);
+    string[4] temporary = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() void {",
+        "    del(new(box));",
+        "}",
+    };
+    accept(temporary[..]);
+    string[4] empty = {
+        "fn probe() void {",
+        "    del(null);",
+        "    del(new(i32));",
+        "}",
+    };
+    accept(empty[..]);
+    string[3] single = {
+        "fn probe(i32 mut* own mut@ own s) void {",
+        "    del(s);",
+        "}",
+    };
+    reject(single[..], owner.issue_kind.ik_span, 2, 5);
+    string[5] single_zero = {
+        "struct box { i32 mut* own[2] p; }",
+        "fn probe() void {",
+        "    box mut@ own s = {};",
+        "    del(s);",
+        "}",
+    };
+    reject(single_zero[..], owner.issue_kind.ik_span, 4, 5);
+    string[3] single_temp = {
+        "fn probe() void {",
+        "    del(new(i32 mut* own, 1));",
+        "}",
+    };
+    reject(single_temp[..], owner.issue_kind.ik_span, 2, 5);
+    string[6] drain = {
+        "fn drop(i32 mut* own p) void { del(p); }",
+        "fn probe(i32 mut* own mut@ own s) void {",
+        "    del(s, drop);",
+        "    del(s, drop);",
+        "    del(new(i32 mut* own, 1), drop);",
+        "}",
+    };
+    accept(drain[..]);
+    string[5] nested = {
+        "struct box { i32 mut* own a; }",
+        "fn drop(box b) void { del(b.a); }",
+        "fn probe(box mut@ own s) void {",
+        "    del(s, drop);",
+        "}",
+    };
+    accept(nested[..]);
+    string[6] vacated = {
+        "fn drop(i32 mut* own p) void { del(p); }",
+        "fn probe(i32 mut* own mut@ own s) bool {",
+        "    del(s, drop);",
+        "    i32 mut* own@ v = s;",
+        "    return v.ptr == null;",
+        "}",
+    };
+    read_error(vacated[..], 4, 23, prover.operation_kind.op_del, 3, 5);
+    string[10] broken = {
+        "struct box { i32 mut* own p; }",
+        "fn drop(i32 mut* own p) void {",
+        "    box mut* own q = new(box);",
+        "    q->p = move(p);",
+        "    del(q->p);",
+        "    del(q);",
+        "}",
+        "fn probe(i32 mut* own mut@ own s) void {",
+        "    del(s, drop);",
+        "}",
+    };
+    modes(broken[..], observation{}, true);
+}
+
+
+fn evaluation() void {
+    string[4] held = {
+        "fn free(i32 mut* own p) i32 { del(p); return 1; }",
+        "fn probe(i32 mut* own p) void {",
+        "    *p = free(move(p));",
+        "}",
+    };
+    stale(held[..], 3, 8, prover.operation_kind.op_call, 3, 10);
+    string[5] field = {
+        "struct box { i32 n; }",
+        "fn free(box mut* own p) i32 { del(p); return 1; }",
+        "fn probe(box mut* own p) void {",
+        "    p->n = free(move(p));",
+        "}",
+    };
+    stale(field[..], 4, 10, prover.operation_kind.op_call, 4, 12);
+    string[4] element = {
+        "fn free(i32 mut@ own data) i32 { del(data); return 1; }",
+        "fn probe(i32 mut@ own data) void {",
+        "    data[0] = free(move(data));",
+        "}",
+    };
+    stale(element[..], 3, 13, prover.operation_kind.op_call, 3, 15);
+    string[5] other = {
+        "fn free(i32 mut* own p) i32 { del(p); return 1; }",
+        "fn probe(i32 mut* own p, i32 mut* own q) void {",
+        "    *p = free(move(q));",
+        "    del(p);",
+        "}",
+    };
+    accept(other[..]);
+    string[5] before = {
+        "fn free(i32 mut* own p) i32 { del(p); return 1; }",
+        "fn use(i32* p, i32 n) i32 { return *p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return use(p, free(move(p)));",
+        "}",
+    };
+    stale(before[..], 4, 15, prover.operation_kind.op_call, 4, 19);
+    string[5] value = {
+        "fn free(i32 mut* own p) i32 { del(p); return 1; }",
+        "fn use(i32 a, i32 b) i32 { return a; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return use(*p, free(move(p)));",
+        "}",
+    };
+    accept(value[..]);
+    string[5] reverse = {
+        "fn free(i32 mut* own p) i32 { del(p); return 1; }",
+        "fn use(i32 n, i32* p) i32 { return *p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return use(free(move(p)), p);",
+        "}",
+    };
+    read_error(reverse[..], 4, 31, prover.operation_kind.op_move, 4, 21);
+    string[4] moved = {
+        "fn use(i32 mut* own p, i32 n) i32 { del(p); return n; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return use(move(p), *p);",
+        "}",
+    };
+    read_error(moved[..], 3, 26, prover.operation_kind.op_move, 3, 16);
+    string[4] copy = {
+        "fn use(i32 n, i32 mut* own p) i32 { del(p); return n; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return use(*p, move(p));",
+        "}",
+    };
+    accept(copy[..]);
+    string[7] alias = {
+        "fn clear(i32 mut* own mut* slot) void { del(*slot); }",
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    clear(&p);",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(alias[..], 4, 14, prover.operation_kind.op_call, 3, 5);
+    string[4] header = {
+        "fn choose(i32 mut@ own s) u64 { del(s); return 0; }",
+        "fn probe(i32 mut@ own s) i32 {",
+        "    return s[choose(move(s))];",
+        "}",
+    };
+    read_error(header[..], 3, 12, prover.operation_kind.op_move, 3, 21);
+    string[6] index = {
+        "fn choose(i32 mut* own p) u64 { del(p); return 0; }",
+        "fn probe(i32 mut@ own s, i32 mut* own p) i32 {",
+        "    i32 n = s[choose(move(p))];",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    accept(index[..]);
+    string[7] regrow = {
+        "fn probe(i32 mut@ own mut s) i32 {",
+        "    i32* a = &s[0];",
+        "    s = regrow(move(s), 4);",
+        "    i32 n = *a;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(regrow[..], 4, 13, prover.operation_kind.op_move, 3, 9);
+    string[5] grow = {
+        "fn probe(i32 mut@ own mut s) void {",
+        "    s = regrow(move(s), 4);",
+        "    s[0] = 5;",
+        "    del(s);",
+        "}",
+    };
+    accept(grow[..]);
+    string[9] different = {
+        "fn probe(i32 mut@ own mut s) i32 {",
+        "    i32 mut@ own other = new(i32, 1);",
+        "    i32* a = &other[0];",
+        "    s = regrow(move(s), 4);",
+        "    i32 n = *a;",
+        "    del(other);",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    accept(different[..]);
+}
+
+fn main() i32 {
+    assert(sys.set_env("FORT_STD_DIR", "std"));
+    assert(os.make_dir("std", 0o700));
+    write("std/rt.ft", lower_env.RUNTIME[..], false);
+    joins();
+    println("joins ok");
+    reads();
+    println("reads ok");
+    stores();
+    println("stores ok");
+    exits();
+    println("exits ok");
+    releases();
+    println("releases ok");
+    evaluation();
+    println("evaluation ok");
+    return 0;
+}
