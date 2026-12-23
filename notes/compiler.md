@@ -1546,6 +1546,12 @@ came here.
   in the candidate's predecessor table. A dynamic null test keeps both paths.
   A missing body, an unresolved call or a failed check stops this run before output
   (`test/fort/fir_analysis_test.ft`).
+  The candidate also runs `fir.bounds.prove` on each verified body before `runtime_holds`.
+  Use the unsigned guard condition. Its signed diagnostic operands can change the order
+  of two indices. A switch or a retained check can narrow the interval on its edge.
+  Widen only at a join. A single predecessor can follow its successor in block order.
+  In `test/fort/fir/bounds_test.ft`, that order occurs between the signed loop body and
+  its increment. Widening there loses the bound that prevents wraparound.
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
