@@ -15,10 +15,8 @@ permissions:
   contents: read
   statuses: read
 
-# A new push to a pull request cancels its older run. A merge-queue run and a scheduled run
-# each get a group of their event and their own commit, so nothing cancels them. Only this
-# file sets a concurrency group: a called workflow in the same group would wait for its own
-# caller.
+# A push to a PR cancels its older run. Group other runs by event and commit.
+# Keep the Darwin job in a separate group so it cannot wait for its own caller.
 concurrency:
   group: >-
     ci-${{ github.event_name }}-${{
@@ -33,6 +31,17 @@ jobs:
     uses: ./.github/workflows/fort.yml
 
   darwin:
+    # Match ELIGIBLE in darwin.yml. Wait before the controller claim period starts.
+    concurrency:
+      group: >-
+        darwin-${{ vars.FORT_DARWIN_REPORTER != '' &&
+        github.repository == 'fort-lang/fort' && github.actor == 'whalbawi' &&
+        github.triggering_actor == 'whalbawi' &&
+        (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login == 'whalbawi')) &&
+        'private' || github.run_id }}
+      queue: max
     uses: ./.github/workflows/darwin.yml
 
   ci-status:

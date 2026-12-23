@@ -9,16 +9,18 @@ compiler, so the test runs before the build.
 
 The CI jobs in fort.yml and darwin.yml run one part on each runner.
 Each matrix must list each part 1..PARTS once. The test checks both
-matrices, the part counts and the dependencies of ci-status.
+matrices, the part counts, the Darwin queue and the dependencies of ci-status.
 """
 
 import argparse
 import importlib.util
+import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 
 OPTIONS = None
@@ -105,31 +107,97 @@ class DarwinGateTest(unittest.TestCase):
 
     def select(self, *responses):
         queue = list(responses)
-        clock = [0]
+        self.elapsed = 0
 
         def sleep(seconds):
-            clock[0] += seconds
+            self.elapsed += seconds
 
         def read():
             return queue.pop(0) if len(queue) > 1 else queue[0]
 
-        return self.gate.select(read, self.status["context"], 7, lambda: clock[0], sleep)
+        return self.gate.select(read, self.status["context"], 7, lambda: self.elapsed, sleep)
+
+    def test_only_eligible_darwin_calls_share_the_queue(self):
+        ci = Path(OPTIONS.workflow).with_name("ci.yml").read_text()
+        darwin = Path(OPTIONS.workflow).with_name("darwin.yml").read_text()
+        # The caller must use the same condition as the selector.
+        eligible = (
+            "github.repository == 'fort-lang/fort' && github.actor == 'whalbawi' && "
+            "github.triggering_actor == 'whalbawi' && "
+            "(github.event_name != 'pull_request' || "
+            "(github.event.pull_request.head.repo.full_name == github.repository && "
+            "github.event.pull_request.user.login == 'whalbawi'))"
+        )
+        selector = job_block(darwin, "route")
+        self.assertIn("    timeout-minutes: 155", selector)
+        route = re.sub(r"\s+", " ", "\n".join(selector))
+        self.assertIn("REPORTER: ${{ vars.FORT_DARWIN_REPORTER }}", route)
+        self.assertIn("ELIGIBLE: >- ${{ " + eligible + " }}", route)
+        call = job_block(ci, "darwin")
+        self.assertIn("    concurrency:", call)
+        self.assertIn("      queue: max", call)
+        self.assertIn(
+            "group: >- darwin-${{ vars.FORT_DARWIN_REPORTER != '' && "
+            + eligible
+            + " && 'private' || github.run_id }}",
+            re.sub(r"\s+", " ", "\n".join(call)),
+        )
+        self.assertNotIn("cancel-in-progress:", "\n".join(call))
+        self.assertNotIn("concurrency:", darwin)
+
+    def test_caller_keeps_pr_cancellation_separate_from_darwin(self):
+        ci = Path(OPTIONS.workflow).with_name("ci.yml").read_text()
+        caller = ci.split("\njobs:")[0]
+        self.assertIn("    ci-${{ github.event_name }}-${{", caller)
+        self.assertIn("github.event_name == 'pull_request' && github.ref || github.sha }}", caller)
+        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", caller)
+        for job in ("fort", "bootstrap0"):
+            self.assertNotIn("concurrency:", "\n".join(job_block(ci, job)))
 
     def test_use_hosted_when_unclaimed(self):
         self.assertEqual(self.select([]), "hosted")
-        self.assertEqual(self.gate.route({}), "hosted")
+        self.assertEqual(self.elapsed, 180)
+        self.assertEqual(self.gate.route(dict(ELIGIBLE="true", REPORTER="")), "hosted")
         self.assertEqual(self.gate.route(dict(ELIGIBLE="false", REPORTER="7")), "hosted")
 
+    def test_read_the_tested_sha_for_this_run_and_attempt(self):
+        env = dict(
+            REPORTER="7",
+            ELIGIBLE="true",
+            GITHUB_RUN_ID="1",
+            GITHUB_RUN_ATTEMPT="2",
+            GITHUB_REPOSITORY="fort-lang/fort",
+            GITHUB_SHA="abc123",
+        )
+        with patch.object(self.gate.subprocess, "check_output") as read:
+            read.side_effect = [json.dumps([self.status])]
+            self.assertEqual(self.gate.route(env), "tart")
+            read.assert_called_once_with(
+                ["gh", "api", "repos/fort-lang/fort/commits/abc123/statuses?per_page=100"],
+                timeout=30,
+                text=True,
+            )
+
     def test_reject_another_attempt_or_reporter(self):
-        for field, value in (("context", "fort/darwin/1/1"), ("creator", None), ("creator", dict(id=8))):
+        for field, value in (
+            ("context", "fort/darwin/1/1"),
+            ("context", "fort/darwin/9/2"),
+            ("creator", None),
+            ("creator", dict(id=8)),
+        ):
             self.assertEqual(self.select([{**self.status, field: value}]), "hosted")
 
     def test_wait_for_the_claimed_result(self):
         pending = dict(self.status, state="pending")
         self.assertEqual(self.select([pending], [], [self.status, pending]), "tart")
-        for final in ([], [pending], [dict(self.status, state="error")], [dict(self.status, state="failure")]):
+        for final in ([], [pending]):
             with self.assertRaises(RuntimeError):
                 self.select([pending], final)
+            self.assertEqual(self.elapsed, 150 * 60)
+        for state in ("error", "failure"):
+            with self.assertRaises(RuntimeError):
+                self.select([pending], [dict(self.status, state=state)])
+            self.assertEqual(self.elapsed, 30)
 
     def test_require_a_complete_route(self):
         text = Path(OPTIONS.workflow).with_name("darwin.yml").read_text()
