@@ -31,6 +31,9 @@ struct observation {
     prover.operation_kind op;
     u32 origin_line;
     u32 origin_col;
+    owner.issue_kind next;
+    u32 next_line;
+    u32 next_col;
 }
 
 observation mut seen = observation{};
@@ -57,6 +60,10 @@ fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
             seen.op = v.operation;
             seen.origin_line = v.origin.line;
             seen.origin_col = v.origin.col;
+        } else if (seen.errors == 1) {
+            seen.next = v.kind;
+            seen.next_line = v.at.line;
+            seen.next_col = v.at.col;
         }
         seen.errors += 1;
     }
@@ -99,6 +106,10 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
             && seen.col == want.col && seen.op == want.op
             && seen.origin_line == want.origin_line && seen.origin_col == want.origin_col;
     }
+    if (want.errors == 2) {
+        matches = matches && seen.next == want.next && seen.next_line == want.next_line
+            && seen.next_col == want.next_col;
+    }
     bool reject = want.errors > 0 || broken_drop || seen.production > 0;
     if (!matches || status != (reject ? 1 : 0)) {
         string own program = capture.text("main.ft");
@@ -107,6 +118,9 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
         eprintln(errors);
         show(seen);
         show(want);
+        if (seen.errors == 2) {
+            eprintln("second ", seen.next, " at ", seen.next_line, ":", seen.next_col);
+        }
         panic("unexpected owner result");
     }
     if (broken_drop) {
@@ -638,7 +652,28 @@ fn exits() void {
         "    }",
         "}",
     };
-    reject(loop[..], owner.issue_kind.ik_exit, 4, 9);
+    // The leak at continue reaches the next declaration through the back edge.
+    observation mut again = observation{.errors = 2, .kind = owner.issue_kind.ik_store,
+        .line = 3, .col = 22, .next = owner.issue_kind.ik_exit, .next_line = 4, .next_col = 9};
+    modes(loop[..], again, false);
+    string[5] back = {
+        "fn probe(bool test) void {",
+        "    while (test) {",
+        "        i32 mut* own p = new(i32);",
+        "    }",
+        "}",
+    };
+    again.next_col = 5;
+    modes(back[..], again, false);
+    string[6] clean_back = {
+        "fn probe(bool test) void {",
+        "    while (test) {",
+        "        i32 mut* own p = new(i32);",
+        "        del(p);",
+        "    }",
+        "}",
+    };
+    accept(clean_back[..]);
     string[6] break_out = {
         "fn probe(bool test) void {",
         "    while (test) {",
