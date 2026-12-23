@@ -1540,10 +1540,21 @@ came here.
   The second verification rejects any remaining overwrite check (`fir_verify.V7_OVERWRITE`).
   Only an internal caller of `driver.run_with` can request a comparison against
   `fir.owner`. The comparison uses the original blocks. It visits the indexed definitions
-  after `release.solve` has resolved forward calls. The staged rule tracks a possible move
-  or deletion of a named local owner or parameter. A whole store ends that state.
-  For a constant switch, `fir.owner.keep_selected` keeps only the edge that V9 selects
-  in the candidate's predecessor table. A dynamic null test keeps both paths.
+  after `release.solve` has resolved forward calls.
+  The candidate joins the possible occupancy and history of each fixed owner slot separately
+  (`src/fort/fir/slots.ft`). A move transfers the target. A deletion invalidates saved loans
+  of that target. An address of the slot still reads its current value. A store tests the
+  destination after the operand effects and resets only the slots that it writes.
+  At a null test, keep the history on the null edge. Exclude vacated alternatives on the
+  non-null edge of the same value. Use only the selected edge of a constant switch.
+  A constant failed assertion contributes no successor. A dynamic assertion can succeed.
+  Join block inputs with the work list of `fir_flow`. Collect issues only on the final walk
+  (`test/fort/fir/owner_test.ft`). A missing call summary cannot prove that a transferred
+  allocation survives or that a callee empties a slot.
+  The lowering sets `statement.drain` on the initial move of an lvalue and on the final
+  release of `del(s, d)`. Preserve both marks through block copies and merges.
+  The final release alone has the same operands as `del(s)`. The candidate needs the mark
+  to distinguish these operations (`test/fort/fir_lower_own_test.ft`).
   A missing body, an unresolved call or a failed check stops this run before output
   (`test/fort/fir_analysis_test.ft`).
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.

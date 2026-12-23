@@ -12,6 +12,12 @@
 /// the overwrite check of a declaration and of an assignment into an `own` reference. Each case
 /// lowers one function of a checked source, holds that the result keeps every rule of the
 /// verifier, and compares its text.
+import fort.fir;
+import fort.fir.owner;
+import fort.fir_lower;
+import fort.fir_passes;
+import fort.fir_verify;
+import fort.owner.prover;
 import lower_env;
 
 // ---- declarations -----------------------------------------------------------------------------
@@ -599,6 +605,101 @@ fn a_drain_of_an_rvalue_reads_its_temporary() void {
     lower_env.expect(lower_env.lower(e, DRAIN_RVALUE[..], "g"), DRAIN_RVALUE_FIR[..]);
 }
 
+// The final del alone cannot distinguish a shallow release from the end of a drain.
+// Only the drain of an lvalue has an initial move.
+fn check_marks(fir.func* f) void {
+    u32 mut starts = 0;
+    u32 mut ends = 0;
+    u32 mut shallow = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind == fir.stmt_kind.st_del) {
+                if (s->drain) {
+                    assert(s->loc.line == 6 || s->loc.line == 7);
+                    ends += 1;
+                } else {
+                    assert(s->loc.line == 5 || s->loc.line == 8);
+                    shallow += 1;
+                }
+            } else if (s->drain) {
+                assert(s->loc.line == 6);
+                assert(s->kind == fir.stmt_kind.st_assign);
+                assert(s->value.kind == fir.rvalue_kind.rv_use);
+                fir.operand o = fir.rvalue_operand(f, s->value, 0);
+                assert(o.kind == fir.operand_kind.ok_move && o.place.local == 1);
+                starts += 1;
+            }
+        }
+    }
+    assert(starts == 1 && ends == 2 && shallow == 2);
+}
+
+// A copy with no release mark has no proof of a two-argument operation.
+// The checker must reject both such releases at the source del.
+fn missing_mark(fir.func* source) void {
+    fir.func copy = fir.func_copy(source);
+    fir.func mut* own f = new(fir.func);
+    *f = move(copy);
+    defer fir.func_drop_made(move(f));
+    check_marks(f);
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.block mut* body = &f->blocks.items[cast(b, u64)];
+        for (u64 mut i = 0; i < body->statements.len; i++) {
+            fir.statement mut* s = &body->statements.items[i];
+            if (s->kind == fir.stmt_kind.st_del) {
+                s->drain = false;
+            }
+        }
+    }
+    owner.result mut* own r = new(owner.result);
+    defer {
+        del(r->issues);
+        del(r);
+    }
+    owner.check_locals(f, r);
+    assert(r->len == 3);
+    bool[3] mut seen = {};
+    for (u64 mut k = 0; k < r->len; k++) {
+        owner.issue v = r->issues[k];
+        assert(v.kind == owner.issue_kind.ik_span && v.at.col == 5);
+        assert(v.at.line >= 6 && v.at.line <= 8);
+        seen[cast(v.at.line - 6, u64)] = true;
+    }
+    assert(seen[0] && seen[1] && seen[2]);
+    check_marks(source);
+}
+
+fn drain_marks(bool release) void {
+    string[9] source = {
+        "fn drop(i32 mut* own p) void { del(p); }",
+        "fn f(i32 mut* own mut@ own a, i32 mut* own mut@ own b) void {",
+        "    i32 mut* own c = new(i32);",
+        "    i32 mut* own d = move(c);",
+        "    del(d);",
+        "    del(a, drop);",
+        "    del(new(i32 mut* own, 2), drop);",
+        "    del(b);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    lower_env.check_lines(e, source[..], true);
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "f"), f, &why));
+    fir_verify.verify(f, &e->rt);
+    check_marks(f);
+    missing_mark(f);
+    prover.proof mut* own verdicts = prover.prove_made(f);
+    defer prover.drop_made(move(verdicts));
+    fir_passes.build_mode(f, release, verdicts);
+    fir_verify.verify(f, &e->rt);
+    check_marks(f);
+    missing_mark(f);
+}
+
 fn main() i32 {
     an_owning_declaration_checks_its_local_after_the_zeroing();
     a_constant_and_a_cast_enter_an_owning_declaration_through_a_temporary();
@@ -610,6 +711,8 @@ fn main() i32 {
     println("del ok");
     a_drain_moves_each_element_into_the_drop_and_then_frees();
     a_drain_of_an_rvalue_reads_its_temporary();
+    drain_marks(false);
+    drain_marks(true);
     println("drain ok");
     a_moving_store_checks_after_its_right_side();
     an_owning_store_through_memory_holds_its_target();

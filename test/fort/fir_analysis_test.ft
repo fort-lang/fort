@@ -73,7 +73,8 @@ fn differences(fir.func* f, owner.result* r, prover.proof* p) u64 {
         bool mut found = false;
         for (u64 mut k = 0; k < r->len; k++) {
             owner.issue item = r->issues[k];
-            if (item.local == u->local && report.is_same_loc(item.at, locs[i])) {
+            if (item.kind == owner.issue_kind.ik_use && item.local == u->local
+                && report.is_same_loc(item.at, locs[i])) {
                 found = true;
                 break;
             }
@@ -297,8 +298,7 @@ fn locals() void {
     groups ready = check(args[..], 0, 3, 3, 0, 0);
     assert(ready.entry.functions == 2 && ready.entry.guards > 0);
 
-    // Production knows that the non-null edge excludes the deletion. The staged rule
-    // keeps that path. Only the internal run must fail, with one extra issue in main.
+    // The non-null edge excludes the deletion in both proofs.
     string[6] guarded = {
         "fn probe(i32 mut* own p) i32 {",
         "    del(p);",
@@ -312,10 +312,9 @@ fn locals() void {
     invoke(dump[..], null, 0);
     seen = groups{};
     owner.candidate mut c = owner.candidate{.compare = compare};
-    invoke(dump[..], &c, 1);
-    assert(c.visited == 3 && c.errors == 1 && c.unresolved == 0);
-    assert(seen.entry.differences == 1 && seen.rt.differences == 0);
-    assert(seen.entry.line == 3 && seen.entry.col == 30);
+    invoke(dump[..], &c, 0);
+    assert(c.visited == 3 && c.errors == 0 && c.unresolved == 0);
+    assert(seen.entry.differences == 0 && seen.rt.differences == 0);
 
     // A front-end refusal cannot leave the counts of a previous run on the same observer.
     write_file("main.ft", "fn main() i32 { return true; }\n");
@@ -325,12 +324,10 @@ fn locals() void {
 
 // The production check follows both edges even when the switch operand is constant.
 // Keep its diagnostic. The candidate checks the state at the read on reachable paths.
-fn read_after_branch(string@ source, bool vacated) void {
-    write_lines("main.ft", source);
-    string[3] args = {"fort", "--check", "main.ft"};
+fn check_branch(string@ args, bool vacated) void {
     seen = groups{};
     owner.candidate mut c = owner.candidate{.compare = compare};
-    invoke(args[..], &c, 1);
+    invoke(args, &c, 1);
     assert(c.selected == 3 && c.visited == 3 && c.unresolved == 0);
     assert(seen.rt.errors == 0 && seen.rt.differences == 0);
     assert(seen.entry.functions == 2 && seen.entry.errors == c.errors);
@@ -343,6 +340,43 @@ fn read_after_branch(string@ source, bool vacated) void {
     } else {
         assert(c.errors == 0 && seen.entry.differences == 1);
     }
+}
+
+fn read_after_branch(string@ source, bool vacated) void {
+    write_lines("main.ft", source);
+    string[3] args = {"fort", "--check", "main.ft"};
+    check_branch(args[..], vacated);
+}
+
+// Only a failed constant assertion cuts the path from the deletion to the read.
+// A dynamic assertion can succeed. Neither check depends on the build mode.
+fn assertion_path(string branch, bool reaches) void {
+    string[7] source = {
+        "fn probe(i32 mut* own p, bool flag, bool ok) i32 {",
+        branch,
+        "    i32 v = *p;",
+        "    del(p);",
+        "    return v;",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    write_lines("main.ft", source[..]);
+    string[3] check_args = {"fort", "--check", "main.ft"};
+    string[6] build_args = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    check_branch(check_args[..], reaches);
+    check_branch(build_args[..5], reaches);
+    check_branch(build_args[..], reaches);
+}
+
+fn assertions() void {
+    write_file("std/rt.ft",
+        "fn assert_fail(char* t, char* f, u32 l, u32 c) noreturn { while (true) { } }");
+    assertion_path("    if (flag) { del(p); assert(false); }", false);
+    assertion_path("    if (flag) { del(p); assert(ok); }", true);
+    assertion_path("    if (flag) { del(p); assert(true); }", true);
+    assertion_path("    if (flag) { assert(false); } else { del(p); }", true);
+    assertion_path("    if (flag) { } else { del(p); assert(false); }", false);
+    write_file("std/rt.ft", "fn helper_rt() i32 { return 0; }\n");
 }
 
 fn deletion_path(string branch, bool reaches) void {
@@ -684,6 +718,7 @@ fn main(string@ args) i32 {
     println("closure ok");
     locals();
     constant_edges();
+    assertions();
     null_tests();
     field_reads();
     println("locals ok");
