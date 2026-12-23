@@ -1,0 +1,112 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| guards ok
+/// Checks the runtime requirements before and after proof with an empty runtime.
+import fort.fir;
+import fir_env;
+import fort.fir_parse;
+import fort.fir_passes;
+import fort.fir_verify;
+import fort.owner.prover;
+import std.strbuf;
+
+string BOUNDS = "check(const false, bounds, const i64 0, const u64 2) -> bb1;";
+string SPAN = "check(const false, span, const i64 0, const i64 1, const u64 2) -> bb1;";
+string DIVISION = "check(const false, div_zero) -> bb1;";
+
+fn load(fir_env.env mut* e, fir.module mut* m, string check) fir.func mut* {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn main.nothing() -> void { bb0: { ");
+    strbuf.append(&text, check);
+    strbuf.append(&text, " } bb1: { return; } }");
+    fir_parse.parse_into(&e->c.m.s, "guard.fir", strbuf.view(&text), fir_env.prelude(e), m);
+    assert(fir_env.errors(e) == 0);
+    assert(fir.module_function_count(m) == 1);
+    return &m->funcs.items[0];
+}
+
+// The test supplies the proof for the constant index or range. Until that point, the
+// structural verifier checks the operands and the runtime check rejects the missing entry.
+fn guard(fir_env.env mut* e, string check, fir.check_kind kind, bool release) void {
+    fir.module mut* own m = fir.module_make();
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = load(e, m, check);
+    fir_verify.runtime mut rt = fir_verify.runtime{};
+    fir_verify.excuse_mode(&rt, release);
+    fir.check_kind mut missing = fir.check_kind.chk_overflow;
+    fir_verify.violation mut v = fir_verify.violation{};
+    assert(!fir_verify.find_violation(f, null, &v));
+    assert(!fir_verify.runtime_holds(f, &rt, &missing));
+    assert(missing == kind);
+    assert(fir_verify.find_violation(f, &rt, &v));
+    assert(v.rule == fir_verify.RULE_V7 && v.what == fir_verify.V7_NO_ENTRY);
+    assert(fir.block_count(f) == 2);
+    fir.block_mut(f, 0)->term.proved_safe = true;
+    assert(fir_verify.runtime_holds(f, &rt, &missing));
+    // A strict verifier must still catch a guard that a broken rewrite leaves in the output.
+    fir_verify.runtime strict = fir_verify.unexcused(&rt);
+    assert(!fir_verify.runtime_holds(f, &strict, &missing));
+    assert(missing == kind);
+    assert(fir_verify.find_violation(f, &strict, &v));
+    assert(v.what == fir_verify.V7_NO_ENTRY);
+    prover.proof mut* own p = prover.prove_made(f);
+    defer prover.drop_made(move(p));
+    fir_passes.build_mode(f, release, p);
+    assert(fir.block_count(f) == 1);
+    assert(fir.block_at(f, 0)->term.kind == fir.term_kind.tk_return);
+    assert(fir_verify.runtime_holds(f, &strict, &missing));
+    assert(!fir_verify.find_violation(f, &strict, &v));
+}
+
+fn structural_error(fir_env.env mut* e, string check, string what) void {
+    fir.module mut* own m = fir.module_make();
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = load(e, m, check);
+    fir_verify.violation mut v = fir_verify.violation{};
+    assert(fir_verify.find_violation(f, null, &v));
+    assert(v.rule == fir_verify.RULE_V7);
+    assert(v.what == what);
+    assert(v.block == 0 && v.position == 0);
+}
+
+fn a_proof_cannot_remove_a_failure_or_a_division_check(fir_env.env mut* e) void {
+    fir.module mut* own m = fir.module_make();
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = load(e, m, DIVISION);
+    fir_verify.runtime mut rt = fir_verify.runtime{};
+    fir_verify.excuse_mode(&rt, true);
+    fir.check_kind mut missing = fir.check_kind.chk_overflow;
+    fir.block_mut(f, 0)->term.proved_safe = true;
+    assert(!fir_verify.runtime_holds(f, &rt, &missing));
+    assert(missing == fir.check_kind.chk_div_zero);
+    prover.proof mut* own p = prover.prove_made(f);
+    defer prover.drop_made(move(p));
+    fir_passes.build_mode(f, true, p);
+    assert(fir.block_at(f, 0)->term.kind == fir.term_kind.tk_check);
+    assert(fir.block_count(f) == 2);
+    fir.module mut* own fail = fir.module_make();
+    defer fir.module_drop_made(move(fail));
+    fir.func mut* g = load(e, fail, "fail(bounds, const i64 2, const u64 2);");
+    fir.block_mut(g, 0)->term.proved_safe = true;
+    assert(!fir_verify.runtime_holds(g, &rt, &missing));
+    assert(missing == fir.check_kind.chk_bounds);
+}
+
+fn main() i32 {
+    fir_env.env mut* own e = fir_env.make();
+    defer fir_env.drop_made(move(e));
+    guard(e, BOUNDS, fir.check_kind.chk_bounds, false);
+    guard(e, BOUNDS, fir.check_kind.chk_bounds, true);
+    guard(e, SPAN, fir.check_kind.chk_span, false);
+    guard(e, SPAN, fir.check_kind.chk_span, true);
+    structural_error(e, "check(const false, bounds, const i64 0) -> bb1;",
+                     fir_verify.V7_REPORTED_COUNT);
+    structural_error(e, "check(const false, bounds, const i64 0, const i64 2) -> bb1;",
+                     fir_verify.V7_REPORTED);
+    structural_error(e, "fail(panic, const zero string);", fir_verify.V7_AGGREGATE);
+    a_proof_cannot_remove_a_failure_or_a_division_check(e);
+    println("guards ok");
+    return 0;
+}

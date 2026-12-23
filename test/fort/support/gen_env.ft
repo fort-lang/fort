@@ -16,9 +16,10 @@
 // is how a convention rule is pinned in any case, since no language run test can see one.
 import fort.ast;
 import check_env;
-import fort.fir_verify;
+import fort.fir;
+import fort.fir.analysis;
+import fort.fir_llvm;
 import fort.gen;
-import fort.gen_fir;
 import lower_env;
 import modules_env;
 import std.str;
@@ -413,20 +414,30 @@ fn module_text(env* e) string {
     return strbuf.view(&e->g.out);
 }
 
-// Emits the entry module's top-level function `name` through FIR, as gen_fir.gen_program does
-// for each function in the mode of the emitter, and returns the definitions emitted so far. For
-// the first definition, this text is the complete funcs section. A function that gen_fir refuses
-// adds a compile error and no text.
+// Check the full unit so that a drain can use the body of its drop. Emit only the requested
+// function of the entry module. A failed check adds a compile error and no text.
 fn emit_function(env mut* e, string name) string {
-    ast.node* fn_node = check_env.node_in_main(&e->c, ast.ast_kind.k_fn_decl, name);
-    if (fn_node == null) {
+    ast.sym* target = sym_main(e, name);
+    if (target == null || target->kind != ast.sym_kind.s_fn) {
         return "";
     }
-    gen_fir.fir_path mut fp = gen_fir.fir_path{.ck = &e->c.ck,
-                                                .rt = fir_verify.runtime_of(&e->c.ck)};
-    fir_verify.excuse_mode(&fp.rt, e->g.opts.release);
-    gen_fir.emit_function(&e->g, &fp, fn_node);
-    return funcs(e);
+    analysis.unit mut* own u = new(analysis.unit);
+    defer analysis.drop_made(move(u));
+    analysis.options opts = analysis.options{.release = e->g.opts.release, .build = true};
+    e->g.functions += 1;
+    if (!analysis.run(&e->c.ck, &e->c.m.set, u, opts, null)) {
+        e->g.failed = true;
+        return funcs(e);
+    }
+    for (u64 mut i = 0; i < fir.module_function_count(&u->bodies); i++) {
+        fir.func* f = fir.module_function_at(&u->bodies, i);
+        if (f->sym == target) {
+            fir_llvm.translate_function(&e->g, f);
+            e->g.lowered += 1;
+            return funcs(e);
+        }
+    }
+    panic("gen_env.emit_function: the unit has no body for the requested function");
 }
 
 // Checks `src` as a whole module and points the emitter at it.

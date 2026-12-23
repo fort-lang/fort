@@ -4,12 +4,12 @@
     "(src/fort/owner/prover.ft): the obligation of each exit kind, the scope of a named local at a",
     "`return`, the facts and the bits that prove an exit, and the work limit. Then one row for each",
     "rule of the error of the leak rule (src/fort/owner/report.ft), for the error in a build",
-    "(src/fort/gen_fir.ft) and under --check and --fir (src/fort/driver.ft), and for the option",
+    "and under --check and --fir (src/fort/fir/analysis.ft), and for the option",
     "--leak-report. The rows D17.20-inner hold part 2, which only reports: the sites of a `del` and",
     "of a `cast` (src/fort/owner/prover.ft), the inner owners of a type and their paths",
     "(src/fort/owner/place.ft) and the count and the depth that the layout of a struct keeps",
     "(src/fort/types.ft), the facts, the walk and the limit of the proof, the lines of the",
-    "report (src/fort/owner/report.ft) and the list of --leak-report (src/fort/driver.ft), and",
+    "report (src/fort/owner/report.ft) and the list of --leak-report (src/fort/fir/analysis.ft), and",
     "D17.20-inner-error makes part 2 an error, which no build gives yet. The first stage runs the",
     "cases over FIR text and over lowered fort source (test/fort/owner/prover_test.ft), with one",
     "case for each exit kind: the closing brace, `return`, `break`, `continue` and an exit into an",
@@ -20,7 +20,7 @@
     "or a site of part 2 that a run leaks at. The fourth runs the fail tests of",
     "test/lang/fail/ownership, whose goldens hold the error at each exit kind. The table runs in the",
     "Linux VM with the debug preset and the default runner. The md5 guard reads the product",
-    "compiler, whose driver and emitter import owner.prover and owner.report.",
+    "compiler, whose analysis imports owner.prover and owner.report.",
     "The first round of a run can read stale (notes/testing.md 7), so the first row is one that",
     "a full run caught.",
     "The rows D17.20-inner-empty, -empty-scratch, -site-fact, -site-steps and -site-stale hold the",
@@ -29,6 +29,7 @@
     "counts that fact."
   ],
   "sources": [
+    "src/fort/fir/analysis.ft",
     "src/fort/owner/place.ft",
     "src/fort/owner/prover.ft",
     "src/fort/owner/report.ft",
@@ -164,37 +165,37 @@
     },
     {
       "decision": "D17.20-build-error",
-      "file": "src/fort/gen_fir.ft",
-      "old": "        report.write_leaks(f, verdicts, g->sess);\n        report.write_uses(f, verdicts, g->sess);",
-      "new": "        report.write_uses(f, verdicts, g->sess);",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "        report.write_leaks(f, verdicts, s);",
+      "new": "        if (!opts.build) {\n            report.write_leaks(f, verdicts, s);\n        }",
       "what": "a build stops at an exit that the pass does not prove and reports no error"
     },
     {
       "decision": "D17.20-check-error",
-      "file": "src/fort/driver.ft",
-      "old": "    report.write_leaks(f, verdicts, s);\n    report.write_uses(f, verdicts, s);",
-      "new": "    report.write_uses(f, verdicts, s);",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "        report.write_leaks(f, verdicts, s);",
+      "new": "        if (opts.build) {\n            report.write_leaks(f, verdicts, s);\n        }",
       "what": "--check and --fir stop at an exit that the pass does not prove and report no error"
     },
     {
       "decision": "D17.20-build-status",
-      "file": "src/fort/gen_fir.ft",
-      "old": "    if (prover.has_error(verdicts)) {\n        report.write(f, verdicts, g->sess);",
-      "new": "    if (verdicts->unproved > 0) {\n        report.write(f, verdicts, g->sess);",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "    if (prover.has_error(verdicts)) {",
+      "new": "    if (opts.build ? verdicts->unproved > 0 : prover.has_error(verdicts)) {",
       "what": "a build emits a function whose only errors are of the leak rule and reports none"
     },
     {
       "decision": "D17.20-fir-status",
       "file": "src/fort/driver.ft",
-      "old": "            if (prover.has_error(verdicts)) {\n                proved = false;\n            }\n            if (build) {",
-      "new": "            if (verdicts->unproved > 0) {\n                proved = false;\n            }\n            if (build) {",
+      "old": "    bool proved = fir_analysis.run(&an->ck, &an->set, &an->unit, mode, calls);",
+      "new": "    bool proved = fir_analysis.run(&an->ck, &an->set, &an->unit, mode, calls);\n    if (!proved && opts->fir) {\n        return EXIT_OK;\n    }",
       "what": "--fir and --fir-after write the FIR and exit 0 after errors of the leak rule alone"
     },
     {
       "decision": "D17.20-check-status",
-      "file": "src/fort/driver.ft",
-      "old": "                if (prover.has_error(verdicts)) {\n                    proved = false;\n                } else {\n                    summary.add(calls, f, verdicts->inner_work);\n                }",
-      "new": "                if (verdicts->unproved > 0) {\n                    proved = false;\n                } else {\n                    summary.add(calls, f, verdicts->inner_work);\n                }",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "    if (prover.has_error(verdicts)) {",
+      "new": "    if (opts.build ? prover.has_error(verdicts) : verdicts->unproved > 0) {",
       "what": "--check, a --lib build and a --use build exit 0 after errors of the leak rule alone"
     },
     {
@@ -451,9 +452,9 @@
     },
     {
       "decision": "D17.20-inner-report",
-      "file": "src/fort/driver.ft",
-      "old": "                if (opts->leak_report) {\n                    report.write_inners(f, verdicts, s, &leaks);",
-      "new": "                if (false) {\n                    report.write_inners(f, verdicts, s, &leaks);",
+      "file": "src/fort/fir/analysis.ft",
+      "old": "    if (opts.leak_report) {",
+      "new": "    if (false) {",
       "what": "--leak-report lists no site of part 2"
     },
     {

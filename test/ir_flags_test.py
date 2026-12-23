@@ -1030,6 +1030,13 @@ fn main() i32 { return 0; }
 
             fixture = pathlib.Path(OPTIONS.root) / "test/lang/run/stdlib/200_sys_environment_snapshot.ft"
             ir = pathlib.Path(out) / "provider.ll"
+            # The standard accessor uses the data symbol. A second declaration with the
+            # same C name in an ordinary module still needs an external function.
+            entry.write_text("""import extern;
+import std.sys;
+extern fn fort_linux_environment_slot() char***;
+fn main() i32 { return fort_linux_environment_slot() == null ? 1 : 0; }
+""")
             for mode, flags in MODES:
                 with self.subTest(mode=mode):
                     emit = command[:-2] + flags + ["-S", "-o", str(ir), str(fixture)]
@@ -1039,6 +1046,14 @@ fn main() i32 { return 0; }
                     self.assertEqual(text.count("@environ = external global ptr, align 8"), 1)
                     self.assertNotIn("@fort_linux_environment_slot(", text)
                     self.assertNotIn("call ptr @dlsym(", text)
+
+                    emit = command[:-2] + flags + ["-S", "-o", str(ir), str(entry)]
+                    proc = subprocess.run(emit, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    text = ir.read_text()
+                    self.assertEqual(text.count("@environ = external global ptr, align 8"), 1)
+                    self.assertEqual(text.count("call ptr @fort_linux_environment_slot("), 1)
+                    self.assertEqual(text.count("declare ptr @fort_linux_environment_slot("), 1)
 
     def test_the_corpus_holds_its_entries(self):
         walked = walk_entries(pathlib.Path(OPTIONS.root) / "test" / "lang")

@@ -833,8 +833,8 @@ came here.
   checks and `--no-bounds-check` 730, and the default mode changes no function. Since the
   overwrite error of D17.11 became static, every mode removes each `check(overwrite: p)` that
   the proof of the emptiness pass proves, and folds its store. `build_mode` takes that proof and
-  keeps each unproved check. Only `--fir-after=build-mode` after its error,
-  `--fir-verify-report` and a FIR test bring one to it, and the translator panics on one. So
+  keeps each unproved check. Only `--fir-verify-report` and a FIR test can pass an unproved
+  check to the rewrite. The translator panics on one. So
   the default mode changes each function that stores into an `own` reference: the checked IR of
   the compiler lost 180 calls of `std.rt.fail_overwrite`.
 - **The emptiness pass keeps one fact for each place that a check or a store names** (`spec/fir.md`
@@ -911,15 +911,13 @@ came here.
   store first, so each store of the lowering has the verdict of its check. The place text of a
   report comes from the source: the pass finds the assignment at the position of the `=` in the tree
   of the function and takes the text from its first token to the `=`, with a `(` before it when the
-  text needs one. A FIR text with no tree gives the FIR place. The emitter (`gen_fir.check_fir`),
-  `--check` and `--lib` (`driver.overwrite_entry`), and `--fir` and `--fir-after`
-  (`driver.fir_entry`) run the pass and report each check and each store that it does not prove with
-  `owner.report.write`, once for each location; a function with such an error reaches no later pass,
-  and the run exits 1 with no module, no interface file and no FIR. Past the work limit the first
-  error of a function takes the note `owner.report.LIMIT_NOTE` (`fail/ownership/060` passes the
-  limit with 1000 checked additions). `--check` skips a function whose check names a runtime entry
-  that `std.rt` lacks, because the verifier would panic and a build reports the function. A
-  `check(overwrite: p)` names no runtime entry, so the empty runtime of a test needs none for it.
+  text needs one. A FIR text with no tree gives the FIR place. For each source mode,
+  `fir.analysis.diagnostics` calls `owner.report.write` once per failed proof.
+  The writer reports each location once.
+  A failed proof stops the unit with status 1 before any rewrite or output. Past the work limit
+  the first error has the note `owner.report.LIMIT_NOTE`. The test `fail/ownership/060` passes the
+  limit with 1000 checked additions. `--check` also checks bodies that need a missing entry.
+  A `check(overwrite: p)` names no runtime entry. A test can use an empty runtime for it.
   `std/rt.ft` keeps `fail_overwrite` with no row in `runtime_sig.ft`. bootstrap-1 (`0fe521c`) emits
   a call of it for each store into an `own` reference. It builds bootstrap-2 with the `std` of
   bootstrap-2, which keeps the function. The last pin of `tools/bootstrap.ref`, bootstrap-2, builds
@@ -931,8 +929,7 @@ came here.
   of an `own` reference type (`find_exits`), and proves each with the fact of its whole local, or
   the scratch bit of a scratch local (`judge_exits`). `proof.leaks` counts the exits that it does
   not prove, apart from `proof.unproved`, and `prover.has_error` holds when either count is not 0.
-  The emitter (`gen_fir.check_fir`) and the driver (`run_emptiness`) stop such a function in every
-  mode, under `--check` and under `--fir`: `report.write` writes the errors of D17.11 of the
+  In `fir.analysis.diagnostics`, `report.write` writes the overwrite errors of the
   function, and then `report.write_leaks` writes the error of the leak rule and its note at each
   exit, once for each location and owner local. The bootstrap fixed point compiles the compiler with
   itself, so a leak in `src/fort` or `std` stops the build of stage3. To measure a change of the
@@ -1003,9 +1000,8 @@ came here.
   joins `check.span_del_count`, which `--span-del-report` writes (`driver.write_span_dels`).
   `fir_lower.drained` writes the drain as ordinary FIR, so the verifier, the emptiness pass, the
   interpreter and the translator need no case for it. When the closure holds a drain,
-  `gen_fir.emit_program` and `driver.overwrite_entry` scan the FIR of each lowered function into a
-  `release.table`, solve it after the last function and report each drop that is not
-  release-only; a closure with no drain scans nothing. The bit reads FIR and not the tree, so the
+  `fir.analysis` collects each function in a `release.table`. It solves the table and reports
+  each drop that fails the release-only check. The bit reads FIR and not the tree, so the
   print family breaks it through `std.rt` and `write`, and the `null` and `{}` of an `own`
   reference count as constants through the one temporary that holds each (`release.fills_of`).
   The table holds the functions of the unit only, so a drop that calls a function of a used
@@ -1086,11 +1082,10 @@ came here.
   it reuses the survey of the places, the stale dataflow, the tests against null and the map of
   `owner.alias`, and it changes no fact: `prove_limits` keeps each line of the emptiness proof.
   `has_error` reads `proof.use_unproved`, and `report.write_uses` writes the errors after those of
-  D17.11 and D17.20, in `gen_fir.check_proved` for a build and in `driver.run_emptiness` for
-  `--check`, `--fir` and a library build. A function with a local owner and no work of D17.11 or
-  D17.20 takes a light survey (`place.count_stores`, which counts no read and marks no held
-  address, and none reads an owner), and no stale dataflow when no index temporary takes its key
-  from a local. Each block turns into acts once (`collect_acts`), and the fixpoint and the judge
+  D17.11 and D17.20 in `fir.analysis.diagnostics`. A function with a local owner and no work of
+  D17.11 or D17.20 takes a light survey. `place.count_stores` counts no read and marks no held
+  address. The pass skips stale dataflow when no index temporary takes its key from a local.
+  Each block turns into acts once (`collect_acts`), and the fixpoint and the judge
   read the acts and trace no place again. An act traces a place only when its local holds an owner
   in its type, or for a place through a pointer, also through a global, when a memory local holds
   one (`can_name_owner`). A place through a global that holds `&x` can be `x` (`alias.can_be`
@@ -1304,11 +1299,9 @@ came here.
   that the emptiness pass proves with no error, with `proof.inner_work` (the largest of the three
   counts of the proof) and the callee symbol of each `call fn`; a call through a function value,
   a call of an extern and a call of a function that the graph does not hold add no edge.
-  `driver.overwrite_entry` adds them under `--check`, `--use` and `--lib` to a graph that its
-  caller owns and solves it after a run with no error (`test/fort/driver_summary_test.ft`), and
-  `gen_fir.check_proved` adds them in a whole program, whose `gen_fir.emit_program` solves the
-  graph (`driver.emit_module` passes one only when the build names no `--lib` and no `--use`, so
-  no build adds a function twice). `summary.order` gives
+  `driver.overwrite_entry` and `gen_fir.emit_program` use `fir.analysis.run`.
+  The analysis adds each proved function once. It solves the graph before any rewrite
+  (`test/fort/driver_summary_test.ft`, `test/fort/gen_fir_summary_test.ft`). `summary.order` gives
   the strongly connected components callees first (Tarjan, with a stack of its own: a chain of
   2000 calls in `test/fort/owner/summary_test.ft`); the order is a function of the order of `add`
   and of each body. `summary.solve` runs the rounds through `start`, `give` and `end_round`, which
@@ -1531,12 +1524,33 @@ came here.
   A held indirect move can use a fresh whole argument temporary. The scan verifies one whole
   definition, one move into the call, no partial writes, and no address exposure.
 - **The compiler writes each function through FIR** (T-253, T-255, `spec/fir.md` 3, 9.8).
-  `gen_fir.emit_function` counts the definition in `g->functions`, lowers the function, runs the
-  verifier, the build-mode pass and the verifier again (`gen_fir.check_fir`), and translates a FIR
-  module of that one function, whose extern list gives its `declare` lines; it counts
-  `g->lowered`, which `--fir-stats` prints. Four cases write no text, and each is a compile
-  error (`gen.gen_error`) that fails the compilation (spec/fir.md 9.8). The first is a
-  construct that the lowering does not lower, at that node: `cannot lower `<f>` to FIR: the
+  `fir.analysis.run` counts the selected definitions and collects the verified FIR of the unit.
+  `fir.module_add_function` can move the vector. Use indices until collection ends.
+  The initial verifier checks operand shapes against each check kind. After proof,
+  `runtime_holds` skips only guards that `fir.proved_guard` or the mode removes.
+  For a FIR dump, `driver.overwrite_entry` applies `--release` only at the build-mode stage.
+  The lower stage keeps the overflow and shift checks in both modes.
+  A missing or incorrect entry for a remaining check or failure gives a source error.
+  Check the reference marks and the `noreturn` result. After the reported operands,
+  require `char* file, u32 line, u32 col` (`spec/toolchain.md` 5.1).
+  Keep each lowering error in its declaration slot. Keep the full proof for each body
+  with an ownership error. After proof, `fir.analysis.diagnostics` visits declarations in
+  order and writes each error with its notes (`test/fort/fir_analysis_test.ft`).
+  Keep the proof bits until the unit passes. Then rewrite and verify again for a build.
+  The second verification rejects any remaining overwrite check (`fir_verify.V7_OVERWRITE`).
+  Only an internal caller of `driver.run_with` can request a comparison against
+  `fir.owner`. The comparison uses the original blocks. It visits the indexed definitions
+  after `release.solve` has resolved forward calls. The staged rule tracks a possible move
+  or deletion of a named local owner or parameter. A whole store ends that state.
+  For a constant switch, `fir.owner.keep_selected` keeps only the edge that V9 selects
+  in the candidate's predecessor table. A dynamic null test keeps both paths.
+  A missing body, an unresolved call or a failed check stops this run before output
+  (`test/fort/fir_analysis_test.ft`).
+  `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
+  `fir_llvm.call_of` records each external function at first use, after the test for the
+  Linux environment binding in the calling module. The counts of definitions and
+  translations supply `--fir-stats`. Four lowering or runtime errors stop output.
+  The first error points to an unsupported node: `cannot lower `<f>` to FIR: the
   lowering does not support the node `<kind>``; no checked program meets it, so
   `gen_fir_test.ft` makes a statement a struct declaration by hand. The second is a print or a
   string equality whose `std.rt` function the closure lacks (`fir_lower.report.entry`, T-244), at
@@ -1548,7 +1562,7 @@ came here.
   function, which V4, V6 or V8 would refuse with a panic; `fir_lower.report.signature` tells the
   third case from the second. The fourth is a
   `check` or `fail` that the build-mode pass of the mode keeps and whose entry the closure lacks
-  or declares with other parameters (`fir_verify.runtime_holds`, `entry_fits`), at the name of
+  or declares with another signature (`fir_verify.runtime_holds`, `entry_fits`), at the name of
   the function. `fir_verify.excuse_mode` marks the kinds that the mode removes, so that V7 and
   `runtime_holds` accept a missing entry of such a kind on a `check`, never on a `fail`: under
   `--release` an overflow check needs no `fail_overflow`, because the pass removes it before the
@@ -1567,10 +1581,8 @@ came here.
   needs a stub runtime: `gen_env.open_body`, `open_src` and `open_module_rt` write
   `lower_env.RUNTIME`, `lifetime.write_check_runtime` does for the emitter probe, and the stub of
   `comptime_test.ft` holds the two print functions. A violation of a rule of the verifier ends
-  the compiler with a panic (`gen_fir.emit_fir` runs `check_fir` before the translator), so
-  T-210's program was an internal error of `fort -S` until T-210 made the checker refuse it. No
-  known source program then breaks V9, so `gen_fir_v9_panic_test.ft` gives a FIR function built by
-  hand to `emit_fir`, and `driver_test.ft` gives it to `driver.report_function`, the path of
+  the compiler with a panic. The test `gen_fir_v9_panic_test.ft` supplies a malformed body to
+  `fir.analysis.add`. The driver test supplies it to `driver.report_function`, the path of
   `--fir-verify-report`. A designated literal is `aggregate zeroed`, which the translator writes
   as the direct path did: a memset of the whole value, the padding included, then the named fields
   (`run/structs/012_designated_padding`, review round 2 of T-253). A member of a literal that the

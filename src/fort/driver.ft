@@ -8,8 +8,9 @@ import fort.containers;
 import fort.diag;
 import fort.exec_entry;
 import fort.fir;
+import fort.fir.analysis as fir_analysis;
 import fort.fir.interpreter;
-import fort.fir.release;
+import fort.fir.owner;
 import fort.fir.shadow;
 import fort.fir_lower;
 import fort.fir_parse;
@@ -28,7 +29,6 @@ import fort.library.interface;
 import fort.library.tree;
 import fort.modules;
 import fort.owner.prover;
-import fort.owner.report;
 import fort.owner.summary;
 import fort.parser;
 import fort.prim;
@@ -132,6 +132,7 @@ i32 PARSE_ERROR = 2;
 
 // The parsed command line. Repeated options remain in command-line order.
 struct options {
+    owner.candidate mut* candidate; // Only an internal test sets this field.
     bool have_entry; // whether an entry file was seen; C compares against NULL
     string entry;
     // States whether -o was given because a fort `string` cannot show this. It matches the third
@@ -1504,6 +1505,7 @@ fn check_outside(session.session mut* s, options* opts, libraries* libs, analysi
 
 // Keeps parsed modules and checker annotations available to later passes.
 struct analysis {
+    fir_analysis.unit unit;
     modules.module_set set;
     check.checker ck;
 }
@@ -1519,6 +1521,7 @@ fn analysis_create(session.session mut* s) analysis {
 }
 
 fn analysis_free(analysis mut* an) void {
+    fir.module_free(&an->unit.bodies);
     check.check_free(&an->ck);
     modules.free(&an->set);
 }
@@ -1526,6 +1529,7 @@ fn analysis_free(analysis mut* an) void {
 // Frees an analysis that the caller moves in, in the order of analysis_free. The set and the
 // checker each hold a chain, so each moves into the drop of its type.
 fn analysis_drop(analysis mut an) void {
+    fir.module_drop(move(an.unit.bodies));
     check.drop(move(an.ck));
     modules.drop(move(an.set));
 }
@@ -1633,25 +1637,13 @@ fn front_end(session.session mut* s, options* opts, string program, libraries* l
 // An unsupported construct is a compile error with exit 1. Neither case sends partial IR to `--cc`.
 // The emitter is initialized at the address it is used at, since it stores the session it reports
 // through (gen.ft).
-// Each function goes through FIR (spec/fir.md 3). A function that the lowering does not support
-// is a compile error (spec/fir.md 9.8). With --fir-stats, a module that was written adds the line
-// `lowered N of M` to stdout: N functions that the translator wrote, of M definitions of fort
-// functions, the C `main` excluded. A whole program runs no overwrite_entry, so the emitter
-// computes its ownership summaries (spec/ownership-design.md 8.2), which stay in the process; a
-// library build has them from overwrite_entry.
 fn emit_module(session.session mut* s, options* opts, analysis mut* an, string ir_path) i32 {
     gen.gen_options mut gopts = gen.gen_options{};
     gopts.release = opts->release;
     gopts.target = opts->target;
     gen.emitter mut* own g = gen.make(s, gopts);
     defer gen.drop_made(move(g));
-    summary.graph mut* own calls = summary.make();
-    defer summary.drop_made(move(calls));
-    summary.graph mut* mut taken = null;
-    if (opts->use_names.len == 0 && !opts->have_lib) {
-        taken = calls;
-    }
-    if (!gen_fir.emit_program(g, &an->ck, &an->set, taken)) {
+    if (!gen_fir.emit_checked(g, &an->ck, &an->set, &an->unit)) {
         return EXIT_COMPILE_ERROR;
     }
     bool mut written = false;
@@ -1748,71 +1740,11 @@ fn check_document(session.session mut* s, options* opts, libraries* libs, analys
     write_document(s, &files, ix);
 }
 
-// --fir lowers each function of a checked program into a FIR module and writes the module to
-// stdout, with one print: the modules in dependency order and the functions of each in source
-// order, with a blank line between two functions. The verifier tests each function after the
-// lowering, and a violation ends the compiler with a panic that names the rule. The emptiness
-// pass then runs on it, as in step 3 of toolchain.md 2. An overwrite check that the pass does not
-// prove is the error of D17.11, an exit that it does not prove is the error of D17.20, and a use
-// that it does not prove is the error of D17.21. A drop of a `del(s, d)` that is not release-only
-// is the error of D17.9, after the last function. After such an error the run writes no FIR and
-// returns EXIT_COMPILE_ERROR. With `--fir-after=build-mode`, the build-mode pass then rewrites each
-// function for the mode that --release selects, and the verifier tests it
-// again (spec/fir.md 11). A function that the lowering does not lower writes the line of
-// fir_lower.write_report in its place.
-fn fir_entry(session.session mut* s, analysis mut* an, options* opts) i32 {
-    fir_verify.runtime rt = fir_verify.runtime_of(&an->ck);
-    bool build = opts->fir_after == FIR_BUILD_MODE;
-    gen.node_ref_vec mut decls = gen.node_ref_vec{};
-    defer del(decls.items);
-    fir_lower.program_functions(&an->set, &decls);
-    // The module keeps each function for the passes after the build-mode pass. The text is
-    // written from each function before it moves into the module.
+// Write the selected stage only after the complete unit passes analysis.
+fn fir_entry(analysis* an) i32 {
     strbuf.str_buf mut text = strbuf.create();
     defer del(text.data);
-    fir.module mut* own m = fir.module_make();
-    defer fir.module_drop_made(move(m));
-    release.table mut* own drops = release.make();
-    defer release.drop_made(move(drops));
-    bool scanning = check.drain_count(&an->ck) > 0;
-    bool mut proved = true;
-    u64 mut i = 0;
-    while (i < decls.len) {
-        if (i > 0) {
-            strbuf.push(&text, '\n');
-        }
-        fir.func mut* own f = fir.func_make();
-        defer fir.func_drop_made(move(f));
-        fir_lower.report mut why = fir_lower.report{};
-        if (fir_lower.lower_function(&an->ck, gen.refs_at(&decls, i), f, &why)) {
-            if (scanning) {
-                release.scan(drops, f);
-            }
-            fir_verify.verify(f, &rt);
-            prover.proof mut* own verdicts = run_emptiness(s, f);
-            defer prover.drop_made(move(verdicts));
-            if (prover.has_error(verdicts)) {
-                proved = false;
-            }
-            if (build) {
-                fir_passes.build_mode(f, opts->release, verdicts);
-                fir_verify.verify(f, &rt);
-            }
-            fir_print.print_function(f, &text);
-            fir.module_add_function(m, move(*f));
-        } else {
-            fir_lower.write_report(&why, &text);
-        }
-        i += 1;
-    }
-    if (scanning) {
-        release.solve(drops);
-        u64 broken = release.report(drops, &an->ck, session.diags(s));
-        proved = proved && broken == 0;
-    }
-    if (!proved) {
-        return EXIT_COMPILE_ERROR;
-    }
+    fir_print.print_module(&an->unit.bodies, &text);
     print(strbuf.view(&text));
     return EXIT_OK;
 }
@@ -1884,20 +1816,6 @@ fn report_declaration(analysis mut* an, options* opts, ast.node* decl, fir_verif
     }
 }
 
-// Runs the emptiness pass on the verified function `f`. It reports the error of D17.11 and its
-// notes at each overwrite check and each store that the pass does not prove, then the error of
-// the leak rule and its notes at each exit of an owner local or of a local of an owning aggregate
-// type that the pass does not prove (D17.20), and then the error of rule (b) and its notes at each
-// use that the pass does not prove (D17.21, spec/fir.md 11). Returns the proof, which the caller
-// ends through prover.drop_made.
-fn run_emptiness(session.session mut* s, fir.func* f) prover.proof mut* own {
-    prover.proof mut* own verdicts = prover.prove_made(f);
-    report.write(f, verdicts, s);
-    report.write_leaks(f, verdicts, s);
-    report.write_uses(f, verdicts, s);
-    return verdicts;
-}
-
 // Writes the lines of --span-del-report on stdout, with one print: for each `del` of a span of
 // owners with one operand that the checker met, in the order of its walk, `<file>:<line>:<col>:
 // cannot del a span of owners with one operand: name the drop of its elements, del(s, <drop>)` at
@@ -1932,83 +1850,26 @@ fn append_span_dels(check.checker* ck, strbuf.str_buf mut* out) void {
 string SPAN_DEL_HEAD = "cannot del a span of owners with one operand: ";
 string SPAN_DEL_TAIL = "name the drop of its elements, del(s, <drop>)";
 
-// --check lowers each function of a checked program, runs the verifier on it and then the
-// emptiness pass, before the build-mode pass, as a build does (spec/fir.md 11). It reports each
-// overwrite check, each store, each exit and each use that the pass does not prove, as a build
-// does, and returns EXIT_COMPILE_ERROR after an error and EXIT_OK otherwise. A function that the
-// lowering does not lower, or whose checks name a runtime entry that `std.rt` lacks, does not take
-// part, because a build reports it. --leak-report lists the leak sites that are no error yet on
-// stdout, with one print: the lines of report.write_inners for each site of part 2 of the leak
-// rule that the pass does not prove. Part 2 only reports, so no such site changes the verdict
-// (D17.20). --whole-store-report lists in the same print the lines of report.write_wholes for
-// each store of a whole value of an owning aggregate that the pass does not prove, which changes
-// no verdict until the migration of the whole stores ends (D17.11). --span-del-report then lists
-// each `del` of a span of owners with one operand (write_span_dels), which only reports too
-// (D17.9). When the program holds a `del(s, d)`, the release-only bit of each function that the
-// lowering makes decides each drop after the last function, and a drop that is not release-only
-// is an error (D17.9, release.report).
-// `*calls` takes each function that the pass proves with no error, its direct calls and the work
-// of its proof, and after a run with no error it is solved: it holds the ownership summaries of
-// spec/ownership-design.md 8. `*calls` must be empty.
+// Check each selected definition once. Keep the original FIR for --fir and the verified
+// result of the build-mode pass for the emitter.
 fn overwrite_entry(session.session mut* s, analysis mut* an, options* opts,
                    summary.graph mut* calls) i32 {
-    fir_verify.runtime mut rt = fir_verify.runtime_of(&an->ck);
-    fir_verify.excuse_mode(&rt, opts->release);
-    gen.node_ref_vec mut decls = gen.node_ref_vec{};
-    defer del(decls.items);
-    fir_lower.program_functions(&an->set, &decls);
-    strbuf.str_buf mut leaks = strbuf.create();
-    defer del(leaks.data);
-    release.table mut* own drops = release.make();
-    defer release.drop_made(move(drops));
-    bool draining = check.drain_count(&an->ck) > 0;
-    bool mut proved = true;
-    u64 mut i = 0;
-    while (i < decls.len) {
-        fir.func mut* own f = fir.func_make();
-        defer fir.func_drop_made(move(f));
-        fir_lower.report mut why = fir_lower.report{};
-        if (fir_lower.lower_function(&an->ck, gen.refs_at(&decls, i), f, &why)) {
-            if (draining) {
-                release.scan(drops, f);
-            }
-            fir.check_kind mut missing = fir.check_kind.chk_overflow;
-            if (fir_verify.runtime_holds(f, &rt, &missing)) {
-                fir_verify.verify(f, &rt);
-                prover.proof mut* own verdicts = run_emptiness(s, f);
-                defer prover.drop_made(move(verdicts));
-                if (opts->leak_report) {
-                    report.write_inners(f, verdicts, s, &leaks);
-                }
-                if (opts->whole_store_report) {
-                    report.write_wholes(f, verdicts, s, &leaks);
-                }
-                if (prover.has_error(verdicts)) {
-                    proved = false;
-                } else {
-                    summary.add(calls, f, verdicts->inner_work);
-                }
-            }
-        }
-        i += 1;
-    }
-    if (draining) {
-        release.solve(drops);
-        if (release.report(drops, &an->ck, session.diags(s)) > 0) {
-            proved = false;
-        }
-    }
-    if (opts->leak_report || opts->whole_store_report) {
-        print(strbuf.view(&leaks));
+    bool lower_dump = opts->fir && opts->fir_after != FIR_BUILD_MODE;
+    fir_analysis.options mode = fir_analysis.options{
+        .release = opts->release && !lower_dump,
+        .build = !opts->check && !lower_dump && !opts->emit_interface && !opts->emit_summaries,
+        .candidate = opts->candidate,
+        .leak_report = opts->leak_report,
+        .whole_store_report = opts->whole_store_report,
+    };
+    bool proved = fir_analysis.run(&an->ck, &an->set, &an->unit, mode, calls);
+    if (!proved && opts->candidate != null) {
+        return EXIT_COMPILE_ERROR;
     }
     if (opts->span_del_report) {
         write_span_dels(&an->ck);
     }
-    if (!proved) {
-        return EXIT_COMPILE_ERROR;
-    }
-    summary.solve(calls, summary.WORK_LIMIT);
-    return EXIT_OK;
+    return proved ? EXIT_OK : EXIT_COMPILE_ERROR;
 }
 
 // ---- the FIR tests -----------------------------------------------------------------------
@@ -2523,20 +2384,20 @@ fn compile_entry(options* opts, string program) i32 {
     cached_unit mut* own u = unit_make();
     defer unit_drop_made(move(u));
     u->active = libs->len > 0 && !opts->check && !opts->fir && !opts->emit_ir && !opts->fir_stats;
+    u->active = u->active && opts->candidate == null;
     i32 mut status = front_end(s, opts, program, libs, an, u);
     bool hit = status == EXIT_OK && u->active && u->found == cache.outcome.o_hit;
-    // A build with --use runs the emptiness pass as --check does, and then the extern check of
-    // the used libraries (toolchain.md 2.1, step 4). A whole program runs the pass in the emitter
-    // or in --fir, and --fir-verify-report reports no error of the pass in either mode.
+    // The interpreter and the verifier report use the unmodified lowering independently.
     summary.graph mut* own calls = summary.make();
     defer summary.drop_made(move(calls));
-    if (!hit && status == EXIT_OK && (opts->check || (libs->len > 0 && !opts->fir_report))) {
+    if (!hit && status == EXIT_OK && !opts->fir_report && !opts->fir_run) {
         status = overwrite_entry(s, an, opts, calls);
     }
     if (!hit && status == EXIT_OK && !check_outside(s, opts, libs, an)) {
         status = EXIT_COMPILE_ERROR;
     }
-    if (opts->check && opts->json && (status == EXIT_OK || status == EXIT_COMPILE_ERROR)) {
+    if (opts->check && opts->json
+        && (status == EXIT_OK || (status == EXIT_COMPILE_ERROR && opts->candidate == null))) {
         // the document answers for both verdicts, so it goes first
         check_document(s, opts, libs, an, p);
         return status;
@@ -2558,7 +2419,7 @@ fn compile_entry(options* opts, string program) i32 {
     }
     if (opts->fir) {
         // --fir stops before the emitter
-        return fir_entry(s, an, opts);
+        return fir_entry(an);
     }
     string mut out_path = opts->output;
     if (!opts->have_output) {
@@ -2951,8 +2812,10 @@ fn write_artifact(string dir, string interface_text, string summaries_text, stri
     // the two fields point into buffers of this call, so they go before the buffers do
     u->fields.interface = "";
     u->fields.archive = "";
-    cache.store_library(strbuf.view(&u->dir), strbuf.view(&u->key), interface_text,
-                        summaries_text, strbuf.bytes(&archive), strbuf.view(&text));
+    if (u->active) {
+        cache.store_library(strbuf.view(&u->dir), strbuf.view(&u->key), interface_text,
+                            summaries_text, strbuf.bytes(&archive), strbuf.view(&text));
+    }
     strbuf.str_buf mut failed = strbuf.create();
     defer del(failed.data);
     i32 mut failure = 0;
@@ -3070,6 +2933,7 @@ fn library_entry(options* opts) i32 {
     defer unit_drop_made(move(u));
     u->active = !opts->emit_interface && !opts->emit_summaries && !opts->emit_ir
         && !opts->compile_only && listed;
+    u->active = u->active && opts->candidate == null;
     if (u->active) {
         if (!hash_identity(libs)) {
             return EXIT_USAGE;
@@ -3131,17 +2995,21 @@ fn library_entry(options* opts) i32 {
         return emit_module(s, opts, an, out_path);
     }
     if (!opts->compile_only && !u->active) {
-        // A file of the walk that the first read refused and the parse read: the source hash
-        // takes the bytes that the build parsed, and the build looked up no entry.
+        // A comparison and a failed first read both skip the cache lookup. The manifest
+        // still needs the hash of the source that the build parsed.
         if (!hash_identity(libs)) {
             return EXIT_USAGE;
         }
-        u->active = true;
         fill_unit(opts, libs, u);
         u->fields.library = opts->lib_name;
         artifact.hash_sources(&an->set, &u->source);
-        compute_key(opts, opts->lib_root, u);
-        u->found = cache.outcome.o_absent;
+        if (opts->candidate == null) {
+            u->active = true;
+            compute_key(opts, opts->lib_root, u);
+            u->found = cache.outcome.o_absent;
+        } else {
+            u->fields.source = strbuf.view(&u->source);
+        }
     }
     string mut parent = TMP_DIR_DEFAULT;
     string dir = make_temp_dir(p, &parent, &failure);
@@ -3184,6 +3052,17 @@ fn library_entry(options* opts) i32 {
 
 // Runs the compiler with args[1..]; returns the process exit status.
 fn run(string@ args) i32 {
+    return run_with(args, null);
+}
+
+// An internal comparison must see the selected bodies even on a warm cache.
+fn run_with(string@ args, owner.candidate mut* trial) i32 {
+    if (trial != null) {
+        trial->selected = 0;
+        trial->visited = 0;
+        trial->unresolved = 0;
+        trial->errors = 0;
+    }
     // fort with no arguments prints one usage line and exits with 2
     if (args.len < 2) {
         eprintln(USAGE);
@@ -3191,6 +3070,7 @@ fn run(string@ args) i32 {
     }
     options mut* own opts = options_make();
     defer options_drop_made(move(opts));
+    opts->candidate = trial;
     i32 parsed = parse(opts, args);
     if (parsed == PARSE_ERROR) {
         return EXIT_USAGE;

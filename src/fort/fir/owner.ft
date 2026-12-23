@@ -1,0 +1,195 @@
+/// Checks reads of moved local owners on the verified FIR of one unit.
+
+import fort.diag;
+import fort.fir;
+import fort.fir.release;
+import fort.fir_flow;
+import fort.fir_verify;
+import fort.owner.place;
+import fort.owner.prover;
+import fort.owner.report;
+import fort.types;
+
+struct issue {
+    diag.loc at;
+    u32 local;
+}
+
+struct result {
+    issue mut@ own issues;
+    u64 len;
+    u64 calls;
+    u64 unresolved;
+}
+
+// Internal comparisons read both results while the body and its source are still available.
+struct candidate {
+    fn (fir.func*, result*, prover.proof*) void compare;
+    u64 selected;
+    u64 visited;
+    u64 unresolved;
+    u64 errors;
+}
+
+fn record(result mut* out, fir.func* f, u32 b, u32 i, fir.place p) void {
+    // A fixed field names the read. An indirect access reads the owner to find its target.
+    fir.place read = fir.place_fixed(f, p) ? p : fir.place_local(p.local);
+    prover.use site = prover.use{.block = b, .index = i, .local = p.local, .read = read};
+    diag.loc at = report.use_loc(f, &site);
+    for (u64 mut k = 0; k < out->len; k++) {
+        issue prior = out->issues[k];
+        if (prior.local == p.local && report.is_same_loc(prior.at, at)) {
+            return;
+        }
+    }
+    if (out->len == out->issues.len) {
+        u64 cap = fir.grown_capacity(out->len, "fir.owner: too many diagnostics");
+        issue mut@ own items = new(issue, cap);
+        for (u64 mut k = 0; k < out->len; k++) {
+            items[k] = out->issues[k];
+        }
+        del(out->issues);
+        out->issues = move(items);
+    }
+    out->issues[out->len] = issue{at, p.local};
+    out->len += 1;
+}
+
+fn tracked(fir.local* l) bool {
+    return (l->kind == fir.local_kind.lk_param || l->kind == fir.local_kind.lk_named)
+        && types.type_is_reference(l->ty) && l->ty->is_own;
+}
+
+// Bit zero means reachable. Bit n records a possible move or deletion of local n.
+// Read operands in FIR order. The destination becomes ready only after the last read.
+fn walk(fir.func* f, u32 b, fir_flow.bits mut* moved, result mut* out) void {
+    if (!fir_flow.bits_get(moved, 0)) {
+        return;
+    }
+    fir.read_list mut* own reads = fir.read_list_make();
+    defer fir.read_list_drop_made(move(reads));
+    u32 count = fir.block_statement_count(f, b);
+    for (u32 mut i = 0; ; i++) {
+        fir.statement* mut s = null;
+        fir.place mut tested = fir.place{};
+        bool mut null_test = false;
+        if (i == count) {
+            fir.term_read_all(f, &fir.block_at(f, b)->term, reads);
+        } else {
+            s = fir.block_statement(f, b, i);
+            if (s->kind == fir.stmt_kind.st_live || s->kind == fir.stmt_kind.st_dead) {
+                fir_flow.bits_clear(moved, s->local);
+                continue;
+            }
+            fir.stmt_read_all(f, s, reads);
+            null_test = s->kind == fir.stmt_kind.st_assign
+                && place.compared_place(f, s->value, &tested) && fir.place_fixed(f, tested);
+        }
+        for (u64 mut k = 0; k < reads->len; k++) {
+            fir.read r = reads->items[k];
+            fir.place p = r.place;
+            if (!r.is_use || p.base != fir.base_kind.bk_local
+                || !tracked(fir.local_at(f, p.local))) {
+                continue;
+            }
+            if (r.empties && p.proj_len == 0) {
+                fir_flow.bits_set(moved, p.local);
+            } else if (out != null && fir_flow.bits_get(moved, p.local)
+                       && !prover.is_fixed_length(f, p)
+                       && !(null_test && fir.is_same_place(f, p, tested))) {
+                record(out, f, b, i, p);
+            }
+        }
+        if (s == null) {
+            break;
+        }
+        if (s->kind == fir.stmt_kind.st_assign
+            && s->place.base == fir.base_kind.bk_local && s->place.proj_len == 0
+            && s->place.local != 0) {
+            fir_flow.bits_clear(moved, s->place.local);
+        }
+    }
+}
+
+fn transfer(fir.func* f, u32 b, fir_flow.bits mut* moved) void {
+    walk(f, b, moved, null);
+}
+
+// Keep only the edge that V9 selects for each constant switch (spec/fir.md 14).
+// Other terminators keep all their targets. The verifier still needs the original edges.
+fn keep_selected(fir.func* f, fir.pred_table mut* pt) void {
+    u32 n = fir.block_count(f);
+    u32 mut@ own targets = new(u32, cast(n, u64));
+    defer del(targets);
+    for (u32 mut b = 0; b < n; b++) {
+        fir.terminator* t = &fir.block_at(f, b)->term;
+        bool fixed = t->kind == fir.term_kind.tk_switch
+            && t->cond.kind == fir.operand_kind.ok_const;
+        targets[cast(b, u64)] = fixed ? fir_verify.selected_target(f, t) : fir_flow.NO_EDGE;
+    }
+    // Compact each row in place. The write index never passes the current read index.
+    u32 mut next = 0;
+    for (u32 mut b = 0; b < n; b++) {
+        u64 at = cast(b, u64);
+        u32 first = pt->first[at];
+        pt->first[at] = next;
+        for (u32 mut i = first; i < pt->first[at + 1]; i++) {
+            u32 from = pt->preds[cast(i, u64)];
+            u32 selected = targets[cast(from, u64)];
+            if (selected == fir_flow.NO_EDGE || selected == b) {
+                pt->preds[cast(next, u64)] = from;
+                next += 1;
+            }
+        }
+    }
+    pt->first[cast(n, u64)] = next;
+}
+
+fn check_locals(fir.func* f, result mut* out) void {
+    u32 n = fir.local_count(f);
+    u32 mut k = 1;
+    while (k < n && !tracked(fir.local_at(f, k))) {
+        k += 1;
+    }
+    if (k == n) {
+        return;
+    }
+    fir.pred_table mut pt = fir.func_predecessors(f);
+    defer {
+        del(pt.first);
+        del(pt.preds);
+    }
+    keep_selected(f, &pt);
+    fir_flow.dataflow mut* own d =
+        fir_flow.dataflow_make(n, fir_flow.join_kind.join_union, transfer);
+    defer fir_flow.dataflow_drop_made(move(d));
+    fir_flow.bits_set(&d->entry, 0);
+    fir_flow.dataflow_forward_with(f, &pt, d);
+    // Only stable inputs can give diagnostics. This last walk consumes each input once.
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        walk(f, b, &d->ins[cast(b, u64)], out);
+    }
+}
+
+fn visit(candidate mut* c, release.table* calls, u64 index, fir.func* f,
+         prover.proof* production) void {
+    result mut out = result{};
+    defer del(out.issues);
+    release.entry body = calls->entries.items[index];
+    for (u64 mut k = body.first; k < body.first + body.count; k++) {
+        release.event ev = calls->events.items[k];
+        if (ev.kind != release.event_kind.ev_store) {
+            out.calls += 1;
+            if (ev.target == release.NONE) {
+                out.unresolved += 1;
+            }
+        }
+    }
+    check_locals(f, &out);
+    c->visited += 1;
+    c->unresolved += out.unresolved;
+    c->errors += out.len;
+    if (c->compare != null) {
+        c->compare(f, &out, production);
+    }
+}
