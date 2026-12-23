@@ -644,9 +644,25 @@ without a rewrite.
 - The Darwin workflow uses `tools/darwin_gate.py` on Ubuntu. The repository variable
   `FORT_DARWIN_REPORTER` selects the numeric GitHub ID that reports a private result.
   Remove this variable to route new jobs to GitHub-hosted macOS. External PRs always
-  use hosted jobs. The controller has 180 seconds to claim an eligible run.
-  It runs two disposable Tart VMs in sequence. A claimed run has 150 minutes to finish.
-  The controller must use the same suite commands as the hosted jobs.
+  use hosted jobs.
+- In `ci.yml`, the job `darwin` uses the group `darwin-private` when the variable has a
+  value and the run meets the `ELIGIBLE` condition in `darwin.yml`. Keep the conditions equal.
+  Each other run uses `darwin-<run ID>`. The Linux jobs run independently.
+  With `queue: max`, GitHub runs one call and keeps up to 100 pending calls in the group.
+  It cancels further calls when the group is full. A new PR revision can still cancel the
+  previous run. Use manual dispatch on `ci.yml` for this queue. Direct dispatch on
+  `darwin.yml` and retries of revisions without the group bypass it.
+- The call waits before the selector starts. The selector job has a 155-minute limit.
+  Its script allows 180 seconds for a claim and 150 minutes in total for a private result.
+  The controller runs two disposable Tart VMs in sequence. Use the same suite commands as
+  the hosted jobs. If the Mac is offline, an unclaimed call holds the group until both
+  hosted jobs and the result job finish. Remove `FORT_DARWIN_REPORTER` during an outage
+  to let new calls run concurrently. The 180-minute merge queue limit includes the wait
+  and the tests. A merge group can expire while it waits for Darwin.
+- After a change to `darwin.yml` or `tools/darwin_gate.py`, check the private controller pins.
+  Run `git rev-parse HEAD:.github/workflows/darwin.yml HEAD:tools/darwin_gate.py` on the
+  reviewed revision. Update the private pins to the corresponding Git blob IDs.
+  A change to `ci.yml` alone keeps both IDs.
 - `main` gets no push run. GitHub moves `main` to the commit that the queue tested, and the
   checks of that commit already belong to its SHA. A scheduled run (`cron: '17 9 * * *'`, 09:17
   UTC) runs the full matrix on `main` each night. It finds flaky tests and drift of the
