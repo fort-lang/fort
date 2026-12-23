@@ -1,0 +1,521 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| transfers ok
+//| stores ok
+//| releases ok
+//| paths ok
+//| temporaries ok
+/// Compare the local proof with events from the FIR interpreter on the same body.
+
+import check_env;
+import fort.fir;
+import fort.fir.owner;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.owner.prover;
+import run_env;
+import std.str;
+
+fn check(fir.func* f, owner.issue_kind kind, u32 line) void {
+    owner.result mut* own r = new(owner.result);
+    defer {
+        del(r->issues);
+        del(r);
+    }
+    owner.check_locals(f, r);
+    if (line == 0) {
+        assert(r->len == 0);
+        return;
+    }
+    if (r->len != 1 || r->issues[0].kind != kind || r->issues[0].at.line != line) {
+        eprintln("expected ", kind, " at line ", line);
+        for (u64 mut i = 0; i < r->len; i++) {
+            owner.issue v = r->issues[i];
+            eprintln(v.kind, " at ", v.at.line, ":", v.at.col);
+        }
+        panic("unexpected owner result");
+    }
+    if (kind == owner.issue_kind.ik_release) {
+        owner.issue v = r->issues[0];
+        assert(v.local == 2 && v.at.col == 1);
+        assert(v.operation == prover.operation_kind.op_del);
+        assert(v.origin.line == 8 && v.origin.col == 1);
+    }
+}
+
+fn inspect(run_env.env mut* e, string@ source, owner.issue_kind kind, u32 line, u64@ args) string {
+    run_env.check(e, source);
+    fir.module mut* own m = fir.module_make();
+    defer fir.module_drop_made(move(m));
+    fir.func mut* own f = fir.func_make();
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, check_env.sym_main(&e->c, "probe")->node, f, &why));
+    fir_verify.runtime rt = fir_verify.runtime_of(&e->c.ck);
+    fir_verify.verify(f, &rt);
+    check(f, kind, line);
+    fir.module_add_function(m, move(*f));
+    del(f);
+    return run_env.run_in(e, m, "main.probe", args);
+}
+
+// Require the value as well as the absence of events on the success path.
+fn compare(run_env.env mut* e, string@ source, string want) void {
+    u64[1] args = {};
+    string got = inspect(e, source, owner.issue_kind.ik_use, 0, args[..0]);
+    run_env.expect_line(got, want);
+}
+
+fn event(run_env.env mut* e, string@ source, owner.issue_kind kind, u32 line, string want) void {
+    u64[1] args = {};
+    string got = inspect(e, source, kind, line, args[..0]);
+    if (str.find(got, want) < 0) {
+        eprintln(got);
+        eprintln("missing ", want);
+        panic("unexpected interpreter result");
+    }
+}
+
+fn transfers() void {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    e->events = true;
+    string[10] transfer = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    *p = 19;",
+        "    i32* a = p;",
+        "    i32 mut* own q = move(p);",
+        "    *q += 1;",
+        "    i32 n = *a;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    compare(e, transfer[..], "return i32 20");
+    string[9] transfer_again = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32 mut* own q = move(p);",
+        "    i32 mut* own r = move(p);",
+        "    del(p);",
+        "    del(q);",
+        "    del(r);",
+        "    return 1;",
+        "}",
+    };
+    compare(e, transfer_again[..], "return i32 1");
+    string[6] read = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32 mut* own q = move(p);",
+        "    del(q);",
+        "    return *p;",
+        "}",
+    };
+    event(e, read[..], owner.issue_kind.ik_use, 5, "event use after move in main.probe at 5:");
+    string[7] stale = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32* a = p;",
+        "    i32 mut* own q = move(p);",
+        "    del(q);",
+        "    return *a;",
+        "}",
+    };
+    event(e, stale[..], owner.issue_kind.ik_stale, 6,
+          "event use after release in main.probe at 6:");
+    string[12] replace = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    i32* a = p;",
+        "    i32 mut* own q = move(p);",
+        "    p = new(i32);",
+        "    *p = 30;",
+        "    *q = 5;",
+        "    i32 n = *p + *a;",
+        "    del(p);",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    compare(e, replace[..], "return i32 35");
+    string[10] reuse = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    i32* a = p;",
+        "    del(p);",
+        "    p = new(i32);",
+        "    *p = 32;",
+        "    i32 n = *a;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    event(e, reuse[..], owner.issue_kind.ik_stale, 7,
+          "event use after release in main.probe at 7:");
+    string[12] span = {
+        "fn probe() i32 {",
+        "    i32 mut@ own a = new(i32, 3);",
+        "    i32 mut@ own b = move(a);",
+        "    i32 n = 0;",
+        "    if (a.ptr == null && a.len == 0) {",
+        "        b[0] = 17;",
+        "    }",
+        "    i32 result = b[0] + n;",
+        "    del(a);",
+        "    del(b);",
+        "    return result;",
+        "}",
+    };
+    compare(e, span[..], "return i32 17");
+}
+
+fn stores() void {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    e->events = true;
+    string[5] occupied = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    p = null;",
+        "    return 1;",
+        "}",
+    };
+    event(e, occupied[..], owner.issue_kind.ik_store, 3, "event overwrite in main.probe at 3:");
+    string[8] self = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    *p = 18;",
+        "    p = move(p);",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    compare(e, self[..], "return i32 18");
+    string[10] via = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    i32 mut* own mut* a = &p;",
+        "    del(*a);",
+        "    p = new(i32);",
+        "    **a = 41;",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    compare(e, via[..], "return i32 41");
+    string[6] indirect = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    i32 mut* own mut* a = &p;",
+        "    *a = null;",
+        "    return 0;",
+        "}",
+    };
+    event(e, indirect[..], owner.issue_kind.ik_store, 4, "event overwrite in main.probe at 4:");
+    string[11] swap = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe() i32 {",
+        "    pair mut p = pair{new(i32), new(i32)};",
+        "    *p.a = 3;",
+        "    *p.b = 8;",
+        "    p = pair{move(p.b), move(p.a)};",
+        "    i32 n = *p.a - *p.b;",
+        "    del(p.a);",
+        "    del(p.b);",
+        "    return n;",
+        "}",
+    };
+    compare(e, swap[..], "return i32 5");
+    string[7] partial = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe() i32 {",
+        "    pair mut p = pair{new(i32), new(i32)};",
+        "    p = pair{null, move(p.a)};",
+        "    del(p.b);",
+        "    return 0;",
+        "}",
+    };
+    event(e, partial[..], owner.issue_kind.ik_store, 4, "event overwrite in main.probe at 4:");
+    string[7] field = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe() i32 {",
+        "    pair mut p = pair{new(i32), new(i32)};",
+        "    del(p.b);",
+        "    p.a = null;",
+        "    return 0;",
+        "}",
+    };
+    event(e, field[..], owner.issue_kind.ik_store, 5, "event overwrite in main.probe at 5:");
+    string[9] array = {
+        "fn probe() i32 {",
+        "    i32 mut* own[3] mut a = {};",
+        "    a[2] = new(i32);",
+        "    *a[2] = 27;",
+        "    a[0] = move(a[2]);",
+        "    i32 n = *a[0];",
+        "    del(a[0]);",
+        "    return n;",
+        "}",
+    };
+    compare(e, array[..], "return i32 27");
+}
+
+fn releases() void {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    e->events = true;
+    string[7] nested = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    b->p = new(i32);",
+        "    del(b);",
+        "    return 0;",
+        "}",
+    };
+    event(e, nested[..], owner.issue_kind.ik_inner, 5, "event leak in main.probe at 5:");
+    string[11] extract = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    b->p = new(i32);",
+        "    *b->p = 11;",
+        "    box v = move(*b);",
+        "    del(b);",
+        "    i32 n = *v.p;",
+        "    del(v.p);",
+        "    return n;",
+        "}",
+    };
+    compare(e, extract[..], "return i32 11");
+    string[8] erased = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    b->p = new(i32);",
+        "    void* own raw = cast(move(b), void* own);",
+        "    del(raw);",
+        "    return 0;",
+        "}",
+    };
+    // The cast loses the proof before the release loses the pointer.
+    event(e, erased[..], owner.issue_kind.ik_inner, 5, "event leak in main.probe at 6:");
+    string[9] clear = {
+        "struct box { i32 mut* own p; }",
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    b->p = new(i32);",
+        "    del(b->p);",
+        "    void* own raw = cast(move(b), void* own);",
+        "    del(raw);",
+        "    return 21;",
+        "}",
+    };
+    compare(e, clear[..], "return i32 21");
+    string[6] span = {
+        "fn probe() i32 {",
+        "    i32 mut* own mut@ own s = new(i32 mut* own, 2);",
+        "    s[1] = new(i32);",
+        "    del(s);",
+        "    return 0;",
+        "}",
+    };
+    event(e, span[..], owner.issue_kind.ik_span, 4, "event leak in main.probe at 4:");
+    string[8] drain = {
+        "fn drop(i32 mut* own p) void { del(p); }",
+        "fn probe() i32 {",
+        "    i32 mut* own mut@ own s = new(i32 mut* own, 2);",
+        "    s[1] = new(i32);",
+        "    del(s, drop);",
+        "    del(s, drop);",
+        "    return 2;",
+        "}",
+    };
+    compare(e, drain[..], "return i32 2");
+    string[4] scope = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    return 0;",
+        "}",
+    };
+    event(e, scope[..], owner.issue_kind.ik_exit, 3, "event leak in main.probe at 3:");
+    string[6] deferred = {
+        "fn probe() i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    defer del(p);",
+        "    *p = 91;",
+        "    return *p;",
+        "}",
+    };
+    compare(e, deferred[..], "return i32 91");
+}
+
+// A possible fault at the join is a proof failure even for the input that
+// selects the other arm. Run each function on both inputs.
+fn paths(bool left) void {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    e->events = true;
+    string branch = left ? "    if (flag) {" : "    if (flag) { } else {";
+    u64[1] take = {left ? 1 : 0};
+    u64[1] skip = {left ? 0 : 1};
+    string[13] moved = {
+        "fn probe(bool flag) i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32 mut* own mut q = null;",
+        "    *p = 22;",
+        "    i32* v = p;",
+        branch,
+        "        q = move(p);",
+        "    }",
+        "    i32 n = *v;",
+        "    del(p);",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    owner.issue_kind use = owner.issue_kind.ik_use;
+    run_env.expect_line(inspect(e, moved[..], use, 0, take[..]), "return i32 22");
+    run_env.expect_line(inspect(e, moved[..], use, 0, skip[..]), "return i32 22");
+    string[11] stale = {
+        "fn probe(bool flag) i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    *p = 16;",
+        "    i32* v = p;",
+        branch,
+        "        del(p);",
+        "    }",
+        "    i32 n = *v;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    owner.issue_kind dead = owner.issue_kind.ik_stale;
+    run_env.expect_line(inspect(e, stale[..], dead, 8, skip[..]), "return i32 16");
+    assert(str.find(inspect(e, stale[..], dead, 8, take[..]),
+                    "event use after release in main.probe at 8:") >= 0);
+    string[12] source = {
+        "fn probe(bool flag) i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32 mut* own mut q = null;",
+        "    *p = 23;",
+        branch,
+        "        q = move(p);",
+        "    }",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    run_env.expect_line(inspect(e, source[..], use, 8, skip[..]), "return i32 23");
+    assert(str.find(inspect(e, source[..], use, 8, take[..]),
+                    "event use after move in main.probe at 8:") >= 0);
+    string[11] refined = {
+        "fn probe(bool flag) i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    *p = 49;",
+        branch,
+        "        del(p);",
+        "    }",
+        "    if (p == null) { return 17; }",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    run_env.expect_line(inspect(e, refined[..], use, 0, skip[..]), "return i32 49");
+    run_env.expect_line(inspect(e, refined[..], use, 0, take[..]), "return i32 17");
+}
+
+// A temporary has no source declaration and no dead statement. The return checks it.
+// These functions also test a raw write that gives a second owner the same pointer.
+fn temporaries() void {
+    run_env.env mut* own e = run_env.make();
+    defer run_env.drop_made(move(e));
+    e->events = true;
+    string[1] prelude = {"fn placeholder() void { }"};
+    run_env.check(e, prelude[..]);
+    string[43] text = {
+        "fn main.leak() -> i32 {",
+        "    let _1: i32 mut* own;",
+        "    bb0: {",
+        "        _1 = alloc<i32>(const u64 1) #2:1;",
+        "        _0 = const i32 0 #3:1;",
+        "        return #4:1;",
+        "    }",
+        "}",
+        "fn main.pass() -> i32 {",
+        "    let _1: i32 mut* own;",
+        "    let _2: i32 mut* own;",
+        "    bb0: {",
+        "        _1 = alloc<i32>(const u64 1) #2:1;",
+        "        _2 = move _1 #3:1;",
+        "        del(move _2) #5:1;",
+        "        _0 = const i32 12 #6:1;",
+        "        return #7:1;",
+        "    }",
+        "}",
+        "fn main.twice() -> i32 {",
+        "    let _1 (p): i32 mut* own;",
+        "    let _2 (q): i32 mut* own;",
+        "    let _3: i32 mut* own mut*;",
+        "    let _4: u64 mut*;",
+        "    let _5: u64;",
+        "    let _6: u64;",
+        "    bb0: {",
+        "        live(_1) #1:1;",
+        "        live(_2) #1:2;",
+        "        _1 = alloc<i32>(const u64 1) #2:1;",
+        "        _3 = addr mut(_2) #3:1;",
+        "        _4 = cast<u64 mut*>(copy _3) #4:1;",
+        "        _5 = cast<u64>(copy _1) #5:1;",
+        "        _6 = add(copy _5, const u64 0) #6:1;",
+        "        (*_4) = copy _6 #7:1;",
+        "        del(move _1) #8:1;",
+        "        del(move _2) #9:1;",
+        "        dead(_2) #10:1;",
+        "        dead(_1) #10:2;",
+        "        _0 = const i32 0 #11:1;",
+        "        return #12:1;",
+        "    }",
+        "}",
+    };
+    fir.module mut* own m = run_env.parse_made(e, text[..]);
+    defer fir.module_drop_made(move(m));
+    u64[1] args = {};
+    check(fir.module_function_at(m, 0), owner.issue_kind.ik_exit, 4);
+    string[2] leak = {
+        "event leak in main.leak at 4:1",
+        "return i32 0",
+    };
+    run_env.expect(run_env.run_in(e, m, "main.leak", args[..0]), leak[..]);
+    check(fir.module_function_at(m, 1), owner.issue_kind.ik_exit, 0);
+    run_env.expect_line(run_env.run_in(e, m, "main.pass", args[..0]), "return i32 12");
+    check(fir.module_function_at(m, 2), owner.issue_kind.ik_release, 9);
+    string[3] twice = {
+        "stderr \"9:1: invalid release\\x0A\"",
+        "event double release in main.twice at 9:1 through owner main.twice _1",
+        "abort",
+    };
+    run_env.expect(run_env.run_in(e, m, "main.twice", args[..0]), twice[..]);
+}
+
+fn main() i32 {
+    transfers();
+    println("transfers ok");
+    stores();
+    println("stores ok");
+    releases();
+    println("releases ok");
+    paths(false);
+    paths(true);
+    println("paths ok");
+    temporaries();
+    println("temporaries ok");
+    return 0;
+}
