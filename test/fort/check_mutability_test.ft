@@ -1,0 +1,345 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| bindings ok
+//| selection ok
+//| units ok
+/// Checks which operations need a mutable binding.
+import check_env;
+import library_env;
+
+fn expect(string source, string error) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    e->want_main = false;
+    bool ok = check_env.check_src(e, source);
+    if (error == "") {
+        if (!ok) {
+            println(source, " ", check_env.report_text(e, 0));
+        }
+        assert(ok);
+        assert(check_env.reports(e) == 0);
+    } else {
+        if (ok || !check_env.said(e, error)) {
+            println(source);
+            if (!ok) {
+                println(check_env.report_text(e, 0));
+            }
+        }
+        assert(!ok);
+        assert(check_env.said(e, error));
+        assert(check_env.reports(e) == 1);
+    }
+}
+
+string UNUSED = "unused 'mut' on 'x'";
+
+fn declarations(check_env.env mut* e) void {
+    check_env.add3(e, "main.ft", "i32 mut total = 1;\n",
+                   "fn f(i32 mut n) i32 {\n    i32 mut k = n;\n    return total + k;\n}\n",
+                   "fn main() i32 { return f(2); }");
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 3);
+    assert(check_env.report_text(e, 0) == "1:9: unused 'mut' on 'total'");
+    assert(check_env.report_text(e, 1) == "2:14: unused 'mut' on 'n'");
+    assert(check_env.report_text(e, 2) == "3:13: unused 'mut' on 'k'");
+}
+
+fn writes_and_views() void {
+    expect("fn f() void { i32 mut x = 0; x = 1; }", "");
+    expect("fn f(i32 mut x) void { x *= 2; }", "");
+    expect("fn f(i32 mut x) void { x++; }", "");
+    expect("fn f(i32 mut x) void { x--; }", "");
+    expect("fn f(i32 mut x) void { i32* p = &(x); }", "");
+    expect("fn f(i32[3] mut x) void { i32@ s = (x)[..]; }", "");
+    expect("fn f(i32[2][3] mut x) void { x[1][0]++; }", "");
+    expect("struct r { i32[3] a; } fn f(r mut x) void { x.a[1] = 2; }", "");
+    expect("struct r { i32[3] a; } fn f(r mut x) void { i32@ s = x.a[..]; }", "");
+    expect("struct r { i32 a; } fn f(r[2] mut x) void { i32* p = &x[1].a; }", "");
+    expect("fn f(i32 mut* mut x) void { x = null; }", "");
+    expect("fn f(i32 mut@ mut x) void { x = x[1..]; }", "");
+    expect("fn f(i32 mut x) void { defer { x++; } }", "");
+    expect("fn f(i32@ a) void { for (i32 mut x : a) { x++; } }", "");
+}
+
+fn separate_levels() void {
+    expect("fn f(i32 mut* mut x) void { *x = 0; }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { x[0]++; }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { i32 mut@ t = x[..]; }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { i32 mut* p = &x[0]; }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { i32@ t = x; }", UNUSED);
+    expect("fn f(string mut x) string { return x[..]; }", UNUSED);
+    expect("struct r { i32 a; } fn f(r mut* mut x) void { x->a++; }", UNUSED);
+    expect("struct r { i32 mut@ a; } fn f(r mut x) void { x.a[0]++; }", UNUSED);
+    expect("fn f(i32 mut*[2] mut x) void { *x[0] = 1; }", UNUSED);
+    expect("fn f(i32 mut@[2] mut x) void { x[1][0] = 1; }", UNUSED);
+    expect("fn f(i32@ a) void { for (i32 mut x : a) { println(x); } }", UNUSED);
+}
+
+fn emptying() void {
+    expect("fn f(i32* own x) void { del(x); }", "");
+    expect("fn f(i32* own x) i32* own { return move(x); }", "");
+    expect("fn f(i32* own mut x) i32* own { return move(x); }", UNUSED);
+    expect("fn f(i32* own mut x) void { del(x); }", UNUSED);
+    expect("fn f() void { i32 mut@ own mut x = new(i32, 1); del(x); }", UNUSED);
+    expect("fn f(i32* own mut x) void { del(x); x = null; }", "");
+}
+
+fn inactive_writes() void {
+    expect("fn f(i32 mut x) void { $if (false) { (x) = missing; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { x += unknown(); } }", "");
+    expect("fn f(i32 mut x) void { $if (true) {} else { x++; } }", "");
+    expect("fn f(i32 mut x) void { $if (true) {} else $if (false) { x--; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { missing.take(&x); } }", "");
+    expect("fn f(i32[2] mut x) void { $if (false) { missing.take(x[lo..hi]); } }", "");
+    expect("fn f(i32[2] mut x) void { $if (false) { x[bad]++; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { $if (bad) {} else { x++; } } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { $if (sizeof(bad)) { x++; } } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { i32 x = *(&x); } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { { i32 x = 0; } x++; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { if (bad) { i32 x = 0; } else { x++; } } }",
+           "");
+}
+
+fn inactive_levels() void {
+    expect("fn f(i32 mut* mut x) void { $if (false) { *x = 3; } }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if (false) { x[1]++; } }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if (false) { take(x[..]); } }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if (false) { take(&x[0]); } }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if (false) { x = missing; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { miss(x); } }", UNUSED);
+    expect("fn f(i32* own mut x) void { $if (false) { del(x); } }", UNUSED);
+    expect("fn f(i32* own mut x) void { $if (false) { take(move(x)); } }", UNUSED);
+    expect("struct r { i32 a; } fn f(r mut* mut x) void { $if (false) { x->a++; } }",
+           UNUSED);
+    expect("struct r { i32 mut@ a; } fn f(r mut x) void { $if (false) { x.a[0]++; } }",
+           UNUSED);
+    expect("struct r { i32[2] a; } fn f(r mut x) void { $if (false) { x.a[0]++; } }",
+           "");
+    expect("struct r { i32[2] a; } fn f(r[2] mut x) void { $if (false) { g(x[i].a[..]); } }",
+           "");
+}
+
+fn inactive_fields() void {
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { x.a++; } }", "");
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { g(&x.a[i].v); } }", "");
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { g(x.a[i].v[..]); } }", "");
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { x.a->v++; } }", UNUSED);
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { *x.a = 1; } }", UNUSED);
+    expect("struct r { i32 b; } fn f(r mut x) void { $if (false) { g(x.a); } }", UNUSED);
+    expect("struct r { i32@ a; } fn f(r mut x) void { $if (false) { g(x.a[..]); } }", UNUSED);
+    expect("struct r { i32@ a; } fn f(r mut x) void { $if (false) { x.a[i].v++; } }", UNUSED);
+}
+
+fn inactive_field_types() void {
+    expect("enum r { v, } fn f(r mut x) void { $if (false) { x.n++; } }", "");
+    expect("enum r { v, } fn f(r[1] mut x) void { $if (false) { x[0].n++; } }", "");
+    expect("enum r { v, } fn f(r mut* mut x) void { $if (false) { x->n++; } }", UNUSED);
+    expect("enum r { v, } fn f(r mut@ mut x) void { $if (false) { x[0].n++; } }", UNUSED);
+    expect("enum r { v, } fn f(r mut x) void { $if (false) { x[0]++; } }", UNUSED);
+    expect("struct r { i32 a; } fn f(r mut x) void { $if (false) { x.a[0]++; } }", "");
+    expect("struct r { i32 a; } fn f(r mut x) void { $if (false) { x.a.b++; } }", "");
+    expect("struct r { i32 a; } fn f(r mut x) void { $if (false) { g(x.a[..]); } }", "");
+    expect("struct r { i32[2] a; } fn f(r mut x) void { $if (false) { x.a[0].v++; } }", "");
+    expect("struct r { i32* a; } fn f(r mut x) void { $if (false) { x.a[0]++; } }", UNUSED);
+    expect("struct r { i32@ a; } fn f(r mut x) void { $if (false) { x.a.v++; } }", UNUSED);
+    expect("struct r { string a; } fn f(r mut x) void { $if (false) { g(x.a[..]); } }",
+           UNUSED);
+    expect("struct r { i32@[2] a; } fn f(r mut x) void { $if (false) { x.a[0][0]++; } }",
+           UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { x[0]++; } }", UNUSED);
+}
+
+fn inactive_function_fields() void {
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { x.a[0] = run; } }", "");
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { take(&x.a[0]); } }", "");
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { take(x.a[..]); } }", "");
+    expect("struct r { fn() void a; } fn f(r[2] mut x) void { $if (false) { x[0].a[0] = run; } }",
+           "");
+    // A read is no write. A pointer or span adds a separate storage level.
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { x.a[0](); } }",
+           UNUSED);
+    expect("struct r { (fn() void)* a; } fn f(r mut x) void { $if (false) { x.a[0] = run; } }",
+           UNUSED);
+    expect("struct r { (fn() void)@ a; } fn f(r mut x) void { $if (false) { x.a[0] = run; } }",
+           UNUSED);
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { *x.a = run; } }",
+           UNUSED);
+    expect("struct r { fn() void a; } fn f(r mut x) void { $if (false) { x.a->p = run; } }",
+           UNUSED);
+    // A function binding has no alternative field layout.
+    expect("fn f((fn() void) mut x) void { $if (false) { x[0] = run; } }", UNUSED);
+}
+
+fn inactive_names() void {
+    expect("$if (false) { $if ((*(&x)).len == 2) { import missing; } } i32[2] mut x = {};", "");
+    expect("$if (false) { $if (x.len == 2) { import missing; } } i32[2] mut x = {};", UNUSED);
+    expect("$if (false) { import x; } i32 mut x = 0;", UNUSED);
+    expect("fn f(i32[2] mut x, i32 mut y) void { $if (false) { x[read(&y)]++; } }", "");
+    expect("fn f(i32 mut x, i32 mut y) void { $if (false) { i32 x = 1; x = g(&y); } }",
+           UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x = 1; g(&x); x++) {} } }",
+           UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x = g(&x); bad; x++) {} } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { { i32 x = 1; { i32 x = 2; } x++; } } }",
+           UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { $if (bad) { i32 x = 1; } else { x++; } } }",
+           "");
+}
+
+fn inactive_headers() void {
+    expect("fn f(i32[2] mut x) void { $if (false) { for (i32[(*(&x)).len] r : rows) {} } }",
+           "");
+    expect("fn f(i32[2] mut x) void { $if (false) { for (i32[(*(&x)).len] x : rows) {} } }",
+           "");
+    expect("fn f(i32[2] mut x) void { $if (false) { for (i32 x : x[..]) {} } }", "");
+    expect("fn f(i32[2] mut x) void { $if (false) { for (i32[x.len] r : rows) {} } }",
+           UNUSED);
+    expect("fn f(i32[2] mut x) void { $if (false) { $if ((*(&x)).len == 2) {} } }", "");
+    expect("fn f(i32[2] mut x) void { $if (true) {} else $if (x[..].len == 2) {} }", "");
+    expect("fn f(i32[2] mut x) void { $if (false) { $if (x.len == 2) {} } }", UNUSED);
+}
+
+fn inactive_scopes() void {
+    expect("fn f(i32 mut x) void { $if (false) { i32 x = 0; x++; } }", UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x : bad) { x++; } } }", UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x = 0; bad; x++) {} } }", UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x : bad) {} x++; } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { for (i32 x = 0; bad; x++) {} x++; } }", "");
+    expect("fn f() void { $if (true) { i32 mut x = 0; } else { x++; } }", UNUSED);
+    expect("fn f() void { $if (false) { x++; } i32 mut x = 0; }", UNUSED);
+    expect("fn f() void { i32 mut x = 0; } fn g() void { $if (false) { x++; } }", UNUSED);
+    expect("i32 mut x = 0; $if (false) { fn g(i32 x) void { x++; } }", UNUSED);
+    expect("i32 mut x = 0; $if (false) { fn g() void { i32 x = 1; x++; } }", UNUSED);
+    expect("i32 mut x = 0; $if (false) { fn g() void { x++; } }", "");
+    expect("i32 mut x = 0; fn g(i32 x) void { $if (false) { x++; } }", UNUSED);
+    expect("$if (true) { i32 mut x = 0; } else { fn g() void { x++; } }", UNUSED);
+    expect("$if (false) { fn g() void { x++; } } else { i32 mut x = 0; }", UNUSED);
+    expect("$if (false) { i32 mut x = 0; fn g(i32 mut y) void {} }", "");
+}
+
+fn inactive_signatures() void {
+    expect("i32[2] mut x = {}; $if (false) { fn f(i32[(*(&x)).len] a) void {} }", "");
+    expect("i32[2] mut x = {}; $if (false) { fn f() i32[(*(&x)).len] {} }", "");
+    expect("i32[2] mut x = {}; $if (false) { fn f(i32 x, i32[(*(&x)).len] a) void {} }", "");
+    expect("i32[2] mut x = {}; $if (false) { fn f(i32 x) i32[(*(&x)).len] {} }", "");
+    expect("i32[2] mut x = {}; $if (false) { fn f(i32 x) void { take(&x); } }", UNUSED);
+    expect("i32[2] mut x = {}; $if (false) { fn f(i32[x.len] a) void {} }", UNUSED);
+}
+
+fn inactive_import(check_env.env mut* e) void {
+    check_env.add3(e, "main.ft", "$if (false) { import missing.module; }\n",
+                   "fn f(i32 mut x) void { $if (false) { $if (unknown) {\n",
+                   "    module.put(&x); } } } fn main() i32 { return 0; }");
+    assert(check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 0);
+}
+
+fn modules(check_env.env mut* e) void {
+    check_env.add(e, "store.ft", "i32 mut x = 0;");
+    assert(check_env.check_src(e, "import store; fn main() i32 { store.x++; return 0; }"));
+    check_env.reopen(e);
+    check_env.add(e, "store.ft", "i32 mut x = 0;");
+    assert(check_env.check_src(e, "import store.x as y; fn main() i32 { y++; return 0; }"));
+    check_env.reopen(e);
+    check_env.add(e, "store.ft", "i32 mut x = 0;");
+    assert(!check_env.check_src(e, "import store; fn main() i32 { return store.x; }"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, UNUSED));
+}
+
+// Only an import in the selected namespace can identify a global. The
+// local spelling also controls the scope of a shadowing declaration.
+fn from_store(string decl, string header, string body, bool used) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add(e, "store.ft", decl);
+    check_env.add3(e, "main.ft", header, " fn f() void { $if (false) { ", body);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft") == used);
+    if (used) {
+        assert(check_env.reports(e) == 0);
+    } else {
+        assert(check_env.reports(e) == 1);
+        assert(check_env.said(e, UNUSED));
+    }
+}
+
+fn inactive_imports() void {
+    string scalar = "i32 mut x = 0;";
+    string alias = "import store.x as y;";
+    from_store(scalar, alias, "y++; } }", true);
+    from_store(scalar, alias, "x++; } }", false);
+    from_store(scalar, alias, "i32 y = 0; y++; } }", false);
+    from_store(scalar, alias, "i32 x = 0; y++; } }", true);
+    from_store(scalar, alias, "for (i32 y : other) { y++; } } }", false);
+    from_store(scalar, "import store;", "store.x++; } }", true);
+    from_store(scalar, "import store;", "store.y++; } }", false);
+    from_store(scalar, "import store;", "store[0].x++; } }", false);
+    from_store(scalar, "import store;", "store.x[0]++; } }", false);
+    from_store("struct r { i32 a; } r mut x = {};", "import store as m;", "m.x.a[0]++; } }",
+               true);
+    from_store("struct r { i32@ a; } r mut x = {};", "import store as m;", "m.x.a[0]++; } }",
+               false);
+    from_store(scalar, "import store;", "x++; } }", false);
+    from_store(scalar, "import store;", "i32 store = 0; store.x++; } }", false);
+    from_store(scalar, "import store;", "i32 x = 0; store.x++; } }", true);
+    from_store(scalar, "import store as a;", "store.x++; } }", false);
+    from_store(scalar, "import store as a;", "$if (other) { take(&a.x); } } }", true);
+    from_store("i32[2] mut x = {};", "import store as a;", "take(a.x[..]); } }", true);
+    from_store("i32 mut@ mut x = {};", "import store;", "store.x[0]++; } }", false);
+    from_store("struct s { i32 y; } s mut x = {};", "import store;", "store.x.y++; } }",
+               true);
+}
+
+fn library(library_env.env mut* lib) void {
+    library_env.add(lib, "lib/store/data.ft",
+                    "i32 mut x = 1; fn get(i32 mut n) i32 { n += x; return n; }");
+    assert(library_env.emit(lib, "store", "lib/store"));
+    library_env.env mut* own e = library_env.make();
+    defer library_env.drop_made(move(e));
+    library_env.add(e, "main.ft", "import store.data; fn f() i32 { return data.get(data.x); }");
+    string path = "store.flib/interface.ft";
+    assert(library_env.check_against(e, "store", path, library_env.text(lib), "main.ft"));
+
+    library_env.env mut* own other = library_env.make();
+    defer library_env.drop_made(move(other));
+    library_env.add(other, "main.ft", "import store.data; i32 mut x = 0;");
+    assert(!library_env.check_against(other, "store", path, library_env.text(lib), "main.ft"));
+    assert(library_env.reports(other) == 1);
+    assert(library_env.said(other, UNUSED));
+}
+
+fn library_body(library_env.env mut* e) void {
+    library_env.add(e, "lib/store/data.ft", "fn f(i32 mut x) i32 { return x; }");
+    assert(!library_env.build(e, "store", "lib/store"));
+    assert(library_env.said(e, UNUSED));
+}
+
+fn main() i32 {
+    check_env.run(declarations);
+    writes_and_views();
+    separate_levels();
+    emptying();
+    println("bindings ok");
+    inactive_writes();
+    inactive_levels();
+    inactive_fields();
+    inactive_field_types();
+    inactive_function_fields();
+    inactive_names();
+    inactive_headers();
+    inactive_scopes();
+    inactive_signatures();
+    check_env.run(inactive_import);
+    inactive_imports();
+    println("selection ok");
+    expect("import extern; extern fn f(i32 mut x) i32;", "");
+    expect("i32 mut x = 0;", UNUSED);
+    expect("i32 mut x = 0; i32* p = &x;", "");
+    check_env.run(modules);
+    library_env.run(library);
+    library_env.run(library_body);
+    println("units ok");
+    return 0;
+}

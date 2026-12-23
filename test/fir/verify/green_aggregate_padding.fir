@@ -12,7 +12,7 @@
 //|     u64 a;
 //|     u64 b;
 //| }
-//| holed mut kept = holed{1, 2};
+//| holed mut kept = holed{1, 2}; holed mut* slot = &kept;
 //! expect:
 //| fn main.places(_1 (p): holed mut*, _2 (b): u64) -> void {
 //|     let _0: void;

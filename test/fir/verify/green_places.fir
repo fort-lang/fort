@@ -13,7 +13,7 @@
 //|     green,
 //| }
 //| i32 LIMIT = 7;
-//| pair mut origin = pair{1, 2};
+//| pair origin = pair{1, 2};
 //! expect:
 //| fn main.f(_1 (p): pair*, _2 (s): string own, _3 (v): i32@) -> u64 {
 //|     let _0: u64;

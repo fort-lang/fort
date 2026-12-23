@@ -207,8 +207,47 @@ came here.
   its position on the list `sized`. The outermost `resolve_sym` drains that list when it returns
   (`sized_drain`), and only then lays the struct out. A forced layout at depth > 0 reports an
   infinite size for `struct outer { inner[2]* p; } struct inner { outer o; }`, and a skip makes
-  the two declaration orders of one pair two programs. `check_limits_test.c` and
-  `check_limits_test.ft` hold both orders, the self-reference and that cycle.
+  the two declaration orders of one pair two programs. At 773b9b976, an address
+  and the initializer put the same array on the list twice. Mark the written type
+  complete when the first use checks its size. Keep its declaration with a deferred
+  check so that a size error invalidates the declaration. At e66e766eb, a size
+  error in a field could replace the struct type before layout began. Keep the
+  original struct or enum in `ast.sym.nominal`. References need that identity
+  after `ty` becomes the error type. Give a field its symbol before a query
+  reads its result type. See `check_limits_test.c`,
+  `check_limits_test.ft` and `address_sizes` in `check_length_errors_test.ft`.
+- **An address or fixed-array length needs no stored value** (D4.6). At 16b8e5f1f,
+  `K = B[N].len` before `N = A[K].len` hid an invalid index in `A`.
+  During a declaration, `query_type` follows the operand to its fixed extent. Publish a
+  variable, field or result type before layout. A field size or parameter can use that extent.
+  Keep the complete length expression for `check_pending`. Check its operand in the same
+  module after declarations and before bodies. At aa8f519a5 a partial operand check missed
+  casts of a null constant and owning results of indirect calls. Only a direct address
+  can use a variable before its initializer outside the query.
+  At 0913e1d77, a deferred index could name its own enum (D3.9). Keep the enclosing
+  declaration with the operand. Query both arms of a conditional for type cycles.
+  Keep the element type for independent bound and ownership checks. At 9e82a8457,
+  an index and a folded `sizeof` could keep values from declarations that later failed.
+  At e19531962, a dereference in one arm hid a failed layout. Return the error type
+  through each projection. Only an absent type can let the other arm supply a length.
+  At 773b9b976, a later operand could read a length before its index was checked.
+  Collect the names in pending operands before the first check. Do not evaluate
+  the operands in that pass. Record dependencies on direct addresses and on the
+  stored struct or enum in a projected array. An address can precede the first
+  pending length. If an extent fails, invalidate its cached written type. If a
+  field fails, invalidate its layout even if a pointer still names the struct.
+  At e66e766eb, an indirect call could use a failed signature in a body.
+  Check the stored types of the result and parameters at the call. The function
+  pointer still has its own size. Follow both sides of a cast. Count the levels
+  in a written type to follow selections without evaluating its extents.
+  After each operand check, `propagate_length_errors` links
+  the new uses and clears failed constants before the next operand, body or importer
+  can read them (D14.2). See `test/fort/check_length_test.ft` and
+  `test/fort/check_length_errors_test.ft`.
+- **Keep constant header lengths on declarations** (D9.11).
+  At 3b24644ae, 8,000 span expressions on the last of 8,000 aliases made
+  `known_length` follow 64 million alias links. Read a folded string length from its value.
+  Copy `ast.sym.zero_header` from a resolved constant when an alias of `{}` resolves.
 - **The `$if` selector sizes no type** (D21.2). The selector (`comptime.ft`) runs before module
   closure and name collection, so it cannot use the checker's types or layouts. Until 2026-10-08
   a condition could use `sizeof(T)`, and the selector kept its own copy of the checker's type and
@@ -217,6 +256,14 @@ came here.
   reports the first `sizeof` of each condition of a chain before the chain evaluates, and of each
   reached initializer and `.len` array length. Do not add a rule to the selector that needs a type
   or a layout: give the facts a `$cfg` key (D21.1) instead. `fail/control/013` holds the forms.
+- **A use of level-0 `mut` belongs to a binding** (D5.1, D21.2). A later module can write
+  a global. Keep `ast.sym.used_mut` until `check_program` has checked the complete unit.
+  In inactive arms, `mark_possible_use` in `src/fort/check_stmt.ft` follows the spelling
+  and scope of a visible binding through fixed storage. A function field can hold a fixed
+  array on another target. Only a known reference adds a storage level. See
+  `test/lang/run/mutability/011_inactive_function_field.ft`. Keep this scan separate from
+  name resolution. `test/fort/check_mutability_test.ft` checks shadowing, inactive imports
+  and separate modules.
 - **An untyped constant reports at the point a context fixes its type, so every position that is
   no context must ask for its default type.** `untyped()` gives an untyped integer in
   `[2^63, 2^64 - 1]` the error type and reports nothing, because D4.5 leaves that report to the

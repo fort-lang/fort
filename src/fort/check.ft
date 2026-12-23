@@ -26,8 +26,8 @@ u32 ANN_CONST = 1;
 u32 ANN_UNTYPED = 2;
 // k_call: the callee never returns, so the call statement terminates.
 u32 ANN_NORETURN = 4;
-// A top-level declaration on the resolution path, and one whose symbol is
-// complete: the two states of the lazy resolution.
+// A declaration on the resolution path, and one whose symbol is complete.
+// A written type can finish before the initializer of its declaration.
 u32 ANN_RESOLVING = 8;
 u32 ANN_RESOLVED = 16;
 // k_switch: the switch has a `default` clause or lists every member of its
@@ -134,6 +134,7 @@ struct expr {
     empty_kind empty;
     // also `null`, a function name and `&` of a declaration
     bool init_const;
+    bool failed_allocation; // a valid allocation count with a failed element extent
     ast.sym* sym;
 }
 
@@ -142,12 +143,35 @@ struct expr {
 struct sized_check {
     types.node* ty;
     diag.loc at;
+    ast.node mut* decl;
 }
 
-// The call nodes of one kind, in the order of the walk. `items.len` is the capacity.
-struct call_list {
+// Nodes in the order of the walk. `items.len` is the capacity.
+struct node_list {
     ast.node* mut@ own items;
     u64 len;
+}
+
+// A deferred operand stays in the scope of its declaration, including
+// the rule against references to the enclosing enum (D3.9).
+struct length_check {
+    ast.node mut* use;
+    ast.node mut* decl;
+    ast.node mut* written; // the cached type whose extent uses this operand
+    ast.sym* source; // a declaration dependency, or null for a length
+    i64 next; // the next use of the source or the next item to invalidate
+}
+
+struct length_list {
+    length_check mut@ own items;
+    u64 len;
+}
+
+// A nested declaration resolves in its own context. Its pending checks
+// must not invalidate a written type in the caller.
+struct type_query {
+    ast.node mut* decl;
+    ast.node mut* written;
 }
 
 // ---- the context -------------------------------------------------------------------
@@ -189,13 +213,12 @@ struct checker {
     ast.node* ptr_ok;
     // The count of the walks of reach_walk (reach_id), which number each walk (D9.8).
     u64 reach_walks;
-    // Whether the checker needs an operand address instead of its value.
-    // `node N = node{&N};` is a legal self-reference. An address of a module
-    // declaration is available from all modules, including its own module.
-    // The value of `N` does not depend on itself. Without this flag, lazy
-    // resolution would report a cycle because its guard cannot distinguish
-    // value access from address access.
-    bool addr_only;
+    ast.node* address; // the direct operand of `&`
+    ast.node mut* declaration; // the declaration that contains the expression
+    type_query query;
+    length_list pending; // fixed lengths in declarations of the current module
+    bool checking_lengths;
+    bool failed_bound; // the last operand includes a bound of error type
     scope.scope mut* scope; // the innermost block scope, null at module level
     types.node* ret;        // the return type of the function being checked
     bool ret_void; // its return type is `void`
@@ -225,8 +248,8 @@ struct checker {
     bool sized_draining; // sized_drain is active
 
     // ---- the `del` calls that a pass after the checker reads (D17.9) ----
-    call_list drains; // each `del(s, d)` that checks, for the release-only check of fir.release
-    call_list span_dels; // each `del` of a span of owners with one operand, for --span-del-report
+    node_list drains; // each `del(s, d)` that checks, for the release-only check of fir.release
+    node_list span_dels; // each `del` of a span of owners with one operand, for --span-del-report
 }
 
 /// Gives the checker the module set whose modules its module bindings name. check_stmt's
@@ -256,10 +279,8 @@ fn check_free(checker mut* ck) void {
     drop(move(*ck));
 }
 
-// Frees a checker that the caller moves in: each symbol record, the folded values, the two maps,
-// the externs, the message, the type table, the suffixes, the sized checks and the two lists of
-// `del` calls. No part of it reads the session or the set that the checker points to.
-fn drop(checker mut ck) void {
+// No release reads the session or the module set that the checker points to.
+fn drop(checker ck) void {
     u64 mut i = 0;
     while (i < ck.syms_len) {
         ast.sym mut* own s = move(ck.syms[i]);
@@ -275,6 +296,7 @@ fn drop(checker mut ck) void {
     types.table_drop(move(ck.types));
     del(ck.suffixes);
     del(ck.sized);
+    del(ck.pending.items);
     del(ck.drains.items);
     del(ck.span_dels.items);
 }
@@ -365,8 +387,8 @@ fn sized_reserve(checker mut* ck) void {
     ck->sized = move(bigger);
 }
 
-// Appends the call `n` to `v`, which grows as sized_capacity says.
-fn push_call(call_list mut* v, ast.node* n) void {
+// Appends the node `n` to `v`, which grows as sized_capacity says.
+fn push_node(node_list mut* v, ast.node* n) void {
     if (v->len == v->items.len) {
         ast.node* mut@ own bigger = new(ast.node*, sized_capacity(v->items.len));
         u64 mut i = 0;
@@ -607,6 +629,11 @@ fn check_sym_new(checker mut* ck, ast.sym_kind kind, string name, ast.node mut* 
 // Marks a symbol as failed: the error type silences every later diagnostic
 // that involves the declaration.
 fn sym_fail(checker mut* ck, ast.sym mut* s) void {
+    // A cached pointer can still reach the old layout after a field fails.
+    if (s->kind == ast.sym_kind.s_struct && !check_poisoned(s->ty)
+        && types.type_layout_state(s->ty) == types.layout_state.l_resolved) {
+        types.type_layout_fail(s->ty);
+    }
     s->error = true;
     s->ty = types.type_error(&ck->types);
 }
@@ -817,7 +844,7 @@ fn referenced_too_large(checker mut* ck, diag.loc at, types.node* t, bool behind
             // only arrays and a struct are below this array
             if (ck->resolve_depth > 0) {
                 sized_reserve(ck);
-                ck->sized[ck->sized_len] = sized_check{t, at};
+                ck->sized[ck->sized_len] = sized_check{t, at, ck->declaration};
                 ck->sized_len += 1;
                 return null;
             }
@@ -848,6 +875,7 @@ fn sized_drain(checker mut* ck) void {
         sized_check c = ck->sized[i];
         if (check_layout(ck, c.ty) && !types.type_size_fits(c.ty)) {
             error_too_large(ck, c.at, c.ty);
+            fail_declaration(ck, c.decl);
         }
         i += 1;
     }
@@ -855,20 +883,48 @@ fn sized_drain(checker mut* ck) void {
     ck->sized_draining = false;
 }
 
-// The struct whose layout a type needs, behind any fixed arrays.
-fn struct_of(types.node* t) types.node* {
-    if (t->kind == types.type_kind.k_struct) {
-        return t;
+// A stored struct or enum can still fail a pending check. A reference
+// ends the fixed storage. A type query must not force the layout here.
+fn stored_type(checker mut* ck, types.node* t, ast.node mut* use) bool {
+    types.node* nominal = types.behind_arrays(t);
+    if (nominal->kind != types.type_kind.k_struct && nominal->kind != types.type_kind.k_enum) {
+        return true;
     }
-    if (t->kind == types.type_kind.k_array) {
-        return struct_of(t->elem);
+    ast.sym* source = nominal_sym(ck, nominal);
+    record_dependency(ck, use, source);
+    return (source == null || !source->error) && (nominal->kind == types.type_kind.k_enum
+        || types.type_layout_state(nominal) != types.layout_state.l_error);
+}
+
+// A function value stores no parameter or result. A call uses all
+// of them. Record each dependency even if another type already failed.
+fn call_storage(checker mut* ck, types.node* t) bool {
+    bool mut ok = stored_type(ck, t->elem, null);
+    for (u64 mut i = 0; i < t->params.len; i++) {
+        ok = stored_type(ck, t->params[i], null) && ok;
     }
-    return null;
+    return ok;
+}
+
+// The cast compares the storage on both sides. A written type that
+// has no checked extent yet supplies only its nominal base.
+fn cast_storage(checker mut* ck, types.node* t) bool {
+    if (check_poisoned(t)) {
+        return false;
+    }
+    if (t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span) {
+        return stored_type(ck, t->elem, null);
+    }
+    return stored_type(ck, t, null);
 }
 
 // Lays out the struct behind `t` when needed. This makes its size and
 // declarations exact. Returns false when layout fails.
 fn check_layout(checker mut* ck, types.node* t) bool {
+    return check_layout_at(ck, t, null);
+}
+
+fn check_layout_at(checker mut* ck, types.node* t, ast.node mut* use) bool {
     if (check_poisoned(t)) {
         return false;
     }
@@ -899,8 +955,7 @@ fn check_layout(checker mut* ck, types.node* t) bool {
         }
         return false;
     }
-    types.node* nominal = struct_of(t);
-    return nominal == null || types.type_layout_state(nominal) != types.layout_state.l_error;
+    return stored_type(ck, t, use);
 }
 
 // The declaration `name` denotes in `m`, or null. Import bindings are not
@@ -996,7 +1051,9 @@ fn named_type(checker mut* ck, ast.node mut* n, bool stores_base) types.node* {
     if (!identity_only) {
         resolve_sym(ck, s);
     }
-    return s->ty;
+    // A reference stores no value of its base type. Its size stays
+    // available even when the declaration of that type fails.
+    return !stores_base && s->error ? s->nominal : s->ty;
 }
 
 fn type_result(types.node* t, bool mut0) written_type {
@@ -1113,8 +1170,8 @@ fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, bool stores_
             check_error(ck, n->loc, "too many parameters");
         } else {
             // a function pointer is one word, so no layout dependency
-            written_type ret = check_type_at(ck, n->a, type_pos.pos_return, false);
-            bool mut ok = !check_poisoned(ret.ty);
+            types.node* ret = function_result(ck, n->a);
+            bool mut ok = !check_poisoned(ret);
             u64 mut i = 0;
             while (i < count) {
                 // a binding-level `mut` is not part of the type
@@ -1128,7 +1185,7 @@ fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, bool stores_
                 i += 1;
             }
             if (ok) {
-                t = types.type_fn(&ck->types, ret.ty, params[0..count], is_noreturn(n->a));
+                t = types.type_fn(&ck->types, ret, params[0..count], is_noreturn(n->a));
             }
         }
     default:
@@ -1330,8 +1387,7 @@ fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage
 // The type a written type n denotes at `pos`, with the marker refusals the
 // type table delegates; the error type after a diagnostic.
 fn check_type(checker mut* ck, ast.node mut* n, type_pos pos) written_type {
-    // Every written type outside a function type's own signature describes
-    // storage: a field, a binding, a parameter, a result or a cast target.
+    // The caller needs the layout of a type that describes storage.
     return check_type_at(ck, n, pos, true);
 }
 
@@ -1360,7 +1416,7 @@ fn is_owning_rvalue(expr* e) bool {
 // Reports "owning temporary would leak" at `at` when `e` is an owning rvalue;
 // `what` says what the expression would do with it. Returns whether it reported.
 fn check_owning_temporary(checker mut* ck, diag.loc at, expr* e, string what) bool {
-    if (check_poisoned(e->ty) || !is_owning_rvalue(e)) {
+    if (!e->failed_allocation && (check_poisoned(e->ty) || !is_owning_rvalue(e))) {
         return false;
     }
     check_msg_begin(ck);
@@ -2492,6 +2548,7 @@ fn expr_clear(checker mut* ck, expr mut* out) void {
     out->is_mut = false;
     out->empty = empty_kind.empty_immutable;
     out->init_const = false;
+    out->failed_allocation = false;
     out->sym = null;
 }
 
@@ -2529,11 +2586,11 @@ fn enum_member(ast.sym* e, string name) ast.node* {
     return null;
 }
 
-fn struct_field(ast.sym* s, string name) ast.node* {
+fn struct_field(ast.sym* s, string name) ast.node mut* {
     ast.node* decl = s->node;
     u64 mut i = 0;
     while (decl != null && i < ast.ast_len(decl)) {
-        ast.node* f = ast.ast_child(decl, i);
+        ast.node mut* f = ast_child_mut(decl, i);
         if (f->kind == ast.ast_kind.k_field_decl && f->name == name) {
             return f;
         }
@@ -2544,8 +2601,9 @@ fn struct_field(ast.sym* s, string name) ast.node* {
 
 // Sets the value that an identifier or qualified name denotes. A constant
 // carries its folded value. A variable is an lvalue with level-0 mutability.
-fn value_of_sym(checker mut* ck, ast.node* n, ast.sym mut* s, expr mut* out) void {
-    resolve_sym(ck, s);
+fn value_of_sym(checker mut* ck, ast.node mut* use, ast.sym mut* s, expr mut* out) void {
+    ast.node* n = use;
+    resolve_needed(ck, s, n == ck->address ? need.address : need.value);
     out->sym = s;
     string name_error = compiler_name_error(ck, s, n == ck->callee);
     if (name_error.len != 0) {
@@ -2558,6 +2616,8 @@ fn value_of_sym(checker mut* ck, ast.node* n, ast.sym mut* s, expr mut* out) voi
     } else {
         out->ty = types.type_error(&ck->types);
     }
+    // An address needs the declared type even when it needs no initializer.
+    record_dependency(ck, use, s);
     switch (s->kind) {
     case ast.sym_kind.s_const:
         // `move` and `del` cannot empty read-only memory.
@@ -3081,6 +3141,467 @@ fn pseudo_field(checker mut* ck, ast.node mut* n, types.node* t, expr mut* out) 
     return false;
 }
 
+// Only a type can supply a fixed length. Follow the path to that type without
+// checking the operand. A failed lookup leaves the diagnostic to check_operand.
+fn query_symbol(checker mut* ck, ast.sym mut* s, bool call) types.node* {
+    if (s == null) {
+        return null;
+    }
+    if (s->error) {
+        return s->ty;
+    }
+    if (call) {
+        return declared_result(ck, s->node);
+    }
+    if (s->kind != ast.sym_kind.s_const && s->kind != ast.sym_kind.s_global) {
+        return null;
+    }
+    resolve_needed(ck, s, need.declared_type);
+    return s->ty;
+}
+
+// Read a written type once. Its array extents can themselves contain queries.
+// During the full check the operator still checks the layout and size.
+fn query_written(checker mut* ck, ast.node mut* n, type_pos pos) types.node* {
+    if (n->ty == null) {
+        type_query outer = ck->query;
+        if (pos != type_pos.pos_return) {
+            ck->query = type_query{ck->declaration, n};
+        }
+        check_type_at(ck, n, pos, false);
+        ck->query = outer;
+        if (!check_poisoned(n->ty)) {
+            n->ann |= ANN_RESOLVED;
+        }
+    }
+    return n->ty;
+}
+
+// Only an allocation takes an outer 'mut' from these written types. Its
+// storage is mutable. The operator still checks layout and size on a cache hit.
+fn operand_type(checker mut* ck, ast.node mut* n, type_pos pos) written_type {
+    if (n->ty != null) {
+        return type_result(n->ty, pos == type_pos.pos_alloc);
+    }
+    return check_type(ck, n, pos);
+}
+
+// A result can give a length to one of the parameters or to its own element
+// layout. A result that needs its own extent has no such length.
+fn function_result(checker mut* ck, ast.node mut* n) types.node* {
+    if (resolving(n)) {
+        if (n->ty == null) {
+            check_error(ck, n->loc, "the return type depends on itself");
+            n->ty = types.type_error(&ck->types);
+        }
+        return n->ty;
+    }
+    n->ann |= ANN_RESOLVING;
+    types.node* t = query_written(ck, n, type_pos.pos_return);
+    n->ann &= ~ANN_RESOLVING;
+    return t;
+}
+
+// A variable or a field of function type writes its result inside the
+// signature. Its parameters can depend on that result too.
+fn declared_result(checker mut* ck, ast.node mut* decl) types.node* {
+    if (decl == null) {
+        return null;
+    }
+    ast.node mut* mut signature = decl;
+    if (decl->kind != ast.ast_kind.k_fn_decl) {
+        if (decl->kind != ast.ast_kind.k_var_decl && decl->kind != ast.ast_kind.k_field_decl) {
+            return null;
+        }
+        signature = decl->a;
+        while (signature->kind == ast.ast_kind.k_type && ast.ast_len(signature) == 0) {
+            signature = signature->a;
+        }
+        if (signature->kind != ast.ast_kind.k_type_fn) {
+            return null;
+        }
+    }
+    ast.node mut* outer = ck->declaration;
+    ck->declaration = decl;
+    types.node* result = function_result(ck, signature->a);
+    ck->declaration = outer;
+    return result;
+}
+
+fn query_field(checker mut* ck, ast.node mut* n, bool call) types.node* {
+    if (n->kind == ast.ast_kind.k_field) {
+        modules.module* m = module_of(ck, names_module_or_type(ck, n->a));
+        if (m != null) {
+            ast.sym mut* member = sym_of_binding(ck, module_declaration(m, n->name));
+            return query_symbol(ck, member, call);
+        }
+    }
+    types.node* mut t = query_type(ck, n->a, false);
+    if (check_poisoned(t)) {
+        return t;
+    }
+    if (n->kind == ast.ast_kind.k_arrow) {
+        if (t->kind != types.type_kind.k_ptr) {
+            return null;
+        }
+        t = t->elem;
+    }
+    if (t->kind != types.type_kind.k_struct) {
+        return null;
+    }
+    ast.sym mut* s = nominal_sym_mut(ck, t);
+    if (s == null) {
+        return null;
+    }
+    record_dependency(ck, null, s);
+    if (s->error) {
+        return s->ty;
+    }
+    ast.node mut* f = struct_field(s, n->name);
+    if (f == null) {
+        return null;
+    }
+    declare_field(ck, s, f);
+    if (call) {
+        return declared_result(ck, f);
+    }
+    return resolve_field_type(ck, s, f);
+}
+
+// Follow a name, a field or a conditional to its declared type. For a call,
+// stop at the result. Other callees already give a complete function type.
+fn query_type(checker mut* ck, ast.node mut* n, bool call) types.node* {
+    switch (n->kind) {
+    case ast.ast_kind.k_ident:
+        return query_symbol(ck, sym_of_binding(ck, lookup(ck, n->name)), call);
+    case ast.ast_kind.k_field, ast.ast_kind.k_arrow:
+        return query_field(ck, n, call);
+    case ast.ast_kind.k_ternary:
+        // Each arm can close a type cycle. An untyped null contributes
+        // no type. The full check still requires the two arms to agree.
+        types.node* left = query_type(ck, n->b, call);
+        types.node* right = query_type(ck, n->c, call);
+        if (left == null || (right != null && check_poisoned(right))) {
+            return right;
+        }
+        return left;
+    default:
+        types.node* t = query_operator(ck, n);
+        if (!call || check_poisoned(t)) {
+            return t;
+        }
+        if (t->kind == types.type_kind.k_fn) {
+            return t->elem;
+        }
+        return null;
+    }
+}
+
+// The query uses only element types, field types and extents. Mutability,
+// ownership, conversions and values belong to the full operand check.
+fn query_operator(checker mut* ck, ast.node mut* n) types.node* {
+    switch (n->kind) {
+    case ast.ast_kind.k_cast:
+        return query_written(ck, n->b, type_pos.pos_cast);
+    case ast.ast_kind.k_array_lit, ast.ast_kind.k_struct_lit:
+        return query_written(ck, n->a, type_pos.pos_binding);
+    case ast.ast_kind.k_index, ast.ast_kind.k_span:
+        types.node* base = query_type(ck, n->a, false);
+        if (check_poisoned(base)) {
+            return base;
+        }
+        types.node* elem = element_of(ck, base);
+        if (elem == null) {
+            return null;
+        }
+        if (n->kind == ast.ast_kind.k_span) {
+            return types.type_span(&ck->types, elem, false, false);
+        }
+        return elem;
+    case ast.ast_kind.k_call:
+        ast.node* callee = n->a;
+        if (callee->kind == ast.ast_kind.k_ident && ast.ast_len(n) > 0
+            && (callee->name == "move" || callee->name == "regrow")
+            && lookup(ck, callee->name) == null) {
+            return query_type(ck, ast_child_mut(n, 0), false);
+        }
+        return query_type(ck, n->a, true);
+    case ast.ast_kind.k_unary:
+        lexer.tok_kind op = op_of(n->op);
+        if (op != lexer.tok_kind.star && op != lexer.tok_kind.amp) {
+            return null;
+        }
+        types.node* obj = query_type(ck, n->a, false);
+        if (check_poisoned(obj)) {
+            return obj;
+        }
+        if (op == lexer.tok_kind.star) {
+            return obj->kind == types.type_kind.k_ptr ? obj->elem : null;
+        }
+        if (obj->kind != types.type_kind.k_void) {
+            return types.type_ptr(&ck->types, obj, false, false);
+        }
+        return null;
+    case ast.ast_kind.k_new:
+        types.node* allocated = query_written(ck, n->a, type_pos.pos_alloc);
+        if (check_poisoned(allocated)) {
+            return allocated;
+        }
+        if (allocated->kind == types.type_kind.k_void) {
+            return null;
+        }
+        if (n->b != null) {
+            return types.type_span(&ck->types, allocated, true, true);
+        }
+        return types.type_ptr(&ck->types, allocated, true, true);
+    default:
+        return null;
+    }
+}
+
+fn field_operand(checker mut* ck, ast.node* n, expr mut* op) bool {
+    check_operand(ck, n->a, op);
+    return !check_owning_temporary(ck, n->loc, op, "a field of it leaves no owner")
+        && !check_poisoned(op->ty);
+}
+
+// An address can precede the first length. Keep its dependency and
+// any later aliases. Imported modules have completed their checks.
+// The current module has one selected declaration per top-level name.
+fn record_dependency(checker mut* ck, ast.node mut* use, ast.sym* source) void {
+    if (ck->declaration != null && source != null
+        && owning_module(source) == ck->module_sym) {
+        defer_length(ck, use, source);
+    }
+}
+
+fn defer_length(checker mut* ck, ast.node mut* n, ast.sym* source) void {
+    length_list mut* v = &ck->pending;
+    if (v->len == v->items.len) {
+        length_check mut@ own bigger = new(length_check, sized_capacity(v->items.len));
+        u64 mut i = 0;
+        while (i < v->len) {
+            bigger[i] = v->items[i];
+            i += 1;
+        }
+        del(v->items);
+        v->items = move(bigger);
+    }
+    ast.node mut* written = ck->query.decl == ck->declaration ? ck->query.written : null;
+    v->items[v->len] = length_check{n, ck->declaration, written, source, -1};
+    v->len += 1;
+}
+
+// A provisional length must not supply a constant to a later use after
+// its operand fails. A field, member or parameter also fails its owner.
+fn fail_length(checker mut* ck, length_check item) ast.sym* {
+    types.node* bad = types.type_error(&ck->types);
+    if (item.use != null) {
+        item.use->ty = bad;
+        item.use->ann &= ~ANN_CONST;
+    }
+    if (item.written != null) {
+        item.written->ty = bad;
+    }
+    return fail_declaration(ck, item.decl);
+}
+
+fn fail_declaration(checker mut* ck, ast.node mut* d) ast.sym* {
+    if (d == null || d->sym == null) {
+        return null;
+    }
+    types.node* bad = types.type_error(&ck->types);
+    sym_fail(ck, d->sym);
+    d->ty = bad;
+    if (d->kind == ast.ast_kind.k_var_decl && d->b != null) {
+        d->b->ty = bad;
+        d->b->ann &= ~ANN_CONST;
+        d->sym->zero_header = false;
+    }
+    if (d->kind == ast.ast_kind.k_enum_member || d->kind == ast.ast_kind.k_field_decl
+        || d->kind == ast.ast_kind.k_param) {
+        d->ann &= ~ANN_CONST;
+        sym_fail(ck, d->sym->owner);
+        d->sym->owner->node->ty = bad;
+        return d->sym->owner;
+    }
+    return d->sym;
+}
+
+// Link only the new dependencies. A source can fail before or after
+// a use. Each edge starts on the work list or in one reverse list.
+// Remove the reverse list once, even if a cycle reaches its source again.
+fn propagate_length_errors(checker mut* ck, strmap.str_map mut* heads,
+                           u64 first, i64 mut work) void {
+    for (u64 mut i = first; i < ck->pending.len; i++) {
+        length_check mut* item = &ck->pending.items[i];
+        ast.sym* source = item->source;
+        if (source == null) {
+            continue;
+        }
+        if (source->error) {
+            item->next = work;
+            work = cast(i, i64);
+        } else {
+            strmap.get(heads, source->name, &item->next);
+            strmap.put(heads, source->name, cast(i, i64));
+        }
+    }
+    while (work >= 0) {
+        length_check item = ck->pending.items[cast(work, u64)];
+        work = item.next;
+        ast.sym* failed = fail_length(ck, item);
+        i64 mut edge = -1;
+        if (failed == null || !strmap.get(heads, failed->name, &edge)) {
+            continue;
+        }
+        strmap.remove(heads, failed->name);
+        while (edge >= 0) {
+            length_check mut* use = &ck->pending.items[cast(edge, u64)];
+            i64 next = use->next;
+            use->next = work;
+            work = edge;
+            edge = next;
+        }
+    }
+}
+
+// To follow a selection through a written type, count the levels
+// between the use and the base. An index and a dereference each take
+// one level. No array bound, initializer or layout is needed here.
+struct projection {
+    types.node* ty;
+    u64 levels;
+}
+
+// Collect names in the whole operand before any pending check.
+// Only the operator decides which storage it reads. A cached type
+// already has dependencies for its written extents.
+fn deferred_names(checker mut* ck, ast.node* n, bool stored) projection {
+    if (n == null || (n->kind == ast.ast_kind.k_type_name && n->a != null)) {
+        return projection{};
+    }
+    if (n->kind == ast.ast_kind.k_type && n->ty != null) {
+        return projection{n->ty, 0};
+    }
+    if (n->kind == ast.ast_kind.k_ident || n->kind == ast.ast_kind.k_type_name) {
+        ast.sym* s = sym_of_binding(ck, lookup(ck, n->name));
+        if (stored || n->kind == ast.ast_kind.k_ident) {
+            record_dependency(ck, null, s);
+        }
+        return projection{s == null ? null : s->ty, 0};
+    }
+    bool signature = n->kind == ast.ast_kind.k_type_fn;
+    bool base = !signature && stored && suffixes_store_base(n);
+    projection mut p = deferred_names(ck, n->a, base);
+    projection left = deferred_names(ck, n->b, true);
+    projection right = deferred_names(ck, n->c, true);
+    for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+        deferred_names(ck, ast.ast_child(n, i), !signature);
+    }
+    if (n->kind == ast.ast_kind.k_type) {
+        p.levels += ast.ast_len(n);
+        return p;
+    }
+    if (n->kind == ast.ast_kind.k_cast) {
+        cast_storage(ck, p.ty);
+        cast_storage(ck, left.ty);
+        return left;
+    }
+    if (n->kind == ast.ast_kind.k_ternary) {
+        return left.ty == null ? right : left;
+    }
+    if (check_poisoned(p.ty)) {
+        return projection{};
+    }
+    if (n->kind == ast.ast_kind.k_span || n->kind == ast.ast_kind.k_array_lit
+        || n->kind == ast.ast_kind.k_struct_lit) {
+        return p;
+    }
+    bool unary = n->kind == ast.ast_kind.k_unary;
+    if (n->kind == ast.ast_kind.k_new || (unary && op_of(n->op) == lexer.tok_kind.amp)) {
+        p.levels += 1;
+        return p;
+    }
+    if (n->kind == ast.ast_kind.k_call && p.levels == 0 && p.ty->kind == types.type_kind.k_fn) {
+        call_storage(ck, p.ty);
+        return projection{p.ty->elem, 0};
+    }
+    bool arrow = n->kind == ast.ast_kind.k_arrow;
+    if (arrow || n->kind == ast.ast_kind.k_index
+        || (unary && op_of(n->op) == lexer.tok_kind.star)) {
+        if (p.levels != 0) {
+            p.levels -= 1;
+        } else if (p.ty->kind == types.type_kind.k_ptr || p.ty->kind == types.type_kind.k_array
+            || p.ty->kind == types.type_kind.k_span) {
+            p.ty = p.ty->elem;
+        } else {
+            return projection{};
+        }
+        if (p.levels == 0) {
+            stored_type(ck, p.ty, null);
+        }
+        if (!arrow) {
+            return p;
+        }
+    }
+    if ((!arrow && n->kind != ast.ast_kind.k_field) || p.levels != 0
+        || p.ty->kind != types.type_kind.k_struct) {
+        return projection{};
+    }
+    ast.sym* record = nominal_sym(ck, p.ty);
+    record_dependency(ck, null, record);
+    ast.node* field = record == null ? null : struct_field(record, n->name);
+    return projection{field == null ? null : field->ty, 0};
+}
+
+// Resolve the operand once, with its original module scope and complete
+// layouts. The length already has the type and value that its context gave it.
+fn check_pending(checker mut* ck) void {
+    strmap.str_map mut heads = strmap.create();
+    defer del(heads.entries);
+    check_lengths(ck, &heads);
+}
+
+fn check_lengths(checker mut* ck, strmap.str_map mut* heads) void {
+    u64 end = ck->pending.len;
+    for (u64 mut i = 0; i < end; i++) {
+        length_check item = ck->pending.items[i];
+        if (item.source == null) {
+            ck->declaration = item.decl;
+            ck->query = type_query{item.decl, item.written};
+            deferred_names(ck, item.use->a, true);
+        }
+    }
+    ck->declaration = null;
+    ck->query = type_query{};
+    propagate_length_errors(ck, heads, 0, -1);
+    ck->checking_lengths = true;
+    for (u64 mut i = 0; i < ck->pending.len; i++) {
+        length_check item = ck->pending.items[i];
+        if (item.source != null) {
+            continue;
+        }
+        ast.node* n = item.use;
+        if (n->kind != ast.ast_kind.k_field && n->kind != ast.ast_kind.k_arrow) {
+            panic("check.check_pending: unexpected operator");
+        }
+        ck->declaration = item.decl;
+        ck->query = type_query{item.decl, item.written};
+        u64 before = ck->errors;
+        u64 first = ck->pending.len;
+        expr mut op = expr{};
+        bool failed = !field_operand(ck, n, &op) || ck->errors != before || ck->failed_bound;
+        ck->failed_bound = false;
+        ck->declaration = null;
+        ck->query = type_query{};
+        // A later operand must see this failure through earlier reads.
+        propagate_length_errors(ck, heads, first, failed ? cast(i, i64) : -1);
+    }
+    ck->checking_lengths = false;
+    ck->pending.len = 0;
+}
+
 // `e.f`, `p->f` and the qualified forms.
 fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void {
     if (!arrow) {
@@ -3107,6 +3628,9 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
         }
         if (q != null && q->kind == ast.sym_kind.s_enum) {
             resolve_sym(ck, q);
+            if (q->error) {
+                return;
+            }
             ast.node* m = enum_member(q, n->name);
             if (m == null) {
                 check_msg_begin(ck);
@@ -3117,6 +3641,7 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
                 check_msg_end(ck, n->name_loc);
                 return;
             }
+            record_dependency(ck, n, q);
             n->sym = m->sym;
             out->sym = m->sym;
             out->ty = q->ty;
@@ -3132,12 +3657,27 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
             return;
         }
     }
-    expr mut op = expr{};
-    check_operand(ck, n->a, &op);
-    if (check_poisoned(op.ty)) {
-        return;
+    if (n->name == "len" && ck->resolve_depth != 0) {
+        types.node* mut projected = query_type(ck, n->a, false);
+        if (projected != null && check_poisoned(projected)) {
+            // The written type failed. Do not force its unfinished layout.
+            defer_length(ck, n, null);
+            return;
+        }
+        if (arrow && projected != null) {
+            projected = projected->kind == types.type_kind.k_ptr ? projected->elem : null;
+        }
+        if (projected != null && projected->kind == types.type_kind.k_array) {
+            defer_length(ck, n, null);
+            if (!stored_type(ck, projected, n)) {
+                return;
+            }
+            untyped(ck, n, out, consts.cv_from_u64(projected->len));
+            return;
+        }
     }
-    if (check_owning_temporary(ck, n->loc, &op, "a field of it leaves no owner")) {
+    expr mut op = expr{};
+    if (!field_operand(ck, n, &op)) {
         return;
     }
     types.node* mut t = op.ty;
@@ -3171,7 +3711,7 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
         check_msg_end(ck, n->loc);
         return;
     }
-    if (pseudo_field(ck, n, t, out)) {
+    if (!stored_type(ck, t, n) || pseudo_field(ck, n, t, out)) {
         return;
     }
     if (t->kind != types.type_kind.k_struct) {
@@ -3182,9 +3722,13 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
         check_msg_end(ck, n->name_loc);
         return;
     }
-    ast.sym* s = nominal_sym(ck, t);
-    ast.node* mut f = null;
+    ast.sym mut* s = nominal_sym_mut(ck, t);
+    ast.node mut* mut f = null;
     if (s != null) {
+        // A pointer can retain the nominal type after a field has failed.
+        if (s->error) {
+            return;
+        }
         f = struct_field(s, n->name);
     }
     if (f == null) {
@@ -3196,13 +3740,12 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
         check_msg_end(ck, n->name_loc);
         return;
     }
+    if (f->ty == null) {
+        resolve_field_type(ck, s, f);
+    }
     n->sym = f->sym;
     out->sym = f->sym;
-    if (f->sym != null) {
-        out->ty = f->sym->ty;
-    } else {
-        out->ty = types.type_error(&ck->types);
-    }
+    out->ty = f->sym->ty;
     out->lvalue = lvalue;
     out->is_mut = is_mut;
     out->empty = empty;
@@ -3210,17 +3753,32 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
 
 // ---- unary, indexing and span expressions ------------------------------------------
 
+// A field or fixed array element shares the storage of its base. A qualified
+// name can denote a global in a module that the checker has already checked.
+fn use_mut(ast.node* mut n) void {
+    while (n != null) {
+        if (n->sym != null && n->sym->mut0) {
+            n->sym->used_mut = true;
+            return;
+        }
+        if (n->kind != ast.ast_kind.k_field
+            && !(n->kind == ast.ast_kind.k_index && n->a->ty != null
+                 && n->a->ty->kind == types.type_kind.k_array)) {
+            return;
+        }
+        n = n->a;
+    }
+}
+
 fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
     expr mut a = expr{};
     if (op_of(n->op) == lexer.tok_kind.amp) {
         // `&e` requires an lvalue. It yields a borrowed pointer whose level 1
-        // matches the mutability of `e`. The checker asks for the operand address,
-        // not its value. This lets a module declaration hold its own address. The
-        // flag is saved and restored because `&` can occur anywhere.
-        bool outer_addr_only = ck->addr_only;
-        ck->addr_only = true;
+        // matches the mutability of `e`.
+        ast.node* outer = ck->address;
+        ck->address = n->a;
         check_operand(ck, n->a, &a);
-        ck->addr_only = outer_addr_only;
+        ck->address = outer;
         if (check_poisoned(a.ty)) {
             return;
         }
@@ -3236,6 +3794,9 @@ fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
             check_error(ck, n->loc, "'&' requires an lvalue");
             return;
         }
+        if (a.is_mut) {
+            use_mut(n->a);
+        }
         out->ty = types.type_ptr(&ck->types, a.ty, false, a.is_mut);
         out->init_const = a.sym != null
             && (a.sym->kind == ast.sym_kind.s_const || a.sym->kind == ast.sym_kind.s_global);
@@ -3244,6 +3805,7 @@ fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
     if (op_of(n->op) == lexer.tok_kind.star) {
         check_operand(ck, n->a, &a);
         if (check_poisoned(a.ty)) {
+            check_owning_temporary(ck, n->loc, &a, "dereferencing it leaves no owner");
             return;
         }
         if (a.ty->kind != types.type_kind.k_ptr) {
@@ -3362,6 +3924,11 @@ fn check_count(checker mut* ck, ast.node mut* n, string what, consts.cval mut* v
     }
     value_of(ck, n, &e);
     if (check_poisoned(e.ty)) {
+        // A failed declaration adds no diagnostic. The index or span can
+        // keep its element type, but the length still failed.
+        if (ck->checking_lengths) {
+            ck->failed_bound = true;
+        }
         return false;
     }
     if (!type_is_integer_prim(e.ty)) {
@@ -3387,13 +3954,94 @@ fn element_of(checker mut* ck, types.node* t) types.node* {
     return null;
 }
 
+// Folded strings already carry their length. Cache the other constant form,
+// an empty header, on each declaration when its initializer resolves.
+fn zero_header(ast.node* n) bool {
+    if (n->kind == ast.ast_kind.k_brace_init) {
+        return ast.ast_len(n) == 0;
+    }
+    ast.sym* s = n->sym;
+    return s != null && s->kind == ast.sym_kind.s_const && !s->mut0 && !s->error
+        && resolved(s->node) && !resolving(s->node) && s->zero_header;
+}
+
+// A fixed array keeps its extent across stores. A stored header can change
+// while an index or bound runs. Read at most one immutable local initializer,
+// then use the folded value or the cached length of a module constant.
+fn known_length(checker* ck, ast.node* mut base, types.node* ty, u64 mut* length) bool {
+    if (ty->kind == types.type_kind.k_array) {
+        *length = ty->len;
+        return true;
+    }
+    if (ty->kind != types.type_kind.k_span && ty->kind != types.type_kind.k_string
+        && base->kind != ast.ast_kind.k_new) {
+        return false;
+    }
+    ast.sym* local = base->sym;
+    if (local != null && local->kind == ast.sym_kind.s_local) {
+        if (local->mut0 || !local->local_init_ok) {
+            return false;
+        }
+        base = local->node->b;
+    }
+    consts.cval value = check_node_value(ck, base);
+    if (value.kind == consts.cval_kind.cv_str) {
+        *length = value.str.len;
+        return true;
+    }
+    if (zero_header(base)) {
+        *length = 0;
+        return true;
+    }
+    if (base->kind == ast.ast_kind.k_new && base->b != null) {
+        consts.cval count = check_node_value(ck, base->b);
+        return consts.cv_is_int(count) && consts.cv_to_u64(count, length);
+    }
+    return false;
+}
+
+fn bound_fits(checker mut* ck, ast.node* n, consts.cval bound, u64 length) bool {
+    u64 mut v = 0;
+    if (consts.cv_is_int(bound) && consts.cv_to_u64(bound, &v) && v > length) {
+        check_msg_begin(ck);
+        msg_str(ck, "span bound ");
+        msg_uint(ck, v);
+        msg_str(ck, " out of range for length ");
+        msg_uint(ck, length);
+        check_msg_end(ck, n->loc);
+        return false;
+    }
+    return true;
+}
+
 fn check_index(checker mut* ck, ast.node mut* n, expr mut* out) void {
     expr mut a = expr{};
     check_operand(ck, n->a, &a);
     consts.cval mut index = consts.cv_none();
     bool ok = check_count(ck, n->b, "index", &index);
-    if (check_poisoned(a.ty)) {
+    if (check_poisoned(a.ty) && !a.failed_allocation) {
         return;
+    }
+    u64 mut length = 0;
+    if (ok && consts.cv_is_int(index) && known_length(ck, n->a, a.ty, &length)) {
+        u64 mut i = 0;
+        if (!consts.cv_to_u64(index, &i) || i >= length) {
+            check_msg_begin(ck);
+            msg_str(ck, "index ");
+            msg_value(ck, index);
+            msg_str(ck, " out of range for ");
+            if (a.ty->kind == types.type_kind.k_array) {
+                check_msg_type(ck, a.ty);
+            } else {
+                msg_str(ck, "length ");
+                msg_uint(ck, length);
+            }
+            check_msg_end(ck, n->loc);
+            // A second index in a length query still needs the element type.
+            if (!ck->checking_lengths) {
+                return;
+            }
+        }
     }
     if (check_owning_temporary(ck, n->loc, &a, "indexing it leaves no owner")) {
         return;
@@ -3410,20 +4058,8 @@ fn check_index(checker mut* ck, ast.node mut* n, expr mut* out) void {
         check_msg_end(ck, n->loc);
         return;
     }
-    if (!ok) {
+    if (!ok && !ck->checking_lengths) {
         return;
-    }
-    if (a.ty->kind == types.type_kind.k_array && consts.cv_is_int(index)) {
-        u64 mut i = 0;
-        if (!consts.cv_to_u64(index, &i) || i >= a.ty->len) {
-            check_msg_begin(ck);
-            msg_str(ck, "index ");
-            msg_value(ck, index);
-            msg_str(ck, " out of range for ");
-            check_msg_type(ck, a.ty);
-            check_msg_end(ck, n->loc);
-            return;
-        }
     }
     out->ty = elem;
     // indexing an rvalue array yields a copy
@@ -3445,15 +4081,26 @@ fn check_index(checker mut* ck, ast.node mut* n, expr mut* out) void {
 fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
     expr mut a = expr{};
     check_operand(ck, n->a, &a);
-    bool mut ok = true;
-    consts.cval mut bound = consts.cv_none();
-    if (n->b != null && !check_count(ck, n->b, "span bound", &bound)) {
-        ok = false;
+    consts.cval mut lo = consts.cv_none();
+    consts.cval mut hi = consts.cv_none();
+    bool lo_ok = n->b == null || check_count(ck, n->b, "span bound", &lo);
+    bool hi_ok = n->c == null || check_count(ck, n->c, "span bound", &hi);
+    if (check_poisoned(a.ty) && !a.failed_allocation) {
+        return;
     }
-    if (n->c != null && !check_count(ck, n->c, "span bound", &bound)) {
-        ok = false;
+    u64 mut length = 0;
+    bool mut ok = lo_ok && hi_ok;
+    if (known_length(ck, n->a, a.ty, &length)) {
+        bool lower = lo_ok && bound_fits(ck, n->b, lo, length);
+        bool upper = hi_ok && bound_fits(ck, n->c, hi, length);
+        ok = lower && upper;
+        if (ok && consts.cv_is_int(lo) && consts.cv_is_int(hi) && lo.mag > hi.mag) {
+            check_error(ck, n->loc, "lower span bound exceeds upper bound");
+            ok = false;
+        }
     }
-    if (check_poisoned(a.ty) || !ok) {
+    // Independent indices and ownership checks still need the span type.
+    if (!ok && !ck->checking_lengths) {
         return;
     }
     if (check_owning_temporary(ck, n->loc, &a, "a span of it leaves no owner")) {
@@ -3496,6 +4143,9 @@ fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
     bool mut is_mut = a.ty->is_mut;
     if (a.ty->kind == types.type_kind.k_array) {
         is_mut = a.is_mut;
+        if (is_mut) {
+            use_mut(n->a);
+        }
     }
     out->ty = types.type_span(&ck->types, elem, false, is_mut);
 }
@@ -3534,10 +4184,11 @@ fn common_divisor(u64 a, u64 b) u64 {
     return x;
 }
 
-// Whether the struct behind the fixed arrays of `t` has a layout, or `t` is no struct.
-fn has_layout(types.node* t) bool {
-    types.node* s = struct_of(t);
-    return s == null || types.type_layout_state(s) == types.layout_state.l_resolved;
+// A cast can read a pointee size only if the element layout and the total
+// array size are valid. A reference can postpone the array size diagnostic.
+fn has_layout(checker mut* ck, types.node* t) bool {
+    return stored_type(ck, t, null) && types.type_layout_pending(t) == null
+        && (t->kind != types.type_kind.k_array || types.type_size_fits(t));
 }
 
 // The field or the element of `p` that holds the byte `pos`, or no part. A reference and a scalar
@@ -3631,7 +4282,7 @@ u8 MARK_SOME = 3;
 
 // Frees a memo that the caller moves in: the map, the pool of its keys, the text, then the two
 // stacks of the walk of the marks.
-fn memo_drop(place_memo mut m) void {
+fn memo_drop(place_memo m) void {
     strmap.drop(move(m.held));
     containers.pool_drop(move(m.keys));
     strbuf.drop(move(m.text));
@@ -4090,7 +4741,7 @@ fn check_pointer_places(checker mut* ck, ast.node* n, types.node* src, types.nod
         }
         // A struct in error has reported. A layout waits only in a module-level initializer, and
         // D4.6 makes no pointer cast a constant, so that initializer is an error already.
-        if ((sp != null && !has_layout(sp)) || (dp != null && !has_layout(dp))) {
+        if ((sp != null && !has_layout(ck, sp)) || (dp != null && !has_layout(ck, dp))) {
             return false;
         }
         if (d->is_mut) {
@@ -4158,7 +4809,7 @@ fn check_view_places(checker mut* ck, ast.node* n, types.node* src, types.node* 
     if (types.has_target_level(src)) {
         sp = src->elem;
     }
-    if (!has_layout(dp) || (sp != null && !has_layout(sp))) {
+    if (!has_layout(ck, dp) || (sp != null && !has_layout(ck, sp))) {
         return false;
     }
     place_memo mut* own m = memo_make(true);
@@ -4186,7 +4837,7 @@ fn check_pointee_growth(checker mut* ck, ast.node* n, types.node* src, types.nod
     if (src->kind != types.type_kind.k_ptr || dst->kind != types.type_kind.k_ptr) {
         return false;
     }
-    if (!has_layout(src->elem) || !has_layout(dst->elem)) {
+    if (!has_layout(ck, src->elem) || !has_layout(ck, dst->elem)) {
         return false;
     }
     u64 from_size = types.type_sizeof(src->elem);
@@ -4228,13 +4879,13 @@ fn check_cast(checker mut* ck, ast.node mut* n, expr mut* out) void {
     check_expr(ck, n->a, &a);
     if (a.value.kind == consts.cval_kind.cv_null) {
         check_error(ck, n->a->loc, "'null' is not a cast operand");
-        check_type(ck, n->b, type_pos.pos_cast);
+        operand_type(ck, n->b, type_pos.pos_cast);
         return;
     }
     // a `cast` is not a context
     value_of(ck, n->a, &a);
-    written_type target = check_type(ck, n->b, type_pos.pos_cast);
-    if (check_poisoned(a.ty) || check_poisoned(target.ty)) {
+    written_type target = operand_type(ck, n->b, type_pos.pos_cast);
+    if (!cast_storage(ck, a.ty) || !cast_storage(ck, target.ty)) {
         return;
     }
     if (!check_layout(ck, target.ty) || !check_size_fits(ck, n->loc, target.ty)) {
@@ -4340,18 +4991,20 @@ fn check_sizeof(checker mut* ck, ast.node mut* n, expr mut* out) void {
         check_error(ck, n->loc, "'sizeof' needs a sized type, not void");
         return;
     }
-    if (!check_layout(ck, t.ty) || !check_size_fits(ck, n->loc, t.ty)) {
+    if (!check_layout_at(ck, t.ty, n) || !check_size_fits(ck, n->loc, t.ty)) {
         return;
     }
     untyped(ck, n, out, consts.cv_from_u64(types.type_sizeof(t.ty)));
 }
 
 fn check_new(checker mut* ck, ast.node mut* n, expr mut* out) void {
-    written_type t = check_type(ck, n->a, type_pos.pos_alloc);
+    written_type t = operand_type(ck, n->a, type_pos.pos_alloc);
     consts.cval mut count = consts.cv_none();
     bool counted = n->b != null;
     bool ok = !counted || check_count(ck, n->b, "count", &count);
     if (check_poisoned(t.ty) || !ok) {
+        // Losing an extent does not remove the ownership of the temporary.
+        out->failed_allocation = ok && resolved(n->a);
         return;
     }
     if (t.ty->kind == types.type_kind.k_void) {
@@ -4568,7 +5221,7 @@ fn check_del(checker mut* ck, ast.node mut* n, ast.sym* s) void {
     if (count == 2) {
         check_drop(ck, n, &e, &d);
     } else if (is_span_of_owners(e.ty)) {
-        push_call(&ck->span_dels, n);
+        push_node(&ck->span_dels, n);
     }
 }
 
@@ -4622,7 +5275,7 @@ fn check_drop(checker mut* ck, ast.node mut* n, expr* e, expr* d) void {
         check_msg_end(ck, dn->loc);
         return;
     }
-    push_call(&ck->drains, n);
+    push_node(&ck->drains, n);
 }
 
 // `regrow(s, n)` (D12.2). `s` has a type `T mut@ own`, and an lvalue takes `move` as each owner
@@ -4806,6 +5459,7 @@ fn check_call(checker mut* ck, ast.node mut* n, expr mut* out) void {
     // a `.ptr` stands as each argument of an `extern fn`, in the variable tail too (D3.5)
     bool is_extern = named != null && named->kind == ast.sym_kind.s_extern_fn;
     bool ptr_legal = known && is_extern;
+    bool mut valid = known && call_storage(ck, f.ty);
     ast.node* outer_ptr = ck->ptr_ok;
     u64 mut i = 0;
     while (i < ast.ast_len(n)) {
@@ -4814,8 +5468,13 @@ fn check_call(checker mut* ck, ast.node mut* n, expr mut* out) void {
         if (ptr_legal) {
             ck->ptr_ok = ptr_node(ast.ast_child(n, i));
         }
+        u64 before = ck->errors;
         if (known && i < f.ty->params.len) {
-            check_expr_as(ck, ast_child_mut(n, i), f.ty->params[i], "the argument", &arg);
+            ast.node mut* value = ast_child_mut(n, i);
+            check_expr(ck, value, &arg);
+            if (valid || stored_type(ck, f.ty->params[i], null)) {
+                convert(ck, value, &arg, f.ty->params[i], "the argument");
+            }
         } else {
             check_expr_default(ck, ast_child_mut(n, i), &arg);
             if (known && !check_poisoned(arg.ty) && !c_tail_legal(arg.ty)) {
@@ -4826,10 +5485,16 @@ fn check_call(checker mut* ck, ast.node mut* n, expr mut* out) void {
                 check_msg_end(ck, ast.ast_child(n, i)->loc);
             }
         }
+        // An earlier failure can give the argument an error type with
+        // no new diagnostic. For a local error, keep the result type
+        // for independent checks, such as a cast around the call.
+        if (check_poisoned(arg.ty) && ck->errors == before) {
+            valid = false;
+        }
         ck->ptr_ok = outer_ptr;
         i += 1;
     }
-    if (!known) {
+    if (!valid) {
         return;
     }
     out->ty = f.ty->elem;
@@ -5020,18 +5685,31 @@ fn check_initializer(checker mut* ck, ast.node mut* n, types.node* target, strin
     check_expr_as(ck, n, target, what, out);
 }
 
+// A failed extent gives no count or target for a conversion. The
+// expressions in the initializer can still have independent errors.
+fn check_literal_inputs(checker mut* ck, ast.node mut* n) void {
+    if (n->kind == ast.ast_kind.k_brace_init) {
+        for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+            check_literal_inputs(ck, ast_child_mut(n, i));
+        }
+    } else if (n->kind == ast.ast_kind.k_designator) {
+        check_literal_inputs(ck, n->a);
+    } else {
+        expr mut ignored = expr{};
+        check_expr(ck, n, &ignored);
+    }
+}
+
 // `point{1, 2}` and `i32[3]{1, 2, 3}`: a literal is an rvalue whose type its
 // own name gives.
 fn check_literal(checker mut* ck, ast.node mut* n, expr mut* out, bool array) void {
-    written_type mut t = written_type{};
-    if (array) {
-        t = check_type(ck, n->a, type_pos.pos_binding);
-    } else {
-        t = type_result(base_type(ck, n->a, false, true), false);
-    }
+    written_type t = operand_type(ck, n->a, type_pos.pos_binding);
     if (check_poisoned(t.ty)) {
         expr mut ignored = expr{};
         check_brace(ck, n->b, t.ty, &ignored);
+        if (resolved(n->a)) {
+            check_literal_inputs(ck, n->b);
+        }
         return;
     }
     bool mut wrong = t.ty->kind != types.type_kind.k_struct;
@@ -5266,6 +5944,11 @@ fn check_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
     default:
         panic("check.check_expr: not an expression");
     }
+    // A pointer or an indirect call can still give the old type after a
+    // field or enum member fails. Do not use that type in another check.
+    if (!stored_type(ck, out->ty, n)) {
+        expr_clear(ck, out);
+    }
     n->ty = out->ty;
     if (out->untyped) {
         n->ann |= ANN_UNTYPED;
@@ -5298,23 +5981,34 @@ fn resolved(ast.node* n) bool {
     return n != null && (n->ann & ANN_RESOLVED) != 0;
 }
 
+enum need {
+    declared_type,
+    address,
+    value,
+}
+
 fn resolve_sym(checker mut* ck, ast.sym mut* s) void {
-    if (s == null || s->node == null || resolved(s->node)) {
+    resolve_needed(ck, s, need.value);
+}
+
+fn resolve_needed(checker mut* ck, ast.sym mut* s, need request) void {
+    if (s == null || s->node == null) {
         return;
     }
-    if (resolving(s->node)) {
+    ast.node* d = ck->declaration;
+    bool self_enum = ck->checking_lengths && s->kind == ast.sym_kind.s_enum && !s->error
+        && d != null && d->kind == ast.ast_kind.k_enum_member && d->sym->owner == s;
+    if (resolved(s->node) && !self_enum) {
+        return;
+    }
+    if (s->ty != null && (request == need.declared_type
+        || (request == need.address && resolving(s->node)))
+        && (s->kind == ast.sym_kind.s_const || s->kind == ast.sym_kind.s_global)) {
+        return;
+    }
+    if (resolving(s->node) || self_enum) {
         // only value containment is a cycle
         if (s->kind == ast.sym_kind.s_struct) {
-            return;
-        }
-        if (ck->addr_only
-            && (s->kind == ast.sym_kind.s_const || s->kind == ast.sym_kind.s_global)
-            && s->ty != null) {
-            // `&N` inside N's initializer does not close a cycle. It asks only
-            // for an address. Any module, including this one, can take the
-            // address of a module declaration. resolve_var writes the type before
-            // checking the initializer, so all required data is available. The
-            // value stays cv_none because an address is not a constant value.
             return;
         }
         // An enum member value cannot depend on itself either.
@@ -5328,7 +6022,10 @@ fn resolve_sym(checker mut* ck, ast.sym mut* s) void {
         return;
     }
     ast.node mut* n = s->node;
+    bool mut complete = true;
     n->ann |= ANN_RESOLVING;
+    ast.node mut* outer = ck->declaration;
+    ck->declaration = n;
     ck->resolve_depth += 1;
     switch (s->kind) {
     case ast.sym_kind.s_struct:
@@ -5338,13 +6035,16 @@ fn resolve_sym(checker mut* ck, ast.sym mut* s) void {
     case ast.sym_kind.s_fn, ast.sym_kind.s_extern_fn:
         resolve_fn(ck, s);
     case ast.sym_kind.s_const, ast.sym_kind.s_global:
-        resolve_var(ck, s);
+        complete = resolve_var(ck, s, request);
     default:
         // a field, a local, a parameter and a builtin are complete
     }
     ck->resolve_depth -= 1;
+    ck->declaration = outer;
     n->ann &= ~ANN_RESOLVING;
-    n->ann |= ANN_RESOLVED;
+    if (complete) {
+        n->ann |= ANN_RESOLVED;
+    }
     n->ty = s->ty;
     n->sym = s;
     if (ck->resolve_depth == 0) {
@@ -5352,10 +6052,40 @@ fn resolve_sym(checker mut* ck, ast.sym mut* s) void {
     }
 }
 
+// A query can read a function result before its field type. A size
+// error in the result must already have a field and an owner to fail.
+fn declare_field(checker mut* ck, ast.sym mut* s, ast.node mut* f) void {
+    if (f->sym == null) {
+        f->sym = check_sym_new(ck, ast.sym_kind.s_field, f->name, f, s);
+    }
+}
+
+// A query needs only the selected field. Another field can use the result
+// in its written extent. The layout pass checks size and offsets in field order.
+fn resolve_field_type(checker mut* ck, ast.sym mut* s, ast.node mut* f) types.node* {
+    declare_field(ck, s, f);
+    if (f->sym->ty == null && !resolving(f)) {
+        f->ann |= ANN_RESOLVING;
+        ast.node mut* outer = ck->declaration;
+        ck->declaration = f;
+        written_type ft = check_type_at(ck, f->a, type_pos.pos_field, false);
+        ck->declaration = outer;
+        f->ann &= ~ANN_RESOLVING;
+        if (!f->sym->error) {
+            f->sym->ty = ft.ty;
+        }
+    } else if (f->sym->ty == null) {
+        check_error(ck, f->name_loc, "the field type depends on itself");
+        sym_fail(ck, f->sym);
+    }
+    f->ty = f->sym->ty;
+    return f->ty;
+}
+
 fn resolve_struct(checker mut* ck, ast.sym mut* s) void {
     ast.node mut* decl = s->node;
     // a field that fails poisons the type; still close the layout
-    types.node* record = s->ty;
+    types.node* record = s->error ? s->nominal : s->ty;
     if (!types.type_layout_begin(record)) {
         panic("check.resolve_struct: a struct laid out twice");
     }
@@ -5363,7 +6093,7 @@ fn resolve_struct(checker mut* ck, ast.sym mut* s) void {
     u64[MAX_MEMBERS] mut offsets = {};
     string[MAX_MEMBERS] mut names = {};
     u64 mut n = 0;
-    bool mut ok = true;
+    bool mut ok = !s->error;
     u64 mut i = 0;
     while (i < ast.ast_len(decl)) {
         ast.node mut* f = ast_child_mut(decl, i);
@@ -5376,22 +6106,21 @@ fn resolve_struct(checker mut* ck, ast.sym mut* s) void {
             ok = false;
             break;
         }
-        written_type ft = check_type(ck, f->a, type_pos.pos_field);
-        ast.sym mut* fs = check_sym_new(ck, ast.sym_kind.s_field, f->name, f, s);
-        fs->ty = ft.ty;
-        f->sym = fs;
-        f->ty = ft.ty;
-        if (check_poisoned(ft.ty) || !check_layout(ck, ft.ty)
-            || !check_size_fits(ck, f->loc, ft.ty)) {
-            sym_fail(ck, fs);
+        types.node* ft = resolve_field_type(ck, s, f);
+        ck->declaration = f;
+        bool valid = check_layout(ck, ft) && check_size_fits(ck, f->loc, ft);
+        ck->declaration = decl;
+        if (!valid) {
+            sym_fail(ck, f->sym);
             ok = false;
             continue;
         }
-        fields[n] = ft.ty;
+        fields[n] = ft;
         names[n] = f->name;
         n += 1;
     }
-    if (!ok || n == 0) {
+    // A nested size query can fail this layout while resolving a field.
+    if (!ok || n == 0 || types.type_layout_state(record) == types.layout_state.l_error) {
         // the parser reports a body with no field, so these failed
         if (types.type_layout_state(record) != types.layout_state.l_error) {
             types.type_layout_fail(record);
@@ -5449,7 +6178,9 @@ fn resolve_enum(checker mut* ck, ast.sym mut* s) void {
         if (m->a != null) {
             // a value may not refer to the enum itself
             expr mut e = expr{};
+            ck->declaration = m;
             check_expr_default(ck, m->a, &e);
+            ck->declaration = decl;
             if (consts.cv_is_float(e.value)) {
                 // an enum is an i32, which is the rule it broke
                 check_error(ck, m->a->loc, "an enum value is an integer constant, not a float");
@@ -5779,9 +6510,9 @@ fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
         sym_fail(ck, s);
         return;
     }
-    written_type ret = check_type(ck, decl->a, type_pos.pos_return);
-    bool mut ok = !check_poisoned(ret.ty) && check_layout(ck, ret.ty)
-        && check_size_fits(ck, decl->a->loc, ret.ty);
+    types.node* ret = function_result(ck, decl->a);
+    bool mut ok = !check_poisoned(ret) && check_layout(ck, ret)
+        && check_size_fits(ck, decl->a->loc, ret);
     types.node*[MAX_MEMBERS] mut params = {};
     u64 mut n = 0;
     u64 mut i = 0;
@@ -5796,14 +6527,16 @@ fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
             ok = false;
             break;
         }
+        ck->declaration = p;
         written_type pt = check_type(ck, p->a, type_pos.pos_binding);
         ast.sym mut* ps = check_sym_new(ck, ast.sym_kind.s_param, p->name, p, s);
         ps->ty = pt.ty;
         ps->mut0 = pt.mut0;
         p->sym = ps;
         p->ty = pt.ty;
-        if (check_poisoned(pt.ty) || !check_layout(ck, pt.ty)
-            || !check_size_fits(ck, p->loc, pt.ty)) {
+        bool valid = check_layout(ck, pt.ty) && check_size_fits(ck, p->loc, pt.ty);
+        ck->declaration = decl;
+        if (!valid) {
             sym_fail(ck, ps);
             ok = false;
             continue;
@@ -5826,10 +6559,10 @@ fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
         params[n] = pt.ty;
         n += 1;
     }
-    if (ok && is_extern && !extern_legal(ret.ty)) {
+    if (ok && is_extern && !extern_legal(ret)) {
         check_msg_begin(ck);
         msg_str(ck, "extern signature cannot use type '");
-        check_msg_type(ck, ret.ty);
+        check_msg_type(ck, ret);
         msg_str(ck, "'");
         check_msg_end(ck, decl->a->loc);
         ok = false;
@@ -5838,7 +6571,7 @@ fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
         sym_fail(ck, s);
         return;
     }
-    s->ty = types.type_fn(&ck->types, ret.ty, params[0..n], is_noreturn(decl->a));
+    s->ty = types.type_fn(&ck->types, ret, params[0..n], is_noreturn(decl->a));
     if (is_extern && !ck->defer_externs && !check_extern_agreement(ck, decl, s)) {
         // no one signature, so the symbol is poisoned
         sym_fail(ck, s);
@@ -5869,9 +6602,11 @@ fn check_externs(checker mut* ck, modules.module* m) bool {
     return ok;
 }
 
-fn resolve_var(checker mut* ck, ast.sym mut* s) void {
+fn resolve_var_type(checker mut* ck, ast.sym mut* s) void {
     ast.node mut* decl = s->node;
-    written_type t = check_type(ck, decl->a, type_pos.pos_binding);
+    // Publish the declared type before layout. A field extent can use
+    // a fixed length of this variable.
+    written_type t = check_type_at(ck, decl->a, type_pos.pos_binding, false);
     s->ty = t.ty;
     s->mut0 = t.mut0;
     if (t.mut0) {
@@ -5879,8 +6614,7 @@ fn resolve_var(checker mut* ck, ast.sym mut* s) void {
     } else {
         s->kind = ast.sym_kind.s_const;
     }
-    if (check_poisoned(t.ty) || !check_layout(ck, t.ty)
-        || !check_size_fits(ck, decl->loc, t.ty)) {
+    if (check_poisoned(t.ty)) {
         sym_fail(ck, s);
         return;
     }
@@ -5894,17 +6628,48 @@ fn resolve_var(checker mut* ck, ast.sym mut* s) void {
         sym_fail(ck, s);
         return;
     }
+}
+
+// False leaves the type available. The next value use or the declaration
+// pass finishes the initializer after the query has its result.
+fn resolve_var(checker mut* ck, ast.sym mut* s, need request) bool {
+    if (s->ty == null) {
+        resolve_var_type(ck, s);
+    }
+    if (s->error) {
+        return true;
+    }
+    if (request == need.declared_type) {
+        return false;
+    }
+    ast.node mut* decl = s->node;
+    // The address and the initializer share one size check. It can wait
+    // for the layout of a struct behind a reference.
+    if (!resolved(decl->a)) {
+        if (!check_layout(ck, s->ty) || !check_size_fits(ck, decl->loc, s->ty)) {
+            sym_fail(ck, s);
+            return true;
+        }
+        decl->a->ann |= ANN_RESOLVED;
+    }
+    if (request == need.address) {
+        return false;
+    }
     expr mut e = expr{};
-    check_initializer(ck, decl->b, t.ty, "the initializer", &e);
+    check_initializer(ck, decl->b, s->ty, "the initializer", &e);
     if (check_poisoned(e.ty)) {
         sym_fail(ck, s);
-        return;
+        return true;
     }
     if (!e.init_const) {
         // no calls and no reads of `mut` globals
         check_error(ck, decl->b->loc, "a module-level initializer must be a constant expression");
         sym_fail(ck, s);
+    } else if (!s->error && !s->mut0 && (s->ty->kind == types.type_kind.k_span
+                                        || s->ty->kind == types.type_kind.k_string)) {
+        s->zero_header = zero_header(decl->b);
     }
+    return true;
 }
 
 // ---- modules -----------------------------------------------------------------------
@@ -6166,6 +6931,7 @@ fn collect_declaration(checker mut* ck, ast.node mut* decl, ast.sym mut* owner) 
     } else if (kind == ast.sym_kind.s_enum) {
         s->ty = types.type_enum(&ck->types, current->name, handle);
     }
+    s->nominal = s->ty;
 }
 
 fn collect_declarations(checker mut* ck, ast.node mut* list, ast.sym mut* owner) void {
@@ -6256,6 +7022,7 @@ fn check_module_decls(checker mut* ck, modules.module* m) void {
     collect_module(ck, m);
     check_symbol_imports(ck, m);
     resolve_declarations(ck, m->ast);
+    check_pending(ck);
 }
 
 // The rule the whole module has to be checked for, and the end of the pass

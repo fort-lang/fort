@@ -233,10 +233,24 @@ fn write_shape(strbuf.str_buf mut* b, u64 index) void {
     strbuf.append(b, "fn ");
     append_name(b, SHAPE_PREFIX, index);
     strbuf.append(b, "() void {\n");
-    indent(b, 1);
-    strbuf.append(b, "i32 mut* own mut x = new(i32);\n");
-    indent(b, 1);
-    strbuf.append(b, "i32 mut* own mut y = null;\n");
+    strbuf.str_buf mut body = strbuf.create();
+    defer del(body.data);
+    write_shape_body(&body, index);
+    string text = strbuf.view(&body);
+    strbuf.append(b, "    i32 mut* own ");
+    if (str.find(text, "&x") >= 0 || str.find(text, "x = ") >= 0) {
+        strbuf.append(b, "mut ");
+    }
+    strbuf.append(b, "x = new(i32);\n    i32 mut* own ");
+    if (str.find(text, "y = ") >= 0) {
+        strbuf.append(b, "mut ");
+    }
+    strbuf.append(b, "y = null;\n");
+    strbuf.append(b, text);
+    strbuf.append(b, "    del(x);\n    del(y);\n}\n");
+}
+
+fn write_shape_body(strbuf.str_buf mut* b, u64 index) void {
     if (index < chain_shapes()) {
         write_chain(b, index);
     } else {
@@ -264,11 +278,7 @@ fn write_shape(strbuf.str_buf mut* b, u64 index) void {
         }
         strbuf.push(b, '\n');
     }
-    indent(b, 1);
-    strbuf.append(b, "del(x);\n");
-    indent(b, 1);
-    strbuf.append(b, "del(y);\n");
-    strbuf.append(b, "}\n");
+
 }
 
 // ---- the seeded family -------------------------------------------------------------------------
@@ -484,13 +494,95 @@ fn append_renamed(strbuf.str_buf mut* b, string line, u64 variant) void {
     }
 }
 
-/// Appends the hand case `lines` itself, each line in its place, with the number 0 in the name of
-/// each function. So line `n` of the batch is line `n` of the case, and the entry is `main_0`.
-fn write_case(strbuf.str_buf mut* b, string@ lines) void {
+// A seeded statement can add or remove the only write to a local. The
+// templates use a simple name, fields and array elements for a destination.
+// A store through a pointer or span does not write the local.
+fn writes_local(string line, string name, bool span) bool {
+    for (u64 mut i = 0; i + name.len <= line.len; i++) {
+        if (line[i..i + name.len] != name || (i > 0 && is_word(line[i - 1]))) {
+            continue;
+        }
+        u64 mut end = i + name.len;
+        if (end < line.len && is_word(line[end])) {
+            continue;
+        }
+        if (i > 0 && line[i - 1] == '&') {
+            return true;
+        }
+        if (i > 0 && (line[i - 1] == '*' || line[i - 1] == '.')) {
+            continue;
+        }
+        while (end < line.len && (line[end] == '.' || (line[end] == '[' && !span))) {
+            if (line[end] == '[') {
+                i64 close = str.index_of(line[end..], ']');
+                if (close < 0) {
+                    break;
+                }
+                if (str.find(line[end..end + cast(close, u64)], "..") >= 0) {
+                    return true;
+                }
+                end += cast(close, u64) + 1;
+            } else {
+                end += 1;
+                while (end < line.len && is_word(line[end])) {
+                    end += 1;
+                }
+            }
+        }
+        string rest = line[end..];
+        if (str.starts_with(rest, " = ") || str.starts_with(rest, " += ")
+            || str.starts_with(rest, "++")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Return the offset of a marker to omit from the declaration, or NONE.
+// Each template puts one declaration on a line. A loop declares its counter
+// and increments it on the same line. The functions do not shadow locals.
+fn optional_marker(string@ lines, u64 decl) u64 {
+    string line = lines[decl];
+    if (!str.starts_with(line, "    ") || str.find(line, "for (") >= 0) {
+        return NONE;
+    }
+    i64 at = str.find(line, " mut ");
+    if (at < 0) {
+        return NONE;
+    }
+    u64 start = cast(at, u64) + 5;
+    u64 mut end = start;
+    while (end < line.len && is_word(line[end])) {
+        end += 1;
+    }
+    if (end == start || !str.starts_with(line[end..], " = ")) {
+        return NONE;
+    }
+    bool span = line[cast(at, u64) - 1] == '@';
+    for (u64 mut i = decl + 1; i < lines.len && lines[i] != "}"; i++) {
+        if (writes_local(lines[i], line[start..end], span)) {
+            return NONE;
+        }
+    }
+    return cast(at, u64);
+}
+
+fn append_variant(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
     for (u64 mut i = 0; i < lines.len; i++) {
-        append_renamed(b, lines[i], 0);
+        u64 at = optional_marker(lines, i);
+        if (at == NONE) {
+            append_renamed(b, lines[i], variant);
+        } else {
+            append_renamed(b, lines[i][..at], variant);
+            append_renamed(b, lines[i][at + 4..], variant);
+        }
         strbuf.push(b, '\n');
     }
+}
+
+/// Appends the hand case with the function number 0 and the original line numbers.
+fn write_case(strbuf.str_buf mut* b, string@ lines) void {
+    append_variant(b, lines, 0);
 }
 
 /// Appends the declarations of the hand case `lines` and SEEDED_PRELUDE: the part of a batch of
@@ -530,6 +622,10 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
     } else {
         remove = variant - 1 - points * inserts;
     }
+    string[MOST_LINES + 1] mut selected = {};
+    u64 mut count = 0;
+    strbuf.str_buf mut added = strbuf.create();
+    defer del(added.data);
     u64 mut at_point = 0;
     u64 mut at_removable = 0;
     for (u64 mut i = 0; i < lines.len; i++) {
@@ -538,9 +634,10 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
         }
         if (is_point(kinds[i])) {
             if (at_point == point) {
-                indent(b, 1);
-                write_insert(b, places[..n], statement);
-                strbuf.push(b, '\n');
+                indent(&added, 1);
+                write_insert(&added, places[..n], statement);
+                selected[count] = strbuf.view(&added);
+                count += 1;
             }
             at_point += 1;
         }
@@ -550,9 +647,10 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
                 continue;
             }
         }
-        append_renamed(b, lines[i], variant);
-        strbuf.push(b, '\n');
+        selected[count] = lines[i];
+        count += 1;
     }
+    append_variant(b, selected[..count], variant);
 }
 
 // No point and no line.
@@ -689,7 +787,7 @@ type_row[TYPE_COUNT] TYPES = {
         .init = "null",
         .zero = "null",
         .fresh = "fresh_box()",
-        .release = "if (%P != null) { pair mut t# = move(*%P); del(%P); del(t#.lo); del(t#.hi); }",
+        .release = "if (%P != null) { pair t# = move(*%P); del(%P); del(t#.lo); del(t#.hi); }",
         .holds = "%P != null",
         .probe = "%P",
         .slot = "->lo",
@@ -714,7 +812,9 @@ type_row[TYPE_COUNT] TYPES = {
         .holds = "%P.len != 0",
         .probe = "&%P[0]",
         .view = "string",
-        .blank = "\"\"",
+        // Let the interpreter check the empty view. With a call here, the prover
+        // can mark x as vacated if a later operation takes its address.
+        .blank = "\"\"[..]",
         .lend = "%P",
         .load = "cast(v[0], u64)",
         .read = "cast(%P[0], u64)",
@@ -792,11 +892,11 @@ string[TYPE_DECL_LINES] TYPE_DECLS = {
     "    i32 mut* own[2] d = {new(i32), new(i32)};",
     "    return d;",
     "}",
-    "fn drop_arr(i32 mut* own[2] mut d) void {",
+    "fn drop_arr(i32 mut* own[2] d) void {",
     "    del(d[0]);",
     "    del(d[1]);",
     "}",
-    "fn drop_cell(cell mut d) void {",
+    "fn drop_cell(cell d) void {",
     "    del(d.head);",
     "}",
     "fn fresh_box() pair mut* own {",
@@ -804,11 +904,11 @@ string[TYPE_DECL_LINES] TYPE_DECLS = {
     "    d->lo = new(i32);",
     "    return d;",
     "}",
-    "fn drop_box(pair mut* own mut d) void {",
+    "fn drop_box(pair mut* own d) void {",
     "    if (d == null) {",
     "        return;",
     "    }",
-    "    pair mut t = move(*d);",
+    "    pair t = move(*d);",
     "    del(d);",
     "    del(t.lo);",
     "    del(t.hi);",
@@ -845,7 +945,7 @@ string[TYPE_DECL_LINES] TYPE_DECLS = {
     "    d.items[1] = new(i32);",
     "    return d;",
     "}",
-    "fn drop_nest(nest mut d) void {",
+    "fn drop_nest(nest d) void {",
     "    del(d.inner.head);",
     "    del(d.items[0]);",
     "    del(d.items[1]);",
@@ -941,7 +1041,7 @@ storage_row[STORAGE_COUNT] STORAGES = {
         .param = "bool live, ",
         .takes = "bool, ",
         .again = "live, ",
-        .local = "%T mut@ own mut many = new(%A, 2);\ndefer del(many, drop_%N);\nu64 mut k = 0;",
+        .local = "%T mut@ own many = new(%A, 2);\ndefer del(many, drop_%N);\nu64 mut k = 0;",
         .entry = "many[0]\nmany[1]",
         .key = "k = i;",
         .container = "del(many, drop_%N);",
@@ -1058,7 +1158,7 @@ u64 TYPED_LOCAL_COUNT = 6;
 /// an owning pointer for the inner owners, with a deferred `del`; a view; a `u64`; and a pointer to
 /// the place.
 local_row[TYPED_LOCAL_COUNT] TYPED_LOCALS = {
-    {"y", "%T mut y = %F;\ndefer drop_%N(move(y));"},
+    {"y", "%T y = %F;\ndefer drop_%N(move(y));"},
     {"e", "%T mut e = %I;\ndefer drop_%N(move(e));"},
     {"m", "i32 mut* own mut m = null;\ndefer del(m);"},
     {"v", "%U mut v = %E;"},
@@ -1313,7 +1413,9 @@ fn write_typed_prelude(strbuf.str_buf mut* b, u64 ty, u64 st) void {
     write_lines(b, TYPE_DECLS[..]);
     write_block(b, fr.st->decl, &fr, 0);
     for (string line : TYPED_PRELUDE) {
-        write_block(b, line, &fr, 0);
+        if (line != "%T mut G = %I;" || fr.st->place == "G") {
+            write_block(b, line, &fr, 0);
+        }
     }
     frame through = frame{fr.ty, fr.st, "(*s)", 0, 0};
     write_block(b, PEEK, &through, 0);
@@ -1412,6 +1514,35 @@ fn expand_body(strbuf.str_buf mut* body, u64 ty, u64 st, u64 n, u64 index, typed
     }
 }
 
+// Only these operation templates change the place itself or take its address.
+// A store into a slot of a span or a box changes separate storage.
+fn writes_place(frame* fr, typed_shape* shape, u64 n) bool {
+    bool fixed = fr->ty->name == "arr" || fr->ty->name == "cell" || fr->ty->name == "nest";
+    for (u64 mut k = 0; k < n; k++) {
+        string op = OPERATIONS[shape->ops[k]].text;
+        if (str.find(op, "&%P") >= 0 || str.find(op, "%P = ") >= 0
+            || str.find(op, "*p") >= 0 || op == "%Q") {
+            return true;
+        }
+        if (fixed && (str.starts_with(op, "%S = ") || str.starts_with(op, "%O = ")
+                      || op == "%X")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Remove the marker in a template before substitution. The type of the
+// generated value can have other markers.
+fn fixed_decl(string text) string own {
+    i64 at = str.find(text, " mut ");
+    if (at < 0) {
+        return str.dup(text);
+    }
+    u64 k = cast(at, u64);
+    return str.concat(text[..k], text[k + 4..]);
+}
+
 // Appends the function `index` of the cell with the `n` statements of `body`, which `cuts` splits.
 fn write_function(strbuf.str_buf mut* b, u64 ty, u64 st, u64 n, u64 index, string body,
                   u64@ cuts, typed_shape mut* shape) void {
@@ -1425,13 +1556,42 @@ fn write_function(strbuf.str_buf mut* b, u64 ty, u64 st, u64 n, u64 index, strin
     strbuf.append(b, "fn ");
     append_name(b, TYPED_PREFIX, index);
     strbuf.push(b, '(');
-    expand(b, fr.st->param, &fr);
+    bool writable = writes_place(&fr, shape, n);
+    if (writable) {
+        expand(b, fr.st->param, &fr);
+    } else {
+        string own param = fixed_decl(fr.st->param);
+        defer del(param);
+        expand(b, param, &fr);
+    }
     strbuf.append(b, "bool b, u64 i) void {\n");
-    write_block(b, fr.st->local, &fr, 1);
+    string own mut local = str.dup(fr.st->local);
+    defer del(local);
+    if (!writable && (fr.st->place == "x" || fr.st->place == "row[k]")) {
+        string own fixed = fixed_decl(local);
+        del(local);
+        local = move(fixed);
+    }
+    if (str.find(body, "k = i;") < 0 && str.find(local, "u64 mut k") >= 0) {
+        u64 end = local.len - "u64 mut k = 0;".len;
+        string own keyed = str.concat(local[..end], "u64 k = 0;");
+        defer del(keyed);
+        write_block(b, keyed, &fr, 1);
+    } else {
+        write_block(b, local, &fr, 1);
+    }
     write_entry(b, &fr);
     for (u64 mut k = 0; k < TYPED_LOCAL_COUNT; k++) {
         if ((names & (cast(1, u32) << cast(k, u32))) != 0) {
-            write_block(b, TYPED_LOCALS[k].decl, &fr, 1);
+            local_row row = TYPED_LOCALS[k];
+            if ((row.name == "m" && str.find(body, "m = ") < 0)
+                || (row.name == "v" && str.find(body, "v = ") < 0)) {
+                string own fixed = fixed_decl(row.decl);
+                defer del(fixed);
+                write_block(b, fixed, &fr, 1);
+            } else {
+                write_block(b, row.decl, &fr, 1);
+            }
         }
     }
     shape->first = count_newlines(strbuf.view(b)[start..]);

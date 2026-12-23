@@ -1,0 +1,297 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| lengths ok
+//| limits ok
+//| dynamic ok
+/// Checks the index and span diagnostics before FIR lowering.
+import check_env;
+
+// The function parameter supplies a dynamic bound.
+fn expect(string decl, string use, string error) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", "fn f(i32 i) void {\n", decl, use);
+    e->want_main = false;
+    bool ok = check_env.check_entry(e, "main.ft");
+    if (ok != (error == "") || (!ok && !check_env.said(e, error))) {
+        println(decl, use);
+        if (!ok) {
+            println(check_env.report_text(e, 0));
+        }
+    }
+    if (error == "") {
+        assert(ok);
+        assert(check_env.reports(e) == 0);
+    } else {
+        assert(!ok);
+        assert(check_env.reports(e) == 1);
+        assert(check_env.said(e, error));
+    }
+}
+
+string ARRAY = "u8[3] a = {};\n";
+string TEXT = "string a = \"x\\ny\";\n";
+string ZERO = "u8@ a = {};\n";
+string ALLOC = "u8 mut@ own a = new(u8, 1 + 2);\n";
+
+fn lengths() void {
+    expect(ARRAY, "u8 v = a[2]; }", "");
+    expect(ARRAY, "u8 v = a[3]; }", "index 3 out of range for u8[3]");
+    expect(TEXT, "char c = a[2]; }", "");
+    expect(TEXT, "char c = a[3]; }", "index 3 out of range for length 3");
+    expect("", "char c = \"abc\"[1 + 2]; }", "index 3 out of range for length 3");
+    expect("", "char c = \"\"[0]; }", "index 0 out of range for length 0");
+    expect("", "char c = \"a\\0b\"[2]; }", "");
+    expect("", "char c = \"a\\0b\"[3]; }", "index 3 out of range for length 3");
+    expect(ZERO, "u8 x = a[0]; }", "index 0 out of range for length 0");
+    expect("", "u8 x = new(u8, 3)[3]; }", "index 3 out of range for length 3");
+    expect("", "u8 x = new(u8, 3)[2]; }", "owning temporary");
+    expect(ALLOC, "u8 x = a[2]; del(a); }", "");
+    expect(ALLOC, "u8 x = a[3]; del(a); }", "index 3 out of range for length 3");
+    expect("u8 mut@ own a = new(u8, 0);", "u8 x = a[0]; del(a); }",
+           "index 0 out of range for length 0");
+    expect("u8 mut@ own a = new(u8, cast(2, u64));", "u8 x = a[2]; del(a); }",
+           "index 2 out of range for length 2");
+}
+
+fn globals(check_env.env mut* e) void {
+    assert(!check_env.check_decls(e, "string TEXT = \"ab\"; fn f() char { return TEXT[2]; }"));
+    assert(check_env.said(e, "index 2 out of range for length 2"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u8@ EMPTY = {}; fn f() u8@ { return EMPTY[1..]; }"));
+    assert(check_env.said(e, "span bound 1 out of range for length 0"));
+    check_env.reopen(e);
+    check_env.add(e, "other.ft", "string TEXT = \"ab\";");
+    string main_src = "import other; fn main() i32 { println(other.TEXT[2]); return 0; }";
+    assert(!check_env.check_src(e, main_src));
+    assert(check_env.said(e, "index 2 out of range for length 2"));
+}
+
+fn aliases(check_env.env mut* e) void {
+    check_env.add3(e, "main.ft", "string FIRST = true ? \"a\" : \"long\";\nstring LAST = FIRST;\n",
+                   "u8@ EMPTY = {};\nu8@ ALIAS = EMPTY;\nfn main() i32 {\nstring s = LAST;\n",
+                   "u8@ a = ALIAS;\nchar c = s[1];\nu8@ b = a[..1];\nreturn 0; }");
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == "8:11: index 1 out of range for length 1");
+    assert(check_env.report_text(e, 1) == "9:13: span bound 1 out of range for length 0");
+}
+
+fn cached_headers(check_env.env mut* e) void {
+    check_env.add3(e, "main.ft", "u8@ LAST = MID; u8@ MID = EMPTY; u8@ EMPTY = {};\n",
+                   "string COPY = ZERO; string ZERO = {}; u8@ mut data = LAST;\n",
+                   "fn main() i32 { data = EMPTY; u8@ a = LAST[..0]; return 0; }");
+    assert(check_env.check_entry(e, "main.ft"));
+    assert(check_env.sym_main(e, "EMPTY")->zero_header);
+    assert(check_env.sym_main(e, "MID")->zero_header);
+    assert(check_env.sym_main(e, "LAST")->zero_header);
+    assert(check_env.sym_main(e, "COPY")->zero_header);
+    assert(!check_env.sym_main(e, "data")->zero_header);
+}
+
+fn failed_aliases(check_env.env mut* e) void {
+    check_env.add2(e, "main.ft", "u8@ A = B;\nu8@ B = A;\nu8@ C = bad;\n",
+                   "fn main() i32 { u8 v = A[1]; u8@ other = C[1..]; return 0; }");
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == "1:5: 'A' is defined in terms of itself");
+    assert(check_env.report_text(e, 1) == "3:9: unknown name 'bad'");
+    assert(!check_env.sym_main(e, "A")->zero_header);
+    assert(!check_env.sym_main(e, "B")->zero_header);
+    assert(!check_env.sym_main(e, "C")->zero_header);
+}
+
+fn addressed_aliases(check_env.env mut* e) void {
+    check_env.add2(e, "main.ft", "u8@* P = &A;\nu8@ A = A;\n", "fn f() u8 { return A[1]; }");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.report_text(e, 0) == "2:5: 'A' is defined in terms of itself");
+    check_env.reopen(e);
+    check_env.add2(e, "main.ft", "u8@* P = &A;\nu8@ A = B;\nu8@ B = A;\n",
+                   "fn f() u8@ { return A[..1]; }");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.report_text(e, 0) == "2:5: 'A' is defined in terms of itself");
+    check_env.reopen(e);
+    assert(check_env.check_decls(e, "struct node { node* next; } node A = {&B}; node B = A;"));
+    assert(check_env.reports(e) == 0);
+}
+
+fn array_lengths(check_env.env mut* e) void {
+    assert(check_env.check_decls(e, "u64[1]* P = &A; u64[1] A = {A.len};"));
+    assert(check_env.reports(e) == 0);
+    check_env.reopen(e);
+    assert(check_env.check_decls(e, "u64[1][1] A = {{A[0].len}};"));
+    assert(check_env.reports(e) == 0);
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64[1][1] A = {}; u64 I = A[I].len;"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.report_text(e, 0) == "1:28: index 1 out of range for u64[1][1]");
+    check_env.reopen(e);
+    assert(check_env.check_decls(e, "u64[2][1] A = {}; u64 I = A[I].len;"));
+    i64 mut value = 0;
+    assert(check_env.init_int(e, "I", &value));
+    assert(value == 1);
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64 N = A.len; u64[1] A = A;"));
+    assert(check_env.said(e, "'A' is defined in terms of itself"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64[1]* P = &A; u64[1] A = A;"));
+    assert(check_env.said(e, "'A' is defined in terms of itself"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u8@ S = {}; u64 N = S.len;"));
+    assert(check_env.said(e, "a module-level initializer must be a constant expression"));
+}
+
+fn folded_length(string declarations) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", declarations, "\nu8[K] data = {};\n",
+                   "fn f() char { return \"x\"[K]; }\nfn g() string { return \"x\"[..K+1]; }");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    i64 mut value = 0;
+    assert(check_env.init_int(e, "K", &value));
+    assert(value == 1);
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == "3:25: index 1 out of range for length 1");
+    assert(check_env.report_text(e, 1) == "4:31: span bound 2 out of range for length 1");
+}
+
+fn declaration_orders(check_env.env mut* e) void {
+    folded_length("u64 K = A.len; u64[1] A = {K};");
+    folded_length("u64[1] A = {K}; u64 K = A.len;");
+    folded_length("u64 N = A.len; u64[1] A = {K}; u64 K = N;");
+    folded_length("u64[1] A = {K}; u64 K = N; u64 N = A.len;");
+    folded_length("u64 N = A.len; u64[1] A = {K}; u64 J = N; u64 K = J + 0;");
+    folded_length("u64[1] A = {K}; u64 K = J + 0; u64 J = N; u64 N = A.len;");
+    folded_length("u64[2][1] A = {}; u64 N = A[K].len; u64 K = N;");
+    folded_length("u64 K = N; u64 N = A[K].len; u64[2][1] A = {};");
+    assert(!check_env.check_decls(e, "u64 N = A.len; u64[1] A = {K}; u64 K = K;"));
+    assert(check_env.said(e, "'K' is defined in terms of itself"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64[1] A = {K}; u64 K = K; u64 N = A.len;"));
+    assert(check_env.said(e, "'K' is defined in terms of itself"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64[2][1] A = {}; u64 N = A[K].len; u64 K = 2;"));
+    assert(check_env.said(e, "index 2 out of range"));
+}
+
+fn failed_locals(check_env.env mut* e) void {
+    string mismatch = "2:9: the initializer expects u8@, not string";
+    assert(!check_env.check_body(e, "u8@ x = \"ok\"; u8 c = x[2]; u8@ s = x[..3];"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.report_text(e, 0) == mismatch);
+    check_env.reopen(e);
+    assert(!check_env.check_body(e, "u8@ x = new(u8, 1); u8@ s = x[2..];"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "owning temporary would leak"));
+    check_env.reopen(e);
+    assert(!check_env.check_body(e, "u8@ x = \"ok\"; string y = \"\"; char c = y[0];"));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == mismatch);
+    assert(check_env.report_text(e, 1) == "2:40: index 0 out of range for length 0");
+}
+
+string PAST = "span bound 4 out of range for length 3";
+string INVERTED = "lower span bound exceeds upper bound";
+
+fn limits() void {
+    expect(ARRAY, "u8@ s = a[4..i]; }", PAST);
+    expect(ARRAY, "u8@ s = a[i..4]; }", PAST);
+    expect(ARRAY, "u8@ s = a[4..]; }", PAST);
+    expect(ARRAY, "u8@ s = a[..4]; }", PAST);
+    expect(ARRAY, "u8@ s = a[2..1]; }", INVERTED);
+    expect(ARRAY, "u8@ s = a[3..3]; }", "");
+    expect(ARRAY, "u8@ s = a[..3]; }", "");
+    expect(ARRAY, "u8@ s = a[3..]; }", "");
+    expect(ARRAY, "u8@ s = a[0..0]; }", "");
+    expect(ARRAY, "u8@ s = a[-1..i]; }", "a negative span bound: -1");
+    expect(ARRAY, "u8@ s = a[i..-1]; }", "a negative span bound: -1");
+    expect(ARRAY, "u8@ s = a[cast(4, u64)..]; }", PAST);
+    expect(TEXT, "string s = a[4..i]; }", PAST);
+    expect(TEXT, "string s = a[i..4]; }", PAST);
+    expect(TEXT, "string s = a[3..1 + 1]; }", INVERTED);
+    expect(TEXT, "string s = a[3..3]; }", "");
+    expect("", "string s = \"abc\"[1..2 + 2]; }", PAST);
+    expect("", "string s = \"\"[0..0]; }", "");
+    expect(ZERO, "u8@ s = a[..]; }", "");
+    expect(ZERO, "u8@ s = a[0..0]; }", "");
+    expect(ZERO, "u8@ s = a[i..1]; }", "span bound 1 out of range for length 0");
+    expect(ZERO, "u8@ s = a[1..i]; }", "span bound 1 out of range for length 0");
+    expect("", "u8@ s = new(u8, 3)[4..]; }", PAST);
+    expect("", "u8@ s = new(u8, 3)[..3]; }", "owning temporary");
+    expect(ALLOC, "u8@ s = a[4..i]; del(a); }", PAST);
+    expect(ALLOC, "u8@ s = a[i..4]; del(a); }", PAST);
+    expect(ALLOC, "u8@ s = a[3..1]; del(a); }", INVERTED);
+    expect(ALLOC, "u8@ s = a[3..3]; del(a); }", "");
+}
+
+fn two_reports(check_env.env mut* e) void {
+    assert(!check_env.check_body(e, "u8[2] a = {};\nu8@ s = a[3..4];"));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == "3:11: span bound 3 out of range for length 2");
+    assert(check_env.report_text(e, 1) == "3:14: span bound 4 out of range for length 2");
+}
+
+// An enum member has an integer value but cannot supply a bound. A valid
+// bound on the other side still needs its own range check.
+fn enum_bound(string bounds, u64 count) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    string first = "enum e { v = 10, } fn f() void { i32[1] a = {}; i32@ b = a[";
+    check_env.add3(e, "main.ft", first, bounds, "]; }");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == count);
+    assert(check_env.said(e, "a span bound must be an integer"));
+    assert(!check_env.said(e, "span bound 10 out of range"));
+    if (count == 2) {
+        assert(check_env.said(e, "span bound 12 out of range for length 1"));
+    }
+}
+
+fn enum_bounds() void {
+    enum_bound("..e.v", 1);
+    enum_bound("e.v..", 1);
+    enum_bound("e.v..12", 2);
+    enum_bound("12..e.v", 2);
+}
+
+fn dynamic() void {
+    expect(ARRAY, "u8 v = a[i]; }", "");
+    expect(ARRAY, "u8@ s = a[i..3]; }", "");
+    expect(ARRAY, "u8@ s = a[3..i]; }", "");
+    expect(TEXT, "string s = a[i..]; }", "");
+    expect(ZERO, "u8 v = a[i]; }", "");
+    expect(ALLOC, "u8@ s = a[i..3]; del(a); }", "");
+    expect("u8 mut@ own a = new(u8, i);", "u8 v = a[7]; del(a); }", "");
+    expect("u8 mut@ own a = new(u8, i);", "u8@ s = a[..7]; del(a); }", "");
+    expect("string mut a = \"\";", "a = \"ab\"; char c = a[1]; }", "");
+    expect("string mut a = \"\";", "a = \"ab\"; string s = a[..2]; }", "");
+    expect("u8[2] v = {}; u8@ mut a = {};", "a = v[..]; u8 c = a[1]; }", "");
+    expect("u8[2] v = {}; u8@ mut a = {};", "a = v[..]; u8@ s = a[..2]; }", "");
+}
+
+fn main() i32 {
+    lengths();
+    check_env.run(globals);
+    check_env.run(aliases);
+    check_env.run(cached_headers);
+    check_env.run(failed_aliases);
+    check_env.run(addressed_aliases);
+    check_env.run(array_lengths);
+    check_env.run(declaration_orders);
+    check_env.run(failed_locals);
+    println("lengths ok");
+    limits();
+    check_env.run(two_reports);
+    enum_bounds();
+    println("limits ok");
+    dynamic();
+    println("dynamic ok");
+    return 0;
+}

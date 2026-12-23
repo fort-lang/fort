@@ -333,6 +333,10 @@ bullet at a time and without a rewrite.
   T-086 wrote five bad `void` declarations into one test and got three parser messages and
   nothing at all for the two the checker owns, `void mut v` and `void mut@ s`. Check which pass
   owns each message (`fort --check` prints them all) before annotating a second line.
+  The bootstrap0 parser reported four unannotated errors in
+  `fail/mutability/014_unused_mut_scope.ft`. It rejects `$` in `$if` and can report a
+  later brace during recovery. Put each such token on a line that already has a fort
+  `//! error:` annotation. Run `parser_recovery_test` and the fort language test.
 - **A whole directory in `xfail.txt` hides a class of programs from every pass behind it.** Both
   bugs the deep review of T-015 found were at a module boundary, because `run/modules/` is
   entirely expected to fail, so no program with two modules had ever reached the emitter: an

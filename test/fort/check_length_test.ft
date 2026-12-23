@@ -1,0 +1,677 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| ok
+/// Checks fixed-array lengths and their operand diagnostics during declaration resolution.
+import fort.ast;
+import fort.check;
+import check_env;
+import fort.consts;
+import fort.types;
+import std.strbuf;
+
+fn folded(check_env.env mut* e, string name, i64 want) void {
+    i64 mut result = 0;
+    assert(check_env.init_int(e, name, &result));
+    assert(result == want);
+}
+
+fn report(check_env.env mut* e, u64 index, string want) void {
+    string got = check_env.report_text(e, index);
+    if (got != want) {
+        println("expected ", want, " got ", got);
+    }
+    assert(got == want);
+}
+
+fn failed(string source, string reason) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    assert(!check_env.check_decls(e, source));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, reason));
+}
+
+string ONE_ROW = "u64[1][1] A = {};\nu64[2][1] B = {};\n";
+string TWO_ROWS = "u64[2][1] A = {};\nu64[2][1] B = {};\n";
+string FIRST = "u64 N = A[K].len;\nu64 K = B[N].len;";
+string SECOND = "u64 K = B[N].len;\nu64 N = A[K].len;";
+
+fn mutual(string arrays, string declarations, string error) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", arrays, declarations, "\nu8[N+K] result = {};\n");
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft") == (error == ""));
+    if (error == "") {
+        assert(check_env.reports(e) == 0);
+        folded(e, "N", 1);
+        folded(e, "K", 1);
+        assert(check_env.decl_type(e, "result") == "u8[2]");
+    } else {
+        assert(check_env.reports(e) == 1);
+        report(e, 0, error);
+    }
+}
+
+fn mutual_indices() void {
+    mutual(ONE_ROW, FIRST, "3:10: index 1 out of range for u64[1][1]");
+    mutual(ONE_ROW, SECOND, "4:10: index 1 out of range for u64[1][1]");
+    mutual(TWO_ROWS, FIRST, "");
+    mutual(TWO_ROWS, SECOND, "");
+    failed("u64 N = A[K].len; u64[1][1] A = {}; i64 K = -cast(N, i64);",
+           "a negative index: -1");
+    failed("u64 N = A[K].len; u64[2][1] A = {}; bool K = N == 1;",
+           "index must be an integer");
+    failed("u64 N = A[K].len; u64[2][1] A = {}; u64 K = 18446744073709551615;",
+           "index 18446744073709551615 out of range");
+}
+
+fn dynamic_indices(check_env.env mut* e) void {
+    string use = "u64 N = A[K].len;\n";
+    string index = "u64 mut K = N;\n";
+    string write = "fn set() void { K = 0; }";
+    check_env.add3(e, "main.ft", ONE_ROW, use, "u64 mut K = N; fn set() void { K = 0; }");
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 1);
+    ast.node* subscript = check_env.node_in_main(e, ast.ast_kind.k_index, "");
+    assert(subscript->b->sym == check_env.sym_main(e, "K"));
+    assert(!check_env.has_ann(subscript->b, check.ANN_CONST));
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", index, "u64 N = A[K].len; u64[1][1] A = {}; ", write);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 1);
+    check_env.reopen(e);
+    assert(check_env.check_decls(e, "u64[1][1] A = {}; fn f(i32 i) u64 { return A[i].len; }"));
+    assert(check_env.reports(e) == 0);
+}
+
+fn string_condition(string declarations) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", TWO_ROWS, declarations, "\nfn f() char { return S[N]; }");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "index 1 out of range for length 1"));
+    folded(e, "N", 1);
+    ast.node* init = check_env.sym_main(e, "S")->node->b;
+    consts.cval v = check.check_node_value(&e->ck, init);
+    assert(v.kind == consts.cval_kind.cv_str);
+    assert(v.str == "a");
+}
+
+fn sizes(string declarations) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", TWO_ROWS, declarations, "\nu8[K] result = {};");
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 1);
+    folded(e, "K", 1);
+    assert(check_env.decl_type(e, "result") == "u8[1]");
+}
+
+fn dependent_values() void {
+    string_condition("u64 N = A[S.len].len; string S = N == 1 ? \"a\" : \"long\";");
+    string_condition("string S = N == 1 ? \"a\" : \"long\"; u64 N = A[S.len].len;");
+    sizes("u64 N = A[K].len; u64 K = sizeof(u8[N]);");
+    sizes("u64 K = sizeof(u8[N]); u64 N = A[K].len;");
+    sizes("u64 N = A[sizeof(u8[N])].len; u64 K = N;");
+    sizes("u64 N = A[K].len; u64 K = M; u64 M = sizeof(u8[N]);");
+    failed("u64 N = A[K].len; u64 K = sizeof(u8[N]) + 1; u64[2][1] A = {};",
+           "index 2 out of range for u64[2][1]");
+    failed("u64 N = A[1 / (N-1)].len; u64[2][1] A = {};", "constant division by zero");
+    failed("u64 N = A[K].len; u64 K = N - 2; u64[2][1] A = {};", "overflows u64");
+}
+
+fn value_cycles() void {
+    string cycle = "is defined in terms of itself";
+    failed("u64 N = A[K].len; u64 K = K; u64[2][1] A = {};", cycle);
+    failed("u64 K = K; u64 N = A[K].len; u64[2][1] A = {};", cycle);
+    failed("u64 N = A[K].len; u64 K = J; u64 J = K; u64[2][1] A = {};", cycle);
+    failed("u64 K = J; u64 J = K; u64 N = A[K].len; u64[2][1] A = {};", cycle);
+    failed("u64 N = A.len; u64[N] A = {};", cycle);
+    failed("u64[N] A = {}; u64 N = A.len;", cycle);
+    failed("u64 N = u64[N]{1}.len;", cycle);
+    failed("u64 N = A[K].len; u64[1][1] A = {}; u64 K = bad;", "unknown name 'bad'");
+    failed("u64 N = A[bad].len; u64[2][1] A = {};", "unknown name 'bad'");
+}
+
+fn fields(check_env.env mut* e) void {
+    string record = "struct rec { u64[2] field; }\n";
+    string good = "u64 N = A[N].field.len;\n";
+    check_env.add3(e, "main.ft", good, "rec[3] A = {};\n", record);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 2);
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", record, "rec[2] A = {};\n", good);
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "3:10: index 2 out of range for rec[2]");
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", "u64 N = P->field.len;\n", "rec* P = &A; rec A = {};\n", record);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 2);
+    check_env.reopen(e);
+    string sizes_in_record = "struct rec { u64[2] field; u8[P->field.len] data; } rec* P = null;";
+    assert(check_env.check_decls(e, sizes_in_record));
+    assert(check_env.field_offset(e, "rec", "data") == 16);
+}
+
+fn other_bounds(check_env.env mut* e) void {
+    assert(!check_env.check_decls(e, "u64 N = A[1][N].len; u64[1][1][2] A = {};"));
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "1:10: index 1 out of range for u64[1][1][2]");
+    report(e, 1, "1:13: index 2 out of range for u64[1][2]");
+    check_env.reopen(e);
+    string bounds = "u64 N = A[N+3..N+2][N].len; u64[2][1] A = {};";
+    assert(!check_env.check_decls(e, bounds));
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "1:12: span bound 4 out of range for length 2");
+    report(e, 1, "1:17: span bound 3 out of range for length 2");
+    failed("u64 N = A[N..0][N].len; u64[2][1] A = {};", "lower span bound exceeds upper bound");
+    failed("u64 N = A[N].len; u64[2]@ A = B; u64[2]@ B = {};",
+           "index 2 out of range for length 0");
+    failed("u64 N = A[..N][0].len; u64[2]@ A = B; u64[2]@ B = {};",
+           "span bound 2 out of range for length 0");
+}
+
+fn operands() void {
+    sizes("u64 N = (sizeof(u8[N]) == 1 ? A : B).len - 1; u64 K = N;");
+    sizes("u64 N = u64[1]{sizeof(u8[N])}.len; u64 K = N;");
+    sizes("u64 N = r{sizeof(u8[N]), {}}.a.len; struct r { u64 i; u8[1] a; } u64 K = N;");
+    sizes("u64 N = f(sizeof(u8[N])).len; fn f(u64 i) u64[1] { return u64[1]{i}; } u64 K = N;");
+    failed("u64 N = f(false).len; fn f(u64 i) u64[1] { return u64[1]{i}; }",
+           "the argument expects u64");
+    failed("u64 N = (N ? A : A).len; u64[1] A = {};", "a condition");
+    failed("u64 N = u64[1]{1 / (N-1)}.len;", "constant division by zero");
+    failed("u64 N = u64[1]{false}.len;", "the element expects u64");
+    failed("u64 N = new(u64[1], 2)[1].len;", "owning temporary would leak");
+}
+
+fn module_scope(check_env.env mut* e) void {
+    check_env.add2(e, "other.ft", "u64[1][1] A = {}; u64 N = A[K].len;\n", "u64 K = N;");
+    check_env.add2(e, "main.ft", "import other; u64 K = 0;\n",
+                   "fn main() i32 { return cast(other.N, i32); }");
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "index 1 out of range for u64[1][1]"));
+    assert(check_env.report_file(e, 0) == check_env.module_at(e, "other")->file);
+    check_env.reopen(e);
+    check_env.add(e, "other.ft", "u64[2][1] A = {}; u64 K = 1;");
+    check_env.add2(e, "main.ft", "import other; u64 K = 2;\n",
+                   "u64 N = other.A[other.K].len; fn main() i32 { return 0; }");
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 1);
+}
+
+// Each new declaration refers to the preceding initializer twice.
+// A second walk along each edge would exceed the test timeout at depth 48.
+fn shared_decls(check_env.env mut* e, u64 depth) bool {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "u64[1][1] A = {}; u64 N = A[K");
+    strbuf.append_u64(&b, depth);
+    strbuf.append(&b, "].len; u64 K0 = N - N;\n");
+    u64 mut i = 1;
+    while (i <= depth) {
+        strbuf.append(&b, "u64 K");
+        strbuf.append_u64(&b, i);
+        strbuf.append(&b, " = K");
+        strbuf.append_u64(&b, i - 1);
+        strbuf.append(&b, " + K");
+        strbuf.append_u64(&b, i - 1);
+        strbuf.append(&b, ";\n");
+        i += 1;
+    }
+    return check_env.check_decls(e, strbuf.view(&b));
+}
+
+fn shared(u64 depth) u64 {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    assert(shared_decls(e, depth));
+    folded(e, "N", 1);
+    folded(e, "K0", 0);
+    ast.node* index = check_env.node_in_main(e, ast.ast_kind.k_index, "");
+    consts.cval v = check.check_node_value(&e->ck, index->b);
+    assert(consts.cv_is_zero(v));
+    return e->ck.values_len;
+}
+
+// The field that supplies N can follow the field that uses it.
+// The offsets must still follow the order of fields in the source.
+fn nested(string first, string second, string last) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add3(e, "main.ft", first, second, last);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    folded(e, "N", 3);
+    assert(check_env.field_offset(e, "outer", "field") == 0);
+    assert(check_env.field_offset(e, "outer", "elem") == 24);
+    ast.node* access = check_env.node_in_main(e, ast.ast_kind.k_field, "data");
+    ast.node* data = check_env.node_in_main(e, ast.ast_kind.k_field_decl, "data");
+    assert(access->sym != null && access->sym == data->sym);
+}
+
+fn layouts() void {
+    string record = "struct inner { u8[3] data; } struct outer { u64[N] field; inner elem; }\n";
+    string object = "outer A = {};\n";
+    string length = "u64 N = A.elem.data.len;\n";
+    nested(record, object, length);
+    nested(object, length, record);
+    nested(length, record, object);
+    string ptr = "outer* P = null;\n";
+    string indirect = "u64 N = P->elem.data.len;\n";
+    nested(record, ptr, indirect);
+    nested(ptr, indirect, record);
+    nested(indirect, record, ptr);
+    failed("struct rec { u8[P->data.len] data; } rec* P = null;", "field type depends on itself");
+    failed("struct rec { u64[P->a] a; } rec* P = null;", "field type depends on itself");
+    failed("struct rec { u64[P->a[0]] a; } rec* P = null;", "field type depends on itself");
+    failed("struct rec { u8[A.b.len] a; u8[A.a.len] b; } rec A = {};",
+           "field type depends on itself");
+    failed("u64 N = A.v.len; rec A = {}; struct rec { u64[N] v; }",
+           "is defined in terms of itself");
+}
+
+fn more_diagnostics(check_env.env mut* e) void {
+    failed("u64 N = (A/B).len; u64 A = 2; u64 B = 0;", "constant division by zero");
+    failed("u64 A = 2; u64 B = 0; u64 N = (A/B).len;", "constant division by zero");
+    string query = "u64 N = (true ? A : A).field.len;\n";
+    string decl = "rec A = {};\n";
+    string record = "struct rec { u8* own p; u8[2] field; }\n";
+    check_env.add3(e, "main.ft", query, decl, record);
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "copying an owning value requires"));
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", record, decl, query);
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "copying an owning value requires"));
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64 N = new(u8[1],1)[1].len;"));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.said(e, "owning temporary would leak"));
+    assert(check_env.said(e, "index 1 out of range for length 1"));
+    failed("u64 N = regrow(new(u8[1],1),false)[1].len;", "count must be an integer");
+    failed("u64 N = regrow(new(u8[1],1),2)[1].len;", "owning temporary would leak");
+}
+
+// Force two increases in the capacity of the pending list. A bad index
+// at each end must keep its own source location.
+fn many_queries(check_env.env mut* e) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "u64[2][1] A = {};\nu64 X = A[2].len;\n");
+    u64 mut i = 0;
+    while (i < 32) {
+        strbuf.append(&b, "u64 V");
+        strbuf.append_u64(&b, i);
+        strbuf.append(&b, " = A[Y].len;\n");
+        i += 1;
+    }
+    strbuf.append(&b, "u64 Y = A[3].len;\n");
+    assert(!check_env.check_decls(e, strbuf.view(&b)));
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "2:10: index 2 out of range for u64[2][1]");
+    report(e, 1, "35:10: index 3 out of range for u64[2][1]");
+    assert(e->ck.pending.len == 0);
+}
+
+// Check the same use before and after the declarations that supply its type.
+// An error in a deferred operand must still name its original line and column.
+fn pair(check_env.env mut* e, string first, string second, bool ok) void {
+    check_env.add3(e, "main.ft", first, "\n", second);
+    e->want_main = false;
+    if (check_env.check_entry(e, "main.ft") != ok) {
+        println(first, "\n", second);
+        if (check_env.reports(e) != 0) {
+            println(check_env.report_text(e, 0));
+        }
+        assert(false);
+    }
+    assert(e->ck.pending.len == 0);
+}
+
+fn accepted(string use, string decl, i64 length) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    pair(e, use, decl, true);
+    assert(check_env.reports(e) == 0);
+    folded(e, "N", length);
+    check_env.reopen(e);
+    pair(e, decl, use, true);
+    assert(check_env.reports(e) == 0);
+    folded(e, "N", length);
+}
+
+fn rejected(string use, string decl, string reason) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    pair(e, use, decl, false);
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, reason));
+    check_env.reopen(e);
+    pair(e, decl, use, false);
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, reason));
+}
+
+// An array at the size limit can supply an address. One more byte in
+// the pointee of a cast must give the declaration error before the cast.
+fn array_sizes(check_env.env mut* e) void {
+    string use = "u64 N = cast(&A, u8[1]*)->len;";
+    string large = "u16[4611686018427387904] A = {};";
+    pair(e, use, large, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "2:1: type is too large: u16[4611686018427387904]");
+    check_env.reopen(e);
+    pair(e, large, use, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "1:1: type is too large: u16[4611686018427387904]");
+    accepted(use, "u8[9223372036854775807] A = {};", 1);
+    rejected("u64 N = A[0].len;", "u16[1][4611686018427387904] A = {};",
+             "type is too large: u16[1][4611686018427387904]");
+    rejected("u64 N = cast(P, u16[4611686018427387904]*)->len;",
+             "u8[1]* P = &A; u8[1] A = {};", "type is too large: u16[4611686018427387904]");
+}
+
+fn field_layout(string first, string second, u64 want) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    pair(e, first, second, true);
+    assert(check_env.reports(e) == 0);
+    types.node* x = check_env.sym_main(e, "X")->ty;
+    types.node* y = check_env.sym_main(e, "Y")->ty;
+    assert(types.type_sizeof(y) == want * 8);
+    assert(types.type_sizeof(x) == want * want * 8);
+    assert(check_env.field_offset(e, "X", "a") == 0);
+    assert(check_env.field_offset(e, "Y", "b") == 0);
+    ast.node* len = check_env.node_in_main(e, ast.ast_kind.k_field, "len");
+    assert(len->a->ty->kind == types.type_kind.k_array);
+    assert(len->a->ty->len == want);
+    assert(len->a->ty->elem == y);
+    assert(check_env.has_ann(len, check.ANN_CONST));
+}
+
+// The size of Y needs the length of X.a. The length is independent of
+// the size of Y. Check both the pointer and the object access.
+fn element_layout() void {
+    string x = "struct X { Y[1] a; }";
+    string y = "struct Y { u64[P->a.len] b; } X* P = null;";
+    field_layout(x, y, 1);
+    field_layout(y, x, 1);
+    string wider = "struct X { Y[3] a; }";
+    string object = "struct Y { u64[A.a.len] b; } X A = {};";
+    field_layout(wider, object, 3);
+    field_layout(object, wider, 3);
+    rejected("struct X { Y[1] a; }", "struct Y { X b; }", "has infinite size");
+    rejected("struct X { u8[P->a.len] a; }", "X* P = null;", "field type depends on itself");
+}
+
+fn cast_layouts() void {
+    string small = "struct rec { u8 tag; } rec A = {};";
+    string pair_bytes = "struct rec { u8[2] data; } rec A = {};";
+    string aligned = "struct rec { u16 data; } rec A = {};";
+    string size = "u64 N = cast(&A, u8[2]*)->len;";
+    string alignment = "u64 N = cast(&A, u16[1]*)->len;";
+    accepted("u64 N = cast(&A, u8[1]*)->len;", small, 1);
+    rejected(size, small, "a cast never makes the pointee larger (1 to 2 bytes)");
+    accepted(size, pair_bytes, 2);
+    rejected(alignment, pair_bytes, "a cast never makes the alignment larger (1 to 2 bytes)");
+    accepted(alignment, aligned, 1);
+    accepted(size, "struct rec { u8[N] data; } rec A = {};", 2);
+    string slot = "struct rec { u8* p; } rec mut A = {};";
+    rejected("u64 N = cast(&A, u8[8] mut*)->len;", slot,
+             "a 'mut' cast hides the pointer u8* at byte 0");
+    accepted("u64 N = cast(&A, u8[8]*)->len;", slot, 8);
+}
+
+fn cast_values(check_env.env mut* e) void {
+    string use = "u64 N = cast(P, u8[1]*)->len;";
+    string pointer = "u8[1]* P = null;";
+    pair(e, use, pointer, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "1:14: 'null' is not a cast operand");
+    check_env.reopen(e);
+    pair(e, pointer, use, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "2:14: 'null' is not a cast operand");
+    rejected(use, "u8[1]* P = Q; u8[1]* Q = null;", "'null' is not a cast operand");
+    accepted(use, "u8[1]* P = &A; u8[1] A = {};", 1);
+    accepted(use, "u8[1]* P = Q; u8[1]* Q = &A; u8[1] A = {};", 1);
+}
+
+fn conditionals() void {
+    string use = "u64 N = (true ? *P : *P).len;";
+    string decl = "rec[2]* P = null; struct rec { u8[N] data; }";
+    accepted(use, decl, 2);
+    accepted("u64 N = (N == 2 ? *P : *P).len;", decl, 2);
+    accepted("u64 N = (true ? null : P)->len;", decl, 2);
+    accepted("u64 N = (true ? P : null)->len;", decl, 2);
+    rejected(use, "rec[2]* P = null; struct rec { u8[N] data; u8* own p; }",
+             "copying an owning value requires 'move'");
+    rejected("u64 N = (true ? *P : *Q).len;",
+             "rec[2]* P = null; rec[3]* Q = null; struct rec { u8[N] data; }",
+             "same type, not rec[2] and rec[3]");
+    rejected("u64 N = (N ? *P : *P).len;", decl, "a condition");
+}
+
+fn indirect_calls(check_env.env mut* e) void {
+    string use = "u64 N = F().a.len;";
+    string owner = "fn() r F = make; struct r { u8* own p; u8[2] a; } fn make() r { return r{}; }";
+    pair(e, use, owner, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "1:12: owning temporary would leak: a field of it leaves no owner");
+    check_env.reopen(e);
+    pair(e, owner, use, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "2:12: owning temporary would leak: a field of it leaves no owner");
+    rejected("u64 N = make().a.len;", owner, "owning temporary would leak");
+    string plain = "fn() r F = make; struct r { u8[N] p; u8[2] a; } fn make() r { return r{}; }";
+    accepted(use, plain, 2);
+    accepted("u64 N = make().a.len;", plain, 2);
+    rejected("u64 N = F(false).a.len;", plain, "argument");
+}
+
+// A function result can supply a length to its own element layout and to
+// a parameter. Its written length must still be independent of that result.
+fn function_results() void {
+    string record = "struct rec { u8[N] data; } fn f() rec[2] { return rec[2]{}; }";
+    accepted("u64 N = f().len;", record, 2);
+    string param = "fn f(u8[N] a) u8[1] { return a; }";
+    accepted("u64 N = f(u8[1]{1}).len;", param, 1);
+    accepted("u64 N = (true ? f : f)(u8[1]{1}).len;", param, 1);
+    rejected("u64 N = f(u8[2]{}).len;", param, "the argument expects u8[1]");
+    failed("fn f() u8[f().len] { return u8[1]{}; }", "the return type depends on itself");
+    failed("fn f() u8[g().len] { return u8[1]{}; } fn g() u8[f().len] { return u8[1]{}; }",
+           "the return type depends on itself");
+    failed("u64 N = f().len; fn f() u8[N] { return u8[1]{}; }",
+           "'N' is defined in terms of itself");
+}
+
+fn allocation_counts(check_env.env mut* e) void {
+    string use = "u64 N = new(u8[1], e.v)[1].len;";
+    string decl = "enum e { v = 1, }";
+    pair(e, use, decl, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "1:21: a count must be an integer, not e");
+    check_env.reopen(e);
+    pair(e, decl, use, false);
+    assert(check_env.reports(e) == 1);
+    report(e, 0, "2:21: a count must be an integer, not e");
+    rejected("u64 N = regrow(new(u8[1],1), e.v)[1].len;", decl, "count must be an integer");
+    failed("u64 N = new(u8[1],false)[1].len;", "count must be an integer, not bool");
+    failed("u64 N = new(u8[1],-1)[1].len;", "a negative count: -1");
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u64 N = new(u8[1],N)[N].len;"));
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "1:21: index 1 out of range for length 1");
+    report(e, 1, "1:21: owning temporary would leak: indexing it leaves no owner");
+}
+
+// A length in a written type is a separate constant expression. Its index
+// must be checked once, even when the full operand check reads the type.
+fn nested_extents(check_env.env mut* e) void {
+    string literal = "u64 N = u8[A[N].len]{}.len;";
+    string cast_use = "u64 N = cast(&B, u8[A[N].len]*)->len;";
+    string call = "u64 N = f().len;";
+    string reason = "index 1 out of range for u8[1][1]";
+    accepted(literal, "u8[2][1] A = {};", 1);
+    rejected(literal, "u8[1][1] A = {};", reason);
+    accepted(cast_use, "u8[2][1] A = {}; u8[1] B = {};", 1);
+    rejected(cast_use, "u8[1][1] A = {}; u8[1] B = {};", reason);
+    accepted(call, "fn f() u8[A[N].len] { return u8[1]{}; } u8[2][1] A = {};", 1);
+    rejected(call, "fn f() u8[A[N].len] { return u8[1]{}; } u8[1][1] A = {};", reason);
+    string alloc = "u64 N = new(u8[A[N].len],2)[1].len;";
+    pair(e, alloc, "u8[1][1] A = {};", false);
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "1:17: index 1 out of range for u8[1][1]");
+    report(e, 1, "1:28: owning temporary would leak: indexing it leaves no owner");
+    check_env.reopen(e);
+    pair(e, "u8[1][1] A = {};", alloc, false);
+    assert(check_env.reports(e) == 2);
+    report(e, 0, "2:17: index 1 out of range for u8[1][1]");
+    report(e, 1, "2:28: owning temporary would leak: indexing it leaves no owner");
+}
+
+fn addresses(check_env.env mut* e) void {
+    string object = "rec[2] A = {}; struct rec { u8[N] data; }";
+    accepted("u64 N = (*(&A)).len;", object, 2);
+    accepted("u64 N = (&A)->len;", object, 2);
+    string pointer = "rec[2]* P = &A; rec[2] A = {}; struct rec { u8[N] data; }";
+    accepted("u64 N = (*P).len;", pointer, 2);
+    accepted("u64 N = (true ? (false ? null : null) : P)->len;", pointer, 2);
+    accepted("u64 N = P->len;", "u64[1]* P = &A; u64[1] A = {N};", 1);
+    accepted("u64 N = (&A)->len;", "u64[1] A = {N};", 1);
+    rejected("u64 N = Q->len;", "u64[1]* Q = P; u64[1]* P = Q;",
+             "'Q' is defined in terms of itself");
+    rejected("u64 N = *P;", "u64* P = &N;", "initializer must be a constant expression");
+    pair(e, "u64 N = (&A)->len;", object, true);
+    ast.node* addr = check_env.node_in_main(e, ast.ast_kind.k_unary, "");
+    assert(addr->a->sym == check_env.sym_main(e, "A"));
+    assert(addr->ty->kind == types.type_kind.k_ptr);
+    assert(addr->ty->elem == addr->a->ty);
+    assert(addr->ty->elem->len == 2);
+    assert(types.type_sizeof(addr->ty->elem) == 4);
+}
+
+fn field_operators() void {
+    // A user field named len still has its declared type.
+    accepted("u64 N = R.len.len;", "struct X { u8[2] len; } X R = {};", 2);
+    accepted("u64 N = P->len.len;", "struct X { u8[2] len; } X* P = null;", 2);
+    rejected("u64 N = R->a.len;", "struct X { u8[2] a; } X R = {};",
+             "'->' needs a pointer, not X");
+    rejected("u64 N = R.a.len;", "struct X { u8[2] a; } X* R = null;",
+             "'.' on a pointer of type X*");
+    rejected("u64 N = A->len;", "u8[1] A = {};", "'->' needs a pointer, not u8[1]");
+    rejected("u64 N = P.len;", "u8[1]* P = null;", "'.' on a pointer of type u8[1]*");
+    failed("u64 N = new(u8[1])->len;", "owning temporary would leak");
+}
+
+// The written result supplies N to a parameter of a function pointer.
+// The final call must still use the complete signature.
+fn pointer_results(check_env.env mut* e) void {
+    string use = "u64 N = F(u8[1]{}).len;";
+    string plain = "fn(u8[N]) u8[1] F = f; fn f(u8[1] a) u8[1] { return a; }";
+    string grouped = "(fn(u8[N]) u8[1]) F = f; fn f(u8[1] a) u8[1] { return a; }";
+    string wrong = "the argument expects u8[1], not u8[2]";
+    accepted(use, plain, 1);
+    accepted(use, grouped, 1);
+    rejected("u64 N = F(u8[2]{}).len;", grouped, wrong);
+    string field = "struct r { fn(u8[N]) u8[1] f; } r R = {f}; fn f(u8[1] a) u8[1] { return a; }";
+    accepted("u64 N = R.f(u8[1]{}).len;", field, 1);
+    rejected("u64 N = R.f(u8[2]{}).len;", field, wrong);
+    rejected(use, "fn(u8[1]) u8[F(u8[1]{}).len] F = f; fn f(u8[1] a) u8[1] { return a; }",
+             "the return type depends on itself");
+    pair(e, use, plain, true);
+    ast.node* call = check_env.node_in_main(e, ast.ast_kind.k_call, "");
+    assert(call->a->sym == check_env.sym_main(e, "F"));
+    types.node* sig = call->a->ty;
+    assert(sig->kind == types.type_kind.k_fn);
+    assert(sig->params.len == 1);
+    assert(sig->params[0] == sig->elem);
+    assert(call->ty == sig->elem);
+    assert(call->ty->len == 1);
+}
+
+fn other_callees() void {
+    string factory = "fn factory() fn() u8[2] { return f; } fn f() u8[2] { return u8[2]{}; }";
+    accepted("u64 N = factory()().len;", factory, 2);
+    accepted("u64 N = (true ? factory() : f)().len;", factory, 2);
+    accepted("u64 N = F[0]().len;", "(fn() u8[2])[1] F = {f}; fn f() u8[2] { return u8[2]{}; }", 2);
+    rejected("u64 N = F[N]().len;", "(fn() u8[2])[1] F = {f}; fn f() u8[2] { return u8[2]{}; }",
+             "index 2 out of range");
+    accepted("u64 N = (true ? null : f)(u8[1]{}).len;", "fn f(u8[N] a) u8[1] { return a; }", 1);
+    // A module declaration can hide a builtin of the same name.
+    accepted("u64 N = move(false).len;", "fn move(bool a) u8[1] { return u8[1]{}; }", 1);
+    accepted("u64 N = regrow().len;", "fn regrow() u8[1] { return u8[1]{}; }", 1);
+}
+
+// The imported function types belong to other.ft. The index and arguments
+// are in the importing scope.
+fn imported_results(check_env.env mut* e) void {
+    string callee = "fn make(u64 n) u64[1] { return u64[1]{n}; }";
+    string variable = "fn(u64) u64[1] F = make;";
+    string main = "import other; u64 N = other.make(K).len; u64 K = other.F(N).len;";
+    check_env.add3(e, "other.ft", callee, variable, "bool K = false;");
+    check_env.add(e, "main.ft", main);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 0);
+    folded(e, "N", 1);
+    folded(e, "K", 1);
+    check_env.reopen(e);
+    check_env.add3(e, "other.ft", callee, variable, "u64 K = 1;");
+    check_env.add(e, "main.ft", "import other; u64 N = other.F(K).len; bool K = N == 1;");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "the argument expects u64"));
+    assert(check_env.report_file(e, 0) == check_env.module_at(e, "main")->file);
+}
+
+fn main() i32 {
+    check_env.run(nested_extents);
+    check_env.run(addresses);
+    field_operators();
+    check_env.run(pointer_results);
+    other_callees();
+    check_env.run(imported_results);
+    check_env.run(array_sizes);
+    element_layout();
+    cast_layouts();
+    check_env.run(cast_values);
+    conditionals();
+    check_env.run(indirect_calls);
+    function_results();
+    check_env.run(allocation_counts);
+    layouts();
+    check_env.run(more_diagnostics);
+    check_env.run(many_queries);
+    mutual_indices();
+    check_env.run(dynamic_indices);
+    dependent_values();
+    value_cycles();
+    check_env.run(fields);
+    check_env.run(other_bounds);
+    operands();
+    check_env.run(module_scope);
+    // Each new line adds two references and their sum to the folded values.
+    u64 base = shared(0);
+    assert(shared(12) == base + 36);
+    assert(shared(48) == base + 144);
+    println("ok");
+    return 0;
+}

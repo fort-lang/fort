@@ -55,6 +55,7 @@ fn accepted(string prefix, string body, string suffix) void {
 string STORAGE = "cannot change collection storage during a range loop";
 string LEND = "cannot prove call preserves collection storage";
 string OWN_PROOF = "cannot prove ownership operation preserves collection storage";
+string FIXED = "fn main() void { u8 mut@ own s = new(u8, 2); ";
 string SPAN = "fn main() void { u8 mut@ own mut s = new(u8, 2); ";
 string END = " del(s); }";
 string HOLDER = "struct holder { u8 mut@ own data; u8 mut@ own other; } ";
@@ -131,8 +132,8 @@ fn mutable_storage_calls_fail() void {
 }
 
 fn scalar_elements_stay_legal_and_ownership_writes_need_proof() void {
-    accepted(SPAN, "for (u8 x : s) { s[0] = x; s[1]++; }", END);
-    accepted(SPAN, "u8 mut@ v = s; for (u8 x : s) { v[0] = x; }", END);
+    accepted(FIXED, "for (u8 x : s) { s[0] = x; s[1]++; }", END);
+    accepted(FIXED, "u8 mut@ v = s; for (u8 x : s) { v[0] = x; }", END);
     refused(SPAN, "u8 mut@ own t = new(u8, 1); for (u8 x : s) { del(t); } del(t);", END,
             OWN_PROOF);
     refused4(HOLDER, FIELD, "del(h.other);", FIELD_END, OWN_PROOF);
@@ -141,9 +142,9 @@ fn scalar_elements_stay_legal_and_ownership_writes_need_proof() void {
             "for (u8 x : a[0]) { del(a[1]); }", "del(a[0]); del(a[1]); }", OWN_PROOF);
     accepted("fn main() void { u8[2] mut a = {1, 2}; ",
              "for (u8 x : a) { u8[2] t = {}; a = t; }", "}");
-    accepted(SPAN, "for (u8 x : s) { $if (false) { del(s); } }", END);
-    accepted(SPAN, "for (u8 x : s) { println(s.len, x); }", END);
-    accepted("import extern; extern fn trust(u8 mut* p) void; ", SPAN,
+    accepted(FIXED, "for (u8 x : s) { $if (false) { del(s); } }", END);
+    accepted(FIXED, "for (u8 x : s) { println(s.len, x); }", END);
+    accepted("import extern; extern fn trust(u8 mut* p) void; ", FIXED,
              "for (u8 x : s) { trust(s.ptr); } del(s); }");
     refused("fn use(u8 mut* p) void { *p = 1; } ", SPAN,
             "for (u8 x : s) { use(&s[0]); } del(s); }", LEND);
@@ -315,16 +316,18 @@ fn del_with_a_drop_is_one_report() void {
 // is a `while`. A body that the build drops and a loop over an array that owns nothing hold no
 // loan.
 fn del_with_a_drop_outside_the_loan_stays_legal() void {
-    drop_accepted(OWNERS, EACH, "*e = 1; }", OWNERS_END);
-    drop_accepted(OWNERS, "while (s.len != 0) { del(s, drop_ptr); }", "", OWNERS_END);
-    drop_accepted(OWNERS, EACH, "$if (false) { del(s, drop_ptr); } }", OWNERS_END);
-    drop_accepted(OWNERS, "for (u64 mut i = 0; i < 2; i += 1) { del(s, drop_ptr); }", "",
+    string fixed = "fn main() void { i32 mut* own mut@ own s = new(i32 mut* own, 2); ";
+    drop_accepted(fixed, EACH, "*e = 1; }", OWNERS_END);
+    drop_accepted(fixed, "while (s.len != 0) { del(s, drop_ptr); }", "", OWNERS_END);
+    drop_accepted(fixed, EACH, "$if (false) { del(s, drop_ptr); } }", OWNERS_END);
+    drop_accepted(fixed, "for (u64 mut i = 0; i < 2; i += 1) { del(s, drop_ptr); }", "",
                   OWNERS_END);
-    drop_accepted(OWNERS, "u8[2] a = {}; for (u8 x : a) { del(s, drop_ptr); }", "", OWNERS_END);
+    drop_accepted(fixed, "u8[2] a = {}; for (u8 x : a) { del(s, drop_ptr); }", "", OWNERS_END);
     drop_accepted(BOX, "fn f(box mut* b) void { for (i32 mut* e : b->items) { *e = 1; } ",
                   "del(b->items, drop_ptr); }", NO_MAIN);
-    drop_accepted(POOL, "fn main() void { for (i32 mut* e : POOL) { *e = 1; } ",
-                  "del(POOL, drop_ptr); }", "");
+    drop_accepted(POOL, "fn main() void { POOL = new(i32 mut* own, 2); ",
+                  "for (i32 mut* e : POOL) { *e = 1; } ",
+                  "del(POOL, drop_ptr); }");
 }
 
 fn main() i32 {

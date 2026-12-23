@@ -138,10 +138,10 @@ storage[11] CLASSES = {
             "#O    del(s, #N);\n", "    #D\n    del(s, #N);\n", "", "#R"},
     storage{"place through a pointer", "#W", "fn at_place(#T mut* p) void {\n", "#S\n", "*p", "#O",
             "    #D\n", "}\n#H    wrap mut* own h = new(wrap);\n    at_place(&h->f);\n",
-            "    wrap mut w = move(*h);\n    del(h);\n    #T last = move(w.f);\n    #[last]\n#R"},
+            "    wrap w = move(*h);\n    del(h);\n    #T last = move(w.f);\n    #[last]\n#R"},
     storage{"field through a pointer", "#W", "fn at_place(wrap mut* p) void {\n", "#S\n", "p->f",
             "#O", "    #D\n", "}\n#H    wrap mut* own h = new(wrap);\n    at_place(h);\n",
-            "    wrap mut w = move(*h);\n    del(h);\n    #T last = move(w.f);\n    #[last]\n#R"},
+            "    wrap w = move(*h);\n    del(h);\n    #T last = move(w.f);\n    #[last]\n#R"},
     storage{"parameter", "", "fn at_param(#T mut x) void {\n", "", "x", "    #[x]\n", "    #[x]\n",
             "}\n#H    #T v = #M;\n    at_param(move(v));\n", "#R"},
 };
@@ -279,13 +279,13 @@ string[69] PRELUDE = {
     "fn make_box() box {",
     "    return box{new(u8, 4)};",
     "}",
-    "fn box_drop(box mut b) void {",
+    "fn box_drop(box b) void {",
     "    del(b.data);",
     "}",
     "fn make_pair() pair {",
     "    return pair{new(u8), new(u8, 2)};",
     "}",
-    "fn pair_drop(pair mut p) void {",
+    "fn pair_drop(pair p) void {",
     "    del(p.a);",
     "    del(p.b);",
     "}",
@@ -293,14 +293,14 @@ string[69] PRELUDE = {
     "    box b = make_box();",
     "    return holder{move(b), 0};",
     "}",
-    "fn holder_drop(holder mut h) void {",
+    "fn holder_drop(holder h) void {",
     "    box_drop(move(h.b));",
     "}",
     "fn make_arr() u8 mut* own[2] {",
     "    u8 mut* own[2] a = {new(u8), new(u8)};",
     "    return a;",
     "}",
-    "fn arr_drop(u8 mut* own[2] mut a) void {",
+    "fn arr_drop(u8 mut* own[2] a) void {",
     "    del(a[0]);",
     "    del(a[1]);",
     "}",
@@ -381,7 +381,7 @@ string[9] HOIST_NEW = {
     "#W#H    #T b = #M;",
     "    wrap mut* own p = new(wrap);",
     "    *p = wrap{move(b), 0};",
-    "    wrap mut w = move(*p);",
+    "    wrap w = move(*p);",
     "    del(p);",
     "    #T last = move(w.f);",
     "    #[last]",
@@ -538,8 +538,18 @@ fn expand_lines(strbuf.str_buf mut* b, string@ lines, value* v, string place) vo
 fn write_class(strbuf.str_buf mut* b, u64 k, value* v, string steps, bool direct) void {
     storage* c = &CLASSES[k];
     expand(b, c->decls, v, c->place);
-    expand(b, c->head, v, c->place);
-    expand(b, c->setup, v, c->place);
+    if (steps.len == 0 && k == CLASS_PARAMETER) {
+        expand(b, "fn at_param(#T x) void {\n", v, c->place);
+    } else {
+        expand(b, c->head, v, c->place);
+    }
+    if (steps.len == 0 && k == CLASS_LOCAL) {
+        expand(b, "    #T x = #M;\n", v, c->place);
+    } else if (steps.len == 0 && k == CLASS_LOCAL_FIELD) {
+        expand(b, "    #T b = #M;\n    wrap w = wrap{move(b), 0};\n", v, c->place);
+    } else {
+        expand(b, c->setup, v, c->place);
+    }
     expand(b, steps, v, c->place);
     if (direct && k == CLASS_LOCAL) {
         strbuf.append(b, "    ");
@@ -955,7 +965,7 @@ fn buffers_drop_made(buffers mut* own p) void {
     if (p == null) {
         return;
     }
-    buffers mut kept = move(*p);
+    buffers kept = move(*p);
     del(p);
     strbuf.drop(move(kept.text));
     strbuf.drop(move(kept.why));

@@ -23,6 +23,8 @@ artifact follows the helpers.
    against `std.flib` and two more libraries, `aaa` and `zzz`, where `zzz` uses `aaa`. The command
    line names them in byte order, and the link order names `zzz` first; GNU ld resolves the
    archives of a link in the order that the line names them.
+5. The front end checks constant indices and span bounds against both the source of a library
+   and its interface. Both checks must give the same diagnostics.
 
 Each build with `--lib` or `--use` names a cache directory in the temporary directory of the
 script, so no build writes a cache entry beside the standard root, a program or the chain
@@ -306,6 +308,65 @@ def check_chain(args, artifact, work):
     return []
 
 
+def check_bounds(args, artifact, work):
+    """Check the same constant bounds with source declarations and a folded interface."""
+    root = work / "values"
+    root.mkdir()
+    (root / "headers.ft").write_text(
+        'string TEXT = true ? "a" : "long";\n'
+        "string FIRST = TEXT;\n"
+        "string LAST = FIRST;\n"
+        "u8@ EMPTY = {};\n"
+        "u8@ VIEW = EMPTY;\n"
+        "u8@ ALIAS = VIEW;\n"
+        "u8[1] BYTES = {};\n"
+        "string mut text = LAST;\n"
+        "u8@ mut data = ALIAS;\n"
+    )
+    lib = work / "values.flib"
+    std = ["--use", f"std={artifact}"]
+    build = [args.fort, "--cc", args.cc, "--cache-dir", work / "bounds-cache"]
+    subprocess.run(build + std + ["--lib", "values", root, "-o", lib], check=True, timeout=600)
+    entry = work / "bounds.ft"
+    start = "import values.headers;\nfn main() i32 {\n"
+    bad = (
+        "    char c = headers.LAST[1];\n"
+        "    string s = headers.LAST[..2];\n"
+        "    u8 v = headers.ALIAS[0];\n"
+        "    u8@ a = headers.ALIAS[1..];\n"
+    )
+    end = (
+        "    char last = headers.LAST[0];\n"
+        "    string tail = headers.LAST[1..1];\n"
+        "    u8@ empty = headers.ALIAS[0..0];\n"
+        '    headers.text = "ab";\n'
+        "    char second = headers.text[1];\n"
+        "    headers.data = headers.BYTES[..];\n"
+        "    u8 first = headers.data[0];\n"
+        "    return 0;\n}\n"
+    )
+    expected = [
+        f"{entry}:3:26: error: index 1 out of range for length 1",
+        f"{entry}:4:31: error: span bound 2 out of range for length 1",
+        f"{entry}:5:25: error: index 0 out of range for length 0",
+        f"{entry}:6:27: error: span bound 1 out of range for length 0",
+    ]
+    source = ["--std-dir", args.std_dir, "-I", work]
+    used = std + ["--use", f"values={lib}"]
+    for body, status, want in (("", 0, []), (bad, 1, expected)):
+        entry.write_text(start + body + end)
+        results = []
+        for options in (source, used):
+            cmd = [args.fort, "--check"] + options + [entry]
+            proc = subprocess.run(cmd, capture_output=True, timeout=600)
+            results.append((proc.returncode, proc.stderr))
+        code, output = results[0]
+        errors = [line for line in output.decode().splitlines() if ": error: " in line]
+        if results[0] != results[1] or code != status or errors != want:
+            return [f"bounds: source and library checks gave {results!r}"]
+    return []
+
+
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     args.fort = os.path.abspath(args.fort)
@@ -325,6 +386,8 @@ def main(argv=None):
             for problem in pool.map(lambda t: compare(args, artifacts, t), selected):
                 if problem:
                     differences.append(problem)
+        if () in artifacts:
+            differences.extend(check_bounds(args, artifacts[()], pathlib.Path(tmp)))
         if not args.filters:
             differences.extend(check_chain(args, artifacts[()], pathlib.Path(tmp)))
     for problem in differences:
