@@ -1111,15 +1111,34 @@ fn prove(fir.func* f) proof {
     return prove_within(f, WORK_LIMIT);
 }
 
-// The statements and the terminators of `f`, which each count of the work takes.
+// The statements and the terminators of `f`, which each count of the work takes. The test and
+// the terminator of a null check count 0 (place.null_items).
 fn count_units(fir.func* f) u64 {
     u64 mut units = 0;
     u32 mut b = 0;
     while (b < fir.block_count(f)) {
-        units += cast(fir.block_statement_count(f, b), u64) + 1;
+        units += cast(fir.block_statement_count(f, b), u64) + 1 - place.null_items(f, b);
         b += 1;
     }
     return units;
+}
+
+// The blocks and the locals of `f` that the second count of the work takes: each block but the
+// continuation of a null check, and each local but the temporary of the test of a null check.
+fn work_sets(fir.func* f) u64 {
+    fir_flow.bits mut tests = fir_flow.bits_new(fir.local_count(f));
+    defer del(tests.words);
+    u64 checks = place.mark_null_tests(f, &tests);
+    u64 mut temps = 0;
+    u32 mut k = 0;
+    while (k < fir.local_count(f)) {
+        if (fir_flow.bits_get(&tests, k)) {
+            temps += 1;
+        }
+        k += 1;
+    }
+    u64 blocks = cast(fir.block_count(f), u64) - checks;
+    return blocks * (cast(fir.local_count(f), u64) - temps);
 }
 
 /// Proves as prove does, with `limit` as the most work. A function whose work passes `limit` gets
@@ -1218,7 +1237,7 @@ fn prove_into(fir.func* f, u64 limit, u64 use_limit, proof mut* out) void {
     // the values of the temporaries, which the zero values and the members of the literals read
     place.mark_values(&c->places);
     u64 checked = cast(out->checks, u64) + count_alone(c, check_of, out);
-    u64 sets = cast(n, u64) * locals + place.stale_steps(&c->places);
+    u64 sets = work_sets(f) + place.stale_steps(&c->places);
     // a function with no check and no store that needs a proof has no work (D17.11)
     if (overwrite) {
         out->work = units * checked + sets;
@@ -3693,15 +3712,49 @@ fn same_values(u64@ a, u64@ b) bool {
 }
 
 // The charge of one walk of block `b`: its statements, its terminator and its acts times `values`,
-// the values of the state, twice for a block that ends in a test against null.
+// the values of the state, twice for a block whose chain ends in a test against null (chain_end).
+// The test and the terminator of a null check, and the acts of the test, count 0
+// (place.null_items, test_acts).
 fn walk_charge(context* c, usage* u, u32 b, u64 values) u64 {
     u64 acts = u->first_act[cast(b, u64) + 1] - u->first_act[cast(b, u64)];
-    u64 items = cast(fir.block_statement_count(c->places.f, b), u64) + 1 + acts;
+    u64 items = cast(fir.block_statement_count(c->places.f, b), u64) + 1 + acts
+        - place.null_items(c->places.f, b) - test_acts(c, u, b);
     u64 mut charge = types.capped_product(items, values);
-    if (c->tested[cast(b, u64)]) {
+    // a block and the continuations of its null checks charge as one block (chain_end)
+    if (c->tested[cast(chain_end(c->places.f, b), u64)]) {
         charge = types.capped_sum(charge, charge);
     }
     return charge;
+}
+
+// The last block of the chain from block `b` through the continuation of each null check that
+// ends a block of it (place.null_continuation): `b` when no null check ends `b`.
+fn chain_end(fir.func* f, u32 b) u32 {
+    u32 mut at = b;
+    u32 mut next = 0;
+    while (place.null_continuation(f, at, &next)) {
+        at = next;
+    }
+    return at;
+}
+
+// The count of the acts of the test of the null check that ends block `b`, or 0 when no null
+// check ends it (place.null_items).
+fn test_acts(context* c, usage* u, u32 b) u64 {
+    fir.func* f = c->places.f;
+    if (place.null_items(f, b) == 0) {
+        return 0;
+    }
+    u32 test = fir.block_statement_count(f, b) - 1;
+    u64 mut count = 0;
+    u64 mut k = u->first_act[cast(b, u64)];
+    while (k < u->first_act[cast(b, u64) + 1]) {
+        if (u->acts[k].index == test) {
+            count += 1;
+        }
+        k += 1;
+    }
+    return count;
 }
 
 // The state at the start of block `b` into `to`: the join of the state at the end of each
@@ -3729,7 +3782,8 @@ fn block_entry(context* c, fir.pred_table* pt, u32 b, u64@ outs, u64@ edges, u64
 // Runs the fixpoint of rule (b) over the blocks, in the order of their numbers and then each
 // successor of a block whose state at its end or on its edge changed, first in, first out, as
 // owner.alias does, and keeps the state at the start of each block in u->ins. Each walk adds its
-// charge (walk_charge), and the run stops when the charge passes `limit`.
+// charge (walk_charge), and the run stops when the charge passes `limit`. The walk of a block that
+// ends in a null check goes on into its continuation (place.null_continuation).
 fn run_uses(context mut* c, usage mut* u, fir.pred_table* pt, u64 limit) u64 mut@ own {
     u64 values = u->values;
     u64 size = cast(fir.block_count(c->places.f), u64);
@@ -3771,24 +3825,36 @@ fn iterate_uses(context mut* c, usage mut* u, fir.pred_table* pt, u64 limit, u64
     u64 mut len = 0;
     u32 mut b = 0;
     while (b < n) {
-        ring[cast(b, u64)] = b;
-        fir_flow.bits_set(&listed, b);
-        len += 1;
+        // the continuation of a null check is walked with the block of the check
+        if (!place.after_null_check(f, pt, b)) {
+            ring[len] = b;
+            fir_flow.bits_set(&listed, b);
+            len += 1;
+        }
         b += 1;
     }
     while (len > 0) {
-        u32 at = ring[head];
+        u32 mut at = ring[head];
         head = (head + 1) % size;
         len -= 1;
         fir_flow.bits_clear(&listed, at);
-        u->charge = types.capped_sum(u->charge, walk_charge(c, u, at, values));
-        if (u->charge > limit) {
-            return;
+        u32 mut next_block = 0;
+        while (true) {
+            u->charge = types.capped_sum(u->charge, walk_charge(c, u, at, values));
+            if (u->charge > limit) {
+                return;
+            }
+            u64 lo = cast(at, u64) * values;
+            block_entry(c, pt, at, outs, edges, values, ins[lo..lo + values]);
+            start_walk(w, ins[lo..lo + values]);
+            walk_block(c, u, at, w, false, false);
+            if (!place.null_continuation(f, at, &next_block)) {
+                break;
+            }
+            keep_end(w, outs[lo..lo + values], edges[lo..lo + values]);
+            at = next_block;
         }
         u64 lo = cast(at, u64) * values;
-        block_entry(c, pt, at, outs, edges, values, ins[lo..lo + values]);
-        start_walk(w, ins[lo..lo + values]);
-        walk_block(c, u, at, w, false, false);
         if (keep_end(w, outs[lo..lo + values], edges[lo..lo + values])) {
             alias.list_successors(f, at, &listed, ring, head, &len);
         }

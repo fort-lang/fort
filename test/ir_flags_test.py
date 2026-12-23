@@ -256,7 +256,7 @@ FAIL_CALL = re.compile(r'^  call void @"std\.rt\.([a-z_]+)"\(')
 # user checks `assert` and `panic`). Each one is `noreturn`.
 FAIL_ENTRIES = (
     "fail_overflow", "fail_shift", "fail_div_zero", "fail_div_overflow", "fail_bounds",
-    "fail_span", "fail_alloc_count", "fail_enum", "assert_fail", "panic",
+    "fail_span", "fail_null", "fail_alloc_count", "fail_enum", "assert_fail", "panic",
 )
 
 # The shapes that the corpus shows, of each construct that stands above 0 times. The census of

@@ -13,14 +13,16 @@
 //| steps ok
 //| operands ok
 //| leaving ok
+//| null checks ok
 /// Checks the helpers of owner.place that rule (b) of D17.21 reads: the owners in fixed storage of
 /// a local and below a place, the local keys of a path and the rank of a key, the number of an
 /// owner in a type, the owners that a read in fixed storage reads, the parts of a place, the count
 /// of the stores of a light survey, and the edge of the other value of a test against null. It also
-/// checks the addresses of the whole stores of D17.11 and their stale bits, and the index of a path
-/// with no key. Each expected value comes from the types of PRELUDE and the order of
-/// next_owner_step. The last three cases hold the type and the member of each step kind, the
-/// operands of each terminator kind, and the step at which a path leaves its object.
+/// checks the addresses of the whole stores of D17.11 and their stale bits, the index of a path
+/// with no key, and the test of a null check, which ends no freshness. Each expected value comes
+/// from the types of PRELUDE and the order of next_owner_step. The last cases hold the type and
+/// the member of each step kind, the operands of each terminator kind, and the step at which a
+/// path leaves its object.
 import fort.consts;
 import fort.fir;
 import fir_env;
@@ -1050,6 +1052,120 @@ fn a_path_leaves_its_object_at_a_deref_or_a_header() void {
     println("leaving ok");
 }
 
+// The tests against null of the pointer `p`, one in each block. Only the test of block 0 is the
+// test of a `check` of the kind `null`: `_4` is its one store and the check reads it. A `switch`
+// reads `_5`, two stores write `_6`, the check of `_7` has the kind `overflow`, the check of block
+// 4 reads `_4` and not `_8`, `_9` is the result of an `ne`, the flag `b` is a named local,
+// `_10` compares `p` with the pointer `q` and not with `null`, and the check of block 8 reads
+// `_12` and not `_11`.
+string[53] NULL_CHECKS = {
+    "fn main.n1(_1 (p): i32 mut*, _2 (q): i32 mut*) -> void {",
+    "    let _3 (b): bool;",
+    "    let _4: bool;",
+    "    let _5: bool;",
+    "    let _6: bool;",
+    "    let _7: bool;",
+    "    let _8: bool;",
+    "    let _9: bool;",
+    "    let _10: bool;",
+    "    let _11: bool;",
+    "    let _12: bool;",
+    "    bb0: {",
+    "        _4 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _4, null, const false) -> bb1;",
+    "    }",
+    "    bb1: {",
+    "        _5 = eq(copy _1, const null i32 mut*);",
+    "        switch(copy _5) -> [true: bb2, otherwise: bb2];",
+    "    }",
+    "    bb2: {",
+    "        _6 = eq(copy _1, const null i32 mut*);",
+    "        _6 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _6, null, const false) -> bb3;",
+    "    }",
+    "    bb3: {",
+    "        _7 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _7, overflow, const false) -> bb4;",
+    "    }",
+    "    bb4: {",
+    "        _8 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _4, null, const false) -> bb5;",
+    "    }",
+    "    bb5: {",
+    "        _9 = ne(copy _1, const null i32 mut*);",
+    "        check(copy _9, null, const true) -> bb6;",
+    "    }",
+    "    bb6: {",
+    "        _3 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _3, null, const false) -> bb7;",
+    "    }",
+    "    bb7: {",
+    "        _10 = eq(copy _1, copy _2);",
+    "        check(copy _10, null, const false) -> bb8;",
+    "    }",
+    "    bb8: {",
+    "        _11 = eq(copy _1, const null i32 mut*);",
+    "        _12 = eq(copy _1, const null i32 mut*);",
+    "        check(copy _12, null, const false) -> bb9;",
+    "    }",
+    "    bb9: {",
+    "        return;",
+    "    }",
+    "}",
+};
+
+// Whether the first statement of block `b` of `f` keeps the freshness of the pointer `p`, local 1.
+// The statement reads no other local, so it keeps the freshness of `q`, local 2, in each case.
+fn keeps_fresh(place.survey* c, fir.func* f, u32 b) bool {
+    fir_flow.bits mut fresh = fir_flow.bits_new(fir.local_count(f));
+    defer del(fresh.words);
+    fir_flow.bits_fill(&fresh);
+    place.apply_fresh_reads(c, fir.block_statement(f, b, 0), &fresh);
+    assert(fir_flow.bits_get(&fresh, 2));
+    return fir_flow.bits_get(&fresh, 1);
+}
+
+// Whether the first statement of block `b` of `f` ends the freshness of the pointers `p` and `q`,
+// the locals 1 and 2.
+fn ends_both(place.survey* c, fir.func* f, u32 b) bool {
+    fir_flow.bits mut fresh = fir_flow.bits_new(fir.local_count(f));
+    defer del(fresh.words);
+    fir_flow.bits_fill(&fresh);
+    place.apply_fresh_reads(c, fir.block_statement(f, b, 0), &fresh);
+    return !fir_flow.bits_get(&fresh, 1) && !fir_flow.bits_get(&fresh, 2);
+}
+
+// The test of a `check` of the kind `null` ends no freshness: it is a part of the place through
+// the pointer (spec/fir.md 11, Fresh). Each other test against null is a read of the pointer as a
+// whole and ends its freshness, as each copy of a local does.
+fn the_test_of_a_null_check_ends_no_freshness() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], NULL_CHECKS[..]);
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = &m->funcs.items[0];
+    place.survey mut* own c = survey_of(f);
+    defer place.drop_made(move(c));
+    assert(keeps_fresh(c, f, 0));
+    // a `switch` reads the flag
+    assert(!keeps_fresh(c, f, 1));
+    // two stores write the flag
+    assert(!keeps_fresh(c, f, 2));
+    // the check has another kind
+    assert(!keeps_fresh(c, f, 3));
+    // the check reads another flag
+    assert(!keeps_fresh(c, f, 4));
+    // the test is an `ne`
+    assert(!keeps_fresh(c, f, 5));
+    // the flag is a named local
+    assert(!keeps_fresh(c, f, 6));
+    // the test compares two pointers
+    assert(ends_both(c, f, 7));
+    // the block ends in the null check of another flag
+    assert(!keeps_fresh(c, f, 8));
+    println("null checks ok");
+}
+
 fn main() i32 {
     the_owners_follow_the_order_of_the_type();
     the_keys_of_a_path_count_and_rank_their_locals();
@@ -1063,5 +1179,6 @@ fn main() i32 {
     a_step_gives_its_type_and_its_member();
     a_terminator_gives_its_operands_in_order();
     a_path_leaves_its_object_at_a_deref_or_a_header();
+    the_test_of_a_null_check_ends_no_freshness();
     return 0;
 }

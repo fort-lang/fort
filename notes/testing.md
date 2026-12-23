@@ -45,7 +45,8 @@ bullet at a time and without a rewrite.
   `noreturn` state of its definition in `std/rt.ft`, with a control tree; census row E48);
   the 71 bootstrap0 C suites. Integration: the corpus (`lang`, `lang-json`), `fir-run`,
   `library-interface`, `library-artifact`, `library-use`, `library-cache`, `fixpoint`,
-  `leak-sites`, `ir-flags` (6 below), `tty`, `stack_depth` and `lsp-binary`; bootstrap0 has none,
+  `leak-sites`, `ir-flags` (6 below), `null-split` (`test/null_split_test.py`), `tty`,
+  `stack_depth` and `lsp-binary`; bootstrap0 has none,
   since building bootstrap-1 proves the C compiler. `leak-sites` (`test/leak_sites_test.py`) runs
   `--leak-report` on both targets over each suite of test/fort and test/lsp, a program that imports
   each module of test/fort/support, each program of test/library and each entry of test/lang. It
@@ -731,8 +732,9 @@ bullet at a time and without a rewrite.
   local and the loop of `green_constant_pruned`, which never ends, also natively.
 - **The run corpus holds fir.interpreter against the native checked build** (ctest `fir-run`,
   `spec/ownership-design.md` 3.5). `test/fir_run_test.py` runs each program of `test/lang/run` and
-  `test/lang/programs` under `fort --fir-run` with its flags, without `--release`, its arguments after `--` and its stdin. A program whose stderr holds `the
-  run calls '<name>', which the interpreter does not run` is `outside`. Each other program is
+  `test/lang/programs` under `fort --fir-run` with its flags, without `--release`, its arguments
+  after `--` and its stdin. A program whose stderr holds `the run calls '<name>', which the
+  interpreter does not run` is `outside`. Each other program is
   built in the checked mode with the same flags and run with the same input, and the two must give
   the same stdout, stderr and status. The script prints the three counts, the count of the outside
   programs for each function, and its time; the ticket log holds the measured numbers. A program

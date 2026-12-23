@@ -1,0 +1,253 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| straight 44 ok
+//| loop ok
+/// Checks that a null check adds no work to the proof of D17.11 (spec/fir.md 11): its test, its
+/// terminator, its block and its `bool` temporary count 0 in each count of the work, of the charge
+/// of the alias map and of the charge of rule (b). Each case proves a FIR function with null checks
+/// and the same function with none, and holds that each of the seven counts is equal.
+import fort.fir;
+import fort.owner.prover;
+import lower_env;
+import pass_env;
+
+string[4] PRELUDE = {
+    "struct cell {",
+    "    u8 mut* own p;",
+    "    u64 n;",
+    "}",
+};
+
+// A function with a store into an owner that needs a proof, a local whose address it takes, which
+// is a frame of the alias map, and a local owner, which rule (b) tracks, with the null checks of
+// `_1` and `_5`. PLAIN is the same function with no null check.
+string[40] CHECKED = {
+    "fn main.w(_1 (c): cell mut*, _2 (k): u64) -> void {",
+    "    let _3: bool;",
+    "    let _4 (x): cell;",
+    "    let _5: cell mut*;",
+    "    let _6: u8 mut* own;",
+    "    let _7: bool;",
+    "    let _8 (o): u8 mut* own;",
+    "    let _9: bool;",
+    "    bb0: {",
+    "        live(_4);",
+    "        _4 = const zero cell;",
+    "        _5 = addr mut(_4);",
+    "        _3 = eq(copy _1, const null cell mut*);",
+    "        check(copy _3, null, const false) -> bb1;",
+    "    }",
+    "    bb1: {",
+    "        del(move (*_1).0);",
+    "        _6 = alloc<u8>(const u64 1);",
+    "        _7 = eq(copy _5, const null cell mut*);",
+    "        check(copy _7, null, const false) -> bb2;",
+    "    }",
+    "    bb2: {",
+    "        (*_5).1 = copy _2;",
+    "        check(overwrite: (*_1).0) -> bb3;",
+    "    }",
+    "    bb3: {",
+    "        (*_1).0 = move _6;",
+    "        live(_8);",
+    "        _8 = alloc<u8>(const u64 1);",
+    "        _9 = eq(copy _8, const null u8 mut* own);",
+    "        check(copy _9, null, const false) -> bb4;",
+    "    }",
+    "    bb4: {",
+    "        (*_8) = const u8 1;",
+    "        del(move _8);",
+    "        dead(_8);",
+    "        dead(_4);",
+    "        return;",
+    "    }",
+    "}",
+};
+
+string[25] PLAIN = {
+    "fn main.w(_1 (c): cell mut*, _2 (k): u64) -> void {",
+    "    let _3 (x): cell;",
+    "    let _4: cell mut*;",
+    "    let _5: u8 mut* own;",
+    "    let _6 (o): u8 mut* own;",
+    "    bb0: {",
+    "        live(_3);",
+    "        _3 = const zero cell;",
+    "        _4 = addr mut(_3);",
+    "        del(move (*_1).0);",
+    "        _5 = alloc<u8>(const u64 1);",
+    "        (*_4).1 = copy _2;",
+    "        check(overwrite: (*_1).0) -> bb1;",
+    "    }",
+    "    bb1: {",
+    "        (*_1).0 = move _5;",
+    "        live(_6);",
+    "        _6 = alloc<u8>(const u64 1);",
+    "        (*_6) = const u8 1;",
+    "        del(move _6);",
+    "        dead(_6);",
+    "        dead(_3);",
+    "        return;",
+    "    }",
+    "}",
+};
+
+// A loop whose body takes null checks, so the fixpoints walk its blocks more than once. The test
+// of `_5` reads a pointer to the frame of `_4`, and its store borrows nothing. The block of the
+// loop head is cut by a null check before its test against null, and both parts charge twice.
+// LOOP_PLAIN is the same function with no null check.
+string[64] LOOP = {
+    "fn main.l(_1 (c): cell mut*, _2 (k): u64) -> void {",
+    "    let _3: bool;",
+    "    let _4 (x): cell;",
+    "    let _5: cell mut*;",
+    "    let _6: u8 mut* own;",
+    "    let _7: bool;",
+    "    let _8: bool;",
+    "    let _9 (o): u8 mut* own;",
+    "    let _10: bool;",
+    "    let _11: bool;",
+    "    let _12: bool;",
+    "    let _13: u64;",
+    "    bb0: {",
+    "        live(_4);",
+    "        _4 = const zero cell;",
+    "        _5 = addr mut(_4);",
+    "        _6 = alloc<u8>(const u64 1);",
+    "        live(_9);",
+    "        _9 = alloc<u8>(const u64 1);",
+    "        goto bb1;",
+    "    }",
+    "    bb1: {",
+    "        _13 = copy _2;",
+    "        _12 = eq(copy _1, const null cell mut*);",
+    "        check(copy _12, null, const false) -> bb9;",
+    "    }",
+    "    bb2: {",
+    "        _3 = eq(copy _1, const null cell mut*);",
+    "        check(copy _3, null, const false) -> bb3;",
+    "    }",
+    "    bb3: {",
+    "        _11 = eq(copy _5, const null cell mut*);",
+    "        check(copy _11, null, const false) -> bb8;",
+    "    }",
+    "    bb4: {",
+    "        _7 = eq(copy _1, const null cell mut*);",
+    "        check(copy _7, null, const false) -> bb5;",
+    "    }",
+    "    bb5: {",
+    "        del(move (*_1).0);",
+    "        check(overwrite: (*_1).0) -> bb6;",
+    "    }",
+    "    bb6: {",
+    "        (*_1).0 = move _6;",
+    "        del(move _9);",
+    "        dead(_9);",
+    "        dead(_4);",
+    "        return;",
+    "    }",
+    "    bb7: {",
+    "        (*_9) = const u8 1;",
+    "        _2 = sub(copy _2, const u64 1);",
+    "        goto bb1;",
+    "    }",
+    "    bb8: {",
+    "        (*_1).1 = copy (*_5).1;",
+    "        _10 = eq(copy _9, const null u8 mut* own);",
+    "        check(copy _10, null, const false) -> bb7;",
+    "    }",
+    "    bb9: {",
+    "        _8 = eq(copy _9, const null u8 mut* own);",
+    "        switch(copy _8) -> [true: bb4, otherwise: bb2];",
+    "    }",
+    "}",
+};
+
+string[39] LOOP_PLAIN = {
+    "fn main.l(_1 (c): cell mut*, _2 (k): u64) -> void {",
+    "    let _3 (x): cell;",
+    "    let _4: cell mut*;",
+    "    let _5: u8 mut* own;",
+    "    let _6: bool;",
+    "    let _7 (o): u8 mut* own;",
+    "    let _8: u64;",
+    "    bb0: {",
+    "        live(_3);",
+    "        _3 = const zero cell;",
+    "        _4 = addr mut(_3);",
+    "        _5 = alloc<u8>(const u64 1);",
+    "        live(_7);",
+    "        _7 = alloc<u8>(const u64 1);",
+    "        goto bb1;",
+    "    }",
+    "    bb1: {",
+    "        _8 = copy _2;",
+    "        _6 = eq(copy _7, const null u8 mut* own);",
+    "        switch(copy _6) -> [true: bb3, otherwise: bb2];",
+    "    }",
+    "    bb2: {",
+    "        (*_1).1 = copy (*_4).1;",
+    "        (*_7) = const u8 1;",
+    "        _2 = sub(copy _2, const u64 1);",
+    "        goto bb1;",
+    "    }",
+    "    bb3: {",
+    "        del(move (*_1).0);",
+    "        check(overwrite: (*_1).0) -> bb4;",
+    "    }",
+    "    bb4: {",
+    "        (*_1).0 = move _5;",
+    "        del(move _7);",
+    "        dead(_7);",
+    "        dead(_3);",
+    "        return;",
+    "    }",
+    "}",
+};
+
+// Proves the one function of `text` into *out. With `checked`, the function keeps each rule of
+// the verifier, V17 included.
+fn proof_of(lower_env.env mut* e, string@ text, bool checked, prover.proof mut* out) void {
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text);
+    defer fir.module_drop_made(move(m));
+    fir.func* f = fir.module_function_at(m, 0);
+    e->rt.null_exempt = !checked;
+    pass_env.verified(e, f, "prover_null_work_test: the verifier refuses the function");
+    *out = prover.prove(f);
+}
+
+// Holds that the seven counts of `a` and `b` are equal, and gives the work of `a`.
+fn same_work(prover.proof* a, prover.proof* b) u64 {
+    if (a->work != b->work || a->leak_work != b->leak_work || a->inner_work != b->inner_work
+        || a->aggregate_work != b->aggregate_work || a->whole_work != b->whole_work
+        || a->alias_work != b->alias_work || a->use_work != b->use_work) {
+        eprintln(a->work, " ", a->leak_work, " ", a->inner_work, " ", a->aggregate_work, " ",
+                 a->whole_work, " ", a->alias_work, " ", a->use_work);
+        eprintln(b->work, " ", b->leak_work, " ", b->inner_work, " ", b->aggregate_work, " ",
+                 b->whole_work, " ", b->alias_work, " ", b->use_work);
+        panic("prover_null_work_test: a null check changes the work");
+    }
+    assert(a->work > 0 && a->alias_work > 0 && a->use_work > 0);
+    return a->work;
+}
+
+// Proves `checked` and `plain` and holds that their counts are equal. Gives the work.
+fn compare(lower_env.env mut* e, string@ checked, string@ plain) u64 {
+    prover.proof mut* own a = prover.make();
+    defer prover.drop_made(move(a));
+    prover.proof mut* own b = prover.make();
+    defer prover.drop_made(move(b));
+    proof_of(e, checked, true, a);
+    proof_of(e, plain, false, b);
+    return same_work(a, b);
+}
+
+fn main() i32 {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    println("straight ", compare(e, CHECKED[..], PLAIN[..]), " ok");
+    compare(e, LOOP[..], LOOP_PLAIN[..]);
+    println("loop ok");
+    return 0;
+}

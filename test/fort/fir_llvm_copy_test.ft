@@ -89,7 +89,7 @@ fn copies(llvm_env.env* e, string got, u64 n) void {
 fn a_store_through_two_views_is_a_memmove() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[14] want = {
+    string[22] want = {
         "entry:",
         "  %big.0 = alloca ptr, align 8",
         "  %shifted.1 = alloca ptr, align 8",
@@ -101,12 +101,20 @@ fn a_store_through_two_views_is_a_memmove() void {
         "  store ptr null, ptr %head.2, align 8",
         "  %t1 = load ptr, ptr %big.0, align 8",
         "  store ptr %t1, ptr %head.2, align 8",
-        "  %t2 = load ptr, ptr %head.2, align 8",
-        "  %t3 = load ptr, ptr %shifted.1, align 8",
-        "  %t4 = getelementptr inbounds %struct.main.w, ptr %t3, i32 0, i32 1",
+        "  %t2 = load ptr, ptr %shifted.1, align 8",
+        "  %t3 = icmp eq ptr %t2, null",
+        "",
+        "L1:",
+        "  %t4 = load ptr, ptr %head.2, align 8",
+        "  %t5 = icmp eq ptr %t4, null",
+        "",
+        "L2:",
+        "  %t6 = load ptr, ptr %head.2, align 8",
+        "  %t7 = load ptr, ptr %shifted.1, align 8",
+        "  %t8 = getelementptr inbounds %struct.main.w, ptr %t7, i32 0, i32 1",
     };
     string[1] copy = {
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 4 %t4, ptr align 4 %t2, i64 12, i1 false)",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 4 %t8, ptr align 4 %t6, i64 12, i1 false)",
     };
     string got = llvm_env.lowered(e, COPIES[..], "shift", pass_env.CHECKED);
     llvm_env.expect2(e, got, want[..], copy[..]);
@@ -118,15 +126,23 @@ fn a_store_through_two_views_is_a_memmove() void {
 fn a_store_through_two_pointers_is_a_memmove() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[8] want = {
+    string[16] want = {
         "entry:",
         "  %to.0 = alloca ptr, align 8",
         "  %from.1 = alloca ptr, align 8",
         "  store ptr %to.in, ptr %to.0, align 8",
         "  store ptr %from.in, ptr %from.1, align 8",
-        "  %t0 = load ptr, ptr %from.1, align 8",
-        "  %t1 = load ptr, ptr %to.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t1, ptr align 8 %t0, i64 16, i1 false)",
+        "  %t0 = load ptr, ptr %to.0, align 8",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %from.1, align 8",
+        "  %t3 = icmp eq ptr %t2, null",
+        "",
+        "L2:",
+        "  %t4 = load ptr, ptr %from.1, align 8",
+        "  %t5 = load ptr, ptr %to.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t5, ptr align 8 %t4, i64 16, i1 false)",
     };
     string checked = llvm_env.lowered(e, COPIES[..], "through", pass_env.CHECKED);
     llvm_env.expect(e, checked, want[..]);
@@ -155,16 +171,24 @@ fn a_parameter_into_the_result_is_a_memmove() void {
 fn a_named_local_is_copied_with_a_memmove() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[11] want = {
+    string[19] want = {
         "entry:",
         "  %from.0 = alloca ptr, align 8",
         "  %x.1 = alloca %struct.main.pair, align 8",
         "  store ptr %from.in, ptr %from.0, align 8",
         "  call void @llvm.memset.p0.i64(ptr align 8 %x.1, i8 0, i64 16, i1 false)",
         "  %t0 = load ptr, ptr %from.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %x.1, ptr align 8 %t0, i64 16, i1 false)",
-        "  %t1 = load ptr, ptr %from.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %x.1, ptr align 8 %t1, i64 16, i1 false)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %from.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %x.1, ptr align 8 %t2, i64 16, i1 false)",
+        "  %t3 = load ptr, ptr %from.0, align 8",
+        "  %t4 = icmp eq ptr %t3, null",
+        "",
+        "L2:",
+        "  %t5 = load ptr, ptr %from.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %x.1, ptr align 8 %t5, i64 16, i1 false)",
         "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %ret.sret, ptr align 8 %x.1, \\",
         "i64 16, i1 false)",
     };
@@ -180,13 +204,17 @@ fn a_named_local_is_copied_with_a_memmove() void {
 fn an_argument_slot_is_filled_with_a_memmove() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[7] want = {
+    string[11] want = {
         "entry:",
         "  %from.0 = alloca ptr, align 8",
         "  %tmp0 = alloca %struct.main.pair, align 8",
         "  store ptr %from.in, ptr %from.0, align 8",
         "  %t0 = load ptr, ptr %from.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t0, i64 16, i1 false)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %from.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t2, i64 16, i1 false)",
         "  call void @\"main.take\"(ptr %tmp0)",
     };
     string got = llvm_env.lowered(e, COPIES[..], "pass", pass_env.CHECKED);
@@ -201,21 +229,29 @@ fn an_argument_slot_is_filled_with_a_memmove() void {
 fn the_members_of_an_aggregate_go_through_slots() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[14] want = {
+    string[22] want = {
         "entry:",
         "  %from.0 = alloca ptr, align 8",
         "  %tmp0 = alloca %struct.main.pair, align 8",
         "  %tmp1 = alloca %struct.main.pair, align 8",
         "  store ptr %from.in, ptr %from.0, align 8",
         "  %t0 = load ptr, ptr %from.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t0, i64 16, i1 false)",
-        "  %t1 = load ptr, ptr %from.0, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %t1, i64 16, i1 false)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %from.0, align 8",
+        "  %t3 = icmp eq ptr %t2, null",
+        "",
+        "L2:",
+        "  %t4 = load ptr, ptr %from.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t4, i64 16, i1 false)",
+        "  %t5 = load ptr, ptr %from.0, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp1, ptr align 8 %t5, i64 16, i1 false)",
         "  call void @llvm.memset.p0.i64(ptr align 8 %ret.sret, i8 0, i64 32, i1 false)",
-        "  %t2 = getelementptr inbounds %struct.main.outer, ptr %ret.sret, i32 0, i32 0",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t2, ptr align 8 %tmp0, i64 16, i1 false)",
-        "  %t3 = getelementptr inbounds %struct.main.outer, ptr %ret.sret, i32 0, i32 1",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t3, ptr align 8 %tmp1, i64 16, i1 false)",
+        "  %t6 = getelementptr inbounds %struct.main.outer, ptr %ret.sret, i32 0, i32 0",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t6, ptr align 8 %tmp0, i64 16, i1 false)",
+        "  %t7 = getelementptr inbounds %struct.main.outer, ptr %ret.sret, i32 0, i32 1",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %t7, ptr align 8 %tmp1, i64 16, i1 false)",
     };
     string got = llvm_env.lowered(e, COPIES[..], "nest", pass_env.CHECKED);
     llvm_env.expect(e, got, want[..]);
@@ -227,7 +263,7 @@ fn the_members_of_an_aggregate_go_through_slots() void {
 fn a_call_result_into_a_place_copies_the_argument_only() void {
     llvm_env.env mut* own e = llvm_env.make();
     defer llvm_env.drop_made(move(e));
-    string[10] want = {
+    string[18] want = {
         "entry:",
         "  %to.0 = alloca ptr, align 8",
         "  %from.1 = alloca ptr, align 8",
@@ -235,9 +271,17 @@ fn a_call_result_into_a_place_copies_the_argument_only() void {
         "  store ptr %to.in, ptr %to.0, align 8",
         "  store ptr %from.in, ptr %from.1, align 8",
         "  %t0 = load ptr, ptr %to.0, align 8",
-        "  %t1 = load ptr, ptr %from.1, align 8",
-        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t1, i64 16, i1 false)",
-        "  call void @\"main.give\"(ptr sret(%struct.main.pair) %t0, ptr %tmp0)",
+        "  %t1 = icmp eq ptr %t0, null",
+        "",
+        "L1:",
+        "  %t2 = load ptr, ptr %to.0, align 8",
+        "  %t3 = load ptr, ptr %from.1, align 8",
+        "  %t4 = icmp eq ptr %t3, null",
+        "",
+        "L2:",
+        "  %t5 = load ptr, ptr %from.1, align 8",
+        "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %tmp0, ptr align 8 %t5, i64 16, i1 false)",
+        "  call void @\"main.give\"(ptr sret(%struct.main.pair) %t2, ptr %tmp0)",
     };
     string got = llvm_env.lowered(e, COPIES[..], "keep", pass_env.CHECKED);
     llvm_env.expect(e, got, want[..]);
