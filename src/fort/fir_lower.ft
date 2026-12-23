@@ -2250,7 +2250,9 @@ fn lower_del(lowerer mut* lw, ast.node* n) bool {
     if (ast.ast_len(n) == 2) {
         p = drained(lw, n, p, lvalue);
     }
-    append(lw, fir.stmt_del(p, n->a->loc, lw->stmt));
+    fir.statement mut release = fir.stmt_del(p, n->a->loc, lw->stmt);
+    release.drain = ast.ast_len(n) == 2;
+    append(lw, release);
     return true;
 }
 
@@ -2268,7 +2270,10 @@ fn drained(lowerer mut* lw, ast.node* n, fir.place p, bool lvalue) fir.place {
     if (lvalue) {
         u32 held = fir.local_add(lw->f, fir.place_type(lw->f, p), fir.local_kind.lk_temp, null, at);
         t = fir.place_local(held);
-        assign(lw, t, fir.rvalue_use(lw->f, fir.operand_move(p)), at);
+        fir.rvalue take = fir.rvalue_use(lw->f, fir.operand_move(p));
+        fir.statement mut start = fir.stmt_assign(t, take, at, lw->stmt);
+        start.drain = true;
+        append(lw, start);
     }
     types.node* wide = u64_ty(lw);
     u32 i = fir.local_add(lw->f, wide, fir.local_kind.lk_temp, null, at);
