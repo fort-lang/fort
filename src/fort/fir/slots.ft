@@ -20,6 +20,7 @@ struct target {
     u64 first;
     u64 count;
     bool weak;
+    bool frame; // Only local storage, even if the exact address differs between paths.
 }
 
 // Zero denotes no event. An operand identifies the source of a move inside a literal.
@@ -46,7 +47,8 @@ fn input(target to) fact {
 }
 
 fn is_same(target a, target b) bool {
-    return a.object == b.object && a.first == b.first && a.count == b.count && a.weak == b.weak;
+    return a.object == b.object && a.first == b.first && a.count == b.count
+        && a.weak == b.weak && a.frame == b.frame;
 }
 
 fn is_same_event(event a, event b) bool {
@@ -75,7 +77,7 @@ fn join(fact a, fact b) fact {
     if ((a.flags & OCCUPIED) == 0) {
         v.to = b.to;
     } else if ((b.flags & OCCUPIED) != 0 && !is_same(a.to, b.to)) {
-        v.to = target{};
+        v.to = target{.frame = a.to.frame && b.to.frame};
     }
     v.vacated = first(a.vacated, b.vacated);
     v.released = first(a.released, b.released);
@@ -243,7 +245,7 @@ fn make(fir.func* f) layout mut* own {
     for (u64 mut i = 0; i < n; i++) {
         u64 start = l->len;
         append(l, f->locals.items[i].ty, cast(i, u32));
-        l->locals[i] = target{i + 1, start, l->len - start, false};
+        l->locals[i] = target{i + 1, start, l->len - start, false, true};
     }
     l->fixed = l->len;
     for (u64 mut i = 0; i < l->fixed; i++) {
@@ -252,7 +254,7 @@ fn make(fir.func* f) layout mut* own {
         if (t->kind == types.type_kind.k_ptr) {
             append(l, t->elem, 0);
         }
-        l->items[i].pointee = target{n + i + 1, start, l->len - start, false};
+        l->items[i].pointee = target{n + i + 1, start, l->len - start, false, false};
     }
     return l;
 }
