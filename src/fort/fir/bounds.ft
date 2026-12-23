@@ -1,0 +1,961 @@
+/// Proves index and span checks on verified FIR. The work list computes block inputs.
+/// Only a second walk on stable inputs marks guards or reports errors.
+import fort.diag;
+import fort.fir;
+import fort.fir_flow;
+import fort.fir.interval as iv;
+import fort.prim;
+import fort.types;
+
+u64 INDICES = 64;
+u64 LENGTHS = 16;
+
+// A value can equal the current contents of a local plus a constant. For a span or
+// string local the contents here mean its length. A write invalidates the equality.
+struct value {
+    iv.range span;
+    u32 base;
+    u64 version;
+    iv.number offset;
+}
+
+struct comparison {
+    fir.rvalue_kind op;
+    value left;
+    value right;
+}
+
+struct test {
+    comparison first;
+    comparison second;
+}
+
+struct local {
+    bool header;
+    bool exposed;
+    prim.prim_kind kind;
+    u64 row;
+    u64 column;
+    u64 slot;
+    // One scratch entry per local. Starting another block discards these definitions.
+    u64 epoch;
+    u64 version;
+    value result;
+    test predicate;
+    bool has_unsigned;
+    value original;
+}
+
+struct pair {
+    u32 left;
+    u32 right;
+    u64 slot;
+}
+
+struct input {
+    bool reachable;
+    u32 visits;
+    u64 incoming;
+    u32 first;
+    u32 last;
+}
+
+struct state {
+    fir.func* f;
+    local mut@ locals;
+    u32[INDICES + LENGTHS + 1] names;
+    u32[LENGTHS + 1] lengths;
+    u64 rows;
+    u64 columns;
+    u64 slots;
+    pair[INDICES] pairs;
+    u64 count;
+    iv.range mut@ limits;
+    iv.range mut@ facts;
+    iv.range mut@ saved;
+    u32 mut@ copies;
+    u32[INDICES + LENGTHS + 1] origins;
+    input mut@ blocks;
+    u64 epoch;
+    bool reachable;
+}
+
+fn is_header(types.node* t) bool {
+    return t->kind == types.type_kind.k_span || t->kind == types.type_kind.k_string;
+}
+
+fn kind_of(types.node* t) prim.prim_kind {
+    if (is_header(t)) {
+        return prim.prim_kind.prim_u64;
+    }
+    if (t->kind == types.type_kind.k_enum) {
+        return prim.prim_kind.prim_i32;
+    }
+    if (t->kind == types.type_kind.k_prim && !prim.prim_is_float(t->prim)) {
+        return t->prim;
+    }
+    return prim.prim_kind.prim_void;
+}
+
+// Globals, indirect places and addressable slots can change through other paths.
+// Until a call proves preservation, read them as unknown. A saved copy stays valid.
+fn identify(state mut* s) void {
+    fir.func* f = s->f;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* a = fir.block_statement(f, b, i);
+            if (a->kind == fir.stmt_kind.st_assign && a->value.kind == fir.rvalue_kind.rv_addr) {
+                fir.place p = a->value.place;
+                if (p.base == fir.base_kind.bk_local && !fir.place_indirect(f, p)) {
+                    s->locals[cast(p.local, u64)].exposed = true;
+                }
+            }
+        }
+    }
+    // FIR numbers parameters and named variables before the lowering temporaries.
+    // Excess locals still have scratch intervals. At an edge they revert to top.
+    for (u64 mut k = 1; k < s->locals.len; k++) {
+        fir.local* decl = fir.local_at(f, cast(k, u32));
+        local mut* v = &s->locals[k];
+        v->header = is_header(decl->ty);
+        v->kind = kind_of(decl->ty);
+        if (v->exposed || v->kind == prim.prim_kind.prim_void) {
+            continue;
+        }
+        if (v->header) {
+            if (s->columns == LENGTHS) {
+                continue;
+            }
+            s->columns += 1;
+            v->column = s->columns;
+            s->lengths[v->column] = cast(k, u32);
+        } else {
+            if (s->rows == INDICES) {
+                continue;
+            }
+            s->rows += 1;
+            v->row = s->rows;
+        }
+        s->slots += 1;
+        v->slot = s->slots;
+        s->names[v->slot] = cast(k, u32);
+    }
+}
+
+fn cell(state* s, u64 row, u64 column) u64 {
+    return s->slots + (row - 1) * s->columns + column;
+}
+
+fn init(state mut* s) void {
+    for (u64 mut i = 1; i <= s->slots; i++) {
+        local* v = &s->locals[cast(s->names[i], u64)];
+        iv.range full = iv.limits(v->kind);
+        s->limits[i] = full;
+        if (v->row != 0) {
+            for (u64 mut j = 1; j <= s->columns; j++) {
+                s->limits[cell(s, v->row, j)] =
+                    iv.difference(full, iv.limits(prim.prim_kind.prim_u64));
+            }
+        }
+    }
+    // Each control pair uses one slot. All possible differences of 64-bit
+    // operands fit between -2^65 and 2^65. Unused slots stay at these limits.
+    for (u64 mut i = s->slots + s->rows * s->columns + 1; i < s->limits.len; i++) {
+        s->limits[i] = iv.closed(iv.number{-2, 0}, iv.number{2, 0});
+    }
+    for (u32 mut b = 0; b < fir.block_count(s->f); b++) {
+        fir.terminator* t = &fir.block_at(s->f, b)->term;
+        u32 mut to = 0;
+        for (u32 mut i = 0; fir.term_targets(s->f, t, i, &to); i++) {
+            input mut* dest = &s->blocks[cast(to, u64)];
+            if (dest->incoming == 0) {
+                dest->first = b;
+            }
+            dest->last = b;
+            dest->incoming += 1;
+        }
+    }
+    s->blocks[0].reachable = true;
+    for (u64 mut i = 1; i < s->limits.len; i++) {
+        s->saved[i] = s->limits[i];
+    }
+}
+
+fn point(u64 n) value {
+    return value{.span = iv.point(iv.unsigned(n))};
+}
+
+fn unknown(prim.prim_kind kind) value {
+    if (kind == prim.prim_kind.prim_void) {
+        return value{.span = iv.closed(iv.number{-1, 0}, iv.number{1, 0})};
+    }
+    return value{.span = iv.limits(kind)};
+}
+
+fn fresh(state* s, value x) bool {
+    if (x.base == 0) {
+        return false;
+    }
+    local* v = &s->locals[cast(x.base, u64)];
+    return x.version == (v->epoch == s->epoch ? v->version : 0);
+}
+
+fn read(state* s, u32 id) value {
+    local* v = &s->locals[cast(id, u64)];
+    if (v->exposed || v->kind == prim.prim_kind.prim_void) {
+        return unknown(v->kind);
+    }
+    bool recent = v->epoch == s->epoch;
+    value mut x = recent ? v->result : unknown(v->kind);
+    if (v->slot != 0) {
+        x.span = s->facts[v->slot];
+        if (!recent) {
+            x.base = s->origins[v->slot];
+        }
+    }
+    if (!fresh(s, x)) {
+        x.base = id;
+        x.version = recent ? v->version : 0;
+        x.offset = iv.number{};
+    } else {
+        u64 slot = s->locals[cast(x.base, u64)].slot;
+        if (slot != 0) {
+            x.span = iv.intersect(x.span, iv.sum(s->facts[slot], iv.point(x.offset)));
+        }
+    }
+    return x;
+}
+
+fn source(state* s, fir.operand a) u32 {
+    fir.place p = a.place;
+    if (a.kind == fir.operand_kind.ok_const || p.base != fir.base_kind.bk_local) {
+        return 0;
+    }
+    if (p.proj_len == 0) {
+        return p.local;
+    }
+    if (p.proj_len == 1 && s->locals[cast(p.local, u64)].header) {
+        fir.projection part = fir.place_projection(s->f, p, 0);
+        if (part.kind == fir.proj_kind.pj_field && part.field == 1) {
+            return p.local;
+        }
+    }
+    return 0;
+}
+
+fn operand(state* s, fir.operand a) value {
+    if (a.kind == fir.operand_kind.ok_const) {
+        fir.constant c = a.value;
+        if (c.kind == fir.const_kind.ck_int || c.kind == fir.const_kind.ck_bool) {
+            return value{.span = iv.point(iv.constant(c.value))};
+        }
+        if (c.kind == fir.const_kind.ck_zero) {
+            return point(0);
+        }
+        if (c.kind == fir.const_kind.ck_string) {
+            return point(c.text.len);
+        }
+    }
+    u32 id = source(s, a);
+    return id != 0 ? read(s, id) : unknown(kind_of(fir.operand_type(s->f, a)));
+}
+
+fn predicate(state* s, fir.operand a) test {
+    local* v = &s->locals[cast(source(s, a), u64)];
+    return v->epoch == s->epoch ? v->predicate : test{};
+}
+
+fn negate(iv.range x) iv.range {
+    return iv.difference(iv.range{}, x);
+}
+
+// Allocate keys on demand. Once assigned, a key keeps the same two controls
+// through all visits. Earlier inputs already hold the unconstrained difference.
+fn pair_slot(state mut* s, u32 left, u32 right) u64 {
+    for (u64 mut i = 0; i < s->count; i++) {
+        pair p = s->pairs[i];
+        if (p.left == left && p.right == right) {
+            return p.slot;
+        }
+    }
+    if (s->count == s->rows) {
+        return 0;
+    }
+    u64 at = s->slots + s->rows * s->columns + 1 + s->count;
+    s->pairs[s->count] = pair{left, right, at};
+    s->count += 1;
+    return at;
+}
+
+// Each matrix cell bounds both directions of x - length. Two rows can use one
+// common length. Do not close the matrix under transitivity.
+fn difference(state* s, value x, value y) iv.range {
+    iv.range mut d = iv.difference(x.span, y.span);
+    if (!fresh(s, x) || !fresh(s, y)) {
+        return d;
+    }
+    iv.range off = iv.point(iv.sub(x.offset, y.offset));
+    if (x.base == y.base) {
+        return iv.intersect(d, off);
+    }
+    local* a = &s->locals[cast(x.base, u64)];
+    local* b = &s->locals[cast(y.base, u64)];
+    if (a->row != 0 && b->column != 0) {
+        return iv.intersect(d, iv.sum(off, s->facts[cell(s, a->row, b->column)]));
+    }
+    if (b->row != 0 && a->column != 0) {
+        return iv.intersect(d, iv.difference(off, s->facts[cell(s, b->row, a->column)]));
+    }
+    if (a->row != 0 && b->row != 0) {
+        for (u64 mut i = 0; i < s->count; i++) {
+            pair p = s->pairs[i];
+            if (p.left == x.base && p.right == y.base) {
+                d = iv.intersect(d, iv.sum(off, s->facts[p.slot]));
+            } else if (p.left == y.base && p.right == x.base) {
+                d = iv.intersect(d, iv.difference(off, s->facts[p.slot]));
+            }
+        }
+        for (u64 mut j = 1; j <= s->columns; j++) {
+            iv.range left = s->facts[cell(s, a->row, j)];
+            iv.range right = s->facts[cell(s, b->row, j)];
+            d = iv.intersect(d, iv.sum(off, iv.difference(left, right)));
+        }
+    }
+    return d;
+}
+
+fn write(state mut* s, u32 id, value x, test guard) void {
+    local mut* v = &s->locals[cast(id, u64)];
+    if (id == 0 || v->exposed || v->kind == prim.prim_kind.prim_void) {
+        return;
+    }
+    if (v->row != 0) {
+        for (u64 mut j = 1; j <= s->columns; j++) {
+            u64 at = cell(s, v->row, j);
+            // Use this column directly. Following an alias to a different row
+            // could read a cell already changed by this assignment.
+            u32 id_len = s->lengths[j];
+            local* h = &s->locals[cast(id_len, u64)];
+            value len = value{.base = id_len, .span = s->facts[h->slot],
+                .version = h->epoch == s->epoch ? h->version : 0};
+            s->facts[at] = difference(s, x, len);
+        }
+        for (u64 mut i = 0; i < s->count; i++) {
+            pair p = s->pairs[i];
+            if (p.left == id || p.right == id) {
+                s->facts[p.slot] = s->limits[p.slot];
+            }
+        }
+    } else if (v->column != 0) {
+        for (u64 mut i = 1; i <= s->rows; i++) {
+            u64 at = cell(s, i, v->column);
+            s->facts[at] = s->limits[at];
+        }
+    }
+    if (v->slot != 0) {
+        s->facts[v->slot] = x.span;
+    }
+    v->version = v->epoch == s->epoch ? v->version + 1 : 1;
+    v->epoch = s->epoch;
+    v->result = x;
+    v->predicate = guard;
+    v->has_unsigned = false;
+}
+
+fn narrow(state mut* s, u64 at, iv.range x) void {
+    if (at != 0) {
+        s->facts[at] = iv.intersect(s->facts[at], x);
+        if (iv.is_empty(s->facts[at])) {
+            s->reachable = false;
+        }
+    }
+}
+
+fn constrain(state mut* s, value x, value y, iv.range d) void {
+    if (iv.is_empty(d)) {
+        s->reachable = false;
+        return;
+    }
+    if (fresh(s, x)) {
+        local* a = &s->locals[cast(x.base, u64)];
+        narrow(s, a->slot, iv.difference(iv.sum(y.span, d), iv.point(x.offset)));
+        if (fresh(s, y) && a->row != 0) {
+            local* b = &s->locals[cast(y.base, u64)];
+            iv.range adjusted = iv.sum(d, iv.point(iv.sub(y.offset, x.offset)));
+            if (b->column != 0) {
+                narrow(s, cell(s, a->row, b->column), adjusted);
+                for (u64 mut i = 0; i < s->count; i++) {
+                    pair p = s->pairs[i];
+                    if (p.left == x.base || p.right == x.base) {
+                        u32 peer = p.left == x.base ? p.right : p.left;
+                        u64 row = s->locals[cast(peer, u64)].row;
+                        iv.range delta = s->facts[p.slot];
+                        iv.range gap = p.left == x.base ? negate(delta) : delta;
+                        narrow(s, cell(s, row, b->column), iv.sum(gap, adjusted));
+                    }
+                }
+            } else if (b->row != 0 && x.base != y.base) {
+                if (x.base < y.base) {
+                    narrow(s, pair_slot(s, x.base, y.base), adjusted);
+                }
+                for (u64 mut j = 1; j <= s->columns; j++) {
+                    iv.range other = s->facts[cell(s, b->row, j)];
+                    narrow(s, cell(s, a->row, j), iv.sum(adjusted, other));
+                }
+            }
+        }
+    }
+}
+
+fn permitted(fir.rvalue_kind op, iv.range d, bool yes) iv.range {
+    iv.number z = iv.number{};
+    iv.range mut r = d;
+    switch (op) {
+    case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
+        if (yes == (op == fir.rvalue_kind.rv_eq)) {
+            return iv.intersect(d, iv.range{});
+        }
+        r.excludes_zero = true;
+    case fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_ge:
+        if (yes == (op == fir.rvalue_kind.rv_lt)) {
+            r.hi = iv.min(d.hi, iv.signed(-1));
+        } else {
+            r.lo = iv.max(d.lo, z);
+        }
+    case fir.rvalue_kind.rv_gt, fir.rvalue_kind.rv_le:
+        if (yes == (op == fir.rvalue_kind.rv_gt)) {
+            r.lo = iv.max(d.lo, iv.unsigned(1));
+        } else {
+            r.hi = iv.min(d.hi, z);
+        }
+    default:
+        break;
+    }
+    return iv.normalized(r);
+}
+
+fn refine(state mut* s, comparison c, bool yes) void {
+    if (c.op != fir.rvalue_kind.rv_use) {
+        iv.range d = permitted(c.op, difference(s, c.left, c.right), yes);
+        constrain(s, c.left, c.right, d);
+        constrain(s, c.right, c.left, negate(d));
+    }
+}
+
+fn compare(state* s, comparison c) value {
+    iv.range d = difference(s, c.left, c.right);
+    if (iv.is_empty(permitted(c.op, d, true))) {
+        return point(0);
+    }
+    return iv.is_empty(permitted(c.op, d, false)) ? point(1) : unknown(prim.prim_kind.prim_bool);
+}
+
+fn converted(value x, prim.prim_kind target) value {
+    if (target == prim.prim_kind.prim_void || target == prim.prim_kind.prim_bool) {
+        return unknown(target);
+    }
+    prim.prim_kind k = target == prim.prim_kind.prim_char ? prim.prim_kind.prim_u8 : target;
+    iv.range mapped = iv.convert(x.span, k);
+    return iv.is_equal(x.span, mapped) ? x : value{.span = mapped};
+}
+
+fn arithmetic(state* s, value x, value y, bool plus, prim.prim_kind target) value {
+    value mut z = value{.span = plus ? iv.sum(x.span, y.span) : difference(s, x, y)};
+    if (iv.is_point(y.span)) {
+        z.base = x.base;
+        z.version = x.version;
+        z.offset = plus ? iv.add(x.offset, y.span.lo) : iv.sub(x.offset, y.span.lo);
+    }
+    return converted(z, target);
+}
+
+// The span failure condition is (lo > hi) | (hi > len). The low bound can
+// exceed len even when neither comparison has a constant result on its own.
+fn either(state* s, test left, test right, value x, value y, test mut* guard) value {
+    if (left.first.op != fir.rvalue_kind.rv_use && right.first.op != fir.rvalue_kind.rv_use
+        && left.second.op == fir.rvalue_kind.rv_use && right.second.op == fir.rvalue_kind.rv_use) {
+        *guard = test{left.first, right.first};
+        if (left.first.op == fir.rvalue_kind.rv_gt && right.first.op == fir.rvalue_kind.rv_gt
+            && iv.is_equal(difference(s, left.first.right, right.first.left), iv.range{})) {
+            iv.range d = difference(s, left.first.left, right.first.right);
+            if (iv.less(iv.number{}, d.lo)) {
+                return point(1);
+            }
+        }
+    }
+    return value{.span = iv.closed(iv.max(x.span.lo, y.span.lo), iv.max(x.span.hi, y.span.hi))};
+}
+
+fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) value {
+    if (r.ops_len == 0 || target == prim.prim_kind.prim_void) {
+        return unknown(target);
+    }
+    fir.operand a = fir.rvalue_operand(s->f, r, 0);
+    value x = operand(s, a);
+    if (r.kind == fir.rvalue_kind.rv_use) {
+        *guard = predicate(s, a);
+        return x;
+    }
+    if (r.kind == fir.rvalue_kind.rv_cast) {
+        local* v = &s->locals[cast(source(s, a), u64)];
+        if (target == prim.prim_kind.prim_u64 && v->epoch == s->epoch && v->has_unsigned) {
+            return v->original;
+        }
+        return converted(x, target);
+    }
+    if (r.ops_len < 2) {
+        return unknown(target);
+    }
+    fir.operand b = fir.rvalue_operand(s->f, r, 1);
+    value y = operand(s, b);
+    switch (r.kind) {
+    case fir.rvalue_kind.rv_aggregate:
+        // A tracked aggregate is a header. It holds the pointer and the count.
+        return y;
+    case fir.rvalue_kind.rv_slice:
+        return arithmetic(s, y, x, false, target);
+    case fir.rvalue_kind.rv_slice_ptr:
+        value hi = operand(s, fir.rvalue_operand(s->f, r, 2));
+        return arithmetic(s, converted(hi, target), converted(y, target), false, target);
+    case fir.rvalue_kind.rv_add, fir.rvalue_kind.rv_sub:
+        return arithmetic(s, x, y, r.kind == fir.rvalue_kind.rv_add, target);
+    case fir.rvalue_kind.rv_mul:
+        if (iv.is_point(x.span) && iv.is_point(y.span)) {
+            return converted(point(x.span.lo.low *% y.span.lo.low), target);
+        }
+    case fir.rvalue_kind.rv_or:
+        if (target == prim.prim_kind.prim_bool) {
+            return either(s, predicate(s, a), predicate(s, b), x, y, guard);
+        }
+    case fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt,
+        fir.rvalue_kind.rv_ge, fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
+        types.node* t = fir.operand_type(s->f, a);
+        if (types.type_is_scalar(t) && !types.type_is_float(t)) {
+            guard->first = comparison{r.kind, x, y};
+            return compare(s, guard->first);
+        }
+    default:
+        break;
+    }
+    return unknown(target);
+}
+
+fn report(diag.sink mut* out, diag.loc at, string message) void {
+    if (out != null) {
+        diag.error(out, at, message);
+    }
+}
+
+fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
+    if (a->kind == fir.stmt_kind.st_live || a->kind == fir.stmt_kind.st_dead) {
+        write(s, a->local, unknown(s->locals[cast(a->local, u64)].kind), test{});
+        return 0;
+    }
+    fir.place p = a->place;
+    u32 id = source(s, fir.operand_copy(p));
+    if (a->kind == fir.stmt_kind.st_del) {
+        write(s, id, point(0), test{});
+        return 0;
+    }
+    fir.rvalue r = a->value;
+    u64 mut errors = 0;
+    if (r.kind == fir.rvalue_kind.rv_slice_ptr) {
+        value lo = operand(s, fir.rvalue_operand(s->f, r, 1));
+        value hi = operand(s, fir.rvalue_operand(s->f, r, 2));
+        if (iv.is_point(lo.span) && iv.is_point(hi.span) && iv.less(hi.span.lo, lo.span.lo)) {
+            report(out, a->loc, "span lower bound exceeds upper bound");
+            errors = 1;
+        }
+    }
+    value mut x = value{};
+    test mut guard = test{};
+    if (id != 0) {
+        x = evaluate(s, r, s->locals[cast(id, u64)].kind, &guard);
+    }
+    // A move reads its source before it empties it. A call result never supplies
+    // a length fact. Addressable locals were excluded in identify.
+    for (u32 mut i = 0; i < r.ops_len; i++) {
+        fir.operand arg = fir.rvalue_operand(s->f, r, i);
+        if (arg.kind == fir.operand_kind.ok_move) {
+            write(s, source(s, arg), point(0), test{});
+        }
+    }
+    // An unsigned allocation count passes through i64 before its conversion
+    // back to u64. No bit changes, even if the signed interval would split.
+    local mut* dst = &s->locals[cast(id, u64)];
+    if (id != 0 && !dst->exposed && dst->kind == prim.prim_kind.prim_i64
+        && r.kind == fir.rvalue_kind.rv_cast) {
+        fir.operand arg = fir.rvalue_operand(s->f, r, 0);
+        if (kind_of(fir.operand_type(s->f, arg)) == prim.prim_kind.prim_u64) {
+            value original = operand(s, arg);
+            write(s, id, x, guard);
+            dst->has_unsigned = true;
+            dst->original = original;
+            return errors;
+        }
+    }
+    write(s, id, x, guard);
+    return errors;
+}
+
+fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
+    s->epoch += 1;
+    s->reachable = true;
+    u64 mut errors = 0;
+    for (u32 mut i = 0; i < fir.block_statement_count(s->f, b); i++) {
+        errors += statement(s, fir.block_statement(s->f, b, i), out);
+    }
+    return errors;
+}
+
+fn assume(state mut* s, fir.operand cond, bool yes) void {
+    value flag = operand(s, cond);
+    refine(s, comparison{fir.rvalue_kind.rv_eq, flag, point(yes ? 1 : 0)}, true);
+    test guard = predicate(s, cond);
+    if (!yes || guard.second.op == fir.rvalue_kind.rv_use) {
+        refine(s, guard.second, yes);
+        refine(s, guard.first, yes);
+    }
+}
+
+fn follow(state mut* s, fir.terminator* t, u32 edge) void {
+    if (t->kind == fir.term_kind.tk_check) {
+        if (t->check == fir.check_kind.chk_bounds || t->check == fir.check_kind.chk_span
+            || t->check == fir.check_kind.chk_alloc_count
+            || t->check == fir.check_kind.chk_div_zero) {
+            assume(s, t->cond, false);
+        }
+        return;
+    }
+    if (t->kind != fir.term_kind.tk_switch) {
+        return;
+    }
+    bool arm = edge < t->arms_len;
+    if (t->arms_len == 1 && kind_of(fir.operand_type(s->f, t->cond)) == prim.prim_kind.prim_bool) {
+        assume(s, t->cond, arm == (fir.term_arm(s->f, t, 0).value.mag != 0));
+        return;
+    }
+    u32 end = arm ? edge + 1 : t->arms_len;
+    for (u32 mut i = arm ? edge : 0; i < end; i++) {
+        value x = operand(s, t->cond);
+        fir.arm a = fir.term_arm(s->f, t, i);
+        value y = value{.span = iv.point(iv.constant(a.value))};
+        refine(s, comparison{fir.rvalue_kind.rv_eq, x, y}, arm);
+    }
+}
+
+fn load(state mut* s, u32 b) void {
+    u64 first = cast(b, u64) * s->facts.len;
+    for (u64 mut i = 1; i <= s->slots; i++) {
+        s->origins[i] = s->copies[cast(b, u64) * s->slots + i - 1];
+    }
+    for (u64 mut i = 1; i < s->facts.len; i++) {
+        s->facts[i] = s->saved[first + i];
+    }
+}
+
+fn join(state mut* s, u32 to) bool {
+    if (!s->reachable) {
+        return false;
+    }
+    input mut* dst = &s->blocks[cast(to, u64)];
+    u64 first = cast(to, u64) * s->facts.len;
+    bool mut changed = !dst->reachable;
+    // Widen only at joins. A continuation can precede its sole predecessor in
+    // block order. Widening there can lose the guard that bounds an increment.
+    bool widen = dst->visits >= 2 && (dst->incoming > 1 || to == 0);
+    for (u64 mut i = 1; i <= s->slots; i++) {
+        u64 at = cast(to, u64) * s->slots + i - 1;
+        value x = read(s, s->names[i]);
+        u32 root = x.base != s->names[i] && iv.equal(x.offset, iv.number{}) ? x.base : 0;
+        if (!dst->reachable) {
+            s->copies[at] = root;
+        } else if (s->copies[at] != 0 && s->copies[at] != root) {
+            s->copies[at] = 0;
+            changed = true;
+        }
+    }
+    for (u64 mut i = 1; i < s->facts.len; i++) {
+        iv.range before = s->saved[first + i];
+        iv.range after = dst->reachable ? iv.join(before, s->facts[i], s->limits[i], widen)
+                                        : s->facts[i];
+        if (!iv.is_equal(before, after)) {
+            s->saved[first + i] = after;
+            changed = true;
+        }
+    }
+    dst->reachable = true;
+    return changed;
+}
+
+fn solve(state mut* s) void {
+    fir_flow.work_list mut* own work = new(fir_flow.work_list);
+    defer fir_flow.work_list_drop_made(move(work));
+    work->ring = new(u32, s->blocks.len);
+    work->listed = fir_flow.bits_new(fir.block_count(s->f));
+    fir_flow.work_push(work, 0);
+    iv.range mut@ own saved = new(iv.range, s->facts.len);
+    defer del(saved);
+    while (work->len > 0) {
+        u32 b = fir_flow.work_pop(work);
+        if (s->blocks[cast(b, u64)].visits < 2) {
+            s->blocks[cast(b, u64)].visits += 1;
+        }
+        load(s, b);
+        walk(s, b, null);
+        fir.terminator* t = &fir.block_at(s->f, b)->term;
+        if (t->kind == fir.term_kind.tk_switch) {
+            for (u64 mut i = 1; i < saved.len; i++) {
+                saved[i] = s->facts[i];
+            }
+        }
+        u32 mut target = 0;
+        for (u32 mut k = 0; fir.term_targets(s->f, t, k, &target); k++) {
+            if (k != 0) {
+                s->reachable = true;
+                for (u64 mut i = 1; i < saved.len; i++) {
+                    s->facts[i] = saved[i];
+                }
+            }
+            follow(s, t, k);
+            if (join(s, target)) {
+                fir_flow.work_push(work, target);
+            }
+        }
+    }
+}
+
+fn is_guard(fir.terminator* t) bool {
+    return t->kind == fir.term_kind.tk_check
+        && (t->check == fir.check_kind.chk_bounds || t->check == fir.check_kind.chk_span);
+}
+
+fn needed(fir.func* f) bool {
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        if (is_guard(&fir.block_at(f, b)->term)) {
+            return true;
+        }
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* a = fir.block_statement(f, b, i);
+            if (a->kind == fir.stmt_kind.st_assign
+                && a->value.kind == fir.rvalue_kind.rv_slice_ptr) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Only the lowering's single-entry linear body can prove the equality case here.
+// The guard, the use of the index and the increment must all read the same local.
+fn whole(fir.place p) u32 {
+    return p.base == fir.base_kind.bk_local && p.proj_len == 0 ? p.local : 0;
+}
+
+fn is_increment(fir.func* f, fir.rvalue r, u32 old) bool {
+    fir.operand a = fir.rvalue_operand(f, r, 0);
+    fir.operand b = fir.rvalue_operand(f, r, 1);
+    return a.kind == fir.operand_kind.ok_copy && whole(a.place) == old
+        && b.kind == fir.operand_kind.ok_const && b.value.kind == fir.const_kind.ck_int
+        && !b.value.value.neg && b.value.value.mag == 1;
+}
+
+// Before the equality iteration, i < limit proves that i + 1 fits. Both the
+// overflow test and the assignment must use the copy from this iteration.
+fn has_step(fir.func* f, u32 b, u32 back, u32 index, u32 limit) bool {
+    u32 n = fir.block_statement_count(f, b);
+    if (n < 2 || fir.block_statement_count(f, back) == 0) {
+        return false;
+    }
+    fir.statement* save = fir.block_statement(f, b, n - 2);
+    fir.statement* flag = fir.block_statement(f, b, n - 1);
+    fir.statement* step = fir.block_statement(f, back, 0);
+    u32 old = whole(save->place);
+    fir.terminator* check = &fir.block_at(f, b)->term;
+    if (save->kind != fir.stmt_kind.st_assign || save->value.kind != fir.rvalue_kind.rv_use
+        || old == 0 || fir.local_at(f, old)->kind != fir.local_kind.lk_temp
+        || flag->kind != fir.stmt_kind.st_assign
+        || flag->value.kind != fir.rvalue_kind.rv_add_overflows
+        || check->cond.kind != fir.operand_kind.ok_copy || whole(flag->place) == 0
+        || whole(check->cond.place) != whole(flag->place)
+        || step->kind != fir.stmt_kind.st_assign || whole(step->place) != index
+        || step->value.kind != fir.rvalue_kind.rv_add) {
+        return false;
+    }
+    fir.operand prior = fir.rvalue_operand(f, save->value, 0);
+    if (prior.kind != fir.operand_kind.ok_copy || whole(prior.place) != index
+        || !is_increment(f, flag->value, old) || !is_increment(f, step->value, old)) {
+        return false;
+    }
+    for (u32 mut i = 1; i < fir.block_statement_count(f, back); i++) {
+        fir.statement* a = fir.block_statement(f, back, i);
+        if (a->kind != fir.stmt_kind.st_dead || a->local == index || a->local == limit) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn preserves(fir.func* f, u32 b, u32 index, u32 limit) bool {
+    for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+        fir.statement* a = fir.block_statement(f, b, i);
+        if (a->kind == fir.stmt_kind.st_live || a->kind == fir.stmt_kind.st_dead) {
+            if (a->local == index || a->local == limit) {
+                return false;
+            }
+            continue;
+        }
+        fir.rvalue r = a->value;
+        if (a->kind == fir.stmt_kind.st_del || r.kind == fir.rvalue_kind.rv_call
+            || r.kind == fir.rvalue_kind.rv_alloc || r.kind == fir.rvalue_kind.rv_regrow
+            || (fir.place_fixed(f, a->place)
+                && (a->place.local == index || a->place.local == limit))) {
+            return false;
+        }
+        for (u32 mut k = 0; k < r.ops_len; k++) {
+            if (fir.rvalue_operand(f, r, k).kind == fir.operand_kind.ok_move) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn trace(state mut* s, u32 head) u32 {
+    fir.func* f = s->f;
+    fir.terminator* t = &fir.block_at(f, head)->term;
+    input preds = s->blocks[cast(head, u64)];
+    if (t->kind != fir.term_kind.tk_switch || t->arms_len != 1
+        || t->cond.kind != fir.operand_kind.ok_copy || fir.block_statement_count(f, head) != 1
+        || preds.incoming != 2 || preds.first >= head || preds.last <= head
+        || !s->blocks[cast(preds.first, u64)].reachable
+        || fir.block_at(f, preds.first)->term.kind != fir.term_kind.tk_goto
+        || fir.block_at(f, preds.last)->term.kind != fir.term_kind.tk_goto) {
+        return 0;
+    }
+    fir.statement* a = fir.block_statement(f, head, 0);
+    if (a->kind != fir.stmt_kind.st_assign || a->value.kind != fir.rvalue_kind.rv_le
+        || whole(a->place) == 0 || whole(t->cond.place) != whole(a->place)) {
+        return 0;
+    }
+    fir.operand x = fir.rvalue_operand(f, a->value, 0);
+    fir.operand y = fir.rvalue_operand(f, a->value, 1);
+    u32 index = whole(x.place);
+    u32 limit = source(s, y);
+    if (x.kind != fir.operand_kind.ok_copy || index == 0
+        || s->locals[cast(index, u64)].row == 0
+        || (y.kind != fir.operand_kind.ok_const
+            && (limit == 0 || limit == index || s->locals[cast(limit, u64)].slot == 0))) {
+        return 0;
+    }
+
+    load(s, preds.first);
+    walk(s, preds.first, null);
+    value start = operand(s, x);
+    if (iv.less(start.span.lo, iv.number{})
+        || iv.less(iv.number{}, difference(s, start, operand(s, y)).hi)) {
+        return 0;
+    }
+    load(s, head);
+    walk(s, head, null);
+    refine(s, comparison{fir.rvalue_kind.rv_eq, operand(s, x), operand(s, y)}, true);
+    if (!s->reachable) {
+        return 0;
+    }
+    for (u64 mut i = 1; i <= s->slots; i++) {
+        s->origins[i] = 0;
+    }
+    fir.arm selected = fir.term_arm(f, t, 0);
+    u32 mut b = selected.value.mag == 0 ? t->otherwise : selected.target;
+    u32 mut failed = 0;
+    // A cycle or a second entry has a block with more than one incoming edge.
+    while (b != 0 && s->blocks[cast(b, u64)].incoming == 1) {
+        if (!preserves(f, b, index, limit)) {
+            return 0;
+        }
+        walk(s, b, null);
+        fir.terminator* end = &fir.block_at(f, b)->term;
+        if (end->kind == fir.term_kind.tk_check && end->check == fir.check_kind.chk_overflow
+            && end->target == preds.last && has_step(f, b, preds.last, index, limit)) {
+            return failed;
+        }
+        if (is_guard(end) && !end->proved_safe) {
+            value flag = operand(s, end->cond);
+            if (failed != 0 || !iv.is_equal(flag.span, point(1).span)) {
+                return 0;
+            }
+            failed = b;
+        } else if (!is_guard(end) && end->kind != fir.term_kind.tk_goto) {
+            return 0;
+        }
+        b = end->target;
+    }
+    return 0;
+}
+
+fn prove(fir.func mut* f, diag.sink mut* out) u64 {
+    if (!needed(f)) {
+        return 0;
+    }
+    local mut@ own locals = new(local, cast(fir.local_count(f), u64));
+    defer del(locals);
+    u64 n = cast(fir.block_count(f), u64);
+    input mut@ own blocks = new(input, n);
+    defer del(blocks);
+    state mut s = state{.f = f, .locals = locals, .blocks = blocks};
+    identify(&s);
+    u64 width = 1 + s.slots + s.rows * (s.columns + 1);
+    iv.range mut@ own limits = new(iv.range, width);
+    defer del(limits);
+    iv.range mut@ own facts = new(iv.range, width);
+    defer del(facts);
+    iv.range mut@ own saved = new(iv.range, width * n);
+    defer del(saved);
+    u32 mut@ own copies = new(u32, s.slots * n);
+    defer del(copies);
+    s.copies = copies;
+    s.limits = limits;
+    s.facts = facts;
+    s.saved = saved;
+    init(&s);
+    solve(&s);
+    u64 mut errors = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.terminator mut* t = &fir.block_mut(f, b)->term;
+        if (is_guard(t)) {
+            t->proved_safe = false;
+        }
+        if (!blocks[cast(b, u64)].reachable) {
+            continue;
+        }
+        load(&s, b);
+        errors += walk(&s, b, out);
+        if (is_guard(t)) {
+            value flag = operand(&s, t->cond);
+            if (iv.is_point(flag.span)) {
+                if (iv.equal(flag.span.lo, iv.number{})) {
+                    t->proved_safe = true;
+                } else {
+                    report(out, t->loc, t->check == fir.check_kind.chk_bounds
+                        ? "index out of range" : "span out of range");
+                    errors += 1;
+                }
+            }
+        }
+    }
+    if (errors == 0) {
+        for (u32 mut b = 1; b < fir.block_count(f); b++) {
+            if (blocks[cast(b, u64)].reachable) {
+                u32 failure = trace(&s, b);
+                if (failure != 0) {
+                    fir.terminator* end = &fir.block_at(f, failure)->term;
+                    report(out, end->loc, end->check == fir.check_kind.chk_bounds
+                        ? "index out of range when the loop reaches its limit"
+                        : "span out of range when the loop reaches its limit");
+                    errors += 1;
+                }
+            }
+        }
+    }
+    return errors;
+}

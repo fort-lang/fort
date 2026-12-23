@@ -1,0 +1,139 @@
+/// Computes closed integer intervals for FIR. Each end is a signed 128-bit value.
+/// This leaves room for a difference of two 64-bit values and a strict comparison.
+import fort.consts;
+import fort.prim;
+
+struct number {
+    i64 high;
+    u64 low;
+}
+
+struct range {
+    number lo;
+    number hi;
+    // A division guard can remove zero from the interior of a signed range.
+    bool excludes_zero;
+}
+
+fn unsigned(u64 x) number {
+    return number{0, x};
+}
+
+fn signed(i64 x) number {
+    return number{x < 0 ? -1 : 0, cast(x, u64)};
+}
+
+fn constant(consts.cval x) number {
+    return x.neg ? signed(cast(0 -% x.mag, i64)) : unsigned(x.mag);
+}
+
+fn less(number x, number y) bool {
+    return x.high == y.high ? x.low < y.low : x.high < y.high;
+}
+
+fn equal(number x, number y) bool {
+    return x.high == y.high && x.low == y.low;
+}
+
+fn min(number x, number y) number {
+    return less(x, y) ? x : y;
+}
+
+fn max(number x, number y) number {
+    return less(x, y) ? y : x;
+}
+
+fn add(number x, number y) number {
+    u64 low = x.low +% y.low;
+    return number{x.high + y.high + (low < x.low ? 1 : 0), low};
+}
+
+fn sub(number x, number y) number {
+    return number{x.high - y.high - (x.low < y.low ? 1 : 0), x.low -% y.low};
+}
+
+fn closed(number lo, number hi) range {
+    return range{lo, hi, false};
+}
+
+fn point(number x) range {
+    return closed(x, x);
+}
+
+fn is_point(range x) bool {
+    return equal(x.lo, x.hi);
+}
+
+fn is_empty(range x) bool {
+    return less(x.hi, x.lo);
+}
+
+fn is_equal(range x, range y) bool {
+    return equal(x.lo, y.lo) && equal(x.hi, y.hi) && x.excludes_zero == y.excludes_zero;
+}
+
+fn normalized(range mut x) range {
+    if (x.excludes_zero) {
+        if (equal(x.lo, number{})) {
+            x.lo = unsigned(1);
+        }
+        if (equal(x.hi, number{})) {
+            x.hi = signed(-1);
+        }
+        x.excludes_zero = less(x.lo, number{}) && less(number{}, x.hi);
+    }
+    return x;
+}
+
+fn intersect(range x, range y) range {
+    return normalized(range{max(x.lo, y.lo), min(x.hi, y.hi), x.excludes_zero || y.excludes_zero});
+}
+
+fn join(range x, range y, range limit, bool widen) range {
+    number lo = widen && less(y.lo, x.lo) ? limit.lo : min(x.lo, y.lo);
+    number hi = widen && less(x.hi, y.hi) ? limit.hi : max(x.hi, y.hi);
+    return range{lo, hi, x.excludes_zero && y.excludes_zero};
+}
+
+fn sum(range x, range y) range {
+    if (is_equal(x, range{})) {
+        return y;
+    }
+    if (is_equal(y, range{})) {
+        return x;
+    }
+    return closed(add(x.lo, y.lo), add(x.hi, y.hi));
+}
+
+fn difference(range x, range y) range {
+    bool gap = (x.excludes_zero && is_equal(y, range{}))
+        || (y.excludes_zero && is_equal(x, range{}));
+    return range{sub(x.lo, y.hi), sub(x.hi, y.lo), gap};
+}
+
+fn limits(prim.prim_kind k) range {
+    if (k == prim.prim_kind.prim_bool) {
+        return closed(unsigned(0), unsigned(1));
+    }
+    u64 bits = cast(prim.prim_size(k), u64) * 8;
+    u64 top = cast(1, u64) << (bits - 1);
+    if (prim.prim_is_signed(k)) {
+        return closed(sub(number{}, unsigned(top)), unsigned(top - 1));
+    }
+    return closed(number{}, unsigned(top | (top - 1)));
+}
+
+// A cast or wrapped arithmetic result keeps a contiguous interval only if the two
+// ends move by the same amount. The span must fit in one period of the result type.
+fn convert(range x, prim.prim_kind k) range {
+    range full = limits(k);
+    if (!less(x.lo, full.lo) && !less(full.hi, x.hi)) {
+        return x;
+    }
+    if (less(sub(full.hi, full.lo), sub(x.hi, x.lo))) {
+        return full;
+    }
+    number lo = constant(consts.int_from_truncated(x.lo.low, k));
+    number hi = constant(consts.int_from_truncated(x.hi.low, k));
+    return less(hi, lo) ? full : closed(lo, hi);
+}
