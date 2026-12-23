@@ -24,8 +24,8 @@ of two modules of test/fort/support, one for a suite of test/fort, one for a sui
 for a module of test/library/chain, and no line for a `del` of the storage of a local of such a
 type itself (the Del form of notes/compiler.md 6).
 
-A type has a value drop when a function whose name holds `drop` takes it by value:
-`fn <name>(<type> mut <param>) void`. A drop_made takes a pointer, so it gives no value drop.
+A type has a value drop when a function whose name contains `drop` takes it by value.
+The parameter can have a `mut` marker. A drop_made takes a pointer, so it gives no value drop.
 
 What the scan cannot see, so it lists no line for it:
 - a type that no `struct` of TREES declares, or a type name that it cannot resolve through the
@@ -57,7 +57,7 @@ TREES = ("src/fort", "src/lsp", "std", "test/fort", "test/lsp", "test/library")
 # A declared type: a name, then `mut`, `own`, `*`, `@` and `[N]` in any order. N is any text
 # without a `]`, as `2 * 2`.
 TYPE = r"[\w.]+(?:\s+(?:mut|own)\b|\s*(?:\*|@|\[[^\]]*\]))*"
-DROP = re.compile(r"^fn (\w*drop\w*)\(\s*([\w.]+) mut (\w+)\s*\) void$")
+DROP = re.compile(r"^fn (\w*drop\w*)\(\s*([\w.]+)(?: mut)? (\w+)\s*\) void$")
 STRUCT = re.compile(r"^struct (\w+)\s*\{")
 FIELD = re.compile(r"^\s+(.+?)\s+(\w+)\s*;")
 IMPORT = re.compile(r"^import\s+([\w.]+?)(?:\.\{([^}]*)\})?(?:\s+as\s+(\w+))?\s*;")
@@ -379,7 +379,7 @@ fn create() str_buf {
     return str_buf{};
 }
 
-fn drop(str_buf mut b) void {
+fn drop(str_buf b) void {
     del(b.data);
 }
 """

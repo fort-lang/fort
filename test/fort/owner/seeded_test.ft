@@ -1,0 +1,64 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| insert ok
+//| remove ok
+/// Check the declaration that the seeded generator emits after a single edit.
+import check_env;
+import generator;
+import std.str;
+import std.strbuf;
+
+string[5] READ = {
+    "// places: x:i32",
+    "fn main$() void {",
+    "    i32 mut* own mut x = null;",
+    "    del(x);",
+    "}",
+};
+
+string[6] WRITE = {
+    "// places: x:i32",
+    "fn main$() void {",
+    "    i32 mut* own mut x = null;",
+    "    x = new(i32);",
+    "    del(x);",
+    "}",
+};
+
+fn check_variant(string@ lines, u64 index, bool written, string statement) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    generator.write_declarations(&text, lines);
+    if (index == 0) {
+        generator.write_case(&text, lines);
+    } else {
+        generator.write_seeded(&text, lines, index);
+    }
+    string source = strbuf.view(&text);
+    string decl = written ? "i32 mut* own mut x = null;" : "i32 mut* own x = null;";
+    assert(str.find(source, decl) >= 0);
+    assert(str.find(source, statement) >= 0);
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    e->want_main = false;
+    assert(check_env.check_src(e, source));
+    assert(check_env.reports(e) == 0);
+}
+
+fn main() i32 {
+    // Four insertions per point. The second point follows the declaration.
+    check_variant(READ[..], 0, false, "del(x);");
+    check_variant(READ[..], 5, true, "x = new(i32);");
+    check_variant(READ[..], 6, false, "del(x);\n    del(x);");
+    check_variant(READ[..], 7, true, "x = null;\n    del(x);");
+    check_variant(READ[..], 8, true, "seeded_put(&x);");
+    println("insert ok");
+    // The last two removals delete the store and the del, in that order.
+    u64 last = generator.seeded_count(WRITE[..]);
+    check_variant(WRITE[..], 0, true, "x = new(i32);");
+    check_variant(WRITE[..], last - 1, false, "x = null;\n    del(x);");
+    check_variant(WRITE[..], last, true, "x = new(i32);\n}");
+    println("remove ok");
+    return 0;
+}

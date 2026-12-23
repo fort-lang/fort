@@ -9,6 +9,7 @@ import fort.modules;
 import fort.prim;
 import fort.scope;
 import fort.types;
+import std.strmap;
 
 // ---- locals ------------------------------------------------------------------------
 
@@ -68,11 +69,16 @@ fn check_local(check.checker mut* ck, ast.node mut* n) void {
         check.check_error(ck, n->loc, "'void' is only a return type or the base of 'void*'");
         ty = types.type_error(&ck->types);
     }
+    bool mut init_ok = false;
     if (n->b != null) {
+        u64 before = ck->errors;
         check.expr mut e = check.expr{};
         check.check_initializer(ck, n->b, ty, "the initializer", &e);
+        init_ok = ck->errors == before && !check.check_poisoned(e.ty);
     }
-    check_declare_local(ck, n, ast.sym_kind.s_local, ty, t.mut0);
+    // Keep the declared type for later diagnostics even if the initializer failed.
+    ast.sym mut* s = check_declare_local(ck, n, ast.sym_kind.s_local, ty, t.mut0);
+    s->local_init_ok = init_ok && !s->error;
 }
 
 // ---- assignment --------------------------------------------------------------------
@@ -142,6 +148,7 @@ fn check_target(check.checker mut* ck, ast.node* n, check.expr* lv, string verb)
         check.check_msg_end(ck, n->loc);
         return false;
     }
+    check.use_mut(n);
     return true;
 }
 
@@ -211,11 +218,202 @@ fn check_if(check.checker mut* ck, ast.node mut* n) void {
     }
 }
 
+// A field can have a different fixed type on another target. Keep the
+// selected layout while it describes the path. A known reference ends
+// fixed storage even in a field with a target-specific type.
+struct fixed_storage {
+    bool possible;
+    types.node* ty;
+    bool field;
+}
+
+fn other_layout(fixed_storage part) bool {
+    // A function value occupies its own field. It adds no storage level.
+    return part.field && (part.ty == null || !types.type_is_reference(part.ty));
+}
+
+fn fixed_part(ast.node* n, ast.node* root, types.node* ty) fixed_storage {
+    if (n == root) {
+        return fixed_storage{true, ty, false};
+    }
+    fixed_storage base = fixed_part(n->a, root, ty);
+    if (base.ty == null) {
+        return base;
+    }
+    if (n->kind == ast.ast_kind.k_index && base.ty->kind == types.type_kind.k_array) {
+        return fixed_storage{true, base.ty->elem, base.field};
+    }
+    // Another target can select a struct for the same name as an enum.
+    if (n->kind == ast.ast_kind.k_field && (base.ty->kind == types.type_kind.k_struct
+                                            || base.ty->kind == types.type_kind.k_enum)) {
+        if (base.ty->kind == types.type_kind.k_struct
+            && types.type_layout_state(base.ty) == types.layout_state.l_resolved) {
+            for (types.field f : types.fields_of(base.ty)) {
+                if (f.name == n->name) {
+                    return fixed_storage{true, f.ty, true};
+                }
+            }
+        }
+        return fixed_storage{true, null, true};
+    }
+    if (other_layout(base)) {
+        return fixed_storage{true, null, true};
+    }
+    return fixed_storage{};
+}
+
+// Module declarations are visible before their source position. A declaration
+// inside the selected arm of this chain cannot supply a name to its siblings.
+fn inside_chain(diag.loc at, diag.loc chain) bool {
+    return at.file == chain.file && (at.line > chain.line
+                                    || (at.line == chain.line && at.col >= chain.col))
+        && (at.line < chain.end_line || (at.line == chain.end_line && at.col < chain.end_col));
+}
+
+// The inactive names hide spellings only. They never enter a checked scope.
+struct use_mask {
+    use_mask* parent;
+    strmap.str_map names;
+}
+
+struct use_scan {
+    check.checker* ck;
+    ast.node* chain;
+}
+
+// Look up only the spelling at the start of a possible write or view.
+// For a selected module alias, its first field must name a declaration.
+fn mark_possible_use(use_scan* scan, use_mask* mut mask, ast.node* n) void {
+    ast.node* mut root = n->a;
+    ast.node* mut member = null;
+    while (root->kind == ast.ast_kind.k_field || root->kind == ast.ast_kind.k_index) {
+        member = root;
+        root = root->a;
+    }
+    if (root->kind != ast.ast_kind.k_ident) {
+        return;
+    }
+    while (mask != null) {
+        if (strmap.has(&mask->names, root->name)) {
+            return;
+        }
+        mask = mask->parent;
+    }
+    scope.binding* mut b = check.lookup(scan->ck, root->name);
+    if (b == null || inside_chain(b->loc, scan->chain->loc)) {
+        return;
+    }
+    if (b->kind == scope.bind_kind.b_module) {
+        if (member == null || member->kind != ast.ast_kind.k_field) {
+            return;
+        }
+        b = check.module_declaration(check.module_of(scan->ck, b), member->name);
+        root = member;
+    }
+    ast.sym mut* s = check.sym_of_binding(scan->ck, b);
+    if (s == null || !s->mut0 || s->used_mut || s->error) {
+        return;
+    }
+    fixed_storage part = fixed_part(n->a, root, s->ty);
+    if (part.possible && (n->kind != ast.ast_kind.k_span || other_layout(part)
+                          || part.ty->kind == types.type_kind.k_array)) {
+        s->used_mut = true;
+    }
+}
+
+// A local hides its name after its initializer. A parameter and a range
+// variable hide their names only in the body. Scan the header first.
+fn scan_scope(use_scan* scan, use_mask* outer, ast.node* n) void {
+    use_mask mut* own inner = new(use_mask);
+    inner->parent = outer;
+    scan_in_scope(scan, inner, n);
+    drop_mask(move(inner));
+}
+
+fn drop_mask(use_mask mut* own p) void {
+    use_mask mask = move(*p);
+    del(p);
+    strmap.drop(move(mask.names));
+}
+
+fn scan_in_scope(use_scan* scan, use_mask mut* inner, ast.node* n) void {
+    use_mask* outer = inner->parent;
+    if (n->kind == ast.ast_kind.k_block) {
+        for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+            ast.node* child = ast.ast_child(n, i);
+            scan_uses(scan, inner, child);
+            if (child->kind == ast.ast_kind.k_var_decl) {
+                strmap.put(&inner->names, child->name, 1);
+            }
+        }
+        return;
+    }
+    scan_uses(scan, outer, n->a);
+    if (n->kind == ast.ast_kind.k_fn_decl) {
+        for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+            ast.node* param = ast.ast_child(n, i);
+            scan_uses(scan, outer, param->a);
+            strmap.put(&inner->names, param->name, 1);
+        }
+        scan_uses(scan, inner, n->b);
+        return;
+    }
+    if (n->kind == ast.ast_kind.k_range_for) {
+        scan_uses(scan, outer, n->b);
+        strmap.put(&inner->names, n->name, 1);
+        scan_uses(scan, inner, n->c);
+        return;
+    }
+    // A declaration in a three-part loop also hides the name in the
+    // condition and the step.
+    if (n->a != null && n->a->kind == ast.ast_kind.k_var_decl) {
+        strmap.put(&inner->names, n->a->name, 1);
+    }
+    scan_uses(scan, inner, n->b);
+    scan_uses(scan, inner, n->c);
+    scan_uses(scan, inner, n->d);
+}
+
+fn scan_uses(use_scan* scan, use_mask* mask, ast.node* mut n) void {
+    while (n != null && n->kind == ast.ast_kind.k_compile_if) {
+        scan_uses(scan, mask, n->a);
+        scan_uses(scan, mask, n->b);
+        n = n->c;
+    }
+    if (n == null || n->kind == ast.ast_kind.k_import) {
+        return;
+    }
+    if (n->kind == ast.ast_kind.k_block || n->kind == ast.ast_kind.k_fn_decl
+        || n->kind == ast.ast_kind.k_range_for || n->kind == ast.ast_kind.k_for) {
+        scan_scope(scan, mask, n);
+        return;
+    }
+    if (n->kind == ast.ast_kind.k_assign || n->kind == ast.ast_kind.k_incdec
+        || (n->kind == ast.ast_kind.k_unary && check.op_of(n->op) == lexer.tok_kind.amp)
+        || n->kind == ast.ast_kind.k_span) {
+        mark_possible_use(scan, mask, n);
+    }
+    scan_uses(scan, mask, n->a);
+    scan_uses(scan, mask, n->b);
+    scan_uses(scan, mask, n->c);
+    scan_uses(scan, mask, n->d);
+    for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+        scan_uses(scan, mask, ast.ast_child(n, i));
+    }
+}
+
+fn inactive_uses(check.checker* ck, ast.node* chain) void {
+    ast.node* other = (chain->flags & ast.FLAG_SELECT_THEN) != 0 ? chain->c : chain->b;
+    use_scan scan = {ck, chain};
+    scan_uses(&scan, null, other);
+}
+
 // Checks only the branch the early selector chose. Each branch is a block and
 // keeps its ordinary local scope.
 fn check_compile_if(check.checker mut* ck, ast.node mut* n) void {
     ast.node mut* mut current = n;
     while (current != null && current->kind == ast.ast_kind.k_compile_if) {
+        inactive_uses(ck, current);
         if ((current->flags & ast.FLAG_SELECT_THEN) != 0) {
             check_block(ck, current->b);
             return;
@@ -926,6 +1124,7 @@ fn check_module_bodies(check.checker mut* ck, modules.module* m) void {
 fn check_declaration_body(check.checker mut* ck, ast.node mut* decl) void {
     ast.node mut* mut current = decl;
     while (current->kind == ast.ast_kind.k_compile_if) {
+        inactive_uses(ck, current);
         if ((current->flags & ast.FLAG_SELECT_THEN) != 0) {
             check_declaration_bodies(ck, current->b);
             return;
@@ -993,6 +1192,29 @@ fn check_outside(check.checker mut* ck, modules.module_set* set) bool {
     return ok;
 }
 
+// A later module can write a global. Check the complete unit after its last body.
+fn unused_mut(check.checker mut* ck, u64 mut first) void {
+    while (first < check.check_sym_count(ck)) {
+        ast.sym* s = check.check_sym_at(ck, first);
+        first += 1;
+        if (!s->mut0 || s->used_mut || s->error) {
+            continue;
+        }
+        if (s->kind == ast.sym_kind.s_global) {
+            if (ck->set->library.len != 0 || modules.find(ck->set, s->owner->name)->interface) {
+                continue;
+            }
+        } else if (s->kind != ast.sym_kind.s_local
+                   && !(s->kind == ast.sym_kind.s_param && s->owner->node->b != null)) {
+            continue;
+        }
+        check.check_msg_begin(ck);
+        check.msg_str(ck, "unused 'mut' on ");
+        check.msg_quote(ck, s->name);
+        check.check_msg_end(ck, s->decl);
+    }
+}
+
 /// Checks modules in dependency order, then checks other parsed modules deepest first.
 /// This order gives editors diagnostics from files with failed imports.
 /// Returns true when no module reports an error.
@@ -1000,11 +1222,17 @@ fn check_program(check.checker mut* ck, modules.module_set* set) bool {
     check.set_modules(ck, set);
     bool mut ok = true;
     u64 mut i = 0;
+    u64 first = check.check_sym_count(ck);
     while (i < modules.pass_count(set)) {
         if (!check_module(ck, modules.pass_at(set, i))) {
             ok = false;
         }
         i += 1;
+    }
+    if (ok) {
+        u64 before = ck->errors;
+        unused_mut(ck, first);
+        return ck->errors == before;
     }
     return ok;
 }

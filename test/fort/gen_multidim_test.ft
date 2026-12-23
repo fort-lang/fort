@@ -22,16 +22,16 @@ import std.strbuf;
 // 030 run the checks. run/ffi/011_multidim_layout.ft holds every stride against C's own sizeof
 // and offsetof, which is the only shape that sees a stride error at all.
 
-string GRID = "    i32[2][3] mut m = {};";
-string I = "    i32 mut i = 1;";
-string J = "    i32 mut j = 2;";
+string GRID = "    i32[2][3] m = {};";
+string I = "    i32 i = 1;";
+string J = "    i32 j = 2;";
 
 // ---- the index of each dimension -----------------------------------------------------
 
 fn each_dimension_is_indexed_and_checked_on_its_own() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[4] mut lines = {GRID, I, J, "    i32 mut a = m[i][j];"};
+    string[4] mut lines = {GRID, I, J, "    i32 a = m[i][j];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The outer index is checked against 2 and the inner one against 3, in the
     // block the first check falls into. Then the outer GEP strides over a whole
@@ -60,18 +60,18 @@ fn each_dimension_is_indexed_and_checked_on_its_own() void {
 fn the_second_check_fails_to_its_own_block() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[4] mut lines = {GRID, I, J, "    i32 mut a = m[i][j];"};
+    string[4] mut lines = {GRID, I, J, "    i32 a = m[i][j];"};
     assert(gen_env.open_lines(e, lines[..]));
     // Each dimension has a failure block of its own. Each
     // diagnostic names its checked length and `[` column.
     // The outer column is 18, and the inner column is 21.
     string[7] want = {
         "L3:\n",
-        "  call void @\"std.rt.fail_bounds\"(i64 %t1, i64 2, ptr @.file.0, i32 5, i32 18)\n",
+        "  call void @\"std.rt.fail_bounds\"(i64 %t1, i64 2, ptr @.file.0, i32 5, i32 14)\n",
         "  unreachable\n",
         "\n",
         "L4:\n",
-        "  call void @\"std.rt.fail_bounds\"(i64 %t4, i64 3, ptr @.file.0, i32 5, i32 21)\n",
+        "  call void @\"std.rt.fail_bounds\"(i64 %t4, i64 3, ptr @.file.0, i32 5, i32 17)\n",
         "  unreachable\n",
     };
     gen_env.expect_in(gen_env.main_text(e), gen_env.join_lines(e, want[..]));
@@ -80,7 +80,7 @@ fn the_second_check_fails_to_its_own_block() void {
 fn a_literal_index_is_checked_at_each_rank_too() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[2] mut lines = {GRID, "    i32 mut a = m[1][2];"};
+    string[2] mut lines = {GRID, "    i32 a = m[1][2];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The emitter writes a comparison for every index, including a literal.
     // It folds nothing, and LLVM removes the two comparisons below. What
@@ -109,7 +109,7 @@ fn a_literal_index_is_checked_at_each_rank_too() void {
 fn a_whole_nested_array_copies_every_byte() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[2] mut lines = {GRID, "    i32[2][3] mut b = m;"};
+    string[2] mut lines = {GRID, "    i32[2][3] b = m;"};
     assert(gen_env.open_lines(e, lines[..]));
     // an aggregate lands in its destination through one memmove of
     // the whole type, which is 24 bytes here, six elements of four.
@@ -123,7 +123,7 @@ fn a_whole_nested_array_copies_every_byte() void {
 fn one_row_copies_the_row_alone() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[2] mut lines = {GRID, "    i32[3] mut r = m[1];"};
+    string[2] mut lines = {GRID, "    i32[3] r = m[1];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The row is 12 bytes and the copy is of the row, not of the array it came
     // out of.
@@ -147,7 +147,7 @@ fn a_span_of_arrays_strides_by_the_row() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
     string[4] mut lines = {"    i32[3] mut@ own g = new(i32[3], 2);", "    defer del(g);", I,
-                           "    i32 mut a = g[i][0];"};
+                           "    i32 a = g[i][0];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The deferred `del` runs at the `return`, after the store of the result, so no owner holds
     // an allocation at the end of the body (D17.20) and the code below is unchanged.
@@ -203,8 +203,8 @@ fn an_array_of_spans_strides_by_the_header() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
     string[3] mut lines = {"    i32[3] mut a = {1, 2, 3};",
-                           "    i32 mut@[2] mut rows = {a[0..3], a[1..3]};",
-                           "    i32 mut b = rows[1][0];"};
+                           "    i32 mut@[2] rows = {a[0..3], a[1..3]};",
+                           "    i32 b = rows[1][0];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The outer index walks an `[2 x %fort.span]`, so it strides by the 16
     // bytes of one header. The inner one reads the length and the
@@ -240,7 +240,7 @@ fn a_span_of_spans_strides_by_the_header_too() void {
     string[4] mut lines = {"    i32[3] mut a = {1, 2, 3};",
                            "    i32 mut@[2] mut rows = {a[0..3], a[1..3]};",
                            "    i32 mut@ mut@ view = rows[0..2];",
-                           "    i32 mut c = view[1][0];"};
+                           "    i32 c = view[1][0];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The element of the outer span is itself a `%fort.span`. The element GEP
     // names that type and strides by 16 bytes.
