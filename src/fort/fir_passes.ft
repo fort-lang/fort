@@ -35,6 +35,8 @@ struct removal {
     bool removed; // the block ended in a check that the mode removes, and it ends in `goto` now
     bool overwrite; // that check was `check(overwrite: p)`
     fir.place place;
+    bool guarded;
+    fir.bound_proof proof;
 }
 
 // The mask that replaced a shift check: `_value = and(n, const i64 W - 1)`, the last statement of
@@ -117,6 +119,9 @@ fn remove_checks(fir.func mut* f, bool release, prover.proof* verdicts,
         if (remove) {
             u64 at = cast(b, u64);
             done[at].removed = true;
+            if (fir.proved_guard(&t) && t.check == fir.check_kind.chk_bounds) {
+                done[at].guarded = fir.header_test(f, b, &done[at].proof);
+            }
             if (overwrite) {
                 done[at].overwrite = true;
                 done[at].place = t.place;
@@ -618,8 +623,14 @@ fn merge_chain(fir.func mut* f, removal mut@ done, fir.pred_table* pt, bool mut@
         if (next == 0 || at == k || gone[at] || fir.pred_count(pt, next) != 1) {
             break;
         }
+        if (done[k].guarded) {
+            // Count after pruning. The proof belongs between the two lists of statements.
+            fir.block mut* bl = fir.block_mut(f, cast(k, u32));
+            done[k].proof.position = cast(bl->statements.len, u32);
+            fir.push_proof(&bl->proofs, done[k].proof);
+        }
         absorb(f, cast(k, u32), next);
-        done[k].removed = done[at].removed;
+        done[k] = done[at];
         gone[at] = true;
     }
 }
@@ -629,6 +640,14 @@ fn merge_chain(fir.func mut* f, removal mut@ done, fir.pred_table* pt, bool mut@
 fn absorb(fir.func mut* f, u32 k, u32 c) void {
     fir.block mut* into = fir.block_mut(f, k);
     fir.block mut* from = fir.block_mut(f, c);
+    // A continuation with a lower number can already contain merged checks.
+    for (u64 mut j = 0; j < from->proofs.len; j += 1) {
+        fir.bound_proof mut proof = from->proofs.items[j];
+        proof.position += cast(into->statements.len, u32);
+        fir.push_proof(&into->proofs, proof);
+    }
+    del(from->proofs.items);
+    from->proofs.len = 0;
     u64 mut i = 0;
     while (i < from->statements.len) {
         push_statement(into, from->statements.items[i]);

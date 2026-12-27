@@ -196,7 +196,11 @@ fn func_copy(func* source) func {
         u64 count = original->statements.len;
         out.blocks.items[b] = block{.number = original->number, .term = original->term,
             .terminated = original->terminated,
+            .proofs = bound_proofs{new(bound_proof, original->proofs.len), original->proofs.len},
             .statements = statement_vec{new(statement, count), count}};
+        for (u64 mut i = 0; i < original->proofs.len; i += 1) {
+            out.blocks.items[b].proofs.items[i] = original->proofs.items[i];
+        }
         for (u64 mut i = 0; i < count; i += 1) {
             out.blocks.items[b].statements.items[i] = original->statements.items[i];
         }
@@ -215,7 +219,7 @@ fn func_free(func mut* f) void {
 }
 
 /// Frees the vectors of a function value that the caller moves in: the locals, the projections,
-/// the operands, the arms, the statements of each block, then the blocks.
+/// the operands, the arms, the statements and proofs of each block, then the blocks.
 fn func_drop(func f) void {
     del(f.locals.items);
     del(f.projs.items);
@@ -224,6 +228,7 @@ fn func_drop(func f) void {
     u64 mut i = 0;
     while (i < f.blocks.len) {
         del(f.blocks.items[i].statements.items);
+        del(f.blocks.items[i].proofs.items);
         i += 1;
     }
     del(f.blocks.items);
@@ -1797,6 +1802,66 @@ fn null_test(func* f, u32 b, place mut* out) bool {
     return true;
 }
 
+// The last comparison before a bounds check or a loop test must read the index
+// local and field 1 of a span or string. Only the reporting cast can come between
+// the comparison and a check. Its whole local cannot change the header or index.
+fn header_test(func* f, u32 b, bound_proof mut* out) bool {
+    terminator* t = &block_at(f, b)->term;
+    bool loop = t->kind == term_kind.tk_switch;
+    u32 n = block_statement_count(f, b);
+    if (n == 0 || (!loop && (t->kind != term_kind.tk_check || t->check != check_kind.chk_bounds))
+        || !local_copy(t->cond)) {
+        return false;
+    }
+    statement* mut test = block_statement(f, b, n - 1);
+    statement* report = test;
+    if (!loop && n > 1 && test->kind == stmt_kind.st_assign
+        && test->value.kind == rvalue_kind.rv_cast
+        && test->place.base == base_kind.bk_local && test->place.proj_len == 0
+        && types.is_prim(test->value.ty, prim.prim_kind.prim_i64)) {
+        test = block_statement(f, b, n - 2);
+    }
+    rvalue_kind relation = loop ? rvalue_kind.rv_lt : rvalue_kind.rv_ge;
+    if (test->kind != stmt_kind.st_assign || test->value.kind != relation
+        || !is_same_place(f, test->place, t->cond.place)) {
+        return false;
+    }
+    operand index = rvalue_operand(f, test->value, 0);
+    operand length = rvalue_operand(f, test->value, 1);
+    if (!local_copy(index) || length.kind != operand_kind.ok_copy || length.place.proj_len == 0) {
+        return false;
+    }
+    if (!loop) {
+        operand len = operand_at(f, t->args_first + 1);
+        if (len.kind != operand_kind.ok_copy || !is_same_place(f, length.place, len.place)) {
+            return false;
+        }
+        if (report != test) {
+            operand from = rvalue_operand(f, report->value, 0);
+            operand to = operand_at(f, t->args_first);
+            if (!local_copy(from) || !is_same_place(f, from.place, index.place)
+                || !local_copy(to) || !is_same_place(f, report->place, to.place)) {
+                return false;
+            }
+        }
+    }
+    place mut header = length.place;
+    projection last = place_projection(f, header, header.proj_len - 1);
+    header.proj_len -= 1;
+    types.type_kind kind = place_type(f, header)->kind;
+    if (last.kind != proj_kind.pj_field || last.field != 1
+        || (kind != types.type_kind.k_span && kind != types.type_kind.k_string)) {
+        return false;
+    }
+    *out = bound_proof{header, index.place.local, 0};
+    return true;
+}
+
+fn local_copy(operand o) bool {
+    return o.kind == operand_kind.ok_copy && o.place.base == base_kind.bk_local
+        && o.place.proj_len == 0;
+}
+
 /// Whether `t` ends the program: a `fail`, a `trap` or an `unreachable`.
 fn term_is_abort(terminator* t) bool {
     return t->kind == term_kind.tk_fail || t->kind == term_kind.tk_trap
@@ -1937,11 +2002,39 @@ fn check_reported(check_kind kind, u32 i, types.table mut* tt) types.node* {
 
 // ---- blocks ----------------------------------------------------------------------------
 
+// A removed bounds check proves that index is below header.len before statement
+// position. The verifier uses this fact at the same point in the merged block.
+struct bound_proof {
+    place header;
+    u32 index;
+    u32 position;
+}
+
+struct bound_proofs {
+    bound_proof mut@ own items;
+    u64 len;
+}
+
+fn push_proof(bound_proofs mut* v, bound_proof proof) void {
+    if (v->len == v->items.len) {
+        u64 cap = grown_capacity(v->len, "fir.push_proof: capacity overflow");
+        bound_proof mut@ own bigger = new(bound_proof, cap);
+        for (u64 mut i = 0; i < v->len; i += 1) {
+            bigger[i] = v->items[i];
+        }
+        del(v->items);
+        v->items = move(bigger);
+    }
+    v->items[v->len] = proof;
+    v->len += 1;
+}
+
 /// One block: its statements in order and its terminator. `terminated` says whether
 /// block_set_terminator has set `term`.
 struct block {
     u32 number;
     statement_vec statements;
+    bound_proofs proofs;
     terminator term;
     bool terminated;
 }

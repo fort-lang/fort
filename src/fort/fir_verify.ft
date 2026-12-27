@@ -1721,16 +1721,19 @@ fn verify(fir.func* f, runtime* rt) void {
 u32 RULE_V17 = 17;
 
 string V17_DEREF = "a deref with no null check of its pointer before it";
+string V17_INDEX = "an index with no bounds check of this header and index before it";
 string V17_CALL = "a call of a value with no null check of it before it";
 string V17_SLICE_PTR = "a slice_ptr with no null check of its pointer before it";
 string V17_REPORTED = "a null check that reports the other operation";
 
-// One fact of V17: the pointer or the function value in `place` is not null. `loose` says that
+// A V17 fact proves a non-null value or a valid index into a header. `loose` says that
 // the place reads storage that a call or a write through a pointer can change: the place reads
 // memory to find its storage, or it reads a global or a local whose address the function takes.
 struct null_fact {
     fir.place place;
     bool loose;
+    // Zero for a null check. A bounds fact uses one plus the index local.
+    u64 index;
 }
 
 // What V17 reads of one function. `items[..len]` holds one fact for each place that a null check
@@ -1746,6 +1749,8 @@ struct null_facts {
     fir_flow.bits mut* held;
     fir_flow.bits mut* read;
     fir_flow.bits mut* loose;
+    // One plus the fact on a unique incoming edge, or zero.
+    u64@ entry;
 }
 
 // The walk of V17 over the items of one block. `at` holds the facts that hold before the next
@@ -1898,13 +1903,14 @@ fn place_reads_local(fir.func* f, fir.place p, u32 n) bool {
 }
 
 // The number of the fact of `facts` whose place is `p`, or `facts->len` when no fact has it.
-fn null_fact_of(null_facts* facts, fir.place p) u64 {
+fn null_fact_of(null_facts* facts, fir.place p, u64 index) u64 {
     if (p.base == fir.base_kind.bk_local && !fir_flow.bits_get(facts->read, p.local)) {
         return facts->len;
     }
     u64 mut k = 0;
     while (k < facts->len) {
-        if (fir.is_same_place(facts->f, facts->items[k].place, p)) {
+        if (facts->items[k].index == index
+            && fir.is_same_place(facts->f, facts->items[k].place, p)) {
             return k;
         }
         k += 1;
@@ -1914,7 +1920,7 @@ fn null_fact_of(null_facts* facts, fir.place p) u64 {
 
 // Appends the fact of the place `p` to `facts`, growing as fir.grown_capacity says, and marks in
 // `read` each local that `p` reads.
-fn null_fact_push(null_facts mut* facts, fir.place p) void {
+fn null_fact_push(null_facts mut* facts, fir.place p, u64 index) void {
     if (facts->len == facts->items.len) {
         u64 cap = fir.grown_capacity(facts->items.len, "fir_verify.null_fact_push: overflow");
         null_fact mut@ own bigger = new(null_fact, cap);
@@ -1941,7 +1947,12 @@ fn null_fact_push(null_facts mut* facts, fir.place p) void {
         }
         i += 1;
     }
-    facts->items[facts->len] = null_fact{p, loose};
+    if (index != 0) {
+        u32 n = cast(index - 1, u32);
+        fir_flow.bits_set(facts->read, n);
+        loose = loose || fir_flow.bits_get(facts->taken, n);
+    }
+    facts->items[facts->len] = null_fact{p, loose, index};
     facts->len += 1;
 }
 
@@ -1955,13 +1966,54 @@ fn collect_null_facts(walk mut* w, null_facts mut* facts) bool {
             if (!reports_operation(w->f, &fir.block_at(w->f, b)->term, p)) {
                 return fail(w, RULE_V17, V17_REPORTED, b, fir.block_statement_count(w->f, b));
             }
-            if (null_fact_of(facts, p) == facts->len) {
-                null_fact_push(facts, p);
+            if (null_fact_of(facts, p, 0) == facts->len) {
+                null_fact_push(facts, p, 0);
             }
         }
         b += 1;
     }
     return true;
+}
+
+// Record the checked pair. The header can have nested projections, each of which
+// retains its own index dependencies.
+fn record_header(null_facts mut* facts, fir.bound_proof proof) u64 {
+    u64 index = cast(proof.index, u64) + 1;
+    u64 k = null_fact_of(facts, proof.header, index);
+    if (k == facts->len) {
+        null_fact_push(facts, proof.header, index);
+    }
+    return k;
+}
+
+// A bounds check continues only on success. A range loop or a drain uses the
+// true arm of `index < length`. Never give that fact to the other edge.
+fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) void {
+    fir.func* f = facts->f;
+    for (u32 mut b = 0; b < fir.block_count(f); b += 1) {
+        fir.block* bl = fir.block_at(f, b);
+        for (u64 mut i = 0; i < bl->proofs.len; i += 1) {
+            record_header(facts, bl->proofs.items[i]);
+        }
+        fir.bound_proof mut proof = fir.bound_proof{};
+        if (!fir.header_test(f, b, &proof)) {
+            continue;
+        }
+        fir.terminator* t = &bl->term;
+        u32 mut target = t->target;
+        if (t->kind == fir.term_kind.tk_switch) {
+            if (t->arms_len != 1) {
+                continue;
+            }
+            fir.arm yes = fir.term_arm(f, t, 0);
+            if (!consts.cv_eq(yes.value, consts.cv_from_bool(true))
+                || yes.target == t->otherwise || fir.pred_count(pt, yes.target) != 1) {
+                continue;
+            }
+            target = yes.target;
+        }
+        entry[cast(target, u64)] = record_header(facts, proof) + 1;
+    }
 }
 
 // Ends each loose fact: a call, an `alloc`, a `del` or a write to storage that a pointer can
@@ -1979,7 +2031,8 @@ fn end_local(null_walk mut* nw, u32 n) void {
     }
     u64 mut k = 0;
     while (k < facts->len) {
-        if (place_reads_local(facts->f, facts->items[k].place, n)) {
+        if (facts->items[k].index == cast(n, u64) + 1
+            || place_reads_local(facts->f, facts->items[k].place, n)) {
             fir_flow.bits_clear(nw->at, cast(k, u32));
             fir_flow.bits_set(nw->ended, cast(k, u32));
         }
@@ -2012,7 +2065,7 @@ fn null_need(null_walk mut* nw, fir.place p, string what, u32 position, u32 flag
         && fir_flow.bits_get(facts->held, p.local)) {
         return;
     }
-    u64 k = null_fact_of(facts, p);
+    u64 k = null_fact_of(facts, p, 0);
     if (k < facts->len && fir_flow.bits_get(nw->at, cast(k, u32))) {
         return;
     }
@@ -2037,6 +2090,24 @@ fn null_need(null_walk mut* nw, fir.place p, string what, u32 position, u32 flag
     nw->site = site;
 }
 
+// The length test rules out a null pointer only for the same, unchanged header.
+// A null check cannot repair a stale bounds test. Check this in verification.
+fn need_header(null_walk mut* nw, fir.place p, u32 index, u32 position) void {
+    if (!nw->tests || nw->broken || nw->sites != null) {
+        return;
+    }
+    null_facts* facts = nw->facts;
+    if (fir.place_type(facts->f, p)->kind == types.type_kind.k_array) {
+        return;
+    }
+    u64 k = null_fact_of(facts, p, cast(index, u64) + 1);
+    if (k == facts->len || !fir_flow.bits_get(nw->at, cast(k, u32))) {
+        nw->broken = true;
+        nw->what = V17_INDEX;
+        nw->position = position;
+    }
+}
+
 // The evaluation of the place `p`: each pointer that a `deref` of `p` reads needs its fact.
 fn null_place(null_walk mut* nw, fir.place p, u32 position) void {
     u32 mut i = 0;
@@ -2046,6 +2117,10 @@ fn null_place(null_walk mut* nw, fir.place p, u32 position) void {
             fir.place mut prefix = p;
             prefix.proj_len = i;
             null_need(nw, prefix, V17_DEREF, position, pj.check);
+        } else if (pj.kind == fir.proj_kind.pj_index) {
+            fir.place mut header = p;
+            header.proj_len = i;
+            need_header(nw, header, pj.index, position);
         }
         i += 1;
     }
@@ -2186,16 +2261,34 @@ fn null_terminator(null_walk mut* nw, fir.terminator* t, u32 position) void {
 // gives the fact of the tested place at its end.
 fn null_block(null_walk mut* nw, u32 b) void {
     fir.func* f = nw->facts->f;
+    fir.block* bl = fir.block_at(f, b);
     u32 count = fir.block_statement_count(f, b);
+    if (nw->facts->entry.len != 0) {
+        u64 entry = nw->facts->entry[cast(b, u64)];
+        if (entry != 0) {
+            fir_flow.bits_set(nw->at, cast(entry - 1, u32));
+        }
+    }
+    u64 mut j = 0;
     u32 mut i = 0;
-    while (i < count) {
+    while (true) {
+        while (nw->facts->entry.len != 0 && j < bl->proofs.len
+               && bl->proofs.items[j].position == i) {
+            fir.bound_proof proof = bl->proofs.items[j];
+            u64 k = null_fact_of(nw->facts, proof.header, cast(proof.index, u64) + 1);
+            fir_flow.bits_set(nw->at, cast(k, u32));
+            j += 1;
+        }
+        if (i == count) {
+            break;
+        }
         null_statement(nw, fir.block_statement(f, b, i), i);
         i += 1;
     }
-    null_terminator(nw, &fir.block_at(f, b)->term, count);
+    null_terminator(nw, &bl->term, count);
     fir.place mut p = fir.place{};
     if (fir.null_test(f, b, &p)) {
-        fir_flow.bits_set(nw->at, cast(null_fact_of(nw->facts, p), u32));
+        fir_flow.bits_set(nw->at, cast(null_fact_of(nw->facts, p, 0), u32));
     }
 }
 
@@ -2270,7 +2363,17 @@ fn v17_null_checks(walk mut* w, fir.pred_table* pt, null_site mut* site, null_si
     null_roles(w->f, &taken, &held);
     null_facts mut facts = null_facts{.f = w->f, .taken = &taken, .held = &held, .read = &read};
     defer del(facts.items);
-    return collect_null_facts(w, &facts) && flow_null_facts(w, pt, &facts, site, list);
+    if (!collect_null_facts(w, &facts)) {
+        return false;
+    }
+    if (list != null) {
+        return flow_null_facts(w, pt, &facts, site, list);
+    }
+    u64 mut@ own entry = new(u64, cast(fir.block_count(w->f), u64));
+    defer del(entry);
+    collect_headers(&facts, pt, entry);
+    facts.entry = entry;
+    return flow_null_facts(w, pt, &facts, site, list);
 }
 
 /// Whether `f` breaks V17, and the first use with no null check before it in *out (null_site). The
@@ -2288,7 +2391,7 @@ fn null_site_of(fir.func* f, null_site mut* out) bool {
     return !v17_null_checks(&w, &pt, out, null);
 }
 
-/// Whether `f` breaks V17, and each use with no null check in `out`, which the call empties first
+/// Whether a null check is missing, and each such use in `out`, which the call empties first
 /// (null_sites). One walk finds them all: after a use with no fact, the walk goes on as if a check
 /// stood there. A violation of V17 that is no such use leaves `out` empty. The lowering repairs
 /// each use of the list (fir_lower).

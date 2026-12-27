@@ -18,9 +18,10 @@ import fort.fir_verify;
 import lower_env;
 import pass_env;
 
-u64 PRELUDE_LINES = 32;
+u64 PRELUDE_LINES = 33;
 
 string[PRELUDE_LINES] PRELUDE = {
+    "struct bundle { i32 mut@ own rest; i32 value; }",
     "struct pair {",
     "    i32 a;",
     "    u64 b;",
@@ -326,8 +327,8 @@ fn a_terminator_needs_the_null_check_of_its_operands(lower_env.env mut* e) void 
 }
 
 // A place with two `deref` projections needs the fact of each pointer, and the check of one pointer
-// is no check of another. An element of a span needs no fact: its bounds check stands for the null
-// check (spec/fir.md 8).
+// is no check of another. An element of a span needs a valid bounds fact
+// (spec/fir.md 8).
 fn each_pointer_of_a_place_needs_its_own_check(lower_env.env mut* e) void {
     string d = fir_verify.V17_DEREF;
     string[4] t28 = {FLAG, TEST_OUTER, THEN_BB1, "bb1: { _0 = copy (*(*_1)); return; }"};
@@ -362,7 +363,7 @@ fn each_pointer_of_a_place_needs_its_own_check(lower_env.env mut* e) void {
     string[3] t33 = {FLAG, CHECK_FIELD, "bb1: { _0 = copy (*_1.1); return; }"};
     red(e, FIELDS, t33[..], d, 1, 0);
     // an element of a span
-    string[1] t34 = {"bb0: { _0 = copy _1[_2]; return; }"};
+    string[4] t34 = {TEMPS, BOUNDS, GUARD, ELEMENT};
     green(e, SPAN, t34[..]);
 }
 
@@ -566,20 +567,23 @@ fn a_write_to_the_local_ends_its_fact(lower_env.env mut* e) void {
     };
     red(e, PTR, t63[..], d, 1, 1);
     // the index of an element
-    string[4] t64 = {
-        "let _3: bool; let _4: u64;",
-        "bb0: { _4 = copy _2; _3 = eq(copy _1[_4], const null i32 mut*);",
-        "check(copy _3, null, const false) -> bb1; }",
-        "bb1: { _0 = copy (*_1[_4]); return; }",
+    string[6] t64 = {
+        "let _3: bool; let _4: u64; let _5: bool;",
+        "bb0: { _4 = copy _2; _5 = ge(copy _4, copy _1.1);",
+        "check(copy _5, bounds, const i64 0, copy _1.1) -> bb1; }",
+        "bb1: { _3 = eq(copy _1[_4], const null i32 mut*);",
+        "check(copy _3, null, const false) -> bb2; }",
+        "bb2: { _0 = copy (*_1[_4]); return; }",
     };
     green(e, ELEMENTS, t64[..]);
-    string[4] t65 = {
-        "let _3: bool; let _4: u64;",
-        "bb0: { _4 = copy _2; _3 = eq(copy _1[_4], const null i32 mut*);",
-        "check(copy _3, null, const false) -> bb1; }",
-        "bb1: { _4 = const u64 0; _0 = copy (*_1[_4]); return; }",
+    // A fresh bounds check after the write cannot restore the old null check.
+    string[8] t65 = {
+        t64[0], t64[1], t64[2], t64[3], t64[4],
+        "bb2: { _4 = const u64 0; _5 = ge(copy _4, copy _1.1);",
+        "check(copy _5, bounds, const i64 0, copy _1.1) -> bb3; }",
+        "bb3: { _0 = copy (*_1[_4]); return; }",
     };
-    red(e, ELEMENTS, t65[..], d, 1, 1);
+    red(e, ELEMENTS, t65[..], d, 3, 0);
     // a part of the local
     string[4] t66 = {
         "let _2: bool; let _3: two;",
@@ -1070,11 +1074,102 @@ fn the_site_names_the_first_use(lower_env.env mut* e) void {
     assert(!site_of(e, GLOBAL, kept[..], &site));
 }
 
+// A span index needs a check of this header and this index. A write to
+// either one cancels the check, even between two operands of one assignment.
+string BOUNDS = "bb0: { _3 = ge(copy _2, copy _1.1); _4 = cast<i64>(copy _2);";
+string GUARD = "check(copy _3, bounds, copy _4, copy _1.1) -> bb1; }";
+string ELEMENT = "bb1: { _0 = copy _1[_2]; return; }";
+string TEMPS = "let _3: bool; let _4: i64;";
+
+fn index_checks(lower_env.env mut* e) void {
+    string d = fir_verify.V17_INDEX;
+    string[1] bare = {"bb0: { _0 = copy _1[_2]; return; }"};
+    red(e, SPAN, bare[..], d, 0, 0);
+    string[4] write = {
+        TEMPS, BOUNDS, GUARD,
+        "bb1: { _1 = const zero i32@; _0 = copy _1[_2]; return; }",
+    };
+    red(e, SPAN, write[..], d, 1, 1);
+    string[4] change = {
+        TEMPS, BOUNDS, GUARD,
+        "bb1: { _2 = const u64 0; _0 = copy _1[_2]; return; }",
+    };
+    red(e, SPAN, change[..], d, 1, 1);
+    string[5] other = {
+        TEMPS, "let _5: i32@;", BOUNDS, GUARD,
+        "bb1: { _5 = copy _1; _0 = copy _5[_2]; return; }",
+    };
+    red(e, SPAN, other[..], d, 1, 1);
+    string[5] number = {
+        TEMPS, "let _5: u64;", BOUNDS, GUARD,
+        "bb1: { _5 = copy _2; _0 = copy _1[_5]; return; }",
+    };
+    red(e, SPAN, number[..], d, 1, 1);
+    string[5] alias = {
+        TEMPS, "let _5: u64 mut*; let _6: void;", BOUNDS, GUARD,
+        "bb1: { _5 = addr mut(_2); _6 = call fn main.nothing(); _0 = copy _1[_2]; return; }",
+    };
+    red(e, SPAN, alias[..], d, 1, 2);
+    string[4] moved = {
+        TEMPS, BOUNDS, GUARD,
+        "bb1: { _0 = aggregate zeroed bundle(move _1, copy _1[_2]); return; }",
+    };
+    string owner = "fn main.r(_1 (v): i32 mut@ own, _2 (i): u64) -> bundle {";
+    red(e, owner, moved[..], d, 1, 0);
+    string[5] between = {TEMPS, BOUNDS, "_1 = const zero i32@;", GUARD, ELEMENT};
+    red(e, SPAN, between[..], d, 1, 0);
+}
+
+// A range loop tests the length in the predecessor. Only its true arm
+// establishes the fact. Another path to the same block must also prove it.
+fn range_checks(lower_env.env mut* e) void {
+    string test = "let _3: bool; bb0: { _3 = lt(copy _2, copy _1.1);";
+    string branch = "switch(copy _3) -> [true: bb1, otherwise: bb2]; }";
+    string[4] yes = {test, branch, ELEMENT, "bb2: { _0 = const i32 0; return; }"};
+    green(e, SPAN, yes[..]);
+    string[4] no = {test, branch, ELEMENT, "bb2: { _0 = copy _1[_2]; return; }"};
+    red(e, SPAN, no[..], fir_verify.V17_INDEX, 2, 0);
+    string[4] both = {test, branch, ELEMENT, "bb2: { goto bb1; }"};
+    red(e, SPAN, both[..], fir_verify.V17_INDEX, 1, 0);
+}
+
+// Set the proof bit as the bounds pass does. The mode pass drops the comparison,
+// the reporting cast and the check. Its fact must survive the merge and a copy.
+// A write after the old check must still end that fact.
+fn proved_index(lower_env.env mut* e, bool release) void {
+    string[6] text = {SPAN, TEMPS, BOUNDS, GUARD, ELEMENT, "}"};
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text[..]);
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = &m->funcs.items[0];
+    fir_verify.violation mut v = fir_verify.violation{};
+    e->rt.null_exempt = false;
+    assert(!fir_verify.find_violation(f, &e->rt, &v));
+    fir.block_mut(f, 0)->term.proved_safe = true;
+    pass_env.build_proved(f, release);
+    assert(fir.block_count(f) == 1 && fir.block_statement_count(f, 0) == 1);
+    assert(!fir_verify.find_violation(f, &e->rt, &v));
+    fir.func mut* own copy = fir.func_make();
+    *copy = fir.func_copy(f);
+    defer fir.func_drop_made(move(copy));
+    assert(!fir_verify.find_violation(copy, &e->rt, &v));
+    fir.operand zero = fir.operand_const(fir.const_zero(fir.local_at(f, 1)->ty));
+    fir.rvalue rv = fir.rvalue_use(copy, zero);
+    fir.statement use = *fir.block_statement(f, 0, 0);
+    fir.block_insert(copy, 0, 0, fir.stmt_assign(fir.place_local(1), rv, use.loc, 0));
+    assert(fir_verify.find_violation(copy, &e->rt, &v));
+    assert(v.rule == fir_verify.RULE_V17 && v.what == fir_verify.V17_INDEX);
+    assert(v.block == 0 && v.position == 1);
+}
+
 fn main() i32 {
     lower_env.env mut* own e = lower_env.make();
     a_deref_needs_its_null_check(e);
     a_terminator_needs_the_null_check_of_its_operands(e);
     each_pointer_of_a_place_needs_its_own_check(e);
+    index_checks(e);
+    range_checks(e);
+    proved_index(e, false);
+    proved_index(e, true);
     println("deref ok");
     a_call_of_a_value_needs_its_null_check(e);
     a_callee_behind_a_pointer_needs_both_checks(e);
