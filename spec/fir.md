@@ -630,34 +630,29 @@ If a later call argument emits setup before the call, hold the pending callee op
 earlier arguments before that setup. Hold copies and moves in source order. A constant
 assignment to a fixed temporary does not require an earlier operand to be held.
 
-A null check can lose its fact before the item that uses its place (rule V17, section 10): a later
-part of the source statement calls a function, or a `move` operand empties the place. The lowering
-keeps no list of those cases. After it lowers a function, it asks V17 for each use with no fact
-(`repair_null_checks` and `fir_verify.null_sites_of`). One walk of V17 finds them all: after such a
-use, the walk goes on as if a check stood there. The repair has two steps, and V17 walks the
-function once before each:
+A literal finishes each pending move before it evaluates the next member (D6.3).
+A later member can check the moved place or read its zero value during evaluation.
+For example, `pair{move(n->xs), n->xs[0]}` checks the length after the move.
+For a designated literal, evaluate the members in source order before arranging the
+result operands in field order. A move from a fixed temporary already has its value.
 
-- The lowering splits each item with a use and with a `move` operand before an operand that reads
-  a place in reach of a writer. Only such an item ends a fact inside it before a use. The item
-  becomes one assignment for each such operand, in the order of evaluation, and then the item,
-  which reads their temporaries: `_t = copy p` with the lent type of `p`, or `_t = move q`, as the
-  materialization rule writes them. The callee of a call through a value comes first, then the
-  operands from left to right (D6.3). A constant and a temporary of fixed storage stay in the
-  item. A terminator and a `del` end no fact before their uses. A call, an `alloc` and a `regrow`
-  end facts after their operands, and the lowering holds the address of a destination through a
-  pointer before each right side that contains a writer.
-- The lowering writes a null check of the place of each use with no fact right before its item,
-  in the order of the uses, the last item first. Each check takes the location of the check that
-  the lowering wrote for the same place and the same source statement.
+An indirect call finishes pending argument moves before checking the saved callee.
+This includes a move in the final argument. In `f(move(n->next))` the source is
+empty when the callee check runs, even if the call fails (D6.3, D17.6).
 
-After the first step, no use in an item comes after a `move`, so a fact that holds at the start
-of an item holds at each use in it, and the second step leaves no use with no fact. So in
-`take(move(n->next), n->next->value)` the read of `n->next->value` goes into its own assignment
-after `_t = move n->next`, and the null check of `n->next` before it finds the null that the
-`move` left. The ownership pass rejects a definite null use (D10.5, D17.21). For an unknown
-pointer, a null value at run time causes the error `null dereference` (D10.6). In
-`take(move(t->child->next), t->child->value)` the read of `t->child->value` takes a check of
-`t->child` again after the `move`, and it finds the pointer that the `move` left.
+A check can lose its fact before the item that uses its place (V17, section 10).
+For example, string equality calls the runtime. After lowering a function,
+`fir_verify.null_sites_of` finds the uses with missing null facts. The walk assumes
+a check at each such use. `repair_null_checks` inserts checks before the affected
+items, starting with the last item to keep earlier item positions valid.
+The checks for one item follow the order of its uses. Each dereference projection
+retains the flag local of its own check for the location of a repeated check.
+The flag has no effect on place identity.
+
+A move that can invalidate a later check now runs in an earlier statement.
+A call, an allocation and a `regrow` end facts after their operands. The lowering
+holds the destination address before a right side with a writer. Thus a fact at
+the start of an item holds at each use that needs the fact in that item.
 
 - **A folded constant**: `const`.
 - **A name**: the place `_n` or `global m.NAME`; a function name is `const fn m.f`.
@@ -767,8 +762,8 @@ pointer, a null value at run time causes the error `null dereference` (D10.6). I
   `_0`, because each byte of that storage holds 0 before the literal goes in (D10.1, rule V4). A
   member that is an operation goes into a temporary first. A member for a field or element of
   an owning type enters the aggregate as `move`: `move _t` for a temporary that holds an owning
-  value, `move p` for a member written `move(lv)`. A
-  string constant member stands as `const "..."`, and an empty literal `{}` or `T{}` as `const
+  value, `move p` for a final member written `move(lv)`. An earlier move uses a temporary
+  before the next member runs. A string constant member stands as `const "..."`, and an empty literal `{}` or `T{}` as `const
   zero T` (D6.5). Any other member of an aggregate type is a place (D19.3). Every other member
   enters as `copy` or as a constant. A member that goes into a new temporary of a type with
   padding, such as a call or a `?:`, is built in a temporary that

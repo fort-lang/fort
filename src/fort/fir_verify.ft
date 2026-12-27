@@ -568,7 +568,7 @@ fn member_type(fir.func* f, types.node* t, u32 k) types.node* {
         return t->elem;
     }
     fir.proj_fault mut fault = fir.proj_fault.pf_none;
-    fir.projection pj = fir.projection{fir.proj_kind.pj_field, k, 0};
+    fir.projection pj = fir.projection{fir.proj_kind.pj_field, k, 0, 0};
     return fir.projection_type(f, t, pj, &fault);
 }
 
@@ -1803,6 +1803,7 @@ struct null_site {
     fir.place place;
     bool call;
     bool constant;
+    u32 check;
 }
 
 // Whether a projection of `kind` reads a pointer that needs a null check. A `deref` does. A field
@@ -2002,7 +2003,7 @@ fn null_write(null_walk mut* nw, fir.place p) void {
 
 // A use of the pointer or the function value in `p` that needs the fact of `p`. A temporary of
 // `held` is never null and needs none.
-fn null_need(null_walk mut* nw, fir.place p, string what, u32 position) void {
+fn null_need(null_walk mut* nw, fir.place p, string what, u32 position, u32 flag) void {
     null_facts* facts = nw->facts;
     if (!nw->tests || nw->broken) {
         return;
@@ -2021,6 +2022,7 @@ fn null_need(null_walk mut* nw, fir.place p, string what, u32 position) void {
         .position = position,
         .place = p,
         .call = what == V17_CALL,
+        .check = flag,
     };
     if (nw->sites != null) {
         null_sites_push(nw->sites, site);
@@ -2039,10 +2041,11 @@ fn null_need(null_walk mut* nw, fir.place p, string what, u32 position) void {
 fn null_place(null_walk mut* nw, fir.place p, u32 position) void {
     u32 mut i = 0;
     while (i < p.proj_len) {
-        if (needs_null_check(fir.place_projection(nw->facts->f, p, i).kind)) {
+        fir.projection pj = fir.place_projection(nw->facts->f, p, i);
+        if (needs_null_check(pj.kind)) {
             fir.place mut prefix = p;
             prefix.proj_len = i;
-            null_need(nw, prefix, V17_DEREF, position);
+            null_need(nw, prefix, V17_DEREF, position, pj.check);
         }
         i += 1;
     }
@@ -2064,7 +2067,7 @@ fn null_operand(null_walk mut* nw, fir.operand o, u32 position) void {
 // is the violation `what`, and a place needs its fact.
 fn null_value(null_walk mut* nw, fir.operand o, string what, u32 position) void {
     if (o.kind != fir.operand_kind.ok_const) {
-        null_need(nw, o.place, what, position);
+        null_need(nw, o.place, what, position, 0);
     } else if (constant_can_be_null(o.value.kind) && nw->tests && !nw->broken) {
         null_site site = null_site{.found = true, .block = nw->block, .position = position,
                                    .constant = true};

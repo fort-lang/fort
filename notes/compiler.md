@@ -850,20 +850,14 @@ came here.
   - The check of a call stands after the arguments, right before the `call`. A fact of a global
     or of a place behind a pointer ends at each call, so a check before the arguments would
     leave the call with no fact.
-  - The lowering keeps no list of the items that end a fact. After a function, it asks V17 for
-    each use with no fact (`fir_verify.null_sites_of`, one walk) and repairs them in two steps
-    (`fir_lower.repair_null_checks`). First it splits each item with a `move` operand before an
-    operand in reach of a writer into one assignment for each such operand. Then it writes a
-    check of each use with no fact right before its item. So `take(move(n->next),
-    n->next->value)` tests `n->next` after the `move` runs. The first form of the repair ran
-    rounds until V17 held, and it split an item only up to the use that V17 named: in
-    `take4(move(x), move(t->child->next), t->child->value)` it took the use for the `move` of
-    `t->child->next` itself, split nothing new, and ran until its round limit. Two steps with a
-    full split need no limit. A round that repaired a use per item made the repair quadratic:
-    4000 statements `g->same = a == "x";` took 17 s. One walk per step takes 0.07 s, and the
-    dataflow of V12 to V15 holds only the locals whose state crosses a block, because each
-    null check splits a block. `test/null_split_test.py` holds the split: it builds each sequence
-    of up to 4 operands of 5 forms as the arguments of a call and as the members of a literal.
+  - Complete a move before the next literal member and before the check of an indirect call.
+    With a delayed move, `pair{move(n->xs), n->xs[0]}` checked length 1 before it emptied
+    the span. Both builds then read through the null pointer. Keep source order before
+    arranging the members in field order. See `test/null_split_test.py`.
+  - The lowering asks `fir_verify.null_sites_of` for the remaining uses with no fact.
+    `fir_lower.repair_null_checks` inserts the checks in one pass. Keep the flag local
+    on each dereference projection to recover the position of that access. A search by
+    statement and place gave the last position for two reads of the same field.
   - V17 (`fir_verify.v17_null_checks`) decides each form in a `switch` with no `default` arm:
     `needs_null_check`, `constant_can_be_null`, `null_callee`, `null_rvalue`, `null_statement`
     and `null_terminator`. A new projection, constant, callee, rvalue, statement or terminator

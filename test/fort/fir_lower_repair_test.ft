@@ -5,15 +5,10 @@
 //| move ok
 //| own place ok
 //| forms 42 ok
-/// Checks the repair of the null checks of the lowering (spec/fir.md 9.4): rule V17 gives each use
-/// with no fact, the lowering splits each item with a `move` operand before an operand in reach of
-/// a writer, and then writes the check again before each use. Each case lowers a function and holds
-/// that it keeps every rule of the verifier (lower_env.lower).
+/// Checks source order and the positions of null checks after a move or a call.
 import lower_env;
 import std.str;
 import std.strbuf;
-
-// ---- the two repairs ---------------------------------------------------------------------------
 
 // A string `==` calls `std.rt.str_eq`, which ends the fact of the check of the global `g`. The
 // store through `g` takes a second check after the call, at the `->` of the first check of its
@@ -82,9 +77,7 @@ fn a_call_after_the_check_takes_a_second_check() void {
     lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
 }
 
-// The first operand moves `n->next`, and the second operand loads through it: each operand goes
-// into a temporary of its own, and the check of `n->next` stands between the two. An item whose
-// `move` ends no fact that a later operand needs is not split.
+// Both moves must run before the next member checks its pointer.
 fn a_move_before_the_use_runs_first() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -100,21 +93,20 @@ fn a_move_before_the_use_runs_first() void {
         "    return p.value + q.value;",
         "}",
     };
-    string[59] want = {
+    string[54] want = {
         "fn main.f(_1 (n): node mut*, _2 (m): node mut*) -> i32 {",
         "    let _0: i32;",
         "    let _3 (p): pair #5:10;",
         "    let _4 (q): pair #6:10;",
         "    let _5: bool #5:25;",
-        "    let _6: bool #5:35;",
-        "    let _7: bool #5:41;",
-        "    let _8: bool #6:25;",
-        "    let _9: bool #6:35;",
-        "    let _10: bool #9:20;",
-        "    let _11: i32 #9:20;",
-        "    let _12: leaf* own #5:14;",
-        "    let _13: i32 #5:14;",
-        "    let _14: bool #5:41;",
+        "    let _6: leaf* own #5:23;",
+        "    let _7: bool #5:35;",
+        "    let _8: bool #5:41;",
+        "    let _9: bool #6:25;",
+        "    let _10: leaf* own #6:23;",
+        "    let _11: bool #6:35;",
+        "    let _12: bool #9:20;",
+        "    let _13: i32 #9:20;",
         "",
         "    bb0: {",
         "        live(_3) #5:10 s1;",
@@ -122,53 +114,46 @@ fn a_move_before_the_use_runs_first() void {
         "        check(copy _5, null, const false) -> bb1 #5:25 s1;",
         "    }",
         "    bb1: {",
-        "        _6 = eq(copy _1, const null node mut*) #5:35 s1;",
-        "        check(copy _6, null, const false) -> bb2 #5:35 s1;",
+        "        _6 = move (*_1).1 #5:23 s1;",
+        "        _7 = eq(copy _1, const null node mut*) #5:35 s1;",
+        "        check(copy _7, null, const false) -> bb2 #5:35 s1;",
         "    }",
         "    bb2: {",
-        "        _7 = eq(copy (*_1).1, const null leaf* own) #5:41 s1;",
-        "        check(copy _7, null, const false) -> bb3 #5:41 s1;",
+        "        _8 = eq(copy (*_1).1, const null leaf* own) #5:41 s1;",
+        "        check(copy _8, null, const false) -> bb3 #5:41 s1;",
         "    }",
         "    bb3: {",
-        "        _12 = move (*_1).1 #5:14 s1;",
-        "        _14 = eq(copy (*_1).1, const null leaf* own) #5:41 s1;",
-        "        check(copy _14, null, const false) -> bb7 #5:41 s1;",
+        "        _3 = aggregate pair(move _6, copy (*(*_1).1).0) #5:14 s1;",
+        "        live(_4) #6:10 s2;",
+        "        _9 = eq(copy _2, const null node mut*) #6:25 s2;",
+        "        check(copy _9, null, const false) -> bb4 #6:25 s2;",
         "    }",
         "    bb4: {",
-        "        _9 = eq(copy _1, const null node mut*) #6:35 s2;",
-        "        check(copy _9, null, const false) -> bb5 #6:35 s2;",
+        "        _10 = move (*_2).1 #6:23 s2;",
+        "        _11 = eq(copy _1, const null node mut*) #6:35 s2;",
+        "        check(copy _11, null, const false) -> bb5 #6:35 s2;",
         "    }",
         "    bb5: {",
-        "        _4 = aggregate pair(move (*_2).1, copy (*_1).0) #6:14 s2;",
+        "        _4 = aggregate pair(move _10, copy (*_1).0) #6:14 s2;",
         "        del(move _3.0) #7:5 s3;",
         "        del(move _4.0) #8:5 s4;",
-        "        _10 = add_overflows(copy _3.1, copy _4.1) #9:20 s5;",
-        "        check(copy _10, overflow) -> bb6 #9:20 s5;",
+        "        _12 = add_overflows(copy _3.1, copy _4.1) #9:20 s5;",
+        "        check(copy _12, overflow) -> bb6 #9:20 s5;",
         "    }",
         "    bb6: {",
-        "        _11 = add(copy _3.1, copy _4.1) #9:20 s5;",
-        "        _0 = copy _11 #9:20 s5;",
+        "        _13 = add(copy _3.1, copy _4.1) #9:20 s5;",
+        "        _0 = copy _13 #9:20 s5;",
         "        dead(_3) #9:5 s5;",
         "        dead(_4) #9:5 s5;",
         "        return #9:5 s5;",
-        "    }",
-        "    bb7: {",
-        "        _13 = copy (*(*_1).1).0 #5:14 s1;",
-        "        _3 = aggregate pair(move _12, copy _13) #5:14 s1;",
-        "        live(_4) #6:10 s2;",
-        "        _8 = eq(copy _2, const null node mut*) #6:25 s2;",
-        "        check(copy _8, null, const false) -> bb4 #6:25 s2;",
         "    }",
         "}",
     };
     lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
 }
 
-// A `move` operand that uses the place of the use itself: `move(t->child->next)` reads
-// `t->child`, and so does the read after it. The `move` goes into a temporary with the fact of
-// the first check, and the read takes a check again. A literal does the same with its members,
-// and a read through the moved place takes two checks again. A `move` of a local, a `new` or a
-// call before them changes nothing: each operand goes into a temporary of its own, in order.
+// The move and the next read both use the same parent pointer. Also check a move,
+// an allocation and a call before those two accesses.
 fn a_move_that_uses_the_place_runs_first() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -212,9 +197,7 @@ fn a_move_that_uses_the_place_runs_first() void {
     lower_env.lower_checked(e, "fresh");
 }
 
-// The check again takes the location of the last check of its place in the statement: the `->` of
-// the third operand, and not of the first, which the lowering held before the `move`. The first
-// operand is a temporary already, so it stays in the literal.
+// The first and third reads check the same field at different positions.
 fn the_check_again_stands_at_its_use() void {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -228,7 +211,7 @@ fn the_check_again_stands_at_its_use() void {
         "    return t.a + t.b;",
         "}",
     };
-    string[56] want = {
+    string[49] want = {
         "fn main.f(_1 (n): node mut*) -> i32 {",
         "    let _0: i32;",
         "    let _2 (t): triple #5:12;",
@@ -236,13 +219,11 @@ fn the_check_again_stands_at_its_use() void {
         "    let _4: bool #5:30;",
         "    let _5: i32 #5:30;",
         "    let _6: bool #5:45;",
-        "    let _7: bool #5:55;",
-        "    let _8: bool #5:61;",
-        "    let _9: bool #7:16;",
-        "    let _10: i32 #7:16;",
-        "    let _11: leaf* own #5:16;",
-        "    let _12: i32 #5:16;",
-        "    let _13: bool #5:61;",
+        "    let _7: leaf* own #5:43;",
+        "    let _8: bool #5:55;",
+        "    let _9: bool #5:61;",
+        "    let _10: bool #7:16;",
+        "    let _11: i32 #7:16;",
         "",
         "    bb0: {",
         "        live(_2) #5:12 s1;",
@@ -259,34 +240,167 @@ fn the_check_again_stands_at_its_use() void {
         "        check(copy _6, null, const false) -> bb3 #5:45 s1;",
         "    }",
         "    bb3: {",
-        "        _7 = eq(copy _1, const null node mut*) #5:55 s1;",
-        "        check(copy _7, null, const false) -> bb4 #5:55 s1;",
+        "        _7 = move (*_1).1 #5:43 s1;",
+        "        _8 = eq(copy _1, const null node mut*) #5:55 s1;",
+        "        check(copy _8, null, const false) -> bb4 #5:55 s1;",
         "    }",
         "    bb4: {",
-        "        _8 = eq(copy (*_1).1, const null leaf* own) #5:61 s1;",
-        "        check(copy _8, null, const false) -> bb5 #5:61 s1;",
+        "        _9 = eq(copy (*_1).1, const null leaf* own) #5:61 s1;",
+        "        check(copy _9, null, const false) -> bb5 #5:61 s1;",
         "    }",
         "    bb5: {",
-        "        _11 = move (*_1).1 #5:16 s1;",
-        "        _13 = eq(copy (*_1).1, const null leaf* own) #5:61 s1;",
-        "        check(copy _13, null, const false) -> bb7 #5:61 s1;",
+        "        _2 = aggregate triple(copy _5, move _7, copy (*(*_1).1).0) #5:16 s1;",
+        "        del(move _2.1) #6:5 s2;",
+        "        _10 = add_overflows(copy _2.0, copy _2.2) #7:16 s3;",
+        "        check(copy _10, overflow) -> bb6 #7:16 s3;",
         "    }",
         "    bb6: {",
-        "        _10 = add(copy _2.0, copy _2.2) #7:16 s3;",
-        "        _0 = copy _10 #7:16 s3;",
+        "        _11 = add(copy _2.0, copy _2.2) #7:16 s3;",
+        "        _0 = copy _11 #7:16 s3;",
         "        dead(_2) #7:5 s3;",
         "        return #7:5 s3;",
-        "    }",
-        "    bb7: {",
-        "        _12 = copy (*(*_1).1).0 #5:16 s1;",
-        "        _2 = aggregate triple(copy _5, move _11, copy _12) #5:16 s1;",
-        "        del(move _2.1) #6:5 s2;",
-        "        _9 = add_overflows(copy _2.0, copy _2.2) #7:16 s3;",
-        "        check(copy _9, overflow) -> bb6 #7:16 s3;",
         "    }",
         "}",
     };
     lower_env.expect(lower_env.lower(e, source[..], "f"), want[..]);
+}
+
+// Keep the callee value and move the final argument before the call check.
+fn last_argument() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[5] source = {
+        "struct leaf { i32 value; }",
+        "struct node { i32 value; leaf* own next; }",
+        "fn use(node mut* n, fn (leaf* own) void f) void {",
+        "    f(move(n->next));",
+        "}",
+    };
+    string[23] want = {
+        "fn main.use(_1 (n): node mut*, _2 (f): fn (leaf* own) void) -> void {",
+        "    let _0: void;",
+        "    let _3: fn (leaf* own) void #4:5;",
+        "    let _4: bool #4:13;",
+        "    let _5: leaf* own #4:11;",
+        "    let _6: bool #4:6;",
+        "    let _7: void #4:6;",
+        "",
+        "    bb0: {",
+        "        _3 = copy _2 #4:5 s1;",
+        "        _4 = eq(copy _1, const null node mut*) #4:13 s1;",
+        "        check(copy _4, null, const false) -> bb1 #4:13 s1;",
+        "    }",
+        "    bb1: {",
+        "        _5 = move (*_1).1 #4:11 s1;",
+        "        _6 = eq(copy _3, const null fn (leaf* own) void) #4:6 s1;",
+        "        check(copy _6, null, const true) -> bb2 #4:6 s1;",
+        "    }",
+        "    bb2: {",
+        "        _7 = call copy _3(move _5) #4:6 s1;",
+        "        return #5:1 s0;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "use"), want[..]);
+}
+
+// Only the store needs repair after the comparison. Keep the first arrow.
+fn repeated_place() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[6] source = {
+        "struct leaf { i32 a; i32 b; }",
+        "leaf mut* mut g = null;",
+        "fn use(string s) void {",
+        "    g->a = s == \"x\" ? g->b : 0;",
+        "}",
+        "fn set(leaf mut* p) void { g = p; }",
+    };
+    string[39] want = {
+        "fn main.use(_1 (s): string) -> void {",
+        "    let _0: void;",
+        "    let _2: bool #4:6;",
+        "    let _3: string #4:17;",
+        "    let _4: bool #4:14;",
+        "    let _5: i32 #4:21;",
+        "    let _6: bool #4:24;",
+        "    let _7: bool #4:6;",
+        "",
+        "    bb0: {",
+        "        _2 = eq(copy global main.g, const null leaf mut*) #4:6 s1;",
+        "        check(copy _2, null, const false) -> bb1 #4:6 s1;",
+        "    }",
+        "    bb1: {",
+        "        _3 = const \"x\" #4:17 s1;",
+        "        _4 = call fn std.rt.str_eq(copy _1.0, copy _1.1, copy _3.0, copy _3.1) #4:14 s1;",
+        "        switch(copy _4) -> [true: bb2, otherwise: bb3] #4:21 s1;",
+        "    }",
+        "    bb2: {",
+        "        _6 = eq(copy global main.g, const null leaf mut*) #4:24 s1;",
+        "        check(copy _6, null, const false) -> bb5 #4:24 s1;",
+        "    }",
+        "    bb3: {",
+        "        _5 = const i32 0 #4:30 s1;",
+        "        goto bb4 #4:21 s1;",
+        "    }",
+        "    bb4: {",
+        "        _7 = eq(copy global main.g, const null leaf mut*) #4:6 s1;",
+        "        check(copy _7, null, const false) -> bb6 #4:6 s1;",
+        "    }",
+        "    bb5: {",
+        "        _5 = copy (*global main.g).1 #4:24 s1;",
+        "        goto bb4 #4:21 s1;",
+        "    }",
+        "    bb6: {",
+        "        (*global main.g).0 = copy _5 #4:10 s1;",
+        "        return #5:1 s0;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "use"), want[..]);
+}
+
+// Finish the move before the earlier field in declaration order reads the header.
+fn named_members() void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    string[7] source = {
+        "struct cell { i32 mut@ own xs; }",
+        "struct pair { u64 size; i32 mut@ own rest; }",
+        "fn use(cell mut* p) u64 {",
+        "    pair result = pair{.rest = move(p->xs), .size = p->xs.len};",
+        "    del(result.rest);",
+        "    return result.size;",
+        "}",
+    };
+    string[25] want = {
+        "fn main.use(_1 (p): cell mut*) -> u64 {",
+        "    let _0: u64;",
+        "    let _2 (result): pair #4:10;",
+        "    let _3: bool #4:38;",
+        "    let _4: i32 mut@ own #4:36;",
+        "    let _5: bool #4:54;",
+        "",
+        "    bb0: {",
+        "        live(_2) #4:10 s1;",
+        "        _3 = eq(copy _1, const null cell mut*) #4:38 s1;",
+        "        check(copy _3, null, const false) -> bb1 #4:38 s1;",
+        "    }",
+        "    bb1: {",
+        "        _4 = move (*_1).0 #4:36 s1;",
+        "        _5 = eq(copy _1, const null cell mut*) #4:54 s1;",
+        "        check(copy _5, null, const false) -> bb2 #4:54 s1;",
+        "    }",
+        "    bb2: {",
+        "        _2 = aggregate zeroed pair(copy (*_1).0.1, move _4) #4:19 s1;",
+        "        del(move _2.1) #5:5 s2;",
+        "        _0 = copy _2.0 #6:18 s3;",
+        "        dead(_2) #6:5 s3;",
+        "        return #6:5 s3;",
+        "    }",
+        "}",
+    };
+    lower_env.expect(lower_env.lower(e, source[..], "use"), want[..]);
 }
 
 // ---- each form that calls ----------------------------------------------------------------------
@@ -380,6 +494,9 @@ fn main() i32 {
     println("move ok");
     a_move_that_uses_the_place_runs_first();
     the_check_again_stands_at_its_use();
+    last_argument();
+    repeated_place();
+    named_members();
     println("own place ok");
     println("forms ", each_form_that_calls_keeps_its_checks(), " ok");
     return 0;
