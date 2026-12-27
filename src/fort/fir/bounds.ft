@@ -28,6 +28,8 @@ struct comparison {
 struct test {
     comparison first;
     comparison second;
+    bool inverted;
+    value original;
 }
 
 struct local {
@@ -478,9 +480,10 @@ fn arithmetic(state* s, value x, value y, bool plus, prim.prim_kind target) valu
 // The span failure condition is (lo > hi) | (hi > len). The low bound can
 // exceed len even when neither comparison has a constant result on its own.
 fn either(state* s, test left, test right, value x, value y, test mut* guard) value {
-    if (left.first.op != fir.rvalue_kind.rv_use && right.first.op != fir.rvalue_kind.rv_use
+    if (!left.inverted && !right.inverted
+        && left.first.op != fir.rvalue_kind.rv_use && right.first.op != fir.rvalue_kind.rv_use
         && left.second.op == fir.rvalue_kind.rv_use && right.second.op == fir.rvalue_kind.rv_use) {
-        *guard = test{left.first, right.first};
+        *guard = test{.first = left.first, .second = right.first};
         if (left.first.op == fir.rvalue_kind.rv_gt && right.first.op == fir.rvalue_kind.rv_gt
             && iv.is_equal(difference(s, left.first.right, right.first.left), iv.range{})) {
             iv.range d = difference(s, left.first.left, right.first.right);
@@ -501,6 +504,15 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
     if (r.kind == fir.rvalue_kind.rv_use) {
         *guard = predicate(s, a);
         return x;
+    }
+    if (r.kind == fir.rvalue_kind.rv_not && target == prim.prim_kind.prim_bool) {
+        *guard = predicate(s, a);
+        // A named boolean and its comparison can both be read again.
+        if (!guard->inverted && !fresh(s, guard->original)) {
+            guard->original = x;
+        }
+        guard->inverted = !guard->inverted;
+        return value{.span = iv.difference(point(1).span, x.span)};
     }
     if (r.kind == fir.rvalue_kind.rv_cast) {
         local* v = &s->locals[cast(source(s, a), u64)];
@@ -618,15 +630,55 @@ fn assume(state mut* s, fir.operand cond, bool yes) void {
     value flag = operand(s, cond);
     refine(s, comparison{fir.rvalue_kind.rv_eq, flag, point(yes ? 1 : 0)}, true);
     test guard = predicate(s, cond);
-    if (!yes || guard.second.op == fir.rvalue_kind.rv_use) {
-        refine(s, guard.second, yes);
-        refine(s, guard.first, yes);
+    bool truth = yes != guard.inverted;
+    if (fresh(s, guard.original)) {
+        refine(s, comparison{fir.rvalue_kind.rv_eq, guard.original, point(truth ? 1 : 0)}, true);
     }
+    if (!truth || guard.second.op == fir.rvalue_kind.rv_use) {
+        refine(s, guard.second, truth);
+        refine(s, guard.first, truth);
+    }
+}
+
+fn trim(iv.number mut end, iv.number step, bool gap, bool@ labels) iv.number {
+    for (u64 mut i = 0; i < labels.len; i++) {
+        if (!labels[i] && !(gap && iv.equal(end, iv.number{}))) {
+            break;
+        }
+        end = iv.add(end, step);
+    }
+    return end;
+}
+
+// At most n labels and one previous exclusion of zero can move either end.
+// Mark their distances before trimming, so the order of the arms has no effect.
+fn unmatched(state* s, fir.terminator* t, iv.range x) iv.range {
+    u64 width = cast(t->arms_len, u64) + 1;
+    bool mut@ own labels = new(bool, 2 * width);
+    defer del(labels);
+    bool mut gap = x.excludes_zero;
+    for (u32 mut i = 0; i < t->arms_len; i++) {
+        iv.number label = iv.constant(fir.term_arm(s->f, t, i).value);
+        iv.number low = iv.sub(label, x.lo);
+        iv.number high = iv.sub(x.hi, label);
+        if (low.high == 0 && low.low < width) {
+            labels[low.low] = true;
+        }
+        if (high.high == 0 && high.low < width) {
+            labels[width + high.low] = true;
+        }
+        gap = gap || iv.equal(label, iv.number{});
+    }
+    iv.number lo = trim(x.lo, iv.unsigned(1), gap, labels[..width]);
+    iv.number hi = trim(x.hi, iv.signed(-1), gap, labels[width..]);
+    return iv.normalized(iv.range{lo, hi, gap});
 }
 
 fn follow(state mut* s, fir.terminator* t, u32 edge) void {
     if (t->kind == fir.term_kind.tk_check) {
-        if (t->check == fir.check_kind.chk_bounds || t->check == fir.check_kind.chk_span
+        if (t->check == fir.check_kind.chk_user) {
+            assume(s, t->cond, true);
+        } else if (t->check == fir.check_kind.chk_bounds || t->check == fir.check_kind.chk_span
             || t->check == fir.check_kind.chk_alloc_count
             || t->check == fir.check_kind.chk_div_zero) {
             assume(s, t->cond, false);
@@ -641,12 +693,13 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
         assume(s, t->cond, arm == (fir.term_arm(s->f, t, 0).value.mag != 0));
         return;
     }
-    u32 end = arm ? edge + 1 : t->arms_len;
-    for (u32 mut i = arm ? edge : 0; i < end; i++) {
-        value x = operand(s, t->cond);
-        fir.arm a = fir.term_arm(s->f, t, i);
+    value x = operand(s, t->cond);
+    if (arm) {
+        fir.arm a = fir.term_arm(s->f, t, edge);
         value y = value{.span = iv.point(iv.constant(a.value))};
-        refine(s, comparison{fir.rvalue_kind.rv_eq, x, y}, arm);
+        refine(s, comparison{fir.rvalue_kind.rv_eq, x, y}, true);
+    } else {
+        constrain(s, x, point(0), unmatched(s, t, x.span));
     }
 }
 
