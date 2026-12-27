@@ -143,6 +143,19 @@ fn diagnostics() void {
     string own bad_index = capture.text("main.ft");
     defer del(bad_index);
     rejects(bad_index, "error: index out of range");
+    string[7] completed = {
+        "fn main() i32 {",
+        "    i32[4] a = {};",
+        "    u64 mut i = 0;",
+        "    while (i < 4) { i++; }",
+        "    if (i == 4) { return a[i]; }",
+        "    return 0;",
+        "}",
+    };
+    program(completed[..]);
+    string own exit = capture.text("main.ft");
+    defer del(exit);
+    rejects(exit, "error: index out of range");
 }
 
 fn program(string@ lines) void {
@@ -272,6 +285,51 @@ fn assertions() void {
     assert(driver.run(run[..]) == 0);
 }
 
+// One possible choice cannot prove safety for the other inputs. A dead
+// failing access has no diagnostic and keeps its original guard.
+fn mixed_paths() void {
+    string[21] lines = {
+        "fn choose(bool first) i32 {",
+        "    i32[4] a = {};",
+        "    u64 i = first ? 1 : 4;",
+        "    return a[i];",
+        "}",
+        "fn dead(i32@ a, u64 i, bool ready) i32 {",
+        "    if (i < a.len && ready) {",
+        "        if (i >= a.len) { return a[i]; }",
+        "    }",
+        "    return 0;",
+        "}",
+        "fn saved(i32@ a, u64 i, bool ready) i32 {",
+        "    bool inside = i < a.len;",
+        "    assert(ready);",
+        "    if (inside) { return a[i]; }",
+        "    return 0;",
+        "}",
+        "fn main() i32 {",
+        "    i32[2] a = {};",
+        "    return choose(true) + dead(a[..], 1, true) + saved(a[..], 1, true);",
+        "}",
+    };
+    program(lines[..]);
+    string[6] args = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    for (u64 mut n = 5; n <= 6; n++) {
+        invoke(args[..n], 0, 0);
+        string own text = capture.text("out.txt");
+        defer del(text);
+        i64 first = str.find(text, "define dso_local i32 @\"main.choose\"");
+        i64 middle = str.find(text, "define dso_local i32 @\"main.dead\"");
+        i64 last = str.find(text, "define dso_local i32 @\"main.saved\"");
+        assert(first >= 0 && first < middle && middle < last);
+        assert(count(text[first..middle], "call void @\"std.rt.fail_bounds\"") == 1);
+        assert(count(text[middle..last], "call void @\"std.rt.fail_bounds\"") == 1);
+        assert(count(text[last..], "call void @\"std.rt.fail_bounds\"") == 0);
+        assert(count(text[last..], "call void @\"std.rt.assert_fail\"") == 1);
+    }
+    string[3] run = {"fort", "--fir-run", "main.ft"};
+    assert(driver.run(run[..]) == 0);
+}
+
 fn missing() void {
     write("std/rt.ft", "fn empty() void {}\n");
     write("main.ft", "fn main() i32 { i32[2] a = {}; i32 i = 0; return a[i]; }");
@@ -299,6 +357,7 @@ fn main(string@ args) i32 {
     println("diagnostics ok");
     guards();
     assertions();
+    mixed_paths();
     println("guards ok");
     missing();
     // Leave POSITIVE and its complete runtime for a separate native IR check.

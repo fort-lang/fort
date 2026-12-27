@@ -57,7 +57,7 @@ struct pair {
 
 struct input {
     bool reachable;
-    bool uncertain;
+    u32 witness;
     u32 visits;
     u64 finish;
     u64 incoming;
@@ -68,6 +68,28 @@ struct input {
 struct frame {
     u32 block;
     u32 edge;
+}
+
+// A nonempty domain describes choices on one path. Only an unchanged
+// parameter can have more than one independent choice. A copy uses its root.
+struct sample {
+    iv.range domain;
+    binding saved;
+}
+
+// Slot zero denotes a constant operand. A comparison between two constants
+// already gives a known Boolean, so at most one constant needs storage.
+struct condition {
+    fir.rvalue_kind op;
+    bool inverted;
+    u32 left;
+    u32 right;
+    iv.number constant;
+}
+
+struct binding {
+    u32 root;
+    condition guard;
 }
 
 struct state {
@@ -83,14 +105,15 @@ struct state {
     iv.range mut@ limits;
     iv.range mut@ facts;
     iv.range mut@ saved;
-    u32 mut@ copies;
-    u32[INDICES + LENGTHS + 1] origins;
+    binding mut@ copies;
+    binding[INDICES + LENGTHS + 1] origins;
     input mut@ blocks;
     u32 mut@ order;
     u64 ordered;
     u64 epoch;
     bool reachable;
-    bool uncertain;
+    bool reportable;
+    sample[INDICES + LENGTHS + 1] choices;
 }
 
 fn is_header(types.node* t) bool {
@@ -223,7 +246,7 @@ fn read(state* s, u32 id) value {
     if (v->slot != 0) {
         x.span = s->facts[v->slot];
         if (!recent) {
-            x.base = s->origins[v->slot];
+            x.base = s->origins[v->slot].root;
         }
     }
     if (!fresh(s, x)) {
@@ -273,9 +296,57 @@ fn operand(state* s, fir.operand a) value {
     return id != 0 ? read(s, id) : unknown(kind_of(fir.operand_type(s->f, a)));
 }
 
+fn current_test(state* s, u32 id) test {
+    local* v = &s->locals[cast(id, u64)];
+    if (v->epoch == s->epoch) {
+        return v->predicate;
+    }
+    condition c = s->origins[v->slot].guard;
+    if (c.op == fir.rvalue_kind.rv_use
+        || (c.left != 0 && s->locals[cast(c.left, u64)].epoch == s->epoch)
+        || (c.right != 0 && s->locals[cast(c.right, u64)].epoch == s->epoch)) {
+        return test{};
+    }
+    value literal = value{.span = iv.point(c.constant)};
+    value x = c.left == 0 ? literal : read(s, c.left);
+    value y = c.right == 0 ? literal : read(s, c.right);
+    return test{.first = comparison{c.op, x, y}, .inverted = c.inverted};
+}
+
 fn predicate(state* s, fir.operand a) test {
-    local* v = &s->locals[cast(source(s, a), u64)];
-    return v->epoch == s->epoch ? v->predicate : test{};
+    return current_test(s, source(s, a));
+}
+
+fn remembered(state* s, u32 id) condition {
+    test guard = current_test(s, id);
+    comparison mut c = guard.first;
+    if (c.op == fir.rvalue_kind.rv_use && fresh(s, guard.original)) {
+        c = comparison{fir.rvalue_kind.rv_eq, guard.original, point(1)};
+    }
+    if (c.op == fir.rvalue_kind.rv_use || guard.second.op != fir.rvalue_kind.rv_use) {
+        return condition{};
+    }
+    condition mut result = condition{.op = c.op, .inverted = guard.inverted};
+    if (fresh(s, c.left) && iv.equal(c.left.offset, iv.number{})) {
+        result.left = c.left.base;
+    } else if (iv.is_point(c.left.span)) {
+        result.constant = c.left.span.lo;
+    } else {
+        return condition{};
+    }
+    if (fresh(s, c.right) && iv.equal(c.right.offset, iv.number{})) {
+        result.right = c.right.base;
+    } else if (iv.is_point(c.right.span) && result.left != 0) {
+        result.constant = c.right.span.lo;
+    } else {
+        return condition{};
+    }
+    return result;
+}
+
+fn same_condition(condition a, condition b) bool {
+    return a.op == b.op && a.inverted == b.inverted && a.left == b.left
+        && a.right == b.right && iv.equal(a.constant, b.constant);
 }
 
 fn negate(iv.range x) iv.range {
@@ -378,8 +449,6 @@ fn write(state mut* s, u32 id, value x, test guard) void {
 
 fn narrow(state mut* s, u64 at, iv.range x) void {
     if (at == 0) {
-        // A missing row, column or pair can hide a contradiction on a later edge.
-        s->uncertain = true;
         return;
     }
     s->facts[at] = iv.intersect(s->facts[at], x);
@@ -617,7 +686,11 @@ fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
     }
     fir.rvalue r = a->value;
     u64 mut errors = 0;
-    if (r.kind == fir.rvalue_kind.rv_slice_ptr && !s->uncertain) {
+    if (r.kind == fir.rvalue_kind.rv_call) {
+        // A call with no return guarantee cannot certify a later failure.
+        s->reportable = false;
+    }
+    if (r.kind == fir.rvalue_kind.rv_slice_ptr && s->reportable) {
         value lo = operand(s, fir.rvalue_operand(s->f, r, 1));
         value hi = operand(s, fir.rvalue_operand(s->f, r, 2));
         if (iv.is_point(lo.span) && iv.is_point(hi.span) && iv.less(hi.span.lo, lo.span.lo)) {
@@ -669,24 +742,18 @@ fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
     return errors;
 }
 
-// A temporary need not occupy a row if its predicate supplies the constraint.
-fn require_flag(state mut* s, value flag, bool yes, bool derived) void {
+fn require_flag(state mut* s, value flag, bool yes) void {
     iv.range wanted = point(yes ? 1 : 0).span;
     if (iv.is_empty(iv.intersect(flag.span, wanted))) {
         s->reachable = false;
     } else if (fresh(s, flag) && !iv.is_point(flag.span)) {
-        u64 slot = s->locals[cast(flag.base, u64)].slot;
-        if (slot != 0 || !derived) {
-            narrow(s, slot, wanted);
-        }
+        narrow(s, s->locals[cast(flag.base, u64)].slot, wanted);
     }
 }
 
 fn assume(state mut* s, fir.operand cond, bool yes) void {
     test guard = predicate(s, cond);
-    bool saved = guard.first.op != fir.rvalue_kind.rv_use;
-    bool original = fresh(s, guard.original);
-    require_flag(s, operand(s, cond), yes, saved || original);
+    require_flag(s, operand(s, cond), yes);
     // The result of a short circuit can have the last slot even if the
     // comparison that supplied it has none.
     u64 slot = s->locals[cast(source(s, cond), u64)].slot;
@@ -694,8 +761,8 @@ fn assume(state mut* s, fir.operand cond, bool yes) void {
         narrow(s, slot, point(yes ? 1 : 0).span);
     }
     bool truth = yes != guard.inverted;
-    if (original) {
-        require_flag(s, guard.original, truth, saved);
+    if (fresh(s, guard.original)) {
+        require_flag(s, guard.original, truth);
     }
     if (!truth || guard.second.op == fir.rvalue_kind.rv_use) {
         refine(s, guard.second, truth);
@@ -769,7 +836,7 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
 
 fn load(state mut* s, u32 b) void {
     u64 first = cast(b, u64) * s->facts.len;
-    s->uncertain = s->blocks[cast(b, u64)].uncertain;
+    s->reportable = s->blocks[cast(b, u64)].witness != 0;
     for (u64 mut i = 1; i <= s->slots; i++) {
         s->origins[i] = s->copies[cast(b, u64) * s->slots + i - 1];
     }
@@ -806,13 +873,18 @@ fn postorder(state mut* s) void {
     }
 }
 
+fn binding_of(state* s, u32 id, value x) binding {
+    u32 root = x.base != id && iv.equal(x.offset, iv.number{}) ? x.base : 0;
+    bool flag = s->locals[cast(id, u64)].kind == prim.prim_kind.prim_bool;
+    return binding{root, flag ? remembered(s, id) : condition{}};
+}
+
 // Save the refined interval even if another edge has a different origin.
-// A fresh copy with no offset can keep its origin in the next block.
-fn snapshot(state mut* s, u64 i) u32 {
+fn snapshot(state mut* s, u64 i) binding {
     u32 id = s->names[i];
     value x = read(s, id);
     s->facts[i] = x.span;
-    return x.base != id && iv.equal(x.offset, iv.number{}) ? x.base : 0;
+    return binding_of(s, id, x);
 }
 
 fn join(state mut* s, u32 from, u32 to) bool {
@@ -822,18 +894,22 @@ fn join(state mut* s, u32 from, u32 to) bool {
     input mut* dst = &s->blocks[cast(to, u64)];
     u64 first = cast(to, u64) * s->facts.len;
     bool mut changed = !dst->reachable;
-    if (s->uncertain && !dst->uncertain) {
-        dst->uncertain = true;
-        changed = true;
-    }
     bool widen = dst->visits >= 2 && dst->finish >= s->blocks[cast(from, u64)].finish;
     for (u64 mut i = 1; i <= s->slots; i++) {
         u64 at = cast(to, u64) * s->slots + i - 1;
-        u32 root = snapshot(s, i);
+        binding incoming = snapshot(s, i);
+        binding mut* old = &s->copies[at];
         if (!dst->reachable) {
-            s->copies[at] = root;
-        } else if (s->copies[at] != 0 && s->copies[at] != root) {
-            s->copies[at] = 0;
+            *old = incoming;
+            continue;
+        }
+        if (old->root != 0 && old->root != incoming.root) {
+            old->root = 0;
+            changed = true;
+        }
+        if (old->guard.op != fir.rvalue_kind.rv_use
+            && !same_condition(old->guard, incoming.guard)) {
+            old->guard = condition{};
             changed = true;
         }
     }
@@ -885,7 +961,6 @@ fn solve(state mut* s) u64 {
         for (u32 mut k = 0; fir.term_targets(s->f, t, k, &target); k++) {
             if (k != 0) {
                 s->reachable = true;
-                s->uncertain = s->blocks[cast(b, u64)].uncertain;
                 for (u64 mut i = 1; i < saved.len; i++) {
                     s->facts[i] = saved[i];
                 }
@@ -897,6 +972,225 @@ fn solve(state mut* s) u64 {
         }
     }
     return visits;
+}
+
+// The fixed point contains all reaching values. It cannot establish that any
+// one of them reaches a check. For a diagnostic, also construct a path from
+// entry. On that path keep a product of independent parameter ranges. Every
+// choice in the product must satisfy the edges already taken.
+fn absent() iv.range {
+    return iv.closed(iv.unsigned(1), iv.number{});
+}
+
+fn supported(state* s, value mut x) value {
+    if (iv.is_point(x.span)) {
+        return value{.span = x.span};
+    }
+    if (fresh(s, x) && iv.equal(x.offset, iv.number{})) {
+        local* v = &s->locals[cast(x.base, u64)];
+        // On the nonnegative half of a signed index the cast is the identity.
+        if (v->epoch == s->epoch && v->has_signed) {
+            x = v->original;
+            x.span = iv.intersect(x.span, iv.limits(prim.prim_kind.prim_u64));
+        }
+        if (fresh(s, x) && iv.equal(x.offset, iv.number{})) {
+            u64 slot = s->locals[cast(x.base, u64)].slot;
+            if (slot != 0) {
+                x.span = iv.intersect(x.span, s->choices[slot].domain);
+                return x;
+            }
+        }
+    }
+    return value{.span = absent()};
+}
+
+fn restrict_choice(state mut* s, value x, iv.range domain) void {
+    if (x.base != 0) {
+        s->choices[s->locals[cast(x.base, u64)].slot].domain = domain;
+    }
+}
+
+fn satisfies(fir.rvalue_kind op, iv.range left, iv.range right, bool yes) bool {
+    return iv.is_empty(permitted(op, iv.difference(left, right), !yes));
+}
+
+// Intersect projections only if their product implies the condition. If the
+// operands still depend on one another, choose an equality or an ordered pair.
+fn choose(state mut* s, comparison c, bool yes) bool {
+    if (c.op == fir.rvalue_kind.rv_use) {
+        return false;
+    }
+    value known = compare(s, c);
+    if (iv.is_point(known.span)) {
+        return (known.span.lo.low != 0) == yes;
+    }
+    value x = supported(s, c.left);
+    value y = supported(s, c.right);
+    if (iv.is_empty(x.span) || iv.is_empty(y.span) || (x.base != 0 && x.base == y.base)) {
+        return false;
+    }
+    iv.range d = permitted(c.op, iv.difference(x.span, y.span), yes);
+    if (iv.is_empty(d)) {
+        return false;
+    }
+    iv.range mut left = iv.intersect(x.span, iv.sum(y.span, d));
+    iv.range mut right = iv.intersect(y.span, iv.difference(x.span, d));
+    if (iv.is_empty(left) || iv.is_empty(right)) {
+        return false;
+    }
+    if (!satisfies(c.op, left, right, yes)) {
+        iv.range common = iv.intersect(left, right);
+        if (!iv.is_empty(common) && !iv.nonzero(d)) {
+            left = iv.point(common.lo);
+            right = left;
+        } else if (satisfies(c.op, iv.point(left.lo), iv.point(right.hi), yes)) {
+            left = iv.point(left.lo);
+            right = iv.point(right.hi);
+        } else {
+            left = iv.point(left.hi);
+            right = iv.point(right.lo);
+        }
+        if (!satisfies(c.op, left, right, yes)) {
+            return false;
+        }
+    }
+    restrict_choice(s, x, left);
+    restrict_choice(s, y, right);
+    return true;
+}
+
+fn accepts(state mut* s, fir.operand cond, bool yes) bool {
+    value flag = operand(s, cond);
+    if (iv.is_point(flag.span)) {
+        return (flag.span.lo.low != 0) == yes;
+    }
+    test guard = predicate(s, cond);
+    bool truth = yes != guard.inverted;
+    if (guard.first.op == fir.rvalue_kind.rv_use) {
+        value original = guard.original.base == 0 ? flag : guard.original;
+        return choose(s, comparison{fir.rvalue_kind.rv_eq, original, point(truth ? 1 : 0)}, true);
+    }
+    if (guard.second.op != fir.rvalue_kind.rv_use) {
+        // To pass a span check both comparisons must be false on the same path.
+        if (truth || !choose(s, guard.second, false)) {
+            return false;
+        }
+    }
+    return choose(s, guard.first, truth);
+}
+
+fn select_flag(state mut* s, fir.operand cond, bool yes) bool {
+    if (!accepts(s, cond, yes)) {
+        return false;
+    }
+    u64 slot = s->locals[cast(source(s, cond), u64)].slot;
+    if (slot != 0) {
+        s->choices[slot].domain = point(yes ? 1 : 0).span;
+    }
+    return true;
+}
+
+fn feasible(state mut* s, fir.terminator* t, u32 edge, bool last) bool {
+    if (t->kind == fir.term_kind.tk_check) {
+        if (t->check == fir.check_kind.chk_overflow || t->check == fir.check_kind.chk_shift) {
+            return true;
+        }
+        return select_flag(s, t->cond, t->check == fir.check_kind.chk_user);
+    }
+    if (t->kind != fir.term_kind.tk_switch) {
+        return true;
+    }
+    bool arm = edge < t->arms_len;
+    if (t->arms_len == 1 && kind_of(fir.operand_type(s->f, t->cond)) == prim.prim_kind.prim_bool) {
+        bool yes = arm == (fir.term_arm(s->f, t, 0).value.mag != 0);
+        return select_flag(s, t->cond, yes);
+    }
+    value x = supported(s, operand(s, t->cond));
+    if (iv.is_empty(x.span)) {
+        return false;
+    }
+    iv.range mut allowed = arm
+        ? iv.intersect(x.span, iv.point(iv.constant(fir.term_arm(s->f, t, edge).value)))
+        : unmatched(s, t, x.span);
+    if (iv.is_empty(allowed)) {
+        return false;
+    }
+    // Keep the run at the selected end. A default label in the interior
+    // cannot remain in the product, even if the hull includes it.
+    for (u32 mut i = 0; !arm && i < t->arms_len; i++) {
+        iv.number label = iv.constant(fir.term_arm(s->f, t, i).value);
+        if (!iv.less(label, allowed.lo) && !iv.less(allowed.hi, label)) {
+            if (last) {
+                allowed.lo = iv.add(label, iv.unsigned(1));
+            } else {
+                allowed.hi = iv.sub(label, iv.unsigned(1));
+            }
+        }
+    }
+    restrict_choice(s, x, iv.normalized(allowed));
+    return true;
+}
+
+// Keep separate paths from the first and last feasible predecessors. Never
+// join their choices. A back edge cannot supply a path through a widened exit.
+fn witness(state mut* s, sample mut@ paths, u32 pass) void {
+    s->blocks[0].witness = pass;
+    for (u64 mut i = 1; i <= s->slots; i++) {
+        bool param = fir.local_at(s->f, s->names[i])->kind == fir.local_kind.lk_param;
+        paths[i - 1] = sample{.domain = param ? s->limits[i] : absent()};
+    }
+    for (u64 mut pos = s->ordered; pos != 0; pos--) {
+        u32 b = s->order[pos - 1];
+        input current = s->blocks[cast(b, u64)];
+        if (current.witness != pass) {
+            continue;
+        }
+        load(s, b);
+        u64 start = cast(b, u64) * s->slots;
+        s->reachable = true;
+        for (u64 mut i = 1; i <= s->slots; i++) {
+            sample x = paths[start + i - 1];
+            s->origins[i] = x.saved;
+            if (!iv.is_empty(x.domain)) {
+                narrow(s, i, x.domain);
+            }
+        }
+        if (!s->reachable) {
+            s->blocks[cast(b, u64)].witness = 0;
+            continue;
+        }
+        walk(s, b, null);
+        if (!s->reportable) {
+            continue;
+        }
+        fir.terminator* t = &fir.block_at(s->f, b)->term;
+        u32 mut to = 0;
+        for (u32 mut k = 0; fir.term_targets(s->f, t, k, &to); k++) {
+            input mut* dest = &s->blocks[cast(to, u64)];
+            if (!dest->reachable || dest->finish >= current.finish
+                || (dest->witness == pass && pass == 1)) {
+                continue;
+            }
+            for (u64 mut i = 1; i <= s->slots; i++) {
+                u32 id = s->names[i];
+                value x = read(s, id);
+                iv.range mut domain = absent();
+                if (iv.is_point(x.span)) {
+                    domain = x.span;
+                } else if (s->locals[cast(id, u64)].epoch != s->epoch) {
+                    domain = paths[start + i - 1].domain;
+                }
+                s->choices[i] = sample{domain, binding_of(s, id, x)};
+            }
+            if (feasible(s, t, k, pass == 2) || strict_exit(s, b, t, k)) {
+                dest->witness = pass;
+                u64 at = cast(to, u64) * s->slots;
+                for (u64 mut i = 1; i <= s->slots; i++) {
+                    paths[at + i - 1] = s->choices[i];
+                }
+            }
+        }
+    }
 }
 
 fn is_guard(fir.terminator* t) bool {
@@ -995,21 +1289,74 @@ fn preserves(fir.func* f, u32 b, u32 index, u32 limit) bool {
     return true;
 }
 
-fn trace(state mut* s, u32 head) u32 {
+fn loop_guard(state* s, u32 head, fir.rvalue_kind kind) fir.statement* {
     fir.func* f = s->f;
     fir.terminator* t = &fir.block_at(f, head)->term;
     input preds = s->blocks[cast(head, u64)];
     if (t->kind != fir.term_kind.tk_switch || t->arms_len != 1
         || t->cond.kind != fir.operand_kind.ok_copy || fir.block_statement_count(f, head) != 1
         || preds.incoming != 2 || preds.first >= head || preds.last <= head
-        || !s->blocks[cast(preds.first, u64)].reachable
+        || s->blocks[cast(preds.first, u64)].witness == 0
         || fir.block_at(f, preds.first)->term.kind != fir.term_kind.tk_goto
         || fir.block_at(f, preds.last)->term.kind != fir.term_kind.tk_goto) {
-        return 0;
+        return null;
     }
     fir.statement* a = fir.block_statement(f, head, 0);
-    if (a->kind != fir.stmt_kind.st_assign || a->value.kind != fir.rvalue_kind.rv_le
+    if (a->kind != fir.stmt_kind.st_assign || a->value.kind != kind
         || whole(a->place) == 0 || whole(t->cond.place) != whole(a->place)) {
+        return null;
+    }
+    return a;
+}
+
+// An unguarded unit step reaches a constant strict limit exactly. Retain
+// only the index on that exit. The loop could have changed the other values.
+fn strict_exit(state mut* s, u32 head, fir.terminator* t, u32 edge) bool {
+    fir.func* f = s->f;
+    input preds = s->blocks[cast(head, u64)];
+    fir.statement* a = loop_guard(s, head, fir.rvalue_kind.rv_lt);
+    if (a == null) {
+        return false;
+    }
+    fir.arm selected = fir.term_arm(f, t, 0);
+    if ((edge == 0) == (selected.value.mag != 0)) {
+        return false;
+    }
+    fir.operand x = fir.rvalue_operand(f, a->value, 0);
+    fir.operand y = fir.rvalue_operand(f, a->value, 1);
+    u32 index = whole(x.place);
+    u64 slot = s->locals[cast(index, u64)].slot;
+    if (x.kind != fir.operand_kind.ok_copy || slot == 0 || y.kind != fir.operand_kind.ok_const) {
+        return false;
+    }
+    iv.range end = operand(s, y).span;
+    if (!iv.is_point(end) || !iv.less(operand(s, x).span.hi, end.lo)) {
+        return false;
+    }
+    u32 mut b = selected.value.mag == 0 ? t->otherwise : selected.target;
+    while (b != 0 && s->blocks[cast(b, u64)].incoming == 1 && preserves(f, b, index, 0)) {
+        fir.terminator* next = &fir.block_at(f, b)->term;
+        if (next->kind == fir.term_kind.tk_check && next->check == fir.check_kind.chk_overflow
+            && next->target == preds.last && has_step(f, b, preds.last, index, 0)) {
+            for (u64 mut i = 1; i <= s->slots; i++) {
+                s->choices[i] = sample{.domain = i == slot ? end : absent()};
+            }
+            return true;
+        }
+        if (next->kind != fir.term_kind.tk_goto) {
+            return false;
+        }
+        b = next->target;
+    }
+    return false;
+}
+
+fn trace(state mut* s, u32 head) u32 {
+    fir.func* f = s->f;
+    fir.terminator* t = &fir.block_at(f, head)->term;
+    input preds = s->blocks[cast(head, u64)];
+    fir.statement* a = loop_guard(s, head, fir.rvalue_kind.rv_le);
+    if (a == null) {
         return 0;
     }
     fir.operand x = fir.rvalue_operand(f, a->value, 0);
@@ -1026,14 +1373,14 @@ fn trace(state mut* s, u32 head) u32 {
     load(s, preds.first);
     walk(s, preds.first, null);
     value start = operand(s, x);
-    if (iv.less(start.span.lo, iv.number{})
+    if (!s->reportable || iv.less(start.span.lo, iv.number{})
         || iv.less(iv.number{}, difference(s, start, operand(s, y)).hi)) {
         return 0;
     }
     load(s, head);
     walk(s, head, null);
     refine(s, comparison{fir.rvalue_kind.rv_eq, operand(s, x), operand(s, y)}, true);
-    if (!s->reachable || s->uncertain) {
+    if (!s->reachable) {
         return 0;
     }
     fir.arm selected = fir.term_arm(f, t, 0);
@@ -1094,7 +1441,7 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
     defer del(facts);
     iv.range mut@ own saved = new(iv.range, width * n);
     defer del(saved);
-    u32 mut@ own copies = new(u32, s.slots * n);
+    binding mut@ own copies = new(binding, s.slots * n);
     defer del(copies);
     s.copies = copies;
     s.limits = limits;
@@ -1102,6 +1449,10 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
     s.saved = saved;
     init(&s);
     *visits = solve(&s);
+    sample mut@ own paths = new(sample, s.slots * n);
+    defer del(paths);
+    witness(&s, paths, 1);
+    witness(&s, paths, 2);
     u64 mut errors = 0;
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
         fir.terminator mut* t = &fir.block_mut(f, b)->term;
@@ -1118,7 +1469,7 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
             if (iv.is_point(flag.span)) {
                 if (iv.equal(flag.span.lo, iv.number{})) {
                     t->proved_safe = true;
-                } else if (!s.uncertain) {
+                } else if (s.reportable) {
                     report(out, t->loc, t->check == fir.check_kind.chk_bounds
                         ? "index out of range" : "span out of range");
                     errors += 1;
