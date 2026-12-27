@@ -55,9 +55,15 @@ struct pair {
 struct input {
     bool reachable;
     u32 visits;
+    u64 finish;
     u64 incoming;
     u32 first;
     u32 last;
+}
+
+struct frame {
+    u32 block;
+    u32 edge;
 }
 
 struct state {
@@ -654,20 +660,54 @@ fn load(state mut* s, u32 b) void {
     }
 }
 
-fn join(state mut* s, u32 to) bool {
+// A back edge ends at an active ancestor or the block itself. Only these
+// targets finish at or after the source in a depth-first search from entry.
+fn postorder(state mut* s) void {
+    frame mut@ own stack = new(frame, s->blocks.len);
+    defer del(stack);
+    u64 mut depth = 1;
+    u64 mut next = 1;
+    s->blocks[0].finish = 1;
+    while (depth != 0) {
+        frame mut* top = &stack[depth - 1];
+        fir.terminator* t = &fir.block_at(s->f, top->block)->term;
+        u32 mut to = 0;
+        if (fir.term_targets(s->f, t, top->edge, &to)) {
+            top->edge += 1;
+            input mut* dest = &s->blocks[cast(to, u64)];
+            if (dest->finish == 0) {
+                dest->finish = 1;
+                stack[depth] = frame{to, 0};
+                depth += 1;
+            }
+        } else {
+            next += 1;
+            s->blocks[cast(top->block, u64)].finish = next;
+            depth -= 1;
+        }
+    }
+}
+
+// Save the refined interval even if another edge has a different origin.
+// A fresh copy with no offset can keep its origin in the next block.
+fn snapshot(state mut* s, u64 i) u32 {
+    u32 id = s->names[i];
+    value x = read(s, id);
+    s->facts[i] = x.span;
+    return x.base != id && iv.equal(x.offset, iv.number{}) ? x.base : 0;
+}
+
+fn join(state mut* s, u32 from, u32 to) bool {
     if (!s->reachable) {
         return false;
     }
     input mut* dst = &s->blocks[cast(to, u64)];
     u64 first = cast(to, u64) * s->facts.len;
     bool mut changed = !dst->reachable;
-    // Widen only at joins. A continuation can precede its sole predecessor in
-    // block order. Widening there can lose the guard that bounds an increment.
-    bool widen = dst->visits >= 2 && (dst->incoming > 1 || to == 0);
+    bool widen = dst->visits >= 2 && dst->finish >= s->blocks[cast(from, u64)].finish;
     for (u64 mut i = 1; i <= s->slots; i++) {
         u64 at = cast(to, u64) * s->slots + i - 1;
-        value x = read(s, s->names[i]);
-        u32 root = x.base != s->names[i] && iv.equal(x.offset, iv.number{}) ? x.base : 0;
+        u32 root = snapshot(s, i);
         if (!dst->reachable) {
             s->copies[at] = root;
         } else if (s->copies[at] != 0 && s->copies[at] != root) {
@@ -689,6 +729,7 @@ fn join(state mut* s, u32 to) bool {
 }
 
 fn solve(state mut* s) void {
+    postorder(s);
     fir_flow.work_list mut* own work = new(fir_flow.work_list);
     defer fir_flow.work_list_drop_made(move(work));
     work->ring = new(u32, s->blocks.len);
@@ -718,7 +759,7 @@ fn solve(state mut* s) void {
                 }
             }
             follow(s, t, k);
-            if (join(s, target)) {
+            if (join(s, b, target)) {
                 fir_flow.work_push(work, target);
             }
         }
@@ -862,9 +903,6 @@ fn trace(state mut* s, u32 head) u32 {
     if (!s->reachable) {
         return 0;
     }
-    for (u64 mut i = 1; i <= s->slots; i++) {
-        s->origins[i] = 0;
-    }
     fir.arm selected = fir.term_arm(f, t, 0);
     u32 mut b = selected.value.mag == 0 ? t->otherwise : selected.target;
     u32 mut failed = 0;
@@ -872,6 +910,9 @@ fn trace(state mut* s, u32 head) u32 {
     while (b != 0 && s->blocks[cast(b, u64)].incoming == 1) {
         if (!preserves(f, b, index, limit)) {
             return 0;
+        }
+        for (u64 mut i = 1; i <= s->slots; i++) {
+            s->origins[i] = snapshot(s, i);
         }
         walk(s, b, null);
         fir.terminator* end = &fir.block_at(f, b)->term;
