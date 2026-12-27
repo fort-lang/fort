@@ -45,6 +45,7 @@ struct local {
     value result;
     test predicate;
     bool has_unsigned;
+    bool has_signed;
     value original;
 }
 
@@ -318,7 +319,7 @@ fn difference(state* s, value x, value y) iv.range {
     if (b->row != 0 && a->column != 0) {
         return iv.intersect(d, iv.difference(off, s->facts[cell(s, b->row, a->column)]));
     }
-    if (a->row != 0 && b->row != 0) {
+    if ((a->row != 0 && b->row != 0) || (a->column != 0 && b->column != 0)) {
         for (u64 mut i = 0; i < s->count; i++) {
             pair p = s->pairs[i];
             if (p.left == x.base && p.right == y.base) {
@@ -327,7 +328,7 @@ fn difference(state* s, value x, value y) iv.range {
                 d = iv.intersect(d, iv.difference(off, s->facts[p.slot]));
             }
         }
-        for (u64 mut j = 1; j <= s->columns; j++) {
+        for (u64 mut j = 1; a->row != 0 && j <= s->columns; j++) {
             iv.range left = s->facts[cell(s, a->row, j)];
             iv.range right = s->facts[cell(s, b->row, j)];
             d = iv.intersect(d, iv.sum(off, iv.difference(left, right)));
@@ -352,12 +353,6 @@ fn write(state mut* s, u32 id, value x, test guard) void {
                 .version = h->epoch == s->epoch ? h->version : 0};
             s->facts[at] = difference(s, x, len);
         }
-        for (u64 mut i = 0; i < s->count; i++) {
-            pair p = s->pairs[i];
-            if (p.left == id || p.right == id) {
-                s->facts[p.slot] = s->limits[p.slot];
-            }
-        }
     } else if (v->column != 0) {
         for (u64 mut i = 1; i <= s->rows; i++) {
             u64 at = cell(s, i, v->column);
@@ -365,6 +360,12 @@ fn write(state mut* s, u32 id, value x, test guard) void {
         }
     }
     if (v->slot != 0) {
+        for (u64 mut i = 0; i < s->count; i++) {
+            pair p = s->pairs[i];
+            if (p.left == id || p.right == id) {
+                s->facts[p.slot] = s->limits[p.slot];
+            }
+        }
         s->facts[v->slot] = x.span;
     }
     v->version = v->epoch == s->epoch ? v->version + 1 : 1;
@@ -372,6 +373,7 @@ fn write(state mut* s, u32 id, value x, test guard) void {
     v->result = x;
     v->predicate = guard;
     v->has_unsigned = false;
+    v->has_signed = false;
 }
 
 fn narrow(state mut* s, u64 at, iv.range x) void {
@@ -393,7 +395,24 @@ fn constrain(state mut* s, value x, value y, iv.range d) void {
     }
     if (fresh(s, x)) {
         local* a = &s->locals[cast(x.base, u64)];
-        narrow(s, a->slot, iv.difference(iv.sum(y.span, d), iv.point(x.offset)));
+        iv.range r = iv.difference(iv.sum(y.span, d), iv.point(x.offset));
+        narrow(s, a->slot, r);
+        // A signed index first extends to 64 bits. Recover its signed range
+        // from the successful unsigned comparison if it fits in one interval.
+        if (a->epoch == s->epoch && a->has_signed && fresh(s, a->original)) {
+            value original = a->original;
+            iv.range bits = iv.intersect(a->result.span, r);
+            if (!iv.is_empty(bits)) {
+                iv.range back = iv.convert(bits, prim.prim_kind.prim_i64);
+                narrow(s, s->locals[cast(original.base, u64)].slot,
+                       iv.difference(back, iv.point(original.offset)));
+            }
+        }
+        if (fresh(s, y) && a->column != 0 && s->locals[cast(y.base, u64)].column != 0
+            && x.base < y.base) {
+            iv.range adjusted = iv.sum(d, iv.point(iv.sub(y.offset, x.offset)));
+            narrow(s, pair_slot(s, x.base, y.base), adjusted);
+        }
         if (fresh(s, y) && a->row != 0) {
             local* b = &s->locals[cast(y.base, u64)];
             iv.range adjusted = iv.sum(d, iv.point(iv.sub(y.offset, x.offset)));
@@ -552,6 +571,20 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
         if (target == prim.prim_kind.prim_bool) {
             return either(s, predicate(s, a), predicate(s, b), x, y, guard);
         }
+    case fir.rvalue_kind.rv_and:
+        if (target == prim.prim_kind.prim_bool) {
+            if (iv.is_equal(x.span, iv.range{}) || iv.is_equal(y.span, iv.range{})) {
+                return point(0);
+            }
+            if (iv.is_point(x.span)) {
+                *guard = predicate(s, b);
+                return y;
+            }
+            if (iv.is_point(y.span)) {
+                *guard = predicate(s, a);
+                return x;
+            }
+        }
     case fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt,
         fir.rvalue_kind.rv_ge, fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
         types.node* t = fir.operand_type(s->f, a);
@@ -608,13 +641,16 @@ fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
     // An unsigned allocation count passes through i64 before its conversion
     // back to u64. No bit changes, even if the signed interval would split.
     local mut* dst = &s->locals[cast(id, u64)];
-    if (id != 0 && !dst->exposed && dst->kind == prim.prim_kind.prim_i64
-        && r.kind == fir.rvalue_kind.rv_cast) {
+    if (id != 0 && !dst->exposed && r.kind == fir.rvalue_kind.rv_cast) {
         fir.operand arg = fir.rvalue_operand(s->f, r, 0);
-        if (kind_of(fir.operand_type(s->f, arg)) == prim.prim_kind.prim_u64) {
+        prim.prim_kind from = kind_of(fir.operand_type(s->f, arg));
+        bool save = dst->kind == prim.prim_kind.prim_i64 && from == prim.prim_kind.prim_u64;
+        bool extend = dst->kind == prim.prim_kind.prim_u64 && prim.prim_is_signed(from);
+        if (save || extend) {
             value original = operand(s, arg);
             write(s, id, x, guard);
-            dst->has_unsigned = true;
+            dst->has_unsigned = save;
+            dst->has_signed = extend;
             dst->original = original;
             return errors;
         }
@@ -651,6 +687,12 @@ fn assume(state mut* s, fir.operand cond, bool yes) void {
     bool saved = guard.first.op != fir.rvalue_kind.rv_use;
     bool original = fresh(s, guard.original);
     require_flag(s, operand(s, cond), yes, saved || original);
+    // The result of a short circuit can have the last slot even if the
+    // comparison that supplied it has none.
+    u64 slot = s->locals[cast(source(s, cond), u64)].slot;
+    if (slot != 0) {
+        narrow(s, slot, point(yes ? 1 : 0).span);
+    }
     bool truth = yes != guard.inverted;
     if (original) {
         require_flag(s, guard.original, truth, saved);
@@ -701,7 +743,8 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
             assume(s, t->cond, true);
         } else if (t->check == fir.check_kind.chk_bounds || t->check == fir.check_kind.chk_span
             || t->check == fir.check_kind.chk_alloc_count
-            || t->check == fir.check_kind.chk_div_zero) {
+            || t->check == fir.check_kind.chk_div_zero
+            || t->check == fir.check_kind.chk_div_overflow) {
             assume(s, t->cond, false);
         }
         return;
