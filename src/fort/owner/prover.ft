@@ -2800,6 +2800,7 @@ struct act {
 // pointer, and `reads` counts the acts of a use. `values` is the length of a state, and `charge`
 // the charge of the fixpoint (USE_LIMIT).
 struct usage {
+    u32@ chain_end;
     act mut@ own acts;
     u64 act_count;
     u64 mut@ own first_act;
@@ -2943,6 +2944,10 @@ fn prove_uses(context mut* c, fir.pred_table* preds, fir_flow.dataflow* stale, p
     // with no `move`, no `del` and no call that vacates, no owner can be vacated: the proof takes
     // no fixpoint and no charge
     if (u.ops.len > 0) {
+        u32 mut@ own ends = new(u32, cast(n, u64));
+        defer del(ends);
+        chain_ends(f, preds, ends);
+        u.chain_end = ends;
         // the first pass of the fixpoint charges each block once, `weight` for each value of the
         // state, so a function past the limit with that charge takes no state
         u64 mut weight = 0;
@@ -3712,7 +3717,7 @@ fn same_values(u64@ a, u64@ b) bool {
 }
 
 // The charge of one walk of block `b`: its statements, its terminator and its acts times `values`,
-// the values of the state, twice for a block whose chain ends in a test against null (chain_end).
+// the values of the state, twice for a block whose chain ends in a test against null (chain_ends).
 // The test and the terminator of a null check, and the acts of the test, count 0
 // (place.null_items, test_acts).
 fn walk_charge(context* c, usage* u, u32 b, u64 values) u64 {
@@ -3720,22 +3725,29 @@ fn walk_charge(context* c, usage* u, u32 b, u64 values) u64 {
     u64 items = cast(fir.block_statement_count(c->places.f, b), u64) + 1 + acts
         - place.null_items(c->places.f, b) - test_acts(c, u, b);
     u64 mut charge = types.capped_product(items, values);
-    // a block and the continuations of its null checks charge as one block (chain_end)
-    if (c->tested[cast(chain_end(c->places.f, b), u64)]) {
+    // a block and the continuations of its null checks charge as one block (chain_ends)
+    if (c->tested[cast(u->chain_end[cast(b, u64)], u64)]) {
         charge = types.capped_sum(charge, charge);
     }
     return charge;
 }
 
-// The last block of the chain from block `b` through the continuation of each null check that
-// ends a block of it (place.null_continuation): `b` when no null check ends `b`.
-fn chain_end(fir.func* f, u32 b) u32 {
-    u32 mut at = b;
-    u32 mut next = 0;
-    while (place.null_continuation(f, at, &next)) {
-        at = next;
+// Each null check has one continuation with one predecessor. Walk back from each
+// endpoint once. The block numbers need not follow the order of the checks.
+fn chain_ends(fir.func* f, fir.pred_table* pt, u32 mut@ ends) void {
+    u32 count = fir.block_count(f);
+    for (u32 mut b = 0; b < count; b += 1) {
+        u32 mut next = 0;
+        if (place.null_continuation(f, b, &next)) {
+            continue;
+        }
+        u32 mut at = b;
+        ends[cast(at, u64)] = b;
+        while (place.after_null_check(f, pt, at)) {
+            at = fir.pred_at(pt, at, 0);
+            ends[cast(at, u64)] = b;
+        }
     }
-    return at;
 }
 
 // The count of the acts of the test of the null check that ends block `b`, or 0 when no null

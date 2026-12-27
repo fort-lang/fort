@@ -927,11 +927,12 @@ came here.
   corpora, 2026-11-06). On 2026-11-14 the largest of the language tests is 35892, `main` of
   run/ownership/084, which came with `regrow`. A null check counts 0 in each count of the work and
   in the charges of the alias map and of rule (b) (`place.null_items`, `prover.work_sets`): the
-  fixpoints walk its continuation with its block, and its test temporary has no rank. So the
-  measure of each function of `src/fort`, `src/lsp`, `std` and `test/lang` is the same with and
-  without the null checks, but for a `move` that the repair runs before a use in its item (11
-  functions, 5 of them refused in both). The memory marks take one scan and one walk: a held
-  address that is
+  fixpoints walk its continuation with its block, and its test temporary has no rank.
+  A test at the end of the chain doubles the charge for each block in the chain.
+  `prover.chain_ends` follows the single predecessor of each continuation once.
+  Keep the endpoint for each block. A separate search per block took 1.74 CPU seconds
+  for 4000 stores through one owning pointer on voyager. With the table it took 0.21 seconds.
+  The memory marks take one scan and one walk: a held address that is
   memory ends once. Two paths are separate only while neither leaves its object, by a deref or a
   span index after its first step: `p->next->g` can be `p->g`. A held address `(*_a)` reads as the
   place of its `addr mut` when one check and one store read `_a` and nothing else does, `_a` is no
