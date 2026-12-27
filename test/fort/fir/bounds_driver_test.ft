@@ -120,6 +120,29 @@ fn diagnostics() void {
     string own body = capture.text("main.ft");
     defer del(body);
     rejects(body, "main.ft:3:18: error: index out of range when the loop reaches its limit");
+    string[6] copy = {
+        "fn walk(i32@ a) void {",
+        "    i32@ b = a;",
+        "    for (u64 mut i = 0; i <= b.len; i++) {",
+        "        i32 x = b[i];",
+        "    }",
+        "}\nfn main() i32 { return 0; }",
+    };
+    program(copy[..]);
+    string own loop = capture.text("main.ft");
+    defer del(loop);
+    rejects(loop, "main.ft:4:18: error: index out of range when the loop reaches its limit");
+    string[5] outside = {
+        "fn read(i32@ a, u64 i) i32 {",
+        "    assert(!(i < a.len));",
+        "    return a[i];",
+        "}",
+        "fn main() i32 { return 0; }",
+    };
+    program(outside[..]);
+    string own bad_index = capture.text("main.ft");
+    defer del(bad_index);
+    rejects(bad_index, "error: index out of range");
 }
 
 fn program(string@ lines) void {
@@ -215,6 +238,40 @@ fn guards() void {
     assert(driver.run(run[..]) == 0);
 }
 
+// Both assertions must stay. Only the first index uses the tested header.
+fn assertions() void {
+    string[12] lines = {
+        "fn checked(i32@ a, u64 i) i32 {",
+        "    assert(!(i >= a.len));",
+        "    return a[i];",
+        "}",
+        "fn different(i32@ a, i32@ b, u64 i) i32 {",
+        "    assert(i < a.len);",
+        "    return b[i];",
+        "}",
+        "fn main() i32 {",
+        "    i32[2] a = {3, 4};",
+        "    return checked(a[..], 0) + different(a[..], a[..], 1) - 7;",
+        "}",
+    };
+    program(lines[..]);
+    string[6] args = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    for (u64 mut n = 5; n <= 6; n++) {
+        invoke(args[..n], 0, 0);
+        string own text = capture.text("out.txt");
+        defer del(text);
+        i64 first = str.find(text, "define dso_local i32 @\"main.checked\"");
+        i64 last = str.find(text, "define dso_local i32 @\"main.different\"");
+        assert(first >= 0 && first < last);
+        assert(count(text[first..last], "call void @\"std.rt.assert_fail\"") == 1);
+        assert(count(text[first..last], "call void @\"std.rt.fail_bounds\"") == 0);
+        assert(count(text[last..], "call void @\"std.rt.assert_fail\"") == 1);
+        assert(count(text[last..], "call void @\"std.rt.fail_bounds\"") == 1);
+    }
+    string[3] run = {"fort", "--fir-run", "main.ft"};
+    assert(driver.run(run[..]) == 0);
+}
+
 fn missing() void {
     write("std/rt.ft", "fn empty() void {}\n");
     write("main.ft", "fn main() i32 { i32[2] a = {}; i32 i = 0; return a[i]; }");
@@ -241,8 +298,11 @@ fn main(string@ args) i32 {
     diagnostics();
     println("diagnostics ok");
     guards();
+    assertions();
     println("guards ok");
     missing();
+    // Leave POSITIVE and its complete runtime for a separate native IR check.
+    runtime();
     println("runtime ok");
     return 0;
 }
