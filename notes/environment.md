@@ -453,6 +453,9 @@ without a rewrite.
   long imports `fort.<path>` of D9.11 needs. No compiler of the chain gets `--target`: each one
   builds for its own built target, `std.os.TARGET` of its standard root (D14.1).
   The last source compiler builds working-tree HEAD as `fort`.
+  Bootstrap-2 at `415c10943` rejected `regrow` in `src/fort/fir/slots.ft` in PR #398.
+  Until the last pin supports it, grow compiler vectors with `new`, a copy, `del` and `move`.
+  Check the `fort` target with `FORT_ENABLE_BOOTSTRAP0=ON` to test the pin.
   The Linux predecessor uses a separate standard root and the dynamic loader library. CMake
   copies `tools/bootstrap_environment.ft.in` to `environment.ft` in that root.
 - `FORT_BOOTSTRAP0_BUILD_TESTS` (default OFF; every preset sets it ON) adds the C unit tests on

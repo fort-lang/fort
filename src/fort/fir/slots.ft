@@ -13,14 +13,15 @@ u8 MOVED = 8;
 u8 DELETED = 16;
 u8 DUPLICATE = 32;
 
-// A target names a range of reference slots. Keep the object number even for a scalar
-// target with no reference slots. An unknown target has object number zero.
+// A target names a range of `count` consecutive reference slots in each possible element.
+// Keep the object number even for a scalar. An unknown target has object number zero.
 struct target {
     u64 object;
     u64 first;
     u64 count;
     bool weak;
     bool frame; // Only local storage, even if the exact address differs between paths.
+    u64 axis; // Zero for a single range.
 }
 
 // Zero denotes no event. An operand identifies the source of a move inside a literal.
@@ -48,7 +49,7 @@ fn input(target to) fact {
 
 fn is_same(target a, target b) bool {
     return a.object == b.object && a.first == b.first && a.count == b.count
-        && a.weak == b.weak && a.frame == b.frame;
+        && a.weak == b.weak && a.frame == b.frame && a.axis == b.axis;
 }
 
 fn is_same_event(event a, event b) bool {
@@ -101,6 +102,15 @@ struct slot {
     target pointee;
 }
 
+// Each dynamic index repeats the selected part of its element at a fixed stride.
+// The outer indices stay in the chain when a field narrows the part.
+struct axis {
+    u64 outer;
+    u64 stride;
+    u64 length;
+    u64 total;
+}
+
 struct layout {
     place.survey places;
     target mut@ own locals;
@@ -109,6 +119,8 @@ struct layout {
     u64 fixed;
     u64 mut@ own keys;
     u64 key_count;
+    axis mut@ own axes;
+    u64 axis_count;
 }
 
 fn drop_made(layout mut* own p) void {
@@ -118,6 +130,72 @@ fn drop_made(layout mut* own p) void {
     del(held.locals);
     del(held.items);
     del(held.keys);
+    del(held.axes);
+}
+
+fn ranges(layout* l, target d) u64 {
+    return d.axis == 0 ? 1 : l->axes[d.axis - 1].total;
+}
+
+// Intern the dimensions so a saved address has a stable identity across loop visits.
+// Even a single summary element can stand for several indices.
+fn select_elements(layout mut* l, target mut* d, u64 stride) void {
+    d->weak = true;
+    if (stride == 0) {
+        d->count = 0;
+        return;
+    }
+    if (d->count == stride) {
+        return;
+    }
+    // An incompatible range cannot prove which fields a projected address selects.
+    if (d->count == 0 || d->count % stride != 0) {
+        *d = target{};
+        return;
+    }
+    u64 n = d->count / stride;
+    d->count = stride;
+    for (u64 mut i = 0; i < l->axis_count; i++) {
+        axis a = l->axes[i];
+        if (a.outer == d->axis && a.stride == stride && a.length == n) {
+            d->axis = i + 1;
+            return;
+        }
+    }
+    if (l->axis_count == l->axes.len) {
+        u64 cap = fir.grown_capacity(l->axis_count, "fir.slots: too many array dimensions");
+        axis mut@ own axes = new(axis, cap);
+        for (u64 mut i = 0; i < l->axis_count; i++) {
+            axes[i] = l->axes[i];
+        }
+        del(l->axes);
+        l->axes = move(axes);
+    }
+    // Each dimension partitions the preceding range. The product fits the layout.
+    l->axes[l->axis_count] = axis{d->axis, stride, n, ranges(l, *d) * n};
+    l->axis_count += 1;
+    d->axis = l->axis_count;
+}
+
+fn extent(layout* l, target d) u64 {
+    return d.count * ranges(l, d);
+}
+
+// Map a slot number below extent to the layout. The last index changes fastest.
+fn position(layout* l, target d, u64 k) u64 {
+    if (d.axis == 0) {
+        return d.first + k;
+    }
+    u64 mut pos = d.first + k % d.count;
+    u64 mut index = k / d.count;
+    u64 mut id = d.axis;
+    while (id != 0) {
+        axis a = l->axes[id - 1];
+        pos += (index % a.length) * a.stride;
+        index /= a.length;
+        id = a.outer;
+    }
+    return pos;
 }
 
 // Give each constant index a distinct slot. One further element represents all other
@@ -245,7 +323,7 @@ fn make(fir.func* f) layout mut* own {
     for (u64 mut i = 0; i < n; i++) {
         u64 start = l->len;
         append(l, f->locals.items[i].ty, cast(i, u32));
-        l->locals[i] = target{i + 1, start, l->len - start, false, true};
+        l->locals[i] = target{i + 1, start, l->len - start, false, true, 0};
     }
     l->fixed = l->len;
     for (u64 mut i = 0; i < l->fixed; i++) {
@@ -254,7 +332,7 @@ fn make(fir.func* f) layout mut* own {
         if (t->kind == types.type_kind.k_ptr) {
             append(l, t->elem, 0);
         }
-        l->items[i].pointee = target{n + i + 1, start, l->len - start, false, false};
+        l->items[i].pointee = target{n + i + 1, start, l->len - start, false, false, 0};
     }
     return l;
 }

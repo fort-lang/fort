@@ -8,6 +8,7 @@
 //| releases ok
 //| evaluation ok
 //| aliases ok
+//| array fields ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
 
 import capture;
@@ -1191,6 +1192,296 @@ fn aliases() void {
 }
 
 
+fn array_reads() void {
+    string pair = "struct pair { i32 mut* own left; i32 mut* own right; }";
+    string[12] siblings = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[0].left = new(i32);",
+        "    items[0].right = new(i32);",
+        "    items[1].right = new(i32);",
+        "    del(items[0].left);",
+        "    i32 result = *items[i].right;",
+        "    del(items[0].right);",
+        "    del(items[1].right);",
+        "    return result;",
+        "}",
+    };
+    accept(siblings[..]);
+    string[10] same_field = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[0].right = new(i32);",
+        "    items[1].right = new(i32);",
+        "    del(items[1].right);",
+        "    i32 result = *items[i].right;",
+        "    del(items[0].right);",
+        "    return result;",
+        "}",
+    };
+    read_error(same_field[..], 7, 19, prover.operation_kind.op_del, 6, 5);
+    string[10] indirect = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    pair mut* selected = &items[i];",
+        "    del(selected->left);",
+        "    i32 n = *items[1].right;",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(indirect[..]);
+    string[9] possible = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    del(items[i].right);",
+        "    i32 n = *items[1].right;",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    read_error(possible[..], 6, 14, prover.operation_kind.op_del, 5, 5);
+}
+
+fn array_stores() void {
+    string pair = "struct pair { i32 mut* own left; i32 mut* own right; }";
+    string[9] separate = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[0].right = new(i32);",
+        "    items[i].left = new(i32);",
+        "    del(items[0].right);",
+        "    del(items[0].left);",
+        "    del(items[1].left);",
+        "}",
+    };
+    accept(separate[..]);
+    string[7] overlap = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[1].left = new(i32);",
+        "    items[i].left = null;",
+        "    del(items[1].left);",
+        "}",
+    };
+    reject(overlap[..], owner.issue_kind.ik_store, 5, 19);
+    string[9] whole = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[i] = pair{new(i32), null};",
+        "    items[1].right = new(i32);",
+        "    del(items[1].right);",
+        "    del(items[0].left);",
+        "    del(items[1].left);",
+        "}",
+    };
+    accept(whole[..]);
+    string[8] occupied = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[i] = pair{new(i32), null};",
+        "    items[1].left = null;",
+        "    del(items[0].left);",
+        "    del(items[1].left);",
+        "}",
+    };
+    reject(occupied[..], owner.issue_kind.ik_store, 5, 19);
+    // A possible refill leaves the history on the path that missed the slot.
+    string[7] refill = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    del(items[0].left);",
+        "    items[i].left = null;",
+        "    return *items[0].left;",
+        "}",
+    };
+    read_error(refill[..], 6, 13, prover.operation_kind.op_del, 4, 5);
+}
+
+fn array_moves() void {
+    string pair = "struct pair { i32 mut* own left; i32 mut* own right; }";
+    string[10] field = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    i32 mut* own p = move(items[i].left);",
+        "    i32 n = *items[1].right;",
+        "    del(p);",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(field[..]);
+    string[10] vacated = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    i32 mut* own p = move(items[i].right);",
+        "    i32 n = *items[1].right;",
+        "    del(p);",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    read_error(vacated[..], 6, 14, prover.operation_kind.op_move, 5, 22);
+    string[10] whole = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[1].left = new(i32);",
+        "    pair mut p = move(items[i]);",
+        "    p.right = new(i32);",
+        "    del(p.left);",
+        "    del(p.right);",
+        "    del(items[1].left);",
+        "}",
+    };
+    accept(whole[..]);
+    string[9] occupied = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[1].left = new(i32);",
+        "    pair mut p = move(items[i]);",
+        "    p.left = null;",
+        "    del(p.left);",
+        "    del(items[1].left);",
+        "}",
+    };
+    reject(occupied[..], owner.issue_kind.ik_store, 6, 12);
+    string[7] missed = {
+        pair,
+        "fn probe(u64 i) void {",
+        "    pair[2] mut items = {};",
+        "    items[1].left = new(i32);",
+        "    pair p = move(items[i]);",
+        "    del(p.left);",
+        "}",
+    };
+    reject(missed[..], owner.issue_kind.ik_exit, 7, 1);
+}
+
+fn array_paths() void {
+    string pair = "struct pair { i32 mut* own left; i32 mut* own right; }";
+    string row = "struct row { i32 mut* own first; pair[2] cells; i32 mut* own last; }";
+    string[10] nested = {
+        pair,
+        row,
+        "fn probe(u64 i, u64 j) i32 {",
+        "    row[2] mut rows = {};",
+        "    rows[1].cells[1].right = new(i32);",
+        "    del(rows[i].cells[j].left);",
+        "    i32 n = *rows[1].cells[1].right;",
+        "    del(rows[1].cells[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(nested[..]);
+    string[10] both = {
+        pair,
+        row,
+        "fn probe(u64 i, u64 j) i32 {",
+        "    row[2] mut rows = {};",
+        "    rows[1].cells[1].right = new(i32);",
+        "    del(rows[i].cells[j].right);",
+        "    i32 n = *rows[1].cells[1].right;",
+        "    del(rows[1].cells[1].right);",
+        "    return n;",
+        "}",
+    };
+    read_error(both[..], 7, 14, prover.operation_kind.op_del, 6, 5);
+    string[10] constant = {
+        pair,
+        row,
+        "fn probe(u64 i) i32 {",
+        "    row[2] mut rows = {};",
+        "    rows[1].cells[1].right = new(i32);",
+        "    del(rows[i].cells[0].right);",
+        "    i32 n = *rows[1].cells[1].right;",
+        "    del(rows[1].cells[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(constant[..]);
+    string[8] view = {
+        "struct views { i32* left; i32* right; }",
+        "fn probe(i32 mut* own p, i32 mut* own q, u64 i) i32 {",
+        "    views[2] items = {views{p, q}, views{p, q}};",
+        "    del(p);",
+        "    i32 n = *items[i].right;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    accept(view[..]);
+    string[8] stale_view = {
+        "struct views { i32* left; i32* right; }",
+        "fn probe(i32 mut* own p, i32 mut* own q, u64 i) i32 {",
+        "    views[2] items = {views{p, q}, views{q, p}};",
+        "    del(p);",
+        "    i32 n = *items[i].right;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    stale(stale_view[..], 5, 13, prover.operation_kind.op_del, 4, 5);
+    string[10] slice = {
+        pair,
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    pair mut@ values = items[..];",
+        "    del(values[i].left);",
+        "    i32 n = *items[1].right;",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(slice[..]);
+    string[12] address = {
+        pair,
+        "fn clear(i32 mut* own mut* p) void { del(*p); }",
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    clear(&items[i].left);",
+        "    i32 n = *items[1].right;",
+        "    del(items[0].left);",
+        "    del(items[1].left);",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    accept(address[..]);
+    string[11] changed = {
+        pair,
+        "fn clear(i32 mut* own mut* p) void { del(*p); }",
+        "fn probe(u64 i) i32 {",
+        "    pair[2] mut items = {};",
+        "    items[1].right = new(i32);",
+        "    clear(&items[i].right);",
+        "    i32 n = *items[1].right;",
+        "    del(items[0].right);",
+        "    del(items[1].right);",
+        "    return n;",
+        "}",
+    };
+    read_error(changed[..], 7, 14, prover.operation_kind.op_call, 6, 5);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -1209,5 +1500,10 @@ fn main() i32 {
     println("evaluation ok");
     aliases();
     println("aliases ok");
+    array_reads();
+    array_stores();
+    array_moves();
+    array_paths();
+    println("array fields ok");
     return 0;
 }

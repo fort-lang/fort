@@ -49,7 +49,7 @@ struct candidate {
 
 struct walk {
     fir.func* f;
-    slots.layout* layout;
+    slots.layout mut* layout;
     slots.fact mut@ state;
     result mut* out;
     slots.event site;
@@ -128,8 +128,9 @@ fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting
     }
     bool indirect = src.object == 0 && p.base == fir.base_kind.bk_local
         && types.type_owner_count(fir.place_type(w->f, p)) > 0;
-    u64 end = indirect ? w->layout->fixed : src.first + src.count;
-    for (u64 mut i = src.first; i < end; i++) {
+    u64 end = indirect ? w->layout->fixed : slots.extent(w->layout, src);
+    for (u64 mut k = 0; k < end; k++) {
+        u64 i = indirect ? k : slots.position(w->layout, src, k);
         if (indirect && !exposed(w->layout, i)) {
             continue;
         }
@@ -149,7 +150,7 @@ fn resolve(walk* w, fir.place p) slots.target {
     if (p.base != fir.base_kind.bk_local) {
         return slots.target{};
     }
-    slots.layout* l = w->layout;
+    slots.layout mut* l = w->layout;
     slots.target mut d = l->locals[cast(p.local, u64)];
     types.node* mut t = fir.base_type(w->f, p);
     for (u32 mut i = 0; i < p.proj_len; i++) {
@@ -166,25 +167,21 @@ fn resolve(walk* w, fir.place p) slots.target {
                 continue;
             }
             d = w->state[d.first].to;
-            if (pj.kind == fir.proj_kind.pj_index) {
-                // One region summarizes the elements of a span.
-                d.weak = true;
-            }
             u64 size = slots.width(l, part);
             if (d.object == 0 || d.count < size) {
                 d = slots.target{};
-            } else if (!d.weak && (size != 0 || d.count == 0)) {
+            } else if (pj.kind == fir.proj_kind.pj_index) {
+                slots.select_elements(l, &d, size);
+            } else if (size != 0) {
                 d.count = size;
             }
-        } else if (d.object == 0 || d.weak) {
-            // A scalar field such as .len reads no reference in a dynamic element.
-            if (types.type_pointer_count(part) == 0) {
-                d.count = 0;
-            }
+        } else if (d.object == 0) {
+            t = part;
+            continue;
         } else if (pj.kind == fir.proj_kind.pj_index) {
             u64 mut k = 0;
             if (!slots.index_of(l, pj.index, &k) || k >= t->len) {
-                d.weak = true;
+                slots.select_elements(l, &d, slots.width(l, part));
             } else {
                 d.count = slots.width(l, part);
                 d.first += slots.rank(l, k) * d.count;
@@ -201,7 +198,9 @@ fn resolve(walk* w, fir.place p) slots.target {
 }
 
 fn replace(walk* w, slots.target d, slots.fact v) void {
-    for (u64 mut i = d.first; i < d.first + d.count; i++) {
+    u64 n = slots.extent(w->layout, d);
+    for (u64 mut k = 0; k < n; k++) {
+        u64 i = slots.position(w->layout, d, k);
         // A whole move clears the views too. Only owner slots keep a move history.
         slots.fact next = v.vacated.present && !w->layout->items[i].ty->is_own ? slots.zero() : v;
         w->state[i] = d.weak ? slots.join(w->state[i], next) : next;
@@ -216,7 +215,9 @@ fn check_empty(walk* w, slots.target d, fir.place p, issue_kind kind) void {
         record(w, kind, p, slots.event{});
         return;
     }
-    for (u64 mut i = d.first; i < d.first + d.count; i++) {
+    u64 n = slots.extent(w->layout, d);
+    for (u64 mut k = 0; k < n; k++) {
+        u64 i = slots.position(w->layout, d, k);
         if (w->layout->items[i].ty->is_own && (w->state[i].flags & slots.OCCUPIED) != 0) {
             record(w, kind, p, slots.event{});
             return;
@@ -255,14 +256,14 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
     slots.target src = resolve(w, o.place);
     bool take = o.kind == fir.operand_kind.ok_move;
     read(w, src, o.place, observe_zero || take, deleting);
+    u64 n = slots.extent(w->layout, src);
     for (u64 mut i = 0; i < values.len; i++) {
         slots.fact mut v = slots.input(slots.target{});
-        if (src.object != 0 && !src.weak && i < src.count) {
+        if (src.object != 0 && i < src.count) {
             v = w->state[src.first + i];
-        } else if (src.weak && src.count != 0) {
-            v = slots.fact{};
-            for (u64 mut j = 0; j < src.count; j++) {
-                v = slots.join(v, w->state[src.first + j]);
+            // Join only the corresponding field of each possible source element.
+            for (u64 mut j = src.count + i; j < n; j += src.count) {
+                v = slots.join(v, w->state[slots.position(w->layout, src, j)]);
             }
         }
         // History belongs to the storage. The value carries the referent and its lifetime.
@@ -298,20 +299,19 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
     if (types.type_owner_count(fir.place_type(w->f, p)) > 0) {
         check_empty(w, d, p, issue_kind.ik_store);
     }
-    for (u64 mut i = 0; i < d.count; i++) {
-        u64 k = d.first + i;
-        if (d.weak) {
-            for (u64 mut j = 0; j < values.len; j++) {
-                slots.merge(&w->state[k], values[j]);
-            }
-        } else if (i < values.len) {
-            w->state[k] = values[i];
+    u64 n = slots.extent(w->layout, d);
+    for (u64 mut i = 0; i < n; i++) {
+        u64 k = slots.position(w->layout, d, i);
+        u64 member = i % d.count;
+        if (member < values.len) {
+            slots.fact v = values[member];
+            w->state[k] = d.weak ? slots.join(w->state[k], v) : v;
         } else if (w->layout->items[k].ty->is_own) {
             // FIR can write a raw word through a cast of the address of an owner.
             // The word can duplicate any allocation. No source move proves exclusivity.
             slots.fact mut raw = slots.input(slots.target{});
             raw.flags |= slots.DUPLICATE;
-            w->state[k] = raw;
+            w->state[k] = d.weak ? slots.join(w->state[k], raw) : raw;
         }
     }
 }
@@ -351,7 +351,9 @@ fn call_effect(walk* w, slots.fact arg, bool take, types.node* t) void {
     if (d.object == 0 && (d.frame || writable) && (arg.flags & slots.OCCUPIED) != 0) {
         affect_exposed(w, v, true);
     }
-    for (u64 mut i = d.first; i < d.first + d.count; i++) {
+    u64 n = slots.extent(w->layout, d);
+    for (u64 mut k = 0; k < n; k++) {
+        u64 i = slots.position(w->layout, d, k);
         if (w->layout->items[i].ty->is_own) {
             invalidate(w, w->state[i]);
             slots.merge(&w->state[i], v);
@@ -406,7 +408,7 @@ fn assign(walk mut* w, fir.statement* s) void {
         }
         slots.target d = resolve(w, s->place);
         slots.target mut to = slots.target{};
-        if (d.count == 1 && d.first < w->layout->fixed) {
+        if (!d.weak && d.count == 1 && d.first < w->layout->fixed) {
             to = w->layout->items[d.first].pointee;
             replace(w, to, r.kind == fir.rvalue_kind.rv_alloc
                     ? slots.zero() : slots.input(slots.target{}));

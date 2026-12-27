@@ -1635,6 +1635,10 @@ came here.
   (`src/fort/fir/slots.ft`). A move transfers the target. A deletion invalidates saved loans
   of that target. An address of the slot still reads its current value. A store tests the
   destination after the operand effects and resets only the slots that it writes.
+  A whole move clears ordinary view fields to zero. Keep move history only on owner slots.
+  For `items[i].right`, an unknown index selects the right field of each possible element.
+  Keep the stride of each array dimension when a later projection narrows the range.
+  Join corresponding slots for reads and writes (`test/fort/fir/slots_test.ft`).
   At a null test, keep the history on the null edge. Exclude vacated alternatives on the
   non-null edge of the same value. Use only the selected edge of a constant switch.
   A constant failed assertion contributes no successor. A dynamic assertion can succeed.
