@@ -218,37 +218,17 @@ fn lower_function(check.checker mut* ck, ast.node* decl, fir.func mut* out, repo
 
 // ---- the repair of the null checks ------------------------------------------------------------
 
-// Writes each null check that rule V17 finds missing in the function of `lw` (spec/fir.md 9.4). The
-// lowering writes the check of a pointer where it evaluates the place through it, and a later part
-// of the source statement can end the fact of that check before the item that uses the place: a
-// call, an `alloc`, a `regrow` or a `del`, which can change each place that a pointer reaches, a
-// `move` or a store. Rule V17 decides which item ends a fact (fir_verify.null_sites_of), and the
-// lowering keeps no list of its own. The repair has two steps, and each step takes one walk of
-// V17. The first step splits each assignment in which a `move` operand comes before an operand that
-// reads a place in reach of a writer (split_item): only a `move` operand ends a fact inside its
-// item before a use. The second step writes a null check of the place of each use with no fact
-// right before its item, in the order of the uses (recheck_item). After the first step no use
-// comes after a `move` in its item, so a fact that holds at the start of an item holds at each use
-// in it, and the second step leaves no use with no fact. A constant that can be null has no place
-// to test: the verifier then refuses the function, as it did before the repair.
+// A later call can end the fact of a check before the statement uses the pointer.
+// Moves that can affect a later check already have their own statements. Recheck
+// the remaining uses before their items, in evaluation order.
 fn repair_null_checks(lowerer mut* lw) void {
     fir_verify.null_sites mut* own sites = new(fir_verify.null_sites);
-    bool mut open = open_sites(lw->f, sites);
-    if (open && split_items(lw, sites)) {
-        // a split moves the items and adds uses, so V17 walks the function again
-        open = open_sites(lw->f, sites);
-    }
-    if (open) {
+    fir_verify.null_sites_of(lw->f, sites);
+    if (!has_constant(sites)) {
         recheck_items(lw, sites);
     }
     del(sites->items);
     del(sites);
-}
-
-// Whether V17 finds a use with no fact in `f` that a check can repair, with each such use in
-// `sites`: at least one, and no constant that can be null.
-fn open_sites(fir.func* f, fir_verify.null_sites mut* sites) bool {
-    return fir_verify.null_sites_of(f, sites) && sites->len > 0 && !has_constant(sites);
 }
 
 // Whether a site of `sites` is a constant that can be null, which no check repairs.
@@ -275,191 +255,14 @@ fn item_start(fir_verify.null_sites* sites, u64 end) u64 {
     return start;
 }
 
-// The first step of repair_null_checks: splits each item of `sites` that needs it (split_item), the
-// last item first, so that a split moves no item that the step has not seen yet. Returns whether it
-// split an item.
-fn split_items(lowerer mut* lw, fir_verify.null_sites* sites) bool {
-    bool mut split = false;
-    u64 mut end = sites->len;
-    while (end > 0) {
-        u64 start = item_start(sites, end);
-        fir_verify.null_site site = sites->items[start];
-        if (needs_split(lw, site.block, site.position)) {
-            split_item(lw, site.block, site.position);
-            split = true;
-        }
-        end = start;
-    }
-    return split;
-}
-
-// Whether item `position` of block `b` is an assignment with a `move` operand before an operand
-// that reads a place in reach of a writer. Only such an item can end the fact of a place inside
-// it before a use of the place: a terminator, a `del`, `live` and `dead` end no fact before their
-// uses. A call, an `alloc` and a `regrow` end facts after their operands, and the lowering holds
-// the address of a destination through a pointer before each right side that contains a writer
-// (target_place).
-fn needs_split(lowerer* lw, u32 b, u32 position) bool {
-    if (position >= fir.block_statement_count(lw->f, b)) {
-        return false;
-    }
-    fir.statement* s = fir.block_statement(lw->f, b, position);
-    if (s->kind != fir.stmt_kind.st_assign) {
-        return false;
-    }
-    bool mut moved = false;
-    u32 mut k = 0;
-    while (k < s->value.ops_len) {
-        fir.operand o = fir.rvalue_operand(lw->f, s->value, k);
-        if (moved && in_reach(lw, o)) {
-            return true;
-        }
-        moved = moved || o.kind == fir.operand_kind.ok_move;
-        k += 1;
-    }
-    return false;
-}
-
-// Splits the assignment at item `position` of block `b` into one statement for each operand that
-// reads a place in reach of a writer, from left to right (D6.3), and the assignment, which reads
-// their temporaries. Each statement is `_t = copy p` in a temporary of the lent type of `p`, or
-// `_t = move p`, as the materialization rule writes it, and the assignment reads `copy _t` or
-// `move _t`. A constant and a temporary that no writer reaches stay: their value does not change.
-// Each new statement has one operand, which evaluates its place before its `move`, and the
-// assignment reads no place in reach of a writer, so no `move` in an item ends a fact before a use
-// any more. The callee of a call through a value stays: an argument with a `move` contains a
-// writer, so the materialization rule holds the callee in a temporary before the arguments.
-fn split_item(lowerer mut* lw, u32 b, u32 position) void {
-    fir.func mut* f = lw->f;
-    fir.statement s = *fir.block_statement(f, b, position);
-    u32 mut at = position;
-    u32 mut k = 0;
-    while (k < s.value.ops_len) {
-        fir.operand o = fir.rvalue_operand(f, s.value, k);
-        if (in_reach(lw, o)) {
-            fir.operand_set(f, s.value.ops_first + k, hoist_operand(lw, b, &at, s, o));
-        }
-        k += 1;
-    }
-}
-
-// Whether the operand `o` reads a place in reach of a writer: no constant, and no temporary in
-// fixed storage (out_of_reach).
-fn in_reach(lowerer* lw, fir.operand o) bool {
-    return o.kind != fir.operand_kind.ok_const && !out_of_reach(lw, o.place);
-}
-
-// `_t = o` before item `*at` of block `b`, with the location and the statement index of the
-// assignment `s`, and the operand that reads `_t` in place of `o`. `*at` then names the assignment
-// again.
-fn hoist_operand(lowerer mut* lw, u32 b, u32 mut* at, fir.statement s, fir.operand o)
-    fir.operand {
-    types.node* mut t = fir.place_type(lw->f, o.place);
-    if (o.kind == fir.operand_kind.ok_copy) {
-        t = lent_type(lw, t);
-    }
-    u32 n = fir.local_add(lw->f, t, fir.local_kind.lk_temp, null, s.loc);
-    fir.statement mut early = s;
-    early.place = fir.place_local(n);
-    early.value = fir.rvalue_use(lw->f, o);
-    fir.block_insert(lw->f, b, *at, early);
-    *at += 1;
-    if (o.kind == fir.operand_kind.ok_move) {
-        return fir.operand_move(fir.place_local(n));
-    }
-    return fir.operand_copy(fir.place_local(n));
-}
-
-// The second step of repair_null_checks: the null checks of each item of `sites`, the last item
-// first, so that a check moves no item that the step has not repaired yet (recheck_item).
+// A split changes the positions of later items. Repair those items first.
 fn recheck_items(lowerer mut* lw, fir_verify.null_sites* sites) void {
-    check_index mut* own index = index_checks(lw->f);
     u64 mut end = sites->len;
     while (end > 0) {
         u64 start = item_start(sites, end);
-        recheck_item(lw, index, sites, start, end);
+        recheck_item(lw, sites, start, end);
         end = start;
     }
-    drop_index(move(index));
-}
-// The null checks of a function by the source statement that the lowering wrote each for: the
-// checks of statement `s` are entries `first[s]` to `first[s + 1] - 1` of `places` and `locs`, the
-// tested place and the location of each.
-struct check_index {
-    u32 mut@ own first;
-    fir.place mut@ own places;
-    diag.loc mut@ own locs;
-}
-
-// The check_index of `f`, in an allocation of its own, which drop_index ends. A counting sort by
-// statement keeps it linear in the blocks of `f`.
-fn index_checks(fir.func* f) check_index mut* own {
-    u32 n = fir.block_count(f);
-    u32 mut most = 0;
-    u64 mut count = 0;
-    u32 mut b = 0;
-    while (b < n) {
-        fir.place mut tested = fir.place{};
-        if (fir.null_test(f, b, &tested)) {
-            u32 stmt = fir.block_at(f, b)->term.stmt;
-            if (stmt > most) {
-                most = stmt;
-            }
-            count += 1;
-        }
-        b += 1;
-    }
-    check_index mut* own index = new(check_index);
-    index->first = new(u32, cast(most, u64) + 2);
-    index->places = new(fir.place, count);
-    index->locs = new(diag.loc, count);
-    fill_index(f, index);
-    return index;
-}
-
-// Fills the entries of `index`, whose arrays index_checks sized for `f`.
-fn fill_index(fir.func* f, check_index mut* index) void {
-    u32 n = fir.block_count(f);
-    u32 mut b = 0;
-    while (b < n) {
-        fir.place mut tested = fir.place{};
-        if (fir.null_test(f, b, &tested)) {
-            index->first[cast(fir.block_at(f, b)->term.stmt, u64) + 1] += 1;
-        }
-        b += 1;
-    }
-    u64 mut s = 1;
-    while (s < index->first.len) {
-        index->first[s] += index->first[s - 1];
-        s += 1;
-    }
-    u32 mut@ own next = new(u32, index->first.len);
-    s = 0;
-    while (s < next.len) {
-        next[s] = index->first[s];
-        s += 1;
-    }
-    b = 0;
-    while (b < n) {
-        fir.place mut tested = fir.place{};
-        if (fir.null_test(f, b, &tested)) {
-            fir.terminator* t = &fir.block_at(f, b)->term;
-            u64 at = cast(next[cast(t->stmt, u64)], u64);
-            index->places[at] = tested;
-            index->locs[at] = t->loc;
-            next[cast(t->stmt, u64)] += 1;
-        }
-        b += 1;
-    }
-    del(next);
-}
-
-// Ends a check_index of index_checks.
-fn drop_index(check_index mut* own index) void {
-    del(index->first);
-    del(index->places);
-    del(index->locs);
-    del(index);
 }
 
 // The location, the statement index and the exit location of item `position` of block `b`: a
@@ -479,10 +282,8 @@ fn item_marks(fir.func* f, u32 b, u32 position, fir.statement mut* out) void {
 // right before the item and in the order of the sites, so that the check of a pointer comes before
 // the check of a place that goes through it. The block ends after the first check, each check goes
 // on to the next, and the last goes on to a block with the item and the rest of the block. Each
-// check takes the location of the check of the same place that the lowering wrote for the same
-// source statement, the `*`, the `->`, the `[` or the `(` of the use (check_loc).
-fn recheck_item(lowerer mut* lw, check_index* index, fir_verify.null_sites* sites, u64 start,
-                u64 end) void {
+// check takes the position of its own projection, even for repeated accesses.
+fn recheck_item(lowerer mut* lw, fir_verify.null_sites* sites, u64 start, u64 end) void {
     fir.func mut* f = lw->f;
     fir_verify.null_site first = sites->items[start];
     fir.statement mut marks = fir.statement{};
@@ -496,7 +297,10 @@ fn recheck_item(lowerer mut* lw, check_index* index, fir_verify.null_sites* site
         if (k + 1 < end) {
             next = fir.block_new(f);
         }
-        diag.loc where = check_loc(f, index, site.place, marks.stmt, marks.loc);
+        diag.loc mut where = marks.loc;
+        if (site.check != 0) {
+            where = fir.local_at(f, site.check)->loc;
+        }
         append_check(lw, at, site, where, marks, next);
         at = next;
         k += 1;
@@ -523,22 +327,6 @@ fn append_check(lowerer mut* lw, u32 b, fir_verify.null_site site, diag.loc wher
                                           marks.stmt);
     c.exit_loc = marks.exit_loc;
     fir.block_set_terminator(f, b, c);
-}
-// The location of the last null check of the place `p` in `index` for the source statement
-// `stmt`, the check of the use that the lowering wrote last, or `at` when the index has none.
-fn check_loc(fir.func* f, check_index* index, fir.place p, u32 stmt, diag.loc at) diag.loc {
-    if (cast(stmt, u64) + 1 >= index->first.len) {
-        return at;
-    }
-    diag.loc mut found = at;
-    u64 mut k = cast(index->first[cast(stmt, u64)], u64);
-    while (k < cast(index->first[cast(stmt, u64) + 1], u64)) {
-        if (fir.is_same_place(f, index->places[k], p)) {
-            found = index->locs[k];
-        }
-        k += 1;
-    }
-    return found;
 }
 
 // The entry block (spec/fir.md 9.2): `_n = const zero T` for each named local of an `own`
@@ -876,12 +664,13 @@ fn materialize(lowerer mut* lw, fir.operand op, bool later, diag.loc at) fir.ope
 // `_f = eq(v, const null T)` and `check(copy _f, null, const <call>) -> bb` at `at` (spec/fir.md
 // 8, D10.6, D10.7): the test of the pointer or the function value `v` of type `t` before the
 // place or the call that goes through it. `call` is the operand that the check reports.
-fn null_check(lowerer mut* lw, fir.operand v, types.node* t, bool call, diag.loc at) void {
+fn null_check(lowerer mut* lw, fir.operand v, types.node* t, bool call, diag.loc at) u32 {
     fir.operand none = fir.operand_const(fir.const_null(t));
     fir.rvalue same = fir.rvalue_binary(lw->f, fir.rvalue_kind.rv_eq, v, none);
     fir.operand flag = into_temp(lw, bool_ty(lw), same, at);
     u32 first = fir.operand_push(lw->f, fir.operand_const(fir.const_bool(call)));
     check_then(lw, flag, fir.check_kind.chk_null, first, 1, at);
+    return flag.place.local;
 }
 
 // ---- statements -------------------------------------------------------------------------------
@@ -1984,8 +1773,9 @@ fn deref_place(lowerer mut* lw, ast.node* p, diag.loc at, fir.place mut* out) bo
         assign(lw, fir.place_local(t), fir.rvalue_use(lw->f, v), p->loc);
         q = fir.place_local(t);
     }
-    null_check(lw, fir.operand_copy(q), fir.place_type(lw->f, q), false, at);
-    *out = fir.place_deref(lw->f, q);
+    u32 flag = null_check(lw, fir.operand_copy(q), fir.place_type(lw->f, q), false, at);
+    fir.projection pj = fir.projection{.kind = fir.proj_kind.pj_deref, .check = flag};
+    *out = fir.place_project(lw->f, q, pj);
     return true;
 }
 
@@ -2353,7 +2143,10 @@ fn lower_literal(lowerer mut* lw, ast.node* n, types.node* t, fir.place dst, dia
         if (!member_operand(lw, v, &m)) {
             return false;
         }
-        members[k] = materialize(lw, m, later[i], v->loc);
+        // A later member can read or check the moved place before the aggregate runs.
+        // Finish the move before we put the operands in field order.
+        bool move_first = m.kind == fir.operand_kind.ok_move && i + 1 < count;
+        members[k] = materialize(lw, m, later[i] || move_first, v->loc);
         given[k] = true;
         i += 1;
     }
@@ -2475,7 +2268,9 @@ fn call_rvalue(lowerer mut* lw, ast.node* n, fir.rvalue mut* out) bool {
         if (!lower_operand(lw, a, &v)) {
             return false;
         }
-        args[i] = materialize(lw, v, later[i], a->loc);
+        // The null check of an indirect call must follow the last argument move.
+        bool before_check = !direct && v.kind == fir.operand_kind.ok_move;
+        args[i] = materialize(lw, v, later[i] || before_check, a->loc);
         if (has_argument_setup(lw, block, before)) {
             if (!direct) {
                 hold_before_setup(lw, &callee, block, &before, n->a->loc);

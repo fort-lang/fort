@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Hold the split of the null check repair against each order of the operands of one item.
 
-The lowering splits an item with a `move` operand before an operand that reads a place through a
-pointer, and then writes a null check before each use with no fact (spec/fir.md 9.4). The test
+The lowering completes a pending move before a later operand checks its source.
+Six additional programs check the first failing location, the event and field order. The test
 builds each sequence of 1 to 4 operands of 5 forms, 780 sequences, as the arguments of a call and
 as the members of a literal: 1560 cases. The forms are `move(xK)` of a local, `move(p->a->b)`,
 `p->a->v`, `new(leaf)` and `mk(K)`, a call that writes a line and returns a new pointer. One
@@ -271,13 +271,96 @@ def compare(label, got, stdout, null):
     if null:
         if status != -6:
             return [f"{label}: status {status}, want SIGABRT: {text}"]
-        if not err.rstrip().endswith(b"runtime error: null dereference"):
-            return [f"{label}: stderr {text!r}, want null dereference"]
+        if err != null:
+            return [f"{label}: stderr {text!r}, want {null!r}"]
     elif status != 0 or err:
         return [f"{label}: status {status}: {text}"]
     if out.decode("utf-8", "replace") != stdout:
         return [f"{label}: stdout differs: {out[:200]!r} want {stdout[:200]!r}"]
     return []
+
+
+def order_cases():
+    """Literal members can move a pointer before another member reads it."""
+    head = """struct leaf { i32 value; }
+struct node { i32 value; leaf* own next; }
+struct pair { leaf* own a; i32 b; i32 c; }
+fn use(node mut* n, i32* other) i32 {
+"""
+    tail = """
+    del(p.a);
+    return p.b + p.c;
+}
+fn main() i32 {
+    node mut h = node{1, new(leaf)};
+    println(use(&h, null));
+    del(h.next);
+    return 0;
+}
+"""
+    for name, fields, col in (
+        ("positional", "move(n->next), n->next->value, *other", 41),
+        ("repeated", "move(n->next), n->next->value, n->next->value", 41),
+        ("arithmetic", "move(n->next), n->next->value + 1, 2", 41),
+        ("designated", ".a = move(n->next), .c = n->next->value, .b = *other", 51),
+    ):
+        text = head + "    pair p = pair{" + fields + "};" + tail
+        yield name, text, f"5:{col}", "null dereference"
+    span = """struct node { i32 mut@ own xs; }
+struct pair { i32 mut@ own rest; i32 value; }
+fn use(node mut* n) i32 {
+    pair p = pair{move(n->xs), n->xs[0]};
+    del(p.rest);
+    return p.value;
+}
+fn main() i32 {
+    node mut h = node{new(i32, 1)};
+    println(use(&h));
+    del(h.xs);
+    return 0;
+}
+"""
+    yield "span", span, "4:37", "index 0 out of range for length 0"
+    # Reversing the field order would read the old length. The named literal must give 0.
+    named = span.replace("i32 mut@ own rest; i32 value;", "i32 value; i32 mut@ own rest;")
+    named = named.replace(
+        "move(n->xs), n->xs[0]", ".rest = move(n->xs), .value = cast(n->xs.len, i32)"
+    )
+    yield "length", named, None, None
+
+
+def check_order(base, tmp, timeout):
+    """Compare the complete diagnostic and the interpreter event in each affected case."""
+    failures = []
+    runs = 0
+    for name, text, pos, error in order_cases():
+        source = pathlib.Path(tmp) / f"{name}.ft"
+        source.write_text(text, encoding="utf-8")
+        for mode, flags in (*MODES, ("fir", ["--fir-run", "--fir-events"])):
+            label = f"{mode} {name}"
+            cmd = base + flags + [str(source)]
+            if mode != "fir":
+                binary = str(source.with_suffix(".bin"))
+                built = run(cmd + ["-o", binary], timeout)
+                if built[0] != 0:
+                    failures.append(f"{label}: build failed: {built[2][-2000:]!r}")
+                    continue
+                cmd = [binary]
+            got = run(cmd, timeout)
+            runs += 1
+            want = (0, b"0\n", b"")
+            if error:
+                diagnostic = f"{source}:{pos}: runtime error: {error}\n"
+                if mode == "fir" and error == "null dereference":
+                    diagnostic += (
+                        f"fort: event use after move in {name}.use at {pos} "
+                        f"through moved {name}.main _1 by a callee\n"
+                    )
+                want = (-6, b"", diagnostic.encode())
+            if got != want:
+                failures.append(f"{label}: got {got!r}, want {want!r}")
+    print(f"null_split: literal order: {runs} runs, {len(failures)} differ")
+    return failures
 
 
 def main(argv):
@@ -304,8 +387,18 @@ def main(argv):
     tally = collections.Counter()
     runs = 0
     with tempfile.TemporaryDirectory(prefix="fort-null-split-") as tmp:
+        failures.extend(check_order(base, tmp, args.timeout))
         source = pathlib.Path(tmp) / "split.ft"
-        source.write_text(program(), encoding="utf-8")
+        text = program()
+        source.write_text(text, encoding="utf-8")
+        # The first access through p->a must fail at its second arrow.
+        diagnostics = [
+            f"{source}:{n}:{line.index('p->a->') + 5}: runtime error: null dereference\n".encode()
+            for n, line in enumerate(text.splitlines(), 1)
+            if "p->a->" in line
+        ]
+        assert len(diagnostics) == len(nulls)
+        errors = dict(zip((case[0] for case in nulls), diagnostics))
         want = valid_output()
         commands = []
         for name, options in MODES:
@@ -316,11 +409,13 @@ def main(argv):
                 continue
             commands.append((f"{name} valid", [binary], want, False))
             for number, _, stdout in nulls:
-                commands.append((f"{name} case {number}", [binary, str(number)], stdout, True))
+                cmd = [binary, str(number)]
+                commands.append((f"{name} case {number}", cmd, stdout, errors[number]))
         fir = base + ["--fir-run", str(source)]
         commands.append(("fir valid", fir, want, False))
         for number, _, stdout in fir_nulls:
-            commands.append((f"fir case {number}", fir + ["--", str(number)], stdout, True))
+            cmd = fir + ["--", str(number)]
+            commands.append((f"fir case {number}", cmd, stdout, errors[number]))
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
             done = pool.map(lambda c: (c, run(c[1], args.timeout)), commands)
             for (label, _, stdout, null), got in done:
