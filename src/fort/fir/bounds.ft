@@ -85,6 +85,8 @@ struct state {
     u32 mut@ copies;
     u32[INDICES + LENGTHS + 1] origins;
     input mut@ blocks;
+    u32 mut@ order;
+    u64 ordered;
     u64 epoch;
     bool reachable;
     bool uncertain;
@@ -739,7 +741,6 @@ fn postorder(state mut* s) void {
     frame mut@ own stack = new(frame, s->blocks.len);
     defer del(stack);
     u64 mut depth = 1;
-    u64 mut next = 1;
     s->blocks[0].finish = 1;
     while (depth != 0) {
         frame mut* top = &stack[depth - 1];
@@ -754,8 +755,9 @@ fn postorder(state mut* s) void {
                 depth += 1;
             }
         } else {
-            next += 1;
-            s->blocks[cast(top->block, u64)].finish = next;
+            s->order[s->ordered] = top->block;
+            s->ordered += 1;
+            s->blocks[cast(top->block, u64)].finish = s->ordered + 1;
             depth -= 1;
         }
     }
@@ -805,17 +807,26 @@ fn join(state mut* s, u32 from, u32 to) bool {
     return changed;
 }
 
-fn solve(state mut* s) void {
+fn solve(state mut* s) u64 {
+    u64 mut visits = 0;
     postorder(s);
     fir_flow.work_list mut* own work = new(fir_flow.work_list);
     defer fir_flow.work_list_drop_made(move(work));
     work->ring = new(u32, s->blocks.len);
     work->listed = fir_flow.bits_new(fir.block_count(s->f));
-    fir_flow.work_push(work, 0);
+    // In reverse postorder each forward target is already on the work list.
+    // Only a changed back edge can start a second visit.
+    for (u64 mut i = s->ordered; i != 0; i--) {
+        fir_flow.work_push(work, s->order[i - 1]);
+    }
     iv.range mut@ own saved = new(iv.range, s->facts.len);
     defer del(saved);
     while (work->len > 0) {
         u32 b = fir_flow.work_pop(work);
+        if (!s->blocks[cast(b, u64)].reachable) {
+            continue;
+        }
+        visits += 1;
         if (s->blocks[cast(b, u64)].visits < 2) {
             s->blocks[cast(b, u64)].visits += 1;
         }
@@ -842,6 +853,7 @@ fn solve(state mut* s) void {
             }
         }
     }
+    return visits;
 }
 
 fn is_guard(fir.terminator* t) bool {
@@ -1013,6 +1025,13 @@ fn trace(state mut* s, u32 head) u32 {
 }
 
 fn prove(fir.func mut* f, diag.sink mut* out) u64 {
+    u64 mut visits = 0;
+    return prove_counted(f, out, &visits);
+}
+
+// Count block transfers in the fixed point separately from the reporting walk.
+fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
+    *visits = 0;
     if (!needed(f)) {
         return 0;
     }
@@ -1021,7 +1040,9 @@ fn prove(fir.func mut* f, diag.sink mut* out) u64 {
     u64 n = cast(fir.block_count(f), u64);
     input mut@ own blocks = new(input, n);
     defer del(blocks);
-    state mut s = state{.f = f, .locals = locals, .blocks = blocks};
+    u32 mut@ own order = new(u32, n);
+    defer del(order);
+    state mut s = state{.f = f, .locals = locals, .blocks = blocks, .order = order};
     identify(&s);
     u64 width = 1 + s.slots + s.rows * (s.columns + 1);
     iv.range mut@ own limits = new(iv.range, width);
@@ -1037,7 +1058,7 @@ fn prove(fir.func mut* f, diag.sink mut* out) u64 {
     s.facts = facts;
     s.saved = saved;
     init(&s);
-    solve(&s);
+    *visits = solve(&s);
     u64 mut errors = 0;
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
         fir.terminator mut* t = &fir.block_mut(f, b)->term;
