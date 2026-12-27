@@ -3473,6 +3473,42 @@ fn conditions(lower_env.env mut* e) void {
     check(e, "asserted_impossible", "b", 0);
 }
 
+// Each arm reaches a different assignment. A late input grows all enclosing
+// joins if a work list visits them in order of distance from entry.
+fn chain(lower_env.env mut* e, u64 arms) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn probe(u64 selector) i32 {\n    i32[128] a = {};\n");
+    strbuf.append(&text, "    u64 mut i = 0;\n    ");
+    for (u64 mut k = 1; k <= arms; k++) {
+        if (k > 1) {
+            strbuf.append(&text, "else ");
+        }
+        strbuf.append(&text, "if (selector == ");
+        strbuf.append_u64(&text, k);
+        strbuf.append(&text, ") { i = ");
+        strbuf.append_u64(&text, k);
+        strbuf.append(&text, "; }\n    ");
+    }
+    strbuf.append(&text, "return a[i];\n}");
+    string[1] lines = {strbuf.view(&text)};
+    lower_env.check_lines(e, lines[..], true);
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "probe"), f, &why));
+    fir_verify.verify(f, null);
+    u64 mut visits = 0;
+    assert(bounds.prove_counted(f, null, &visits) == 0);
+    u64 blocks = cast(fir.block_count(f), u64);
+    assert(blocks == 3 * arms + 1);
+    assert(visits == blocks);
+    strbuf.clear(&text);
+    guards(f, &text);
+    assert(strbuf.view(&text) == "B");
+    fir_verify.verify(f, null);
+}
+
 fn main() i32 {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -3489,6 +3525,11 @@ fn main() i32 {
     storage(e);
     println("storage ok");
     limits(e);
+    chain(e, 4);
+    chain(e, 8);
+    chain(e, 16);
+    chain(e, 32);
+    chain(e, 64);
     println("limits ok");
     return 0;
 }
