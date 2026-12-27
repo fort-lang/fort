@@ -649,6 +649,11 @@ The checks for one item follow the order of its uses. Each dereference projectio
 retains the flag local of its own check for the location of a repeated check.
 The flag has no effect on place identity.
 
+An index on a span or string needs a fact about the header and the index.
+Hold the element or its destination address before a call can end this fact.
+This includes an implicit call for string equality. A new null check cannot
+restore a bounds fact.
+
 A move that can invalidate a later check now runs in an earlier statement.
 A call, an allocation and a `regrow` end facts after their operands. The lowering
 holds the destination address before a right side with a writer. Thus a fact at
@@ -1000,21 +1005,29 @@ runtime call (open question 2).
 **V17: the null rule.** A null check comes before each use of a pointer or of a function value
 that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
 
-- **The uses.** Three forms need a fact. Each `deref` projection of a place that an item
+- **The uses.** Three forms need a null fact. Each `deref` projection of a place that an item
   evaluates needs the fact of the place before that projection: the pointer that it reads. An
   item evaluates the place of each `copy` and `move` operand, of an `addr`, of a `slice`, of the
   destination of an assignment, of a `del` and of `check(overwrite: p)`. The callee of a `call`
   through a value needs the fact of its place. The first operand of `slice_ptr` needs the fact of
   its place. A `field` projection reads no pointer. An `index` projection on a span or a `string`
-  needs none, because its `bounds` check fails for a null header (section 8). A `regrow` needs
-  none for the pointer of its span either: a null header has the length 0, and the entry
-  `std.rt.regrow` takes it as no storage (D12.2).
+  needs a bounds fact for that header and index. A null header has length 0, so the
+  bounds check fails (section 8). A `regrow` needs no null check for its span.
+  The entry `std.rt.regrow` takes a null header as no storage (D12.2).
 - **The fact.** A block gives the fact of the place `p` at its end when its last statement is
   `_f = eq(copy p, const null T)`, where `_f` is a whole local, and its terminator is
   `check(copy _f, null, c)`. The continuation of a `check` has one predecessor (V11), so `p` is
   not null there. `c` is `const true` when `p` has a function type and `const false` for each
   other type. A check of this form with another `c` is a violation: it would report the wrong
   operation. A use needs the fact of the same place: the same base and the same projections.
+- **The bounds fact.** The comparison `_f = ge(copy _i, copy p.1)` and a `bounds` check
+  of `_f` with length `p.1` prove `p[_i]` in the continuation. Only the reporting cast
+  `_j = cast<i64>(copy _i)` can come between the comparison and the check.
+  A loop can also end a block with `_f = lt(copy _i, copy p.1)` and a switch on `_f`.
+  Its true arm gives the same fact if only that edge reaches the arm. The fact needs
+  the same header place and the same index local. A write to that local ends the fact.
+  When the mode pass removes a proved check, keep the fact at its original position
+  between statements. Adjust the position when merging blocks.
 - **The end of a fact.** A write to fixed storage of a local, a part of the local included, ends
   each fact whose place reads that local as its base or as an index. A `move` operand and a `del`
   write their place, and `live` and `dead` of a local end each fact that reads it. A fact is
@@ -1039,7 +1052,8 @@ that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
   the rule.
 
 The verifier reports `a deref with no null check of its pointer before it`, `a call of a value
-with no null check of it before it`, `a slice_ptr with no null check of its pointer before it` or
+with no null check of it before it`, `a slice_ptr with no null check of its pointer before it`,
+`an index with no bounds check of this header and index before it` or
 `a null check that reports the other operation`. V17 checks the lowering before any proof can
 remove a check. If a pass replaces a proved check with `goto`, verification after that pass needs
 the proof of the same fact. An unproved check must stay in both build modes (D10.6).

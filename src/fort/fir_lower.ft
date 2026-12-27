@@ -570,23 +570,41 @@ fn into_temp(lowerer mut* lw, types.node* ty, fir.rvalue r, diag.loc at) fir.ope
 
 // ---- the materialization rule -------------------------------------------------------------------
 
-// Whether the expression `n` contains a writer: a call, which covers `move`, `del` and every
-// other builtin, or a `new` (spec/fir.md 9.4). A writer can change a place that an operand
-// before it names.
-fn contains_writer(ast.node* n) bool {
+// An index on a span or string uses a checked header. Keep the element or its
+// address before an implicit runtime call can end the bounds fact.
+fn header_index(lowerer* lw, fir.place p) bool {
+    for (u32 mut i = 0; i < p.proj_len; i += 1) {
+        if (fir.place_projection(lw->f, p, i).kind == fir.proj_kind.pj_index) {
+            fir.place mut base = p;
+            base.proj_len = i;
+            if (fir.place_type(lw->f, base)->kind != types.type_kind.k_array) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// String equality calls the runtime. Include it when an earlier element needs
+// its bounds fact. Other callers can repair null facts after the comparison.
+fn contains_writer(ast.node* n, bool comparisons) bool {
     if (n == null) {
         return false;
     }
     if (n->kind == ast.ast_kind.k_call || n->kind == ast.ast_kind.k_new) {
         return true;
     }
-    if (contains_writer(n->a) || contains_writer(n->b) || contains_writer(n->c)
-        || contains_writer(n->d)) {
+    if (comparisons && n->kind == ast.ast_kind.k_binary && n->a->ty != null
+        && n->a->ty->kind == types.type_kind.k_string) {
+        return true;
+    }
+    if (contains_writer(n->a, comparisons) || contains_writer(n->b, comparisons)
+        || contains_writer(n->c, comparisons) || contains_writer(n->d, comparisons)) {
         return true;
     }
     u64 mut i = 0;
     while (i < ast.ast_len(n)) {
-        if (contains_writer(ast.ast_child(n, i))) {
+        if (contains_writer(ast.ast_child(n, i), comparisons)) {
             return true;
         }
         i += 1;
@@ -596,13 +614,13 @@ fn contains_writer(ast.node* n) bool {
 
 // Writes to out[i], for each child `i` of `n`, whether a child after it contains a writer, and
 // returns whether any child does. `out` has one entry for each child.
-fn writers_after(ast.node* n, bool mut@ out) bool {
+fn writers_after(ast.node* n, bool mut@ out, bool comparisons) bool {
     bool mut later = false;
     u64 mut i = ast.ast_len(n);
     while (i > 0) {
         i -= 1;
         out[i] = later;
-        later = later || contains_writer(ast.ast_child(n, i));
+        later = later || contains_writer(ast.ast_child(n, i), comparisons);
     }
     return later;
 }
@@ -975,7 +993,7 @@ fn target_place(lowerer mut* lw, ast.node* lv, ast.node* e, fir.place mut* out) 
     if (!lower_place(lw, lv, out)) {
         return false;
     }
-    if (!contains_writer(e) || fir.place_fixed(lw->f, *out)) {
+    if (fir.place_fixed(lw->f, *out) || !contains_writer(e, header_index(lw, *out))) {
         return true;
     }
     *out = hold_address(lw, *out, true, lv->loc);
@@ -1804,7 +1822,7 @@ fn index_place(lowerer mut* lw, ast.node* n, fir.place mut* out) bool {
     if (!lower_place(lw, n->a, &base)) {
         return false;
     }
-    base = hold_base(lw, base, contains_writer(n->b), n->a->loc);
+    base = hold_base(lw, base, contains_writer(n->b, header_index(lw, base)), n->a->loc);
     fir.operand mut i = fir.operand{};
     if (!lower_operand(lw, n->b, &i)) {
         return false;
@@ -1850,7 +1868,9 @@ fn lower_span(lowerer mut* lw, ast.node* n, fir.place dst) bool {
     if (!lower_place(lw, n->a, &base)) {
         return false;
     }
-    base = hold_base(lw, base, contains_writer(n->b) || contains_writer(n->c), n->a->loc);
+    bool indexed = header_index(lw, base);
+    bool later = contains_writer(n->b, indexed) || contains_writer(n->c, indexed);
+    base = hold_base(lw, base, later, n->a->loc);
     fir.operand len = length_of(lw, base);
     fir.operand mut lo = int_const(u64_ty(lw), false, 0);
     fir.operand mut hi = len;
@@ -1892,13 +1912,15 @@ fn lower_span_of_pointer(lowerer mut* lw, ast.node* n, fir.place dst) bool {
     if (p.kind == fir.operand_kind.ok_const) {
         p = into_temp(lw, n->a->ty, fir.rvalue_use(lw->f, p), n->a->loc);
     } else {
-        p = materialize(lw, p, contains_writer(n->b) || contains_writer(n->c), n->a->loc);
+        bool indexed = header_index(lw, p.place);
+        bool later = contains_writer(n->b, indexed) || contains_writer(n->c, indexed);
+        p = materialize(lw, p, later, n->a->loc);
     }
     fir.operand mut lo = fir.operand{};
     if (!lower_operand(lw, n->b, &lo)) {
         return false;
     }
-    lo = materialize(lw, lo, contains_writer(n->c), n->b->loc);
+    lo = materialize(lw, lo, contains_writer(n->c, header_index(lw, lo.place)), n->b->loc);
     fir.operand mut hi = fir.operand{};
     if (!lower_operand(lw, n->c, &hi)) {
         return false;
@@ -2134,7 +2156,7 @@ fn lower_literal(lowerer mut* lw, ast.node* n, types.node* t, fir.place dst, dia
     defer del(given);
     bool mut@ own later = new(bool, count);
     defer del(later);
-    writers_after(n, later);
+    writers_after(n, later, true);
     u64 mut i = 0;
     while (i < count) {
         ast.node* v = member_value(n, i);
@@ -2245,7 +2267,7 @@ fn call_rvalue(lowerer mut* lw, ast.node* n, fir.rvalue mut* out) bool {
     u64 count = ast.ast_len(n);
     bool mut@ own later = new(bool, count);
     defer del(later);
-    bool any = writers_after(n, later);
+    bool any = writers_after(n, later, false);
     ast.sym* s = n->a->sym;
     bool direct = s != null
         && (s->kind == ast.sym_kind.s_fn || s->kind == ast.sym_kind.s_extern_fn);
@@ -2371,13 +2393,14 @@ fn lower_builtin(lowerer mut* lw, ast.node* n) bool {
     if (name == "fprint" || name == "fprintln") {
         bool mut@ own later = new(bool, ast.ast_len(n));
         defer del(later);
-        writers_after(n, later);
+        writers_after(n, later, false);
         ast.node* d = ast.ast_child(n, 0);
         fir.operand mut fd = fir.operand{};
         if (!lower_operand(lw, d, &fd)) {
             return false;
         }
-        return lower_print(lw, n, materialize(lw, fd, later[0], d->loc), 1, newline);
+        bool hold = later[0] || header_index(lw, fd.place);
+        return lower_print(lw, n, materialize(lw, fd, hold, d->loc), 1, newline);
     }
     if (name == "assert") {
         return lower_assert(lw, n);
@@ -2830,7 +2853,7 @@ fn lower_binary(lowerer mut* lw, ast.node* n, fir.operand mut* out) bool {
     if (!lower_operand(lw, n->a, &a)) {
         return false;
     }
-    a = materialize(lw, a, contains_writer(n->b), n->a->loc);
+    a = materialize(lw, a, contains_writer(n->b, header_index(lw, a.place)), n->a->loc);
     fir.operand mut b = fir.operand{};
     if (!lower_operand(lw, n->b, &b)) {
         return false;
@@ -3045,7 +3068,7 @@ fn lower_string_eq(lowerer mut* lw, ast.node* n, fir.operand mut* out) bool {
     if (!aggregate_operand(lw, n->a, &a)) {
         return false;
     }
-    a = materialize(lw, a, contains_writer(n->b), n->a->loc);
+    a = materialize(lw, a, contains_writer(n->b, header_index(lw, a.place)), n->a->loc);
     fir.operand mut b = fir.operand{};
     if (!aggregate_operand(lw, n->b, &b)) {
         return false;

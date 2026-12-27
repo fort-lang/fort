@@ -854,6 +854,10 @@ came here.
     With a delayed move, `pair{move(n->xs), n->xs[0]}` checked length 1 before it emptied
     the span. Both builds then read through the null pointer. Keep source order before
     arranging the members in field order. See `test/null_split_test.py`.
+  - V17 pairs each span or string header with its index. Keep the element or its
+    address before a call that can end the fact, including string equality.
+    `fir_passes.merge_chain` keeps the fact where a proved guard stood. A later
+    write still ends it. See `proved_index` in `test/fort/fir_verify_null_test.ft`.
   - The lowering asks `fir_verify.null_sites_of` for the remaining uses with no fact.
     `fir_lower.repair_null_checks` inserts the checks in one pass. Keep the flag local
     on each dereference projection to recover the position of that access. A search by
@@ -2484,10 +2488,10 @@ fn main() i32 {
   pointer value associated with an address range of the memory access, otherwise the behavior is
   undefined." No function carries `null_pointer_is_valid`, so the address 0 is in no range. Guard:
   the null check (D10.5, D10.6). The lowering writes `_f = eq(copy p, const null T)` and `check(copy
-  _f, null, const false)` before each place through a pointer (`deref_place`, `fir_lower.ft:1972`),
-  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2259`) refuses each dereference
+  _f, null, const false)` before each place through a pointer (`deref_place`, `fir_lower.ft:1794`),
+  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2354`) refuses each dereference
   that no check comes before on a path. No build mode removes the check (`term_removable`,
-  `fir.ft:1805`). A failed check calls `std.rt.fail_null` (`std/rt.ft:874`), which writes `null
+  `fir.ft:1874`). A failed check calls `std.rt.fail_null` (`std/rt.ft:874`), which writes `null
   dereference` and ends with `abort`. The rows `lower-deref` and `v17-store-place` of
   `tools/mutations/null_check.json` are caught. Evidence: `i32* p = pick(false, &v); println(*p);`,
   where `pick` returns `null`, gives `runtime error: null dereference` and exit 134 at the default
@@ -2515,9 +2519,9 @@ fn main() i32 {
   object.** Sites: `gen_gep_array` `gen.ft:1090` and `gen_gep_element` `gen.ft:1103`, which write
   the one text `getelementptr inbounds` of `gep_begin`, `gen.ft:1081`. Precondition: with `inbounds`
   the base and the result must be in bounds of one allocated object, or the result is poison, and an
-  access through poison is undefined. Guard: `chk_bounds` before each index (`fir_lower.ft:2032`)
-  and `chk_span` before each span expression (`fir_lower.ft:2085`). `term_removable` (`fir.ft:1805`)
-  keeps them in both modes (E05). The length is true: an array has the length of
+  access through poison is undefined. Guard: `chk_bounds` before each index (`fir_lower.ft:1840`)
+  and `chk_span` before each span expression (`fir_lower.ft:1895`). `term_removable` (`fir.ft:1874`)
+  keeps unproved checks in both modes (E05). An array has the length of
   its type, a span carries the length of its source, and a module that is not trusted cannot make a
   span of a pointer (`check.ft:3411`), index a pointer (`check.ft:3351`) or add to a pointer
   (`check.ft:1914`). A null span has the length 0, so the check fails before the instruction. The
@@ -2569,24 +2573,24 @@ fn main() i32 {
   Guard: `var_decl_head` of `spec/grammar.md` gives each local an initializer: `i32 mut x;` is the
   error `expected '=', found ';'`. `{}` writes the whole place with `llvm.memset` (`place_zero`,
   `fir_llvm.ft:523`), and a designated literal does the same before its fields (`aggregate_into`,
-  `fir_llvm.ft:1215`). The verifier refuses a read of a temporary before its assignment (V13,
-  `fir_verify.ft:115`). `new` gives storage that no allocation held, all 0 (R10). Each `live` writes
+  `fir_llvm.ft:1218`). The verifier refuses a read of a temporary before its assignment (V13,
+  `fir_verify.ft:116`). `new` gives storage that no allocation held, all 0 (R10). Each `live` writes
   the zero value into the storage of its local before the initializer stores: `llvm.memset` for an
   aggregate and a `store` of the zero constant for a scalar (`live_zero`, `fir_llvm.ft:536`, called
-  at `fir_llvm.ft:1479`; D10.1). The entry block stores the zero value into `%result`, the storage
+  at `fir_llvm.ft:1481`; D10.1). The entry block stores the zero value into `%result`, the storage
   of a scalar `_0` (`fir_llvm.ft:371`). Evidence: for a `struct padded { u8 small; u64 big; }` the 7
   padding bytes read 0 after `{}`, after a designated literal, in an array literal, in a parameter
   and after a copy, in both modes. The padding of a positional literal is E11. State: guarded.
   Method: probed.
 - **E11. A `load` of a padding byte that no `store` wrote: the positional literal.** Sites:
   `lower_literal` writes `aggregate T(...)` with no fill for a literal with no designator
-  (`fir_lower.ft:2377`), and `aggregate_into` then writes one `store` for each field
-  (`fir_llvm.ft:1204`). D3.14 lets a program read each byte of a struct through a cast to a pointee
+  (`fir_lower.ft:2192`), and `aggregate_into` then writes one `store` for each field
+  (`fir_llvm.ft:1225`). D3.14 lets a program read each byte of a struct through a cast to a pointee
   of the same size. Precondition: as E10. Guard: D10.1 gives each byte of a local the value 0 when
   its declaration runs. The `live` of a named local writes `llvm.memset` over its storage before the
   field stores (E10). Into the whole storage of a temporary or of `_0`, the lowering writes a
-  literal of a type with padding as `aggregate zeroed` (`fresh_storage`, `fir_lower.ft:1791`,
-  `fir_lower.ft:2371`), and rule V4 of the verifier refuses the form with no `zeroed` there
+  literal of a type with padding as `aggregate zeroed` (`fresh_storage`, `fir_lower.ft:1598`,
+  `fir_lower.ft:2186`), and rule V4 of the verifier refuses the form with no `zeroed` there
   (`keeps_padding` in `fir_verify.ft`). V14 checks the life of a named local and V15 checks the
   whole store of an aggregate result (`spec/fir.md` 10). A read through a kept pointer
   to the storage of a call that returned is E03. Evidence: the program of 9.2 ended with SIGSEGV in
@@ -2602,8 +2606,8 @@ fn main() i32 {
 - **E13. A `switch` on an enum value outside its set.** Sites: `switch`, `gen.ft:1208`.
   Precondition: none in the reference: a value with no case goes to the default label. The risk is a
   default label that holds `unreachable`. Guard: the default label of a `switch` with no `default`
-  is the block of `fail_enum` (`chk_enum`, `fir_lower.ft:1591`), which no build mode removes
-  (`fir.ft:1805`). Evidence: `cast(7, color)` and a `color*` cast of an `i32` that holds 7 both give
+  is the block of `fail_enum` (`chk_enum`, `fir_lower.ft:1398`), which no build mode removes
+  (`fir.ft:1874`). Evidence: `cast(7, color)` and a `color*` cast of an `i32` that holds 7 both give
   `runtime error: enum value 7 is not a member of color`, exit 134, in both modes. State: guarded.
   Method: probed.
 - **E14. A `load` through a pointer to another type of the same size or smaller.** Sites: as E01.
@@ -2631,7 +2635,7 @@ fn main() i32 {
   fort program has one thread`, and it exits 1. State: guarded. Method: probed.
 - **E16. An indirect `call` through a null function pointer.** Sites: `gen_call_sig` with `pointer`
   set, `gen.ft:1471`. Precondition: the callee must be a function. Guard: the null check of the
-  callee (D3.10, D10.6). `checked_callee` (`fir_lower.ft:2514`) writes `check(copy _f, null, const
+  callee (D3.10, D10.6). `checked_callee` (`fir_lower.ft:2336`) writes `check(copy _f, null, const
   true)` right before each call through a value, and V17 refuses a call of a value that no check
   comes before. A failed check writes `null call`. The row `lower-call` of
   `tools/mutations/null_check.json` is caught. Evidence: `hook h = {}; println(h.f(1));` for a
@@ -2653,7 +2657,7 @@ fn main() i32 {
   a function pointer. 2 texts write a call of a runtime entry (E48), and 5 write a call of an
   intrinsic (E34, E41, E42, E43, E28). Precondition: the type and the calling convention of a call
   match the callee. Guard: one function, `signature_of` (`gen.ft:1382`), gives the text of the call
-  (`fir_llvm.ft:1090`), of the definition (`fir_llvm.ft:1762`), of the two declarations
+  (`fir_llvm.ft:1092`), of the definition (`fir_llvm.ft:1764`), of the two declarations
   (`gen_data.ft:464`, `gen_data.ft:529`) and of `main` (`gen.ft:1628`). The emitter writes no
   calling convention keyword, so each side has the default one: the test `ir-flags` holds the
   permitted words of a `declare`, a `define` and a `call` line (E44). State: guarded. Method: read.
@@ -2691,26 +2695,26 @@ fn main() i32 {
   declares none of them. State: guarded. Method: read.
 - **E23. `sdiv`, `udiv`, `srem`, `urem` by 0.** Sites: `fir_llvm.ft:813`, `fir_llvm.ft:815`,
   `fir_llvm.ft:818`, `fir_llvm.ft:820`. Precondition: "Division by zero is undefined behavior", and
-  the remainder is the same. Guard: `chk_div_zero` (`fir_lower.ft:3166`), which no build mode
+  the remainder is the same. Guard: `chk_div_zero` (`fir_lower.ft:2984`), which no build mode
   removes. Evidence: an `i32` and a `u64` division by a 0 that the compiler does not know give
   `runtime error: division by zero`, exit 134, in both modes. State: guarded. Method: probed.
 - **E24. `sdiv` and `srem` of the minimum by -1.** Sites: as E23. Precondition: "Overflow also leads
-  to undefined behavior". Guard: `chk_div_overflow` (`fir_lower.ft:3177`), which no build mode
+  to undefined behavior". Guard: `chk_div_overflow` (`fir_lower.ft:2995`), which no build mode
   removes. Evidence: `min % -1` for an `i32` and `-128 / -1` for an `i8` give `runtime error:
   division overflow`, exit 134, in both modes. State: guarded. Method: probed.
 - **E25. `shl`, `lshr`, `ashr` by a count below 0 or not below the width.** Sites:
   `fir_llvm.ft:828`, `fir_llvm.ft:831`, `fir_llvm.ft:833`. Precondition: for a count "equal to or
   larger than the number of bits in op1, this instruction returns a poison value". Guard: the
-  checked mode keeps `chk_shift` (`fir_lower.ft:3199`). The release mode removes it and masks the
-  count with the width minus 1 (`write_mask`, `fir_passes.ft:123`; D11.1). Evidence: `one << 32` for
+  checked mode keeps `chk_shift` (`fir_lower.ft:3017`). The release mode removes it and masks the
+  count with the width minus 1 (`write_mask`, `fir_passes.ft:146`; D11.1). Evidence: `one << 32` for
   a `u32` gives `runtime error: shift count 32 out of range for u32`, exit 134, in the checked mode.
   In the release mode `one << 32`, `one << 33` and `4096 >> 40` print `1 2 16`. A count of -1 gives
   the error in the checked mode and `-2147483648` in the release mode. State: guarded. Method:
   probed.
 - **E26. `add`, `sub`, `mul`: integer overflow.** Sites: `fir_llvm.ft:806`, `fir_llvm.ft:808`,
-  `fir_llvm.ft:810`, and the `sub` of a span length (`fir_llvm.ft:1236`, `fir_llvm.ft:1249`).
+  `fir_llvm.ft:810`, and the `sub` of a span length (`fir_llvm.ft:1238`, `fir_llvm.ft:1251`).
   Precondition: none, because the emitter writes no `nsw` and no `nuw`: the result wraps. The
-  checked mode calls the overflow intrinsic and keeps `chk_overflow` (`fir_lower.ft:3149`), so an
+  checked mode calls the overflow intrinsic and keeps `chk_overflow` (`fir_lower.ft:2967`), so an
   overflow of `+`, `-`, `*`, unary `-`, `++` and `--` traps. The release mode removes the check and
   the result wraps (D11.1). `regrow_value` writes 2 more plain `mul` in both modes, the bytes of the
   old elements and of the new storage (`fir_llvm.ft:1026`, `fir_llvm.ft:1027`). They take no check:
@@ -2724,7 +2728,7 @@ fn main() i32 {
   `inrange`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`, `reassoc` and `fast`. State: no
   undefined state. Method: probed.
 - **E28. A float to an integer.** Sites: `llvm.fptosi.sat` and `llvm.fptoui.sat`: the name
-  (`gen.ft:1796`, `gen.ft:1798`), the call (`fir_llvm.ft:1986`) and the declaration
+  (`gen.ft:1796`, `gen.ft:1798`), the call (`fir_llvm.ft:1991`) and the declaration
   (`gen_data.ft:575`). A plain `fptosi` or `fptoui` is poison when "the value cannot fit"; the
   emitter writes 0 of them and the test `ir-flags` holds 0. The saturating intrinsic has no
   precondition (D3.14). Evidence: `cast(1e300, i32)`, `cast(nan, i32)`, `cast(inf, u8)` and
@@ -2732,8 +2736,8 @@ fn main() i32 {
   state. Method: probed.
 - **E29. The float instructions and the integer to float conversions.** Sites: `fadd`, `fsub`,
   `fmul`, `fdiv` (`fir_llvm.ft:835`, `fir_llvm.ft:837`, `fir_llvm.ft:839`, `fir_llvm.ft:841`),
-  `fneg` (`fir_llvm.ft:1155`), `fcmp` (`gen.ft:966`), `fptrunc`, `fpext` (`fir_llvm.ft:1965`,
-  `fir_llvm.ft:1967`), `sitofp`, `uitofp` (`fir_llvm.ft:1971`, `fir_llvm.ft:1973`). Precondition: no
+  `fneg` (`fir_llvm.ft:1157`), `fcmp` (`gen.ft:966`), `fptrunc`, `fpext` (`fir_llvm.ft:1967`,
+  `fir_llvm.ft:1969`), `sitofp`, `uitofp` (`fir_llvm.ft:1973`, `fir_llvm.ft:1975`). Precondition: no
   operand is undefined: `fdiv` by 0 gives an infinity or a NaN, and `sitofp` rounds. Each
   instruction assumes the default floating-point environment: "Running LLVM code in an environment
   where these assumptions are not met can lead to undefined behavior." Guard: fort has no construct
@@ -2742,20 +2746,20 @@ fn main() i32 {
   prints `inf`, `cast(18446744073709551615, f32)` prints `1.8446744e+19`, and the product of the
   smallest normal `f64` and 0.5 is above 0. State: guarded. Method: read.
 - **E30. A pointer comparison, and a pointer to an integer.** Sites: `icmp`, `gen.ft:950`, and
-  `ptrtoint`, `fir_llvm.ft:1928`. Precondition: none: `icmp` compares the two addresses, and
+  `ptrtoint`, `fir_llvm.ft:1930`. Precondition: none: `icmp` compares the two addresses, and
   `ptrtoint` gives the address. fort has `==` and `!=` on pointers only: `a < f` for two `i32*` is
   the error `'<' takes ordered operands, not i32*` (`check.ft:2333`). D10.7 ("The number of an
   address") fixes no number: one storage has one number in one run, and two runs can give different
   numbers. Two literals of one text gave one address in both modes. State: no undefined state.
   Method: probed.
-- **E31. An integer to a pointer.** Sites: `inttoptr` in `cast_value`, `fir_llvm.ft:1925`.
+- **E31. An integer to a pointer.** Sites: `inttoptr` in `cast_value`, `fir_llvm.ft:1927`.
   Precondition: none at the instruction; an access through the result needs an address inside a live
   object. Guard: no fort source reaches the site, because the checker refuses each cast of an
   integer to a pointer (`check.ft:4192`; D3.14). Evidence: `cast(bits, i32*)` for a `u64 bits` is
   the error `a cast never makes a pointer from an integer`, and the test `ir-flags` holds 0
   `inttoptr`. State: guarded. Method: probed.
 - **E32. A pointer cast.** Sites: no instruction: a pointer is `ptr`, and `cast_value` returns its
-  operand (`fir_llvm.ft:1913`). Precondition: none at the cast. The access after it has the
+  operand (`fir_llvm.ft:1924`). Precondition: none at the cast. The access after it has the
   preconditions of E01, E04, E08, E09 and E14. Guard: D3.14: a cast never makes the pointee larger
   or more aligned (`check.ft:4154`), never gives a type to a `void*` (`check.ft:4201`), never adds
   `mut` (`check.ft:4217`) or `own` (`check.ft:4227`), and keeps each pointer place (E14). Evidence:
@@ -2764,21 +2768,21 @@ fn main() i32 {
   that overlap in part, whose copy has a defined result (E41), and a view of the padding, which
   holds 0 (E11). State: guarded. Method: probed.
 - **E33. `unreachable` after the call of a failure entry.** Sites: `fail_block`, `gen.ft:1734`, and
-  `fail_call`, `fir_llvm.ft:1619`. Precondition: `unreachable` "has no defined semantics", so
-  control must not reach it. Why control does not: the line before it is a call of one of the 10
+  `fail_call`, `fir_llvm.ft:1621`. Precondition: `unreachable` "has no defined semantics", so
+  control must not reach it. Why control does not: the line before it is a call of one of the 11
   failure entries of `std.rt` (`fail_overflow`, `fail_shift`, `fail_div_zero`, `fail_div_overflow`,
-  `fail_bounds`, `fail_span`, `fail_alloc_count`, `fail_enum`, `assert_fail`, `panic`). Each one is
-  `noreturn` (E36) and ends in `abort()` (`std/rt.ft:830`). Evidence: the test `ir-flags` holds this
-  form for each such `unreachable`. State: guarded. Method: probed.
-- **E34. `unreachable` after `llvm.trap`.** Sites: `fir_llvm.ft:1734`. Why control does not reach
+  `fail_bounds`, `fail_span`, `fail_null`, `fail_alloc_count`, `fail_enum`, `assert_fail`, `panic`).
+  Each is `noreturn` (E36) and ends in `abort()` (`std/rt.ft:830`). Evidence: the test `ir-flags`
+  holds this form for each such `unreachable`. State: guarded. Method: probed.
+- **E34. `unreachable` after `llvm.trap`.** Sites: `fir_llvm.ft:1736`. Why control does not reach
   it: `llvm.trap` ends the program. The lowering writes the pair after each call of a `noreturn`
-  function (`fir_lower.ft:2552`) and at the end of a `noreturn` function (`fir_lower.ft:597`).
+  function (`fir_lower.ft:2369`) and at the end of a `noreturn` function (`fir_lower.ft:385`).
   Evidence: a mutant that removes the call of `llvm.trap` turns the test `ir-flags` red. State:
   guarded. Method: mutation-measured.
-- **E35. `unreachable` alone.** Sites: `fir_llvm.ft:1736`, from the end of a function that returns a
-  value (`lower_end`, `fir_lower.ft:601`). Why control does not reach it: the checker refuses a body
+- **E35. `unreachable` alone.** Sites: `fir_llvm.ft:1738`, from the end of a function that returns a
+  value (`lower_end`, `fir_lower.ft:389`). Why control does not reach it: the checker refuses a body
   whose end a path reaches (`missing return`, `check_stmt.ft:908`), and the verifier refuses a
-  function in which a path from `bb0` reaches it (V9, `fir_verify.ft:111`). Evidence: `fn value(bool
+  function in which a path from `bb0` reaches it (V9, `fir_verify.ft:112`). Evidence: `fn value(bool
   c) i32 { if (c) { return 1; } }` is the error `missing return`. The test `ir-flags` walks the
   blocks of each function and holds that no path from `entry` reaches such a block. State: guarded.
   Method: probed.
@@ -2787,7 +2791,7 @@ fn main() i32 {
   Precondition: "This produces undefined behavior at runtime if the function ever does dynamically
   return." Guard: the checker refuses a `noreturn` body that reaches its end (`check_stmt.ft:905`);
   the lowering ends such a function with `llvm.trap` (E34); the verifier holds the trap after each
-  `noreturn` call (V8, `fir_verify.ft:110`). A `noreturn` `extern` is a trusted declaration (E20).
+  `noreturn` call (V8, `fir_verify.ft:111`). A `noreturn` `extern` is a trusted declaration (E20).
   Evidence: `fn stop() noreturn { }` is the error `a noreturn function must end in a terminating
   statement`. State: guarded. Method: probed.
 - **E37. `undef`, `poison`, `phi`, `select`, `freeze`; a branch on an undefined value.** Sites: 0 of
@@ -2823,8 +2827,8 @@ fn main() i32 {
   intrinsic that copies an aggregate. It is `llvm.memmove`, and the emitter has 1 text of its name,
   `COPY_INTRINSIC` (`gen.ft:28`). 2 sites write that name: 1 call, in `gen_memmove` (`gen.ft:1150`),
   and 1 declaration (`gen_data.ft:559`). `gen_memmove` has 1 caller, `copy_to` (`fir_llvm.ft:554`),
-  and `copy_to` has 4 callers (`fir_llvm.ft:676`, `fir_llvm.ft:692`, `fir_llvm.ft:1128` and
-  `fir_llvm.ft:1403`). `llvm.memcpy` has 0 sites:
+  and `copy_to` has 4 callers (`fir_llvm.ft:676`, `fir_llvm.ft:692`, `fir_llvm.ft:1130` and
+  `fir_llvm.ft:1405`). `llvm.memcpy` has 0 sites:
   `grep -n 'llvm\.memcpy' src/fort/*.ft` gives 2 lines, and both are comment lines (`gen.ft:26`,
   `gen.ft:27`). Precondition: none for an overlap: `llvm.memmove` "allows the two memory locations
   to overlap", and its declaration has no `noalias` (`gen_data.ft:560`). For `llvm.memcpy` the
@@ -2843,8 +2847,8 @@ fn main() i32 {
   Sites: the copy intrinsic of E41, `gen.ft:1151`, and `gen.ft:1168`. `memset_at` writes each
   `llvm.memset` of the translator. It has 7 call sites: `place_zero` and `live_zero`
   (`fir_llvm.ft:526`, `fir_llvm.ft:540`), `hold` (`fir_llvm.ft:678`), `write_held`
-  (`fir_llvm.ft:688`), `regrow_value` (`fir_llvm.ft:1041`), `aggregate_into` (`fir_llvm.ft:1216`)
-  and `rvalue_into` (`fir_llvm.ft:1404`).
+  (`fir_llvm.ft:688`), `regrow_value` (`fir_llvm.ft:1041`), `aggregate_into` (`fir_llvm.ft:1218`)
+  and `rvalue_into` (`fir_llvm.ft:1406`).
   Precondition: both pointers are valid for the length, and the length is a defined value. Guard:
   the length is the literal `type_sizeof` of the type of the place (`types.ft:1316`), the alignment
   is E08, and the last argument is the literal `false`. The pointers are the places of E01, E02 and
@@ -2895,8 +2899,8 @@ fn main() i32 {
   defines breaks the link and not the run. State: no undefined state. Method: read.
 - **E48. A `call` of a runtime entry: the signature of the call and of `std/rt.ft`.** Sites:
   `gen_call_rt` (`gen.ft:1701`) and `gen_call_rt_value` (`gen.ft:1711`), from 10 call sites: the
-  allocation (`fir_llvm.ft:956`), the release (`fir_llvm.ft:1452`), the failure entry of a check
-  (`fir_llvm.ft:1618`), the fail block (`gen.ft:1742`), the 3 calls of `regrow` (`fir_llvm.ft:1024`,
+  allocation (`fir_llvm.ft:956`), the release (`fir_llvm.ft:1454`), the failure entry of a check
+  (`fir_llvm.ft:1620`), the fail block (`gen.ft:1742`), the 3 calls of `regrow` (`fir_llvm.ft:1024`,
   `fir_llvm.ft:1034`, `fir_llvm.ft:1039`) and the 3 calls of the emitted `main` (`gen.ft:1628`,
   `gen.ft:1632`, `gen.ft:1644`). Precondition: as E18. `signature_of` does not write these calls.
   The call takes its name and its result type from a row of the table of `runtime_sig.ft`
@@ -2920,8 +2924,8 @@ fn main() i32 {
   (`rt_name_noreturn`, `runtime_sig.ft:301`). The emitter writes `unreachable` after each call of a
   check entry, and the test holds that each row with `noreturn` names a `noreturn` definition. The
   test reads the texts of the tree and not the `std` of a build: a build with `--std-dir` is outside
-  the guarantee (B03). Rule V7 of the verifier (`runtime_holds`, `fir_verify.ft:193`; `entry_fits`,
-  `fir_verify.ft:212`; called at `gen_fir.ft:139`) also reads, at each compile, the declaration in
+  the guarantee (B03). Rule V7 of the verifier (`runtime_holds`, `fir_verify.ft:192`; `entry_fits`,
+  `fir_verify.ft:212`; called at `fir/analysis.ft:103`) also reads the declaration in
   `std/rt.ft` of the entry of each `check` and `fail` that the build mode keeps, and compares the
   count of its parameters and the type of each reported operand. Evidence: the test compares 18
   entries. Each of the 8 rows of `tools/mutations/runtime_table.json` changes one part of one
@@ -3030,7 +3034,7 @@ relies on.
   2.16, H01). E10 and E08 rely on this. `std/rt.ft` calls no allocator of C. Guard: `alloc` tests
   the product of the element size and the count for overflow and reports `out of memory` for null
   (D10.9 rule 5). The compiler tests a count below 0 before the call (`chk_alloc_count`,
-  `fir_lower.ft:2213`). `regrow` makes its own tests of the count before it calls `alloc`. Evidence:
+  `fir_lower.ft:2025`). `regrow` makes its own tests of the count before it calls `alloc`. Evidence:
   the run tests `test/lang/run/stdlib/186` to `195` and `run/errors/054` and `064` to `067`. State:
   guarded. Method: probed.
 - **R11. The release: `heap.drop` in `release` and `free`, which replaced `libc.free`.** Sites:
