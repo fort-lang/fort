@@ -1571,9 +1571,10 @@ came here.
   of two indices. A switch or a retained check can narrow the interval on its edge.
   Widen only on a depth-first back edge. An acyclic join can receive more than two
   updates, as in `many_paths` in `test/fort/fir/bounds_test.ft`.
-  Save the refined interval before discarding a copy relation. At a missing row,
-  column or control pair, a later edge can hide a contradiction. Suppress failure
-  reports on those paths. A guard still needs a proof of safety before removal.
+  Save the refined interval before discarding a copy relation. Remove a guard only
+  from the facts common to all incoming paths. A failure also needs a path from
+  entry. In `fir.bounds.witness`, keep independent parameter ranges for one path
+  at a time. Never join them. A widened bound cannot establish a loop exit.
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
