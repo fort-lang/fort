@@ -13,6 +13,7 @@ import fort.fir.bounds;
 import fort.fir_lower;
 import fort.fir_verify;
 import lower_env;
+import std.str;
 import std.strbuf;
 
 // Read the guards in block order. Upper case means the proof removes the guard.
@@ -51,26 +52,31 @@ fn check(lower_env.env mut* e, string name, string want, u64 errors) void {
     }
 }
 
+fn parameters(strbuf.str_buf mut* text, u64 rows, u64 columns) void {
+    strbuf.append(text, "fn probe(");
+    for (u64 mut i = 1; i <= columns; i++) {
+        strbuf.append(text, "i32@ a");
+        strbuf.append_u64(text, i);
+        strbuf.append(text, ", ");
+    }
+    for (u64 mut i = 1; i <= rows; i++) {
+        if (i != 1) {
+            strbuf.append(text, ", ");
+        }
+        strbuf.append(text, "u64 k");
+        strbuf.append_u64(text, i);
+    }
+    strbuf.append(text, ") i32 {\n");
+}
+
 // Fill both dimensions with parameters. Test the last cell in both directions.
 // Also read the first cell after an excess variable to detect slot reuse.
 fn capacity(lower_env.env mut* e, u64 rows, u64 columns, u64 index, u64 length, bool inside,
             string want, u64 errors) void {
     strbuf.str_buf mut text = strbuf.create();
     defer del(text.data);
-    strbuf.append(&text, "fn probe(");
-    for (u64 mut i = 1; i <= columns; i++) {
-        strbuf.append(&text, "i32@ a");
-        strbuf.append_u64(&text, i);
-        strbuf.append(&text, ", ");
-    }
-    for (u64 mut i = 1; i <= rows; i++) {
-        if (i != 1) {
-            strbuf.append(&text, ", ");
-        }
-        strbuf.append(&text, "u64 k");
-        strbuf.append_u64(&text, i);
-    }
-    strbuf.append(&text, ") i32 {\n    if (k");
+    parameters(&text, rows, columns);
+    strbuf.append(&text, "    if (k");
     strbuf.append_u64(&text, index);
     strbuf.append(&text, inside ? " < a" : " >= a");
     strbuf.append_u64(&text, length);
@@ -82,6 +88,67 @@ fn capacity(lower_env.env mut* e, u64 rows, u64 columns, u64 index, u64 length, 
     string[1] lines = {strbuf.view(&text)};
     lower_env.check_lines(e, lines[..], true);
     check(e, "probe", want, errors);
+}
+
+// Fill the requested number of control pairs without constraining k63 or k64.
+fn excess(lower_env.env mut* e, u64 rows, u64 pairs, string body, string want, u64 errors) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    parameters(&text, rows, 17);
+    for (u64 mut i = 0; i < pairs; i++) {
+        strbuf.append(&text, "    assert(k");
+        strbuf.append_u64(&text, 1 + i / 8);
+        strbuf.append(&text, " != k");
+        strbuf.append_u64(&text, 9 + i % 8);
+        strbuf.append(&text, ");\n");
+    }
+    strbuf.append(&text, body);
+    strbuf.append(&text, "\n    return 0;\n}");
+    string[1] lines = {strbuf.view(&text)};
+    lower_env.check_lines(e, lines[..], true);
+    check(e, "probe", want, errors);
+}
+
+fn excess_controls(lower_env.env mut* e) void {
+    string index = "if (k65 < a1.len) { if (k65 >= a1.len) { return a1[a1.len]; } }";
+    string header = "if (k1 < a17.len) { if (k1 >= a17.len) { return a1[a1.len]; } }";
+    string both = "if (k65 < a17.len) { if (k65 >= a17.len) { return a1[a1.len]; } }";
+    string span = "if (k65 < a1.len) { if (k65 >= a1.len) { i32@ x = a1[2..1]; } }";
+    string opposite = "if (a17.len > k64) { if (k64 >= a17.len) { return a16[a16.len]; } }";
+    string relation = "if (k63 < k64) { if (k63 >= k64) { return a1[a1.len]; } }";
+    string last = "if (k63 < k64) { if (k63 <= k64) { return a1[a1.len]; } }";
+    string known = "if (k64 >= a16.len) { return a16[k64]; }";
+    string safe = "if (k64 < a16.len) { return a16[k64]; }";
+    string other = "if (k65 < a1.len) { if (k64 < a16.len) { return a16[k64]; } }";
+    string kept = "if (k65 < a1.len) { return a16[k64]; }";
+    string checked = "i32 x = a1[k65]; if (k65 >= a1.len) { return a1[a1.len]; }";
+    string asserted = "assert(k65 < a1.len); if (k65 >= a1.len) { return a1[a1.len]; }";
+    string arm = "switch (k65) { case 0: if (k65 != 0) { return a1[a1.len]; } }";
+    string fallback = "switch (k65) { case 0: return 0; } if (k65 == 0) { return a1[a1.len]; }";
+    string loop = "for (u64 mut i = 0; i <= a1.len; i++) { i32 x = a1[i]; }";
+    string own dead_loop = str.concat("assert(k1 < a17.len); assert(k1 >= a17.len);", loop);
+    defer del(dead_loop);
+    string own sibling = str.concat(known, index);
+    defer del(sibling);
+    excess(e, 65, 0, index, "b", 0);
+    excess(e, 65, 0, header, "b", 0);
+    excess(e, 65, 0, both, "b", 0);
+    excess(e, 65, 0, span, "s", 0);
+    excess(e, 65, 0, opposite, "b", 0);
+    excess(e, 65, 63, relation, "b", 0);
+    excess(e, 65, 64, relation, "b", 0);
+    excess(e, 65, 63, last, "b", 1);
+    excess(e, 65, 64, known, "b", 1);
+    excess(e, 65, 64, safe, "B", 0);
+    excess(e, 65, 0, other, "B", 0);
+    excess(e, 65, 0, kept, "b", 0);
+    excess(e, 65, 0, checked, "bb", 0);
+    excess(e, 65, 0, asserted, "b", 0);
+    excess(e, 65, 0, arm, "b", 0);
+    excess(e, 65, 0, fallback, "b", 0);
+    excess(e, 1, 0, loop, "b", 1);
+    excess(e, 1, 0, dead_loop, "b", 0);
+    excess(e, 65, 0, sibling, "bb", 1);
 }
 
 fn raw(lower_env.env mut* e, string body, u64 errors) void {
@@ -111,6 +178,7 @@ fn limits(lower_env.env mut* e) void {
     capacity(e, 65, 17, 1, 1, false, "b", 1);
     capacity(e, 65, 17, 64, 16, true, "B", 0);
     capacity(e, 65, 17, 64, 16, false, "b", 1);
+    excess_controls(e);
     raw(e, "    return cast(p[0..0], string);", 0);
     raw(e, "    return cast(p[0..1], string);", 0);
     raw(e, "    return cast(p[3..2], string);", 1);
