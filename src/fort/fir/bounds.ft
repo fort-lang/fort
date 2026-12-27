@@ -56,6 +56,7 @@ struct pair {
 
 struct input {
     bool reachable;
+    bool uncertain;
     u32 visits;
     u64 finish;
     u64 incoming;
@@ -86,6 +87,7 @@ struct state {
     input mut@ blocks;
     u64 epoch;
     bool reachable;
+    bool uncertain;
 }
 
 fn is_header(types.node* t) bool {
@@ -371,11 +373,14 @@ fn write(state mut* s, u32 id, value x, test guard) void {
 }
 
 fn narrow(state mut* s, u64 at, iv.range x) void {
-    if (at != 0) {
-        s->facts[at] = iv.intersect(s->facts[at], x);
-        if (iv.is_empty(s->facts[at])) {
-            s->reachable = false;
-        }
+    if (at == 0) {
+        // A missing row, column or pair can hide a contradiction on a later edge.
+        s->uncertain = true;
+        return;
+    }
+    s->facts[at] = iv.intersect(s->facts[at], x);
+    if (iv.is_empty(s->facts[at])) {
+        s->reachable = false;
     }
 }
 
@@ -577,7 +582,7 @@ fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
     }
     fir.rvalue r = a->value;
     u64 mut errors = 0;
-    if (r.kind == fir.rvalue_kind.rv_slice_ptr) {
+    if (r.kind == fir.rvalue_kind.rv_slice_ptr && !s->uncertain) {
         value lo = operand(s, fir.rvalue_operand(s->f, r, 1));
         value hi = operand(s, fir.rvalue_operand(s->f, r, 2));
         if (iv.is_point(lo.span) && iv.is_point(hi.span) && iv.less(hi.span.lo, lo.span.lo)) {
@@ -626,13 +631,27 @@ fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
     return errors;
 }
 
+// A temporary need not occupy a row if its predicate supplies the constraint.
+fn require_flag(state mut* s, value flag, bool yes, bool derived) void {
+    iv.range wanted = point(yes ? 1 : 0).span;
+    if (iv.is_empty(iv.intersect(flag.span, wanted))) {
+        s->reachable = false;
+    } else if (fresh(s, flag) && !iv.is_point(flag.span)) {
+        u64 slot = s->locals[cast(flag.base, u64)].slot;
+        if (slot != 0 || !derived) {
+            narrow(s, slot, wanted);
+        }
+    }
+}
+
 fn assume(state mut* s, fir.operand cond, bool yes) void {
-    value flag = operand(s, cond);
-    refine(s, comparison{fir.rvalue_kind.rv_eq, flag, point(yes ? 1 : 0)}, true);
     test guard = predicate(s, cond);
+    bool saved = guard.first.op != fir.rvalue_kind.rv_use;
+    bool original = fresh(s, guard.original);
+    require_flag(s, operand(s, cond), yes, saved || original);
     bool truth = yes != guard.inverted;
-    if (fresh(s, guard.original)) {
-        refine(s, comparison{fir.rvalue_kind.rv_eq, guard.original, point(truth ? 1 : 0)}, true);
+    if (original) {
+        require_flag(s, guard.original, truth, saved);
     }
     if (!truth || guard.second.op == fir.rvalue_kind.rv_use) {
         refine(s, guard.second, truth);
@@ -705,6 +724,7 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
 
 fn load(state mut* s, u32 b) void {
     u64 first = cast(b, u64) * s->facts.len;
+    s->uncertain = s->blocks[cast(b, u64)].uncertain;
     for (u64 mut i = 1; i <= s->slots; i++) {
         s->origins[i] = s->copies[cast(b, u64) * s->slots + i - 1];
     }
@@ -757,6 +777,10 @@ fn join(state mut* s, u32 from, u32 to) bool {
     input mut* dst = &s->blocks[cast(to, u64)];
     u64 first = cast(to, u64) * s->facts.len;
     bool mut changed = !dst->reachable;
+    if (s->uncertain && !dst->uncertain) {
+        dst->uncertain = true;
+        changed = true;
+    }
     bool widen = dst->visits >= 2 && dst->finish >= s->blocks[cast(from, u64)].finish;
     for (u64 mut i = 1; i <= s->slots; i++) {
         u64 at = cast(to, u64) * s->slots + i - 1;
@@ -807,6 +831,7 @@ fn solve(state mut* s) void {
         for (u32 mut k = 0; fir.term_targets(s->f, t, k, &target); k++) {
             if (k != 0) {
                 s->reachable = true;
+                s->uncertain = s->blocks[cast(b, u64)].uncertain;
                 for (u64 mut i = 1; i < saved.len; i++) {
                     s->facts[i] = saved[i];
                 }
@@ -953,7 +978,7 @@ fn trace(state mut* s, u32 head) u32 {
     load(s, head);
     walk(s, head, null);
     refine(s, comparison{fir.rvalue_kind.rv_eq, operand(s, x), operand(s, y)}, true);
-    if (!s->reachable) {
+    if (!s->reachable || s->uncertain) {
         return 0;
     }
     fir.arm selected = fir.term_arm(f, t, 0);
@@ -1029,7 +1054,7 @@ fn prove(fir.func mut* f, diag.sink mut* out) u64 {
             if (iv.is_point(flag.span)) {
                 if (iv.equal(flag.span.lo, iv.number{})) {
                     t->proved_safe = true;
-                } else {
+                } else if (!s.uncertain) {
                     report(out, t->loc, t->check == fir.check_kind.chk_bounds
                         ? "index out of range" : "span out of range");
                     errors += 1;
