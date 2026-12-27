@@ -185,6 +185,8 @@ fn raw_order(lower_env.env mut* e) void {
     raw(e, "    assert(!(p == null)); return cast(p[3..2], string);", "", 1);
     raw(e, "    if (p == null) { return \"\"; } return cast(p[3..2], string);", "", 1);
     raw(e, "    assert(p != null); assert(p == null); return cast(p[3..2], string);", "", 0);
+    raw(e, "    assert(p == null); return cast(p[3..2], string);", "", 0);
+    raw(e, "    if (null == p) { return cast(p[3..2], string); } return \"\";", "", 0);
     string arm = "assert(p != null); if (null == p) { return cast(p[3..2], string); } return \"\";";
     raw(e, arm, "", 0);
     raw(e, "    char* q = null; assert(q != null); return cast(p[3..2], string);", "", 0);
@@ -4579,6 +4581,508 @@ fn pointer_paths(lower_env.env mut* e) void {
     check(e, "pointer_both", "b", 1);
 }
 
+string[378] CHOICES = {
+    "struct cell {",
+    "    i32 number;",
+    "    i32[2] values;",
+    "}",
+    "fn choice_empty(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_nonnull(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_left(i32* p, i32* q, i32@ a) i32 {",
+    "    if (null == p) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inverted(i32* p, i32* q, i32@ a) i32 {",
+    "    if (!(p != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_mixed(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null && q == null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_other(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && q != null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_both(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && q == null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_reverse(i32* p, i32* q, i32@ a) i32 {",
+    "    if (null != q && null == p) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_repeat(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && null == p) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_alternate(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null || q == null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_mixed_not(i32* p, i32* q, i32@ a) i32 {",
+    "    if (!(p == null || q != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inner_or(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && (q == null || p != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inner_repeat(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null && (q == null || q == null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inner_dead(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && (p != null || p != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inner_and(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null || (q == null && p != null)) {",
+    "        return 0;",
+    "    }",
+    "    return a[a.len];",
+    "}",
+    "fn choice_disjunction(i32* p, i32* q, i32@ a) i32 {",
+    "    if ((p == null && q != null) || (q == null && p != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_opposite(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && p != null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_opposite_left(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null && null == p) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_opposite_not(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && !(p == null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_neither(i32* p, i32* q, i32@ a) i32 {",
+    "    if (!(p == null || p != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_conflict(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null && q == null && p == null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_alias_conflict(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null && p == q && q != null) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_impossible_or(i32* p, i32* q, i32@ a) i32 {",
+    "    if ((p == null && p != null) || (q == null && q != null)) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_default(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p != null) {",
+    "        return 0;",
+    "    }",
+    "    return a[a.len];",
+    "}",
+    "fn choice_assert_empty(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_assert_mixed(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    assert(q != null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_assert_never(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    assert(q != null);",
+    "    assert(null != p);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_reuse(i32* p, i32* q, i32@ a) i32 {",
+    "    bool empty = p == null;",
+    "    assert(q != null);",
+    "    assert(empty);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_reuse_twice(i32* p, i32* q, i32@ a) i32 {",
+    "    bool empty = p == null;",
+    "    assert(q != null);",
+    "    assert(empty);",
+    "    assert(!empty);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_repeated_input(i32* p, i32* q, i32@ a) i32 {",
+    "    bool empty = p == null;",
+    "    assert(p != null);",
+    "    assert(empty);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_complement(i32* p, i32* q, i32@ a) i32 {",
+    "    bool present = p != null;",
+    "    assert(q == null);",
+    "    assert(!present);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_opposite_saved(i32* p, i32* q, i32@ a) i32 {",
+    "    bool present = p != null;",
+    "    assert(null == p);",
+    "    assert(present);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_written(i32* mut p, i32* q, i32@ a) i32 {",
+    "    p = q;",
+    "    assert(q != null);",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_exposed(i32* p, i32* q, i32@ a) i32 {",
+    "    i32** ref = &p;",
+    "    assert(p == null);",
+    "    assert(*ref != null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_copied(i32* p, i32* q, i32@ a) i32 {",
+    "    i32* alias = p;",
+    "    assert(p == null);",
+    "    assert(alias != null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_unknown(i32* p, i32* q, i32@ a) i32 {",
+    "    i32* alias = null;",
+    "    assert(alias != null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_read_after(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    i32 value = *p;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_read_before(i32* p, i32* q, i32@ a) i32 {",
+    "    i32 value = *p;",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_read_present(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p != null);",
+    "    i32 value = *p;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_read_other(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    i32 value = *q;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_alias_read(i32* p, i32* q, i32@ a) i32 {",
+    "    i32* alias = p;",
+    "    assert(p == null);",
+    "    i32 value = *alias;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_write_after(i32 mut* p, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    *p = 1;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_write_before(i32 mut* p, i32@ a) i32 {",
+    "    *p = 1;",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_field_address(cell* p, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    i32* address = &p->number;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_field_slice(cell* p, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    i32@ sub = p->values[..];",
+    "    return a[a.len];",
+    "}",
+    "fn choice_field_read(cell* p, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    i32 value = p->number;",
+    "    return a[a.len];",
+    "}",
+    "fn choice_void_input(void* p, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_signed(i32* p, i32 i, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    assert(i >= 0);",
+    "    assert(i < 0);",
+    "    return a[a.len];",
+    "}",
+    "fn choice_nested(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null) {",
+    "        if (q != null) {",
+    "            return a[a.len];",
+    "        }",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_nested_other(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null) {",
+    "        if (q == null) {",
+    "            return a[a.len];",
+    "        }",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_nested_dead(i32* p, i32* q, i32@ a) i32 {",
+    "    if (p == null) {",
+    "        if (p != null) {",
+    "            return a[a.len];",
+    "        }",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_span(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    i32@ bad = a[5..3];",
+    "    return 0;",
+    "}",
+    "fn choice_span_safe(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(null == p);",
+    "    i32@ safe = a[..];",
+    "    return 0;",
+    "}",
+    "fn choice_span_unknown(i32* p, i32@ a, u64 hi) i32 {",
+    "    assert(null == p);",
+    "    i32@ part = a[..hi];",
+    "    return 0;",
+    "}",
+    "fn choice_safe(i32* p, i32@ a, u64 i) i32 {",
+    "    assert(null == p);",
+    "    assert(i < a.len);",
+    "    return a[i];",
+    "}",
+    "fn choice_dynamic(i32* p, i32@ a, u64 i) i32 {",
+    "    assert(null == p);",
+    "    return a[i];",
+    "}",
+    "fn choice_index_join(i32* p, i32* q, i32@ a) i32 {",
+    "    i32[1] data = {};",
+    "    u64 i = p == null ? 1 : 0;",
+    "    return data[i];",
+    "}",
+    "fn choice_index_hole(i32* p, i32* q, i32@ a) i32 {",
+    "    u64 x = p == null ? 0 : 1;",
+    "    if (p == null && x == 1) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_index_arm(i32* p, i32* q, i32@ a) i32 {",
+    "    u64 x = p == null ? 0 : 1;",
+    "    if (p != null && x == 1) {",
+    "        return a[a.len];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inclusive(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    for (u64 mut i = 0; i <= a.len; i++) {",
+    "        i32 item = a[i];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_inclusive_dead(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    for (u64 mut i = 0; i <= a.len; i++) {",
+    "        i32 value = *p;",
+    "        i32 item = a[i];",
+    "    }",
+    "    return 0;",
+    "}",
+    "fn choice_strict_dead(i32* p, i32* q, i32@ a) i32 {",
+    "    assert(p == null);",
+    "    u64 mut i = 0;",
+    "    while (i < 3) {",
+    "        i32 value = *p;",
+    "        i++;",
+    "    }",
+    "    return a[a.len];",
+    "}",
+    "fn choice_after_strict(i32* p, i32* q, i32@ a) i32 {",
+    "    u64 mut i = 0;",
+    "    while (i < 3) {",
+    "        i32 value = *p;",
+    "        i++;",
+    "    }",
+    "    assert(p == null);",
+    "    return a[a.len];",
+    "}",
+};
+
+fn pointer_choices(lower_env.env mut* e) void {
+    lower_env.check_lines(e, CHOICES[..], true);
+    check(e, "choice_empty", "b", 1);
+    check(e, "choice_nonnull", "b", 1);
+    check(e, "choice_left", "b", 1);
+    check(e, "choice_inverted", "b", 1);
+    check(e, "choice_mixed", "b", 1);
+    check(e, "choice_other", "b", 1);
+    check(e, "choice_both", "b", 1);
+    check(e, "choice_reverse", "b", 1);
+    check(e, "choice_repeat", "b", 1);
+    check(e, "choice_alternate", "b", 1);
+    check(e, "choice_mixed_not", "b", 1);
+    check(e, "choice_inner_or", "b", 1);
+    check(e, "choice_inner_repeat", "b", 1);
+    check(e, "choice_inner_dead", "b", 0);
+    check(e, "choice_inner_and", "b", 1);
+    check(e, "choice_disjunction", "b", 1);
+    check(e, "choice_opposite", "b", 0);
+    check(e, "choice_opposite_left", "b", 0);
+    check(e, "choice_opposite_not", "b", 0);
+    check(e, "choice_neither", "b", 0);
+    check(e, "choice_conflict", "b", 0);
+    check(e, "choice_alias_conflict", "b", 0);
+    check(e, "choice_impossible_or", "b", 0);
+    check(e, "choice_default", "b", 1);
+    check(e, "choice_assert_empty", "b", 1);
+    check(e, "choice_assert_mixed", "b", 1);
+    check(e, "choice_assert_never", "b", 0);
+    check(e, "choice_reuse", "b", 1);
+    check(e, "choice_reuse_twice", "b", 0);
+    check(e, "choice_repeated_input", "b", 0);
+    check(e, "choice_complement", "b", 1);
+    check(e, "choice_opposite_saved", "b", 0);
+    check(e, "choice_written", "b", 0);
+    check(e, "choice_exposed", "b", 0);
+    check(e, "choice_copied", "b", 0);
+    check(e, "choice_unknown", "b", 0);
+    check(e, "choice_read_after", "b", 0);
+    check(e, "choice_read_before", "b", 0);
+    check(e, "choice_read_present", "b", 1);
+    check(e, "choice_read_other", "b", 1);
+    check(e, "choice_alias_read", "b", 0);
+    check(e, "choice_write_after", "b", 0);
+    check(e, "choice_write_before", "b", 0);
+    check(e, "choice_field_address", "b", 0);
+    check(e, "choice_field_slice", "Sb", 0);
+    check(e, "choice_field_read", "b", 0);
+    check(e, "choice_void_input", "b", 1);
+    check(e, "choice_signed", "b", 0);
+    check(e, "choice_nested", "b", 1);
+    check(e, "choice_nested_other", "b", 1);
+    check(e, "choice_nested_dead", "b", 0);
+    check(e, "choice_span", "s", 1);
+    check(e, "choice_span_safe", "S", 0);
+    check(e, "choice_span_unknown", "s", 0);
+    check(e, "choice_safe", "B", 0);
+    check(e, "choice_dynamic", "b", 0);
+    check(e, "choice_index_join", "b", 0);
+    check(e, "choice_index_hole", "b", 0);
+    check(e, "choice_index_arm", "b", 1);
+    check(e, "choice_inclusive", "b", 1);
+    check(e, "choice_inclusive_dead", "b", 0);
+    check(e, "choice_strict_dead", "b", 0);
+    check(e, "choice_after_strict", "b", 0);
+}
+
+// Use all 128 parameters for pointers or fill the two original tables
+// after 48 pointer parameters. Neither table may lose a slot.
+fn pointer_capacity(lower_env.env mut* e, bool mixed, string body, string want, u64 errors) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "fn probe(");
+    u64 count = mixed ? 48 : 128;
+    for (u64 mut i = 1; i <= count; i++) {
+        if (i != 1) {
+            strbuf.append(&text, ", ");
+        }
+        strbuf.append(&text, "i32* p");
+        strbuf.append_u64(&text, i);
+    }
+    for (u64 mut j = 1; mixed && j <= 16; j++) {
+        strbuf.append(&text, ", i32@ a");
+        strbuf.append_u64(&text, j);
+    }
+    for (u64 mut k = 1; mixed && k <= 64; k++) {
+        strbuf.append(&text, ", u64 k");
+        strbuf.append_u64(&text, k);
+    }
+    strbuf.append(&text, ") i32 {\n    ");
+    if (!mixed) {
+        strbuf.append(&text, "i32[1] a = {}; u64 i = 1;\n    ");
+    }
+    strbuf.append(&text, body);
+    strbuf.append(&text, "\n}");
+    string[1] lines = {strbuf.view(&text)};
+    lower_env.check_lines(e, lines[..], true);
+    check(e, "probe", want, errors);
+}
+
+fn pointer_limits(lower_env.env mut* e) void {
+    string first = "assert(p1 == null); return a[i];";
+    string last = "assert(p128 == null); return a[i];";
+    string boundary = "assert(p64 == null); assert(p65 != null); return a[i];";
+    string low = "assert(p1 != null); assert(p65 == null); return a[i];";
+    string high = "assert(p64 == null); assert(p128 != null); return a[i];";
+    string repeat = "assert(p128 != null); assert(p128 == null); return a[i];";
+    string highest = "assert(p48 == null); assert(k64 >= a16.len); return a16[k64];";
+    string safe = "assert(p48 == null); assert(k64 < a16.len); return a16[k64];";
+    string dynamic = "assert(p48 == null); return a16[k64];";
+    pointer_capacity(e, false, first, "b", 1);
+    pointer_capacity(e, false, last, "b", 1);
+    pointer_capacity(e, false, boundary, "b", 1);
+    pointer_capacity(e, false, low, "b", 1);
+    pointer_capacity(e, false, high, "b", 1);
+    pointer_capacity(e, false, repeat, "b", 0);
+    pointer_capacity(e, true, highest, "b", 1);
+    pointer_capacity(e, true, safe, "B", 0);
+    pointer_capacity(e, true, dynamic, "b", 0);
+}
+
 fn main() i32 {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -4591,6 +5095,7 @@ fn main() i32 {
     conditions(e);
     joins(e);
     pointer_paths(e);
+    pointer_choices(e);
     println("paths ok");
     spans(e);
     println("spans ok");
@@ -4599,6 +5104,7 @@ fn main() i32 {
     storage(e);
     println("storage ok");
     limits(e);
+    pointer_limits(e);
     chain(e, 4);
     chain(e, 8);
     chain(e, 16);

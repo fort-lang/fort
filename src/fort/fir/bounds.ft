@@ -30,12 +30,14 @@ struct test {
     comparison second;
     bool inverted;
     value original;
+    u64 pointer;
 }
 
 struct local {
     bool header;
     bool exposed;
     bool written;
+    u64 pointer;
     prim.prim_kind kind;
     u64 row;
     u64 column;
@@ -56,9 +58,24 @@ struct pair {
     u64 slot;
 }
 
+// Two words cover the 128 parameters of check.MAX_MEMBERS. A bit in
+// neither mask permits both choices. The masks belong to one path.
+struct pointers {
+    u64[2] empty;
+    u64[2] present;
+}
+
+struct branch_use {
+    u64 slot;
+    u32 yes;
+    u32 no;
+}
+
 struct input {
     bool reachable;
     u32 witness;
+    pointers selected;
+    branch_use branch;
     u32 visits;
     u64 finish;
     u64 incoming;
@@ -86,6 +103,7 @@ struct condition {
     u32 left;
     u32 right;
     iv.number constant;
+    u64 pointer;
 }
 
 struct binding {
@@ -114,7 +132,8 @@ struct state {
     u64 epoch;
     bool reachable;
     bool reportable;
-    bool choose_nonnull;
+    bool sampling;
+    pointers selected;
     sample[INDICES + LENGTHS + 1] choices;
 }
 
@@ -304,6 +323,9 @@ fn current_test(state* s, u32 id) test {
         return v->predicate;
     }
     condition c = s->origins[v->slot].guard;
+    if (c.pointer != 0) {
+        return test{.pointer = c.pointer, .inverted = c.inverted};
+    }
     if (c.op == fir.rvalue_kind.rv_use
         || (c.left != 0 && s->locals[cast(c.left, u64)].epoch == s->epoch)
         || (c.right != 0 && s->locals[cast(c.right, u64)].epoch == s->epoch)) {
@@ -321,6 +343,9 @@ fn predicate(state* s, fir.operand a) test {
 
 fn remembered(state* s, u32 id) condition {
     test guard = current_test(s, id);
+    if (guard.pointer != 0) {
+        return condition{.pointer = guard.pointer, .inverted = guard.inverted};
+    }
     comparison mut c = guard.first;
     if (c.op == fir.rvalue_kind.rv_use && fresh(s, guard.original)) {
         c = comparison{fir.rvalue_kind.rv_eq, guard.original, point(1)};
@@ -347,7 +372,7 @@ fn remembered(state* s, u32 id) condition {
 }
 
 fn same_condition(condition a, condition b) bool {
-    return a.op == b.op && a.inverted == b.inverted && a.left == b.left
+    return a.op == b.op && a.pointer == b.pointer && a.inverted == b.inverted && a.left == b.left
         && a.right == b.right && iv.equal(a.constant, b.constant);
 }
 
@@ -595,17 +620,48 @@ fn either(state* s, test left, test right, value x, value y, test mut* guard) va
     return value{.span = iv.closed(iv.max(x.span.lo, y.span.lo), iv.max(x.span.hi, y.span.hi))};
 }
 
-// One nonnull choice must satisfy all tests of the same input on the path.
-fn tests_input(state* s, fir.operand p, fir.operand other) bool {
+// Assign one-based indices after the fixed point has seen the writes.
+// Pointer choices consume no integer rows or length columns.
+fn pointer_inputs(state mut* s) void {
+    u64 mut n = 0;
+    for (u64 mut k = 1; k < s->locals.len && n < 2 * fir_flow.WORD_BITS; k++) {
+        fir.local* decl = fir.local_at(s->f, cast(k, u32));
+        local mut* v = &s->locals[k];
+        if (decl->kind == fir.local_kind.lk_param && !v->exposed && !v->written
+            && (decl->ty->kind == types.type_kind.k_ptr
+                || decl->ty->kind == types.type_kind.k_voidptr)) {
+            n += 1;
+            v->pointer = n;
+        }
+    }
+    if (n != 0) {
+        for (u64 mut i = 0; i < s->ordered; i++) {
+            u32 b = s->order[i];
+            s->blocks[cast(b, u64)].branch = result_branch(s, b);
+        }
+    }
+}
+
+fn tested_pointer(state* s, fir.operand p, fir.operand other) u64 {
     if (p.kind != fir.operand_kind.ok_copy || other.kind != fir.operand_kind.ok_const
         || other.value.kind != fir.const_kind.ck_null) {
+        return 0;
+    }
+    return s->locals[cast(whole(p.place), u64)].pointer;
+}
+
+fn select_pointer(state mut* s, u64 index, bool present) bool {
+    if (index == 0) {
         return false;
     }
-    u32 id = whole(p.place);
-    local* v = &s->locals[cast(id, u64)];
-    fir.local* decl = fir.local_at(s->f, id);
-    return decl->kind == fir.local_kind.lk_param && decl->ty->kind == types.type_kind.k_ptr
-        && !v->exposed && !v->written;
+    u64 word = (index - 1) / fir_flow.WORD_BITS;
+    u64 bit = fir_flow.bit_mask(cast(index - 1, u32));
+    if (present) {
+        s->selected.present[word] |= bit;
+    } else {
+        s->selected.empty[word] |= bit;
+    }
+    return (s->selected.present[word] & s->selected.empty[word]) == 0;
 }
 
 fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) value {
@@ -674,10 +730,20 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
         }
     case fir.rvalue_kind.rv_lt, fir.rvalue_kind.rv_le, fir.rvalue_kind.rv_gt,
         fir.rvalue_kind.rv_ge, fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
-        if (s->choose_nonnull
-            && (r.kind == fir.rvalue_kind.rv_eq || r.kind == fir.rvalue_kind.rv_ne)
-            && (tests_input(s, a, b) || tests_input(s, b, a))) {
-            return point(r.kind == fir.rvalue_kind.rv_ne ? 1 : 0);
+        if (s->sampling && (r.kind == fir.rvalue_kind.rv_eq || r.kind == fir.rvalue_kind.rv_ne)) {
+            u64 index = a.kind == fir.operand_kind.ok_const ? tested_pointer(s, b, a)
+                                                          : tested_pointer(s, a, b);
+            if (index != 0) {
+                guard->pointer = index;
+                guard->inverted = r.kind == fir.rvalue_kind.rv_eq;
+                u64 word = (index - 1) / fir_flow.WORD_BITS;
+                u64 bit = fir_flow.bit_mask(cast(index - 1, u32));
+                if (((s->selected.present[word] | s->selected.empty[word]) & bit) != 0) {
+                    bool present = (s->selected.present[word] & bit) != 0;
+                    return point(present != guard->inverted ? 1 : 0);
+                }
+                return unknown(target);
+            }
         }
         types.node* t = fir.operand_type(s->f, a);
         if (types.type_is_scalar(t) && !types.type_is_float(t)) {
@@ -696,10 +762,55 @@ fn report(diag.sink mut* out, diag.loc at, string message) void {
     }
 }
 
+// D10.6 stops a null path at the access. A projection through a field,
+// another pointer or an unknown local has no independent input choice.
+fn through_place(state mut* s, fir.place p) bool {
+    for (u32 mut i = 0; i < p.proj_len; i++) {
+        if (fir.place_projection(s->f, p, i).kind == fir.proj_kind.pj_deref
+            && (i != 0 || p.base != fir.base_kind.bk_local
+                || !select_pointer(s, s->locals[cast(p.local, u64)].pointer, true))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn through_operand(state mut* s, fir.operand x) bool {
+    return x.kind == fir.operand_kind.ok_const || through_place(s, x.place);
+}
+
+fn through_statement(state mut* s, fir.statement* a) bool {
+    if (!through_place(s, a->place)) {
+        return false;
+    }
+    if (a->kind != fir.stmt_kind.st_assign) {
+        return true;
+    }
+    fir.rvalue r = a->value;
+    if ((r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice)
+        && !through_place(s, r.place)) {
+        return false;
+    }
+    for (u32 mut i = 0; i < r.ops_len; i++) {
+        fir.operand x = fir.rvalue_operand(s->f, r, i);
+        if (!through_operand(s, x)) {
+            return false;
+        }
+        if (i == 0 && r.kind == fir.rvalue_kind.rv_slice_ptr
+            && !select_pointer(s, s->locals[cast(source(s, x), u64)].pointer, true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn statement(state mut* s, fir.statement* a, diag.sink mut* out) u64 {
     if (a->kind == fir.stmt_kind.st_live || a->kind == fir.stmt_kind.st_dead) {
         write(s, a->local, unknown(s->locals[cast(a->local, u64)].kind), test{});
         return 0;
+    }
+    if (s->reportable && !through_statement(s, a)) {
+        s->reportable = false;
     }
     fir.place p = a->place;
     u32 id = source(s, fir.operand_copy(p));
@@ -761,6 +872,14 @@ fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
     u64 mut errors = 0;
     for (u32 mut i = 0; i < fir.block_statement_count(s->f, b); i++) {
         errors += statement(s, fir.block_statement(s->f, b, i), out);
+    }
+    if (s->reportable) {
+        fir.terminator* t = &fir.block_at(s->f, b)->term;
+        if (t->kind == fir.term_kind.tk_switch || t->kind == fir.term_kind.tk_check) {
+            s->reportable = through_operand(s, t->cond);
+        } else if (t->kind == fir.term_kind.tk_check_overwrite) {
+            s->reportable = through_place(s, t->place);
+        }
     }
     return errors;
 }
@@ -860,6 +979,7 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
 fn load(state mut* s, u32 b) void {
     u64 first = cast(b, u64) * s->facts.len;
     s->reportable = s->blocks[cast(b, u64)].witness != 0;
+    s->selected = s->blocks[cast(b, u64)].selected;
     for (u64 mut i = 1; i <= s->slots; i++) {
         s->origins[i] = s->copies[cast(b, u64) * s->slots + i - 1];
     }
@@ -1089,6 +1209,9 @@ fn accepts(state mut* s, fir.operand cond, bool yes) bool {
     }
     test guard = predicate(s, cond);
     bool truth = yes != guard.inverted;
+    if (guard.pointer != 0) {
+        return select_pointer(s, guard.pointer, truth);
+    }
     if (guard.first.op == fir.rvalue_kind.rv_use) {
         value original = guard.original.base == 0 ? flag : guard.original;
         return choose(s, comparison{fir.rvalue_kind.rv_eq, original, point(truth ? 1 : 0)}, true);
@@ -1154,8 +1277,56 @@ fn feasible(state mut* s, fir.terminator* t, u32 edge, bool last) bool {
     return true;
 }
 
-// Keep separate paths from the first and last feasible predecessors. Never
-// join their choices. A back edge cannot supply a path through a widened exit.
+// The result of a short circuit can pass through copies before a switch.
+// Follow only these copies. Postorder supplies the use in the next block.
+fn result_branch(state* s, u32 b) branch_use {
+    fir.terminator* t = &fir.block_at(s->f, b)->term;
+    branch_use mut use = branch_use{};
+    if (t->kind == fir.term_kind.tk_goto) {
+        use = s->blocks[cast(t->target, u64)].branch;
+    } else if (t->kind == fir.term_kind.tk_switch && t->arms_len == 1
+        && t->cond.kind == fir.operand_kind.ok_copy) {
+        local* v = &s->locals[cast(whole(t->cond.place), u64)];
+        if (v->kind == prim.prim_kind.prim_bool) {
+            fir.arm label = fir.term_arm(s->f, t, 0);
+            use = label.value.mag != 0 ? branch_use{v->slot, label.target, t->otherwise}
+                                       : branch_use{v->slot, t->otherwise, label.target};
+        }
+    }
+    for (u32 mut i = fir.block_statement_count(s->f, b); use.slot != 0 && i != 0; i--) {
+        fir.statement* a = fir.block_statement(s->f, b, i - 1);
+        if (a->kind != fir.stmt_kind.st_assign || a->value.kind != fir.rvalue_kind.rv_use
+            || s->locals[cast(whole(a->place), u64)].slot != use.slot) {
+            return branch_use{};
+        }
+        fir.operand x = fir.rvalue_operand(s->f, a->value, 0);
+        if (x.kind != fir.operand_kind.ok_copy) {
+            return branch_use{};
+        }
+        use.slot = s->locals[cast(whole(x.place), u64)].slot;
+    }
+    return use;
+}
+
+// On the second pass, retain a known result that reaches an unseen arm.
+// Replacing it with the opposite result can repeat the first path.
+fn new_arm(state* s, u32 b, sample@ paths) bool {
+    branch_use use = s->blocks[cast(b, u64)].branch;
+    if (use.slot == 0) {
+        return false;
+    }
+    iv.range old = paths[cast(b, u64) * s->slots + use.slot - 1].domain;
+    iv.range next = s->choices[use.slot].domain;
+    if (!iv.is_point(old) || !iv.is_point(next) || iv.equal(old.lo, next.lo)) {
+        return false;
+    }
+    u32 to = old.lo.low != 0 ? use.yes : use.no;
+    u32 other = old.lo.low != 0 ? use.no : use.yes;
+    return s->blocks[cast(to, u64)].witness == 0 && s->blocks[cast(other, u64)].witness != 0;
+}
+
+// Keep one feasible predecessor per pass. Never join their choices. A
+// back edge cannot supply a path through a widened exit.
 fn witness(state mut* s, sample mut@ paths, u32 pass) void {
     s->blocks[0].witness = pass;
     for (u64 mut i = 1; i <= s->slots; i++) {
@@ -1188,6 +1359,7 @@ fn witness(state mut* s, sample mut@ paths, u32 pass) void {
         }
         fir.terminator* t = &fir.block_at(s->f, b)->term;
         u32 mut to = 0;
+        pointers prior = s->selected;
         for (u32 mut k = 0; fir.term_targets(s->f, t, k, &to); k++) {
             input mut* dest = &s->blocks[cast(to, u64)];
             if (!dest->reachable || dest->finish >= current.finish
@@ -1205,8 +1377,13 @@ fn witness(state mut* s, sample mut@ paths, u32 pass) void {
                 }
                 s->choices[i] = sample{domain, binding_of(s, id, x)};
             }
+            s->selected = prior;
             if (feasible(s, t, k, pass == 2) || strict_exit(s, b, t, k)) {
+                if (dest->witness == pass && new_arm(s, to, paths)) {
+                    continue;
+                }
                 dest->witness = pass;
+                dest->selected = s->selected;
                 u64 at = cast(to, u64) * s->slots;
                 for (u64 mut i = 1; i <= s->slots; i++) {
                     paths[at + i - 1] = s->choices[i];
@@ -1287,7 +1464,8 @@ fn has_step(fir.func* f, u32 b, u32 back, u32 index, u32 limit) bool {
     return true;
 }
 
-fn preserves(fir.func* f, u32 b, u32 index, u32 limit) bool {
+fn preserves(state mut* s, u32 b, u32 index, u32 limit) bool {
+    fir.func* f = s->f;
     for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
         fir.statement* a = fir.block_statement(f, b, i);
         if (a->kind == fir.stmt_kind.st_live || a->kind == fir.stmt_kind.st_dead) {
@@ -1299,6 +1477,7 @@ fn preserves(fir.func* f, u32 b, u32 index, u32 limit) bool {
         fir.rvalue r = a->value;
         if (a->kind == fir.stmt_kind.st_del || r.kind == fir.rvalue_kind.rv_call
             || r.kind == fir.rvalue_kind.rv_alloc || r.kind == fir.rvalue_kind.rv_regrow
+            || !through_statement(s, a)
             || (fir.place_fixed(f, a->place)
                 && (a->place.local == index || a->place.local == limit))) {
             return false;
@@ -1357,7 +1536,7 @@ fn strict_exit(state mut* s, u32 head, fir.terminator* t, u32 edge) bool {
         return false;
     }
     u32 mut b = selected.value.mag == 0 ? t->otherwise : selected.target;
-    while (b != 0 && s->blocks[cast(b, u64)].incoming == 1 && preserves(f, b, index, 0)) {
+    while (b != 0 && s->blocks[cast(b, u64)].incoming == 1 && preserves(s, b, index, 0)) {
         fir.terminator* next = &fir.block_at(f, b)->term;
         if (next->kind == fir.term_kind.tk_check && next->check == fir.check_kind.chk_overflow
             && next->target == preds.last && has_step(f, b, preds.last, index, 0)) {
@@ -1411,7 +1590,7 @@ fn trace(state mut* s, u32 head) u32 {
     u32 mut failed = 0;
     // A cycle or a second entry has a block with more than one incoming edge.
     while (b != 0 && s->blocks[cast(b, u64)].incoming == 1) {
-        if (!preserves(f, b, index, limit)) {
+        if (!preserves(s, b, index, limit)) {
             return 0;
         }
         for (u64 mut i = 1; i <= s->slots; i++) {
@@ -1474,13 +1653,13 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
     *visits = solve(&s);
     sample mut@ own paths = new(sample, s.slots * n);
     defer del(paths);
-    // A nonnull parameter can reach a raw slice or an ordinary guard.
-    // Its selected value supplies only a path. Restore the universal facts
-    // before checking constant order or marking a guard.
-    s.choose_nonnull = true;
+    // Select pointer values only in the path proof. Do not use them to
+    // determine a bound or to remove a guard.
+    pointer_inputs(&s);
+    s.sampling = true;
     witness(&s, paths, 1);
     witness(&s, paths, 2);
-    s.choose_nonnull = false;
+    s.sampling = false;
     u64 mut errors = 0;
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
         fir.terminator mut* t = &fir.block_mut(f, b)->term;

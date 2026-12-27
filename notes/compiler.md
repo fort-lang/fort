@@ -1576,9 +1576,11 @@ came here.
   entry. In `fir.bounds.witness`, keep independent parameter ranges for one path
   at a time. Never join them. A widened bound cannot establish a loop exit.
   A raw pointer slice has no length guard (D6.9). Its constant endpoint order
-  and C1 failures both need a path. During the path proof only, select nonnull
-  values for unchanged pointer parameters whose addresses the function never
-  takes. Use the same choice at each null test (`raw_order` in `fir/bounds_test.ft`).
+  and C1 failures both need a path. During the path proof only, select null
+  or nonnull for each unchanged pointer parameter whose address the function
+  never takes. Keep the choice across saved tests and require nonnull at
+  a dereference. Follow Boolean copies to a switch. The second pass can
+  retain a result that reaches a new arm (`pointer_choices` in `fir/bounds_test.ft`).
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
