@@ -1643,7 +1643,10 @@ came here.
   non-null edge of the same value. Use only the selected edge of a constant switch.
   A constant failed assertion contributes no successor. A dynamic assertion can succeed.
   Join block inputs with the work list of `fir_flow`. Collect issues only on the final walk
-  (`test/fort/fir/owner_test.ft`). A missing call summary cannot prove that a transferred
+  (`test/fort/fir/owner_test.ft`). A guard and its operation can read the same view.
+  Match the place to the access in its source operand before comparing issue locations.
+  In `q->x + q->x`, the two arrows need separate issues after a release.
+  A missing call summary cannot prove that a transferred
   allocation survives or that a callee empties a slot.
   The lowering sets `statement.drain` on the initial move of an lvalue and on the final
   release of `del(s, d)`. Preserve both marks through block copies and merges.

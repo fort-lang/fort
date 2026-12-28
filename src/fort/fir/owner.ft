@@ -8,6 +8,7 @@ import fort.fir.release;
 import fort.fir.slots;
 import fort.fir_flow;
 import fort.fir_verify;
+import fort.lexer;
 import fort.owner.place;
 import fort.owner.prover;
 import fort.owner.report;
@@ -76,6 +77,74 @@ fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
     record_for(w, kind, p, cause, p.local);
 }
 
+// A shift converts its count before it reads the left operand. The division checks
+// compare the divisor with 0 and -1 and the dividend with the minimum signed value.
+fn right_operand(walk* w, ast.node* n) bool {
+    slots.event s = w->site;
+    if (s.index < fir.block_statement_count(w->f, s.block)) {
+        fir.rvalue r = fir.block_statement(w->f, s.block, s.index)->value;
+        lexer.tok_kind op = cast(n->op, lexer.tok_kind);
+        if ((op == lexer.tok_kind.shl || op == lexer.tok_kind.shr)
+            && r.kind == fir.rvalue_kind.rv_cast) {
+            return true;
+        }
+        if ((op == lexer.tok_kind.slash || op == lexer.tok_kind.percent)
+            && r.kind == fir.rvalue_kind.rv_eq && r.ops_len == 2) {
+            fir.operand limit = fir.rvalue_operand(w->f, r, 1);
+            return limit.kind == fir.operand_kind.ok_const && limit.value.value.mag <= 1;
+        }
+    }
+    return s.operand == 1;
+}
+
+// A check and its operation can read the same view. Find the access through that
+// view in this operand only. Two operands can name the same place at different tokens.
+fn stale_access(walk* w, ast.node* n, fir.place p) ast.node* {
+    if (n == null) {
+        return null;
+    }
+    ast.node* mut e = n;
+    if (n->kind == ast.ast_kind.k_if || n->kind == ast.ast_kind.k_while
+        || n->kind == ast.ast_kind.k_switch || n->kind == ast.ast_kind.k_ternary) {
+        e = n->a;
+    } else if (n->kind == ast.ast_kind.k_do_while || n->kind == ast.ast_kind.k_for) {
+        e = n->b;
+    } else if (n->kind == ast.ast_kind.k_binary) {
+        e = right_operand(w, n) ? n->b : n->a;
+    } else if ((n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)
+        && w->site.index < fir.block_statement_count(w->f, w->site.block)
+        && fir.block_statement(w->f, w->site.block, w->site.index)->value.kind
+            == fir.rvalue_kind.rv_cast) {
+        // The cast of the index stands at the bracket. Two explicit bounds can
+        // have identical casts there. Do not attribute either one to the base.
+        if (n->b != null && n->c != null) {
+            return null;
+        }
+        e = n->b != null ? n->b : n->c;
+    } else if (n->kind == ast.ast_kind.k_assign) {
+        e = w->site.operand == place.NO_LOCAL ? n->a : n->b;
+    } else if (n->kind == ast.ast_kind.k_call_stmt) {
+        return stale_access(w, n->a, p);
+    } else if (n->kind == ast.ast_kind.k_call && cast(w->site.operand, u64) < ast.ast_len(n)) {
+        e = ast.ast_child(n, cast(w->site.operand, u64));
+    }
+    while (e != null) {
+        bool deref = e->kind == ast.ast_kind.k_unary
+            && cast(e->op, lexer.tok_kind) == lexer.tok_kind.star;
+        bool access = deref || e->kind == ast.ast_kind.k_arrow || e->kind == ast.ast_kind.k_index;
+        if (access && report.names_place(w->f, e->a, p, p.proj_len)) {
+            return e;
+        }
+        if (!access && e->kind != ast.ast_kind.k_field && e->kind != ast.ast_kind.k_unary
+            && e->kind != ast.ast_kind.k_cast && e->kind != ast.ast_kind.k_incdec
+            && e->kind != ast.ast_kind.k_span) {
+            return null;
+        }
+        e = e->a;
+    }
+    return null;
+}
+
 // A read through an alias has a source expression and a separate owner local.
 fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 local) void {
     result mut* out = w->out;
@@ -89,8 +158,18 @@ fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 loca
         prover.use site = prover.use{.block = b, .index = i, .local = local, .read = p};
         at = report.use_loc(w->f, &site);
     } else if (kind == issue_kind.ik_store || kind == issue_kind.ik_stale) {
-        ast.node* assignment = report.find_whole_assign(report.tree_of(w->f), at);
-        if (assignment != null) {
+        ast.node* tree = report.tree_of(w->f);
+        // A whole store can stand at its value. Find the destination in the assignment.
+        ast.node* assignment = report.find_whole_assign(tree, at);
+        ast.node* mut access = null;
+        if (kind == issue_kind.ik_stale) {
+            ast.node* n = w->site.operand == place.NO_LOCAL && assignment != null
+                ? assignment : report.find_node(tree, at);
+            access = stale_access(w, n, p);
+        }
+        if (access != null) {
+            at = access->loc;
+        } else if (assignment != null) {
             at = assignment->loc;
         }
     }
@@ -431,6 +510,8 @@ fn assign(walk mut* w, fir.statement* s) void {
     if (r.kind == fir.rvalue_kind.rv_cast && total != 0) {
         release_value(w, s, values[0]);
     }
+    // A destination can use the same view as the right operand.
+    w->site.operand = place.NO_LOCAL;
     store(w, s->place, values[..n]);
 }
 

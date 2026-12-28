@@ -7,6 +7,7 @@
 //| exits ok
 //| releases ok
 //| evaluation ok
+//| access locations ok
 //| aliases ok
 //| array fields ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
@@ -36,6 +37,9 @@ struct observation {
     owner.issue_kind next;
     u32 next_line;
     u32 next_col;
+    prover.operation_kind next_op;
+    u32 next_origin_line;
+    u32 next_origin_col;
 }
 
 observation mut seen = observation{};
@@ -49,8 +53,14 @@ fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
     if (prover.has_error(old)) {
         seen.production += 1;
     }
+    // The check of a divisor can read the right operand first. Compare the two
+    // accesses on one line in source order, with the witness of each access.
+    bool reverse = r->len == 2 && r->issues[0].kind == owner.issue_kind.ik_stale
+        && r->issues[1].kind == owner.issue_kind.ik_stale
+        && r->issues[0].at.line == r->issues[1].at.line
+        && r->issues[0].at.col > r->issues[1].at.col;
     for (u64 mut i = 0; i < r->len; i++) {
-        owner.issue v = r->issues[i];
+        owner.issue v = r->issues[reverse ? 1 - i : i];
         assert(v.at.file == "main.ft");
         if (v.operation != prover.operation_kind.op_none) {
             assert(v.origin.file == v.at.file);
@@ -66,6 +76,9 @@ fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
             seen.next = v.kind;
             seen.next_line = v.at.line;
             seen.next_col = v.at.col;
+            seen.next_op = v.operation;
+            seen.next_origin_line = v.origin.line;
+            seen.next_origin_col = v.origin.col;
         }
         seen.errors += 1;
     }
@@ -110,7 +123,9 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
     }
     if (want.errors == 2) {
         matches = matches && seen.next == want.next && seen.next_line == want.next_line
-            && seen.next_col == want.next_col;
+            && seen.next_col == want.next_col && seen.next_op == want.next_op
+            && seen.next_origin_line == want.next_origin_line
+            && seen.next_origin_col == want.next_origin_col;
     }
     bool reject = want.errors > 0 || broken_drop || seen.production > 0;
     if (!matches || status != (reject ? 1 : 0)) {
@@ -121,7 +136,9 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
         show(seen);
         show(want);
         if (seen.errors == 2) {
-            eprintln("second ", seen.next, " at ", seen.next_line, ":", seen.next_col);
+            eprintln("second ", seen.next, " at ", seen.next_line, ":", seen.next_col,
+                     " from ", seen.next_op, " at ", seen.next_origin_line, ":",
+                     seen.next_origin_col);
         }
         panic("unexpected owner result");
     }
@@ -163,6 +180,15 @@ fn read_error(string@ source, u32 line, u32 col, prover.operation_kind op, u32 x
 fn stale(string@ source, u32 line, u32 col, prover.operation_kind op, u32 x, u32 y) void {
     observation want = observation{.errors = 1, .kind = owner.issue_kind.ik_stale, .line = line,
         .col = col, .op = op, .origin_line = x, .origin_col = y};
+    modes(source, want, false);
+}
+
+fn two_reads(string@ source, u32 line, u32 left, u32 right, u32 a, u32 b) void {
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_stale,
+        .line = line, .col = left, .op = prover.operation_kind.op_del,
+        .origin_line = a, .origin_col = 5, .next = owner.issue_kind.ik_stale,
+        .next_line = line, .next_col = right, .next_op = prover.operation_kind.op_del,
+        .next_origin_line = b, .next_origin_col = 5};
     modes(source, want, false);
 }
 
@@ -1482,6 +1508,233 @@ fn array_paths() void {
     read_error(changed[..], 7, 14, prover.operation_kind.op_call, 6, 5);
 }
 
+// A generated check and its operation read the same operand. A second source
+// expression that names the same field has its own access and its own issue.
+fn access_locations() void {
+    string[7] mut read = {
+        "struct Box { i32 x; }",
+        "fn probe() i32 {",
+        "    Box mut* own p = new(Box);",
+        "    Box* q = p;",
+        "    del(p);",
+        "    return q->x;",
+        "}",
+    };
+    stale(read[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return q->x + 2;";
+    stale(read[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return 2 + q->x;";
+    stale(read[..], 6, 17, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return (*q).x + 2;";
+    stale(read[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return (*q).x;";
+    stale(read[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return -q->x;";
+    stale(read[..], 6, 14, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return cast(q->x, i32);";
+    stale(read[..], 6, 18, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return *(&q->x);";
+    stale(read[..], 6, 16, prover.operation_kind.op_del, 5, 5);
+    read[5] = "    return q->x + q->x;";
+    two_reads(read[..], 6, 13, 20, 5, 5);
+    read[5] = "    return q->x == 0 ? q->x : 3;";
+    two_reads(read[..], 6, 13, 25, 5, 5);
+    read[5] = "    return q->x == q->x ? 1 : 0;";
+    two_reads(read[..], 6, 13, 21, 5, 5);
+    read[5] = "    return q->x / q->x;";
+    two_reads(read[..], 6, 13, 20, 5, 5);
+    read[5] = "    return q->x << q->x;";
+    two_reads(read[..], 6, 13, 21, 5, 5);
+    read[4] = "    defer del(p);";
+    accept(read[..]);
+    read[5] = "    return q->x + q->x;";
+    accept(read[..]);
+    read[5] = "    return q->x == 0 ? q->x : 3;";
+    accept(read[..]);
+    // Both arrows have the same column. The line still distinguishes the reads.
+    string[7] lines = {
+        "struct Box { i32 x; }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box* q = p;",
+        "    del(p);",
+        "    return q->x +",
+        "           q->x;",
+        "}",
+    };
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_stale,
+        .line = 5, .col = 13, .op = prover.operation_kind.op_del,
+        .origin_line = 4, .origin_col = 5, .next = owner.issue_kind.ik_stale,
+        .next_line = 6, .next_col = 13, .next_op = prover.operation_kind.op_del,
+        .next_origin_line = 4, .next_origin_col = 5};
+    modes(lines[..], want, false);
+}
+
+fn access_paths() void {
+    // The view of the first box is stale. The outer arrow names a different pointer.
+    string[6] nested = {
+        "struct Box { i32 x; Box* next; }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box* q = p;",
+        "    del(p);",
+        "    return q->next->x + 1;",
+        "}",
+    };
+    stale(nested[..], 5, 13, prover.operation_kind.op_del, 4, 5);
+    string[6] field = {
+        "struct Box { i32* ptr; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    Box q = Box{.ptr = p};",
+        "    del(p);",
+        "    return *q.ptr + *q.ptr;",
+        "}",
+    };
+    two_reads(field[..], 5, 12, 21, 4, 4);
+    string[5] mut index = {
+        "fn probe(i32 mut@ own p) i32 {",
+        "    i32@ q = p;",
+        "    del(p);",
+        "    return q[0] + q[1];",
+        "}",
+    };
+    two_reads(index[..], 4, 13, 20, 3, 3);
+    index[2] = "    defer del(p);";
+    accept(index[..]);
+    // The base and its index use the same view. A bound conversion can stand at
+    // the bracket, but it reads a separate field at a different source location.
+    string[6] mut bound = {
+        "struct Box { i32 x; i32[2] buf; }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box* q = p;",
+        "    del(p);",
+        "    return q->buf[q->x];",
+        "}",
+    };
+    two_reads(bound[..], 5, 13, 20, 4, 4);
+    bound[4] = "    return cast(q->buf[q->x..].len, i32);";
+    two_reads(bound[..], 5, 18, 25, 4, 4);
+    bound[4] = "    return cast(q->buf[..q->x].len, i32);";
+    two_reads(bound[..], 5, 18, 27, 4, 4);
+    bound[3] = "    defer del(p);";
+    accept(bound[..]);
+}
+
+fn access_witnesses() void {
+    // The operands have different release sites. Keep each witness with its access
+    // when a check reads the divisor before the dividend.
+    string[9] mut both = {
+        "struct Box { i32 x; }",
+        "fn probe(Box mut* own p, Box mut* own r) i32 {",
+        "    Box* a = p;",
+        "    Box* b = r;",
+        "    del(r);",
+        "    del(p);",
+        "    return a->x / b->x;",
+        "}",
+        "fn sum(i32 x, i32 y) i32 { return x + y; }",
+    };
+    two_reads(both[..], 7, 13, 20, 6, 5);
+    both[6] = "    return a->x % b->x;";
+    two_reads(both[..], 7, 13, 20, 6, 5);
+    both[6] = "    return sum(a->x, b->x);";
+    two_reads(both[..], 7, 17, 23, 6, 5);
+    both[6] = "    return sum(a->x, a->x);";
+    two_reads(both[..], 7, 17, 23, 6, 6);
+    both[5] = "    defer del(p);";
+    accept(both[..]);
+    both[6] = "    return a->x / b->x;";
+    stale(both[..], 7, 20, prover.operation_kind.op_del, 5, 5);
+    both[6] = "    return b->x / a->x;";
+    stale(both[..], 7, 13, prover.operation_kind.op_del, 5, 5);
+    both[6] = "    return a->x >> b->x;";
+    stale(both[..], 7, 21, prover.operation_kind.op_del, 5, 5);
+    both[4] = "    defer del(r);";
+    accept(both[..]);
+    string[7] call = {
+        "struct Box { i32 x; }",
+        "fn free(Box mut* own p) void { del(p); }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box* q = p;",
+        "    free(move(p));",
+        "    return 1 + q->x;",
+        "}",
+    };
+    stale(call[..], 6, 17, prover.operation_kind.op_call, 5, 5);
+}
+
+fn access_stores() void {
+    string[8] mut store = {
+        "struct Box { i32 x; }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box mut* q = p;",
+        "    del(p);",
+        "    i32 mut n = 0;",
+        "    n = q->x;",
+        "    return n;",
+        "}",
+    };
+    stale(store[..], 6, 10, prover.operation_kind.op_del, 4, 5);
+    store[5] = "    n = q->x + q->x;";
+    two_reads(store[..], 6, 10, 17, 4, 4);
+    store[4] = "    i32 n = 0;";
+    store[5] = "    q->x = n;";
+    stale(store[..], 6, 6, prover.operation_kind.op_del, 4, 5);
+    store[5] = "    q->x++;";
+    stale(store[..], 6, 6, prover.operation_kind.op_del, 4, 5);
+    store[5] = "    q->x = q->x;";
+    two_reads(store[..], 6, 6, 13, 4, 4);
+    store[5] = "    q->x += q->x;";
+    two_reads(store[..], 6, 6, 14, 4, 4);
+    store[3] = "    defer del(p);";
+    accept(store[..]);
+    // A whole store stands at its value. The destination reads the view too.
+    string[6] mut whole = {
+        "struct Box { string s; }",
+        "fn probe(Box mut* own p) void {",
+        "    Box mut* q = p;",
+        "    del(p);",
+        "    q->s = \"a\";",
+        "}",
+    };
+    stale(whole[..], 5, 6, prover.operation_kind.op_del, 4, 5);
+    whole[4] = "    q->s = q->s;";
+    two_reads(whole[..], 5, 6, 13, 4, 4);
+    whole[3] = "    defer del(p);";
+    accept(whole[..]);
+}
+
+// The terminator can stand at the start of the statement. The access is in
+// its condition. Check both positions of the condition in the source tree.
+fn access_conditions() void {
+    string[8] mut use = {
+        "struct Box { bool flag; i32 x; i32[2] buf; }",
+        "fn probe(Box mut* own p) i32 {",
+        "    Box* q = p;",
+        "    del(p);",
+        "    if (q->flag) { return 1; }",
+        "    return 0;",
+        "}",
+        "fn show(i32 n) void { }",
+    };
+    stale(use[..], 5, 10, prover.operation_kind.op_del, 4, 5);
+    use[4] = "    while (q->flag) { break; }";
+    stale(use[..], 5, 13, prover.operation_kind.op_del, 4, 5);
+    use[4] = "    do { } while (q->flag);";
+    stale(use[..], 5, 20, prover.operation_kind.op_del, 4, 5);
+    use[4] = "    for (; q->flag;) { break; }";
+    stale(use[..], 5, 13, prover.operation_kind.op_del, 4, 5);
+    use[4] = "    switch (q->x) { case 1: return 1; }";
+    stale(use[..], 5, 14, prover.operation_kind.op_del, 4, 5);
+    use[4] = "    show(q->x);";
+    stale(use[..], 5, 11, prover.operation_kind.op_del, 4, 5);
+    use[4] = "";
+    use[5] = "    return cast(q->buf[..].len, i32);";
+    stale(use[..], 6, 18, prover.operation_kind.op_del, 4, 5);
+    use[5] = "    return q->flag ? 1 : 0;";
+    stale(use[..], 6, 13, prover.operation_kind.op_del, 4, 5);
+    use[3] = "    defer del(p);";
+    accept(use[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -1498,6 +1751,12 @@ fn main() i32 {
     println("releases ok");
     evaluation();
     println("evaluation ok");
+    access_locations();
+    access_paths();
+    access_witnesses();
+    access_stores();
+    access_conditions();
+    println("access locations ok");
     aliases();
     println("aliases ok");
     array_reads();
