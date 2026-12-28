@@ -1180,6 +1180,53 @@ fn result_alias(lower_env.env mut* e) void {
     stale_alias(e, argument[..], fir_verify.V17_INDEX, 2);
 }
 
+// Two checks share a header in a fixed array. A write to the outer index
+// ends both checks. A write to one inner index keeps the other check.
+fn nested_index(lower_env.env mut* e) void {
+    string header = "fn main.rows(_1 (s): i32@[2], _2 (i): u64, _3 (j): u64, _4 (k): u64) -> i32 {";
+    string[6] inner = {
+        "let _5: bool;",
+        "bb0: { _5 = ge(copy _3, copy _1[_2].1);",
+        "check(copy _5, bounds, const i64 0, copy _1[_2].1) -> bb1; }",
+        "bb1: { _5 = ge(copy _4, copy _1[_2].1);",
+        "check(copy _5, bounds, const i64 0, copy _1[_2].1) -> bb2; }",
+        "bb2: { _4 = const u64 0; _0 = copy _1[_2][_3]; return; }",
+    };
+    green(e, header, inner[..]);
+    string[6] outer = {
+        inner[0], inner[1], inner[2], inner[3], inner[4],
+        "bb2: { _2 = const u64 0; _0 = copy _1[_2][_3]; return; }",
+    };
+    red(e, header, outer[..], fir_verify.V17_INDEX, 2, 1);
+}
+
+// Grow the table from 16 to 64 slots. Index locals 2 and 66 share a hash
+// bucket. The last read still needs the first proof after the table grows twice.
+fn proof_growth(lower_env.env mut* e) void {
+    string[6] text = {SPAN, TEMPS, BOUNDS, GUARD, ELEMENT, "}"};
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text[..]);
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = &m->funcs.items[0];
+    e->rt.null_exempt = false;
+    fir.block_mut(f, 0)->term.proved_safe = true;
+    pass_env.build_proved(f, false);
+    fir.statement use = *fir.block_statement(f, 0, 0);
+    fir.rvalue value = fir.rvalue_use(f, fir.operand_copy(fir.place_local(2)));
+    u32 count = 63;
+    for (u32 mut i = 0; i < count; i += 1) {
+        u32 n = fir.local_add(f, fir.local_at(f, 2)->ty, fir.local_kind.lk_temp, null, use.loc);
+        fir.block_insert(f, 0, i, fir.stmt_assign(fir.place_local(n), value, use.loc, 0));
+        fir.bound_proof proof = fir.bound_proof{fir.place_local(1), n, i + 1};
+        fir.push_proof(&fir.block_mut(f, 0)->proofs, proof);
+    }
+    fir_verify.violation mut v = fir_verify.violation{};
+    assert(!fir_verify.find_violation(f, &e->rt, &v));
+    fir.block_insert(f, 0, count, fir.stmt_assign(fir.place_local(2), value, use.loc, 0));
+    assert(fir_verify.find_violation(f, &e->rt, &v));
+    assert(v.rule == fir_verify.RULE_V17 && v.what == fir_verify.V17_INDEX);
+    assert(v.block == 0 && v.position == count + 1);
+}
+
 // A range loop tests the length in the predecessor. Only its true arm
 // establishes the fact. Another path to the same block must also prove it.
 fn range_checks(lower_env.env mut* e) void {
@@ -1228,6 +1275,8 @@ fn main() i32 {
     each_pointer_of_a_place_needs_its_own_check(e);
     index_checks(e);
     result_alias(e);
+    nested_index(e);
+    proof_growth(e);
     range_checks(e);
     proved_index(e, false);
     proved_index(e, true);

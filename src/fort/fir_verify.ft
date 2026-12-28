@@ -1734,21 +1734,33 @@ struct null_fact {
     bool loose;
     // Zero for a null check. A bounds fact uses one plus the index local.
     u64 index;
+    // One plus the next fact in this hash bucket, or zero.
+    u64 next;
 }
 
-// What V17 reads of one function. `items[..len]` holds one fact for each place that a null check
-// of the function tests, and `items.len` is the capacity. `taken` holds each escaped local.
-// `held` holds each temporary that is never null: no statement
-// takes its address, and each assignment of it is `_n = addr(p)`. `read` holds each local that a
-// fact reads as its base or as an index. `loose` holds the number of each loose fact.
+// Each local has a list of the facts that read it. Each link holds a fact
+// number and one plus the next link number. Zero ends the list.
+struct null_read {
+    u32 fact;
+    u64 next;
+}
+
+// `items[..len]` holds one fact per place and index. `buckets` maps a hash to
+// one plus the first fact number. `first` maps a local to one plus the first
+// link number in `reads[..used]`. Both tables use zero for an empty list.
+// `taken` holds the escaped locals. `held` holds the private temporaries that
+// receive only addresses. `loose` is null if no alias can end a fact.
 struct null_facts {
     fir.func* f;
     null_fact mut@ own items;
     u64 len;
+    u64 mut@ own buckets;
+    u64 mut@ first;
+    null_read mut@ own reads;
+    u64 used;
     fir_flow.bits mut* taken;
     fir_flow.bits mut* held;
-    fir_flow.bits mut* read;
-    fir_flow.bits mut* loose;
+    fir_flow.bits* loose;
     // One plus the fact on a unique incoming edge, or zero.
     u64@ entry;
 }
@@ -1845,7 +1857,7 @@ fn null_roles(fir.func* f, fir_flow.bits mut* taken, fir_flow.bits mut* held) vo
         if (fir.local_at(f, n)->kind == fir.local_kind.lk_temp) {
             fir_flow.bits_set(held, n);
         } else if (aggregate_result(fir.local_at(f, n))) {
-            // The caller can pass the result address as an argument (spec/fir.md 14).
+            // The caller can pass the result address as an argument.
             fir_flow.bits_set(taken, n);
         }
         n += 1;
@@ -1889,73 +1901,108 @@ fn reports_operation(fir.func* f, fir.terminator* t, fir.place p) bool {
         && consts.cv_eq(reported.value.value, consts.cv_from_bool(call));
 }
 
-// Whether the place `p` reads the local `n`: as its base or as the index of an element.
-fn place_reads_local(fir.func* f, fir.place p, u32 n) bool {
-    if (p.base == fir.base_kind.bk_local && p.local == n) {
-        return true;
-    }
-    u32 mut i = 0;
-    while (i < p.proj_len) {
+// Hash the identity that fir.is_same_place compares. A projection's check flag
+// and its position in the projection vector can differ for the same place.
+fn fact_bucket(fir.func* f, fir.place p, u64 index, u64 count) u64 {
+    u64 mut h = types.hash_word(types.HASH_BASIS, cast(p.base, u64));
+    u64 base = p.base == fir.base_kind.bk_local ? cast(p.local, u64) : cast(p.global, u64);
+    h = types.hash_word(h, base);
+    for (u32 mut i = 0; i < p.proj_len; i += 1) {
         fir.projection pj = fir.place_projection(f, p, i);
-        if (pj.kind == fir.proj_kind.pj_index && pj.index == n) {
-            return true;
-        }
-        i += 1;
+        h = types.hash_word(h, cast(pj.kind, u64));
+        h = types.hash_word(h, cast(pj.field, u64));
+        h = types.hash_word(h, cast(pj.index, u64));
     }
-    return false;
+    h = types.hash_word(h, index);
+    return (h ^ (h >> 32)) % count;
 }
 
-// The number of the fact of `facts` whose place is `p`, or `facts->len` when no fact has it.
+// Compare the full key on a collision. Return the fact count if the key is absent.
 fn null_fact_of(null_facts* facts, fir.place p, u64 index) u64 {
-    if (p.base == fir.base_kind.bk_local && !fir_flow.bits_get(facts->read, p.local)) {
-        return facts->len;
+    if (facts->len == 0) {
+        return 0;
     }
-    u64 mut k = 0;
-    while (k < facts->len) {
+    u64 bucket = fact_bucket(facts->f, p, index, facts->buckets.len);
+    u64 mut link = facts->buckets[bucket];
+    while (link != 0) {
+        u64 k = link - 1;
         if (facts->items[k].index == index
             && fir.is_same_place(facts->f, facts->items[k].place, p)) {
             return k;
         }
-        k += 1;
+        link = facts->items[k].next;
     }
     return facts->len;
 }
 
-// Appends the fact of the place `p` to `facts`, growing as fir.grown_capacity says, and marks in
-// `read` each local that `p` reads.
+fn index_fact(null_facts mut* facts, u64 k) void {
+    null_fact* item = &facts->items[k];
+    u64 bucket = fact_bucket(facts->f, item->place, item->index, facts->buckets.len);
+    facts->items[k].next = facts->buckets[bucket];
+    facts->buckets[bucket] = k + 1;
+}
+
+// Add the new fact to the list for local n. A repeated index in this
+// place already has the new fact at the head of its list.
+fn record_read(null_facts mut* facts, u32 n) void {
+    u64 head = facts->first[cast(n, u64)];
+    u32 k = cast(facts->len, u32);
+    if (head != 0 && facts->reads[head - 1].fact == k) {
+        return;
+    }
+    if (facts->used == facts->reads.len) {
+        u64 cap = fir.grown_capacity(facts->reads.len, "fir_verify.record_read: overflow");
+        null_read mut@ own bigger = new(null_read, cap);
+        for (u64 mut i = 0; i < facts->used; i += 1) {
+            bigger[i] = facts->reads[i];
+        }
+        del(facts->reads);
+        facts->reads = move(bigger);
+    }
+    facts->reads[facts->used] = null_read{k, head};
+    facts->used += 1;
+    facts->first[cast(n, u64)] = facts->used;
+}
+
+// Keep the fact numbers stable across growth. Only the hash chains change.
+// Record the local dependencies once when the fact first enters the table.
 fn null_fact_push(null_facts mut* facts, fir.place p, u64 index) void {
     if (facts->len == facts->items.len) {
         u64 cap = fir.grown_capacity(facts->items.len, "fir_verify.null_fact_push: overflow");
         null_fact mut@ own bigger = new(null_fact, cap);
-        u64 mut i = 0;
-        while (i < facts->len) {
+        for (u64 mut i = 0; i < facts->len; i += 1) {
             bigger[i] = facts->items[i];
-            i += 1;
         }
         del(facts->items);
         facts->items = move(bigger);
+        del(facts->buckets);
+        facts->buckets = new(u64, cap);
+        for (u64 mut i = 0; i < facts->len; i += 1) {
+            index_fact(facts, i);
+        }
     }
     fir.func* f = facts->f;
     bool mut loose = !fir.place_fixed(f, p);
     if (p.base == fir.base_kind.bk_local) {
-        fir_flow.bits_set(facts->read, p.local);
+        record_read(facts, p.local);
         loose = loose || fir_flow.bits_get(facts->taken, p.local);
     }
     u32 mut i = 0;
     while (i < p.proj_len) {
         fir.projection pj = fir.place_projection(f, p, i);
         if (pj.kind == fir.proj_kind.pj_index) {
-            fir_flow.bits_set(facts->read, pj.index);
+            record_read(facts, pj.index);
             loose = loose || fir_flow.bits_get(facts->taken, pj.index);
         }
         i += 1;
     }
     if (index != 0) {
         u32 n = cast(index - 1, u32);
-        fir_flow.bits_set(facts->read, n);
+        record_read(facts, n);
         loose = loose || fir_flow.bits_get(facts->taken, n);
     }
-    facts->items[facts->len] = null_fact{p, loose, index};
+    facts->items[facts->len] = null_fact{p, loose, index, 0};
+    index_fact(facts, facts->len);
     facts->len += 1;
 }
 
@@ -2022,24 +2069,21 @@ fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) vo
 // Ends each loose fact: a call, an `alloc`, a `del` or a write to storage that a pointer can
 // reach ran.
 fn end_loose(null_walk mut* nw) void {
-    fir_flow.bits_subtract(nw->at, nw->facts->loose);
-    fir_flow.bits_union(nw->ended, nw->facts->loose);
+    if (nw->facts->loose != null) {
+        fir_flow.bits_subtract(nw->at, nw->facts->loose);
+        fir_flow.bits_union(nw->ended, nw->facts->loose);
+    }
 }
 
-// Ends each fact that reads the local `n`, whose value changes.
+// Visit only the facts that read the changed local.
 fn end_local(null_walk mut* nw, u32 n) void {
     null_facts* facts = nw->facts;
-    if (!fir_flow.bits_get(facts->read, n)) {
-        return;
-    }
-    u64 mut k = 0;
-    while (k < facts->len) {
-        if (facts->items[k].index == cast(n, u64) + 1
-            || place_reads_local(facts->f, facts->items[k].place, n)) {
-            fir_flow.bits_clear(nw->at, cast(k, u32));
-            fir_flow.bits_set(nw->ended, cast(k, u32));
-        }
-        k += 1;
+    u64 mut link = facts->first[cast(n, u64)];
+    while (link != 0) {
+        null_read read = facts->reads[link - 1];
+        fir_flow.bits_clear(nw->at, read.fact);
+        fir_flow.bits_set(nw->ended, read.fact);
+        link = read.next;
     }
 }
 
@@ -2362,11 +2406,15 @@ fn v17_null_checks(walk mut* w, fir.pred_table* pt, null_site mut* site, null_si
     defer del(taken.words);
     fir_flow.bits mut held = fir_flow.bits_new(count);
     defer del(held.words);
-    fir_flow.bits mut read = fir_flow.bits_new(count);
-    defer del(read.words);
+    u64 mut@ own first = new(u64, cast(count, u64));
+    defer del(first);
     null_roles(w->f, &taken, &held);
-    null_facts mut facts = null_facts{.f = w->f, .taken = &taken, .held = &held, .read = &read};
-    defer del(facts.items);
+    null_facts mut facts = null_facts{.f = w->f, .taken = &taken, .held = &held, .first = first};
+    defer {
+        del(facts.items);
+        del(facts.buckets);
+        del(facts.reads);
+    }
     if (!collect_null_facts(w, &facts)) {
         return false;
     }
@@ -2422,10 +2470,10 @@ fn flow_null_facts(walk mut* w, fir.pred_table* pt, null_facts mut* facts, null_
     while (k < count) {
         if (facts->items[cast(k, u64)].loose) {
             fir_flow.bits_set(&loose, k);
+            facts->loose = &loose;
         }
         k += 1;
     }
-    facts->loose = &loose;
     fir_flow.dataflow mut* own d = fir_flow.dataflow_make(count,
                                                           fir_flow.join_kind.join_intersect,
                                                           no_transfer);
