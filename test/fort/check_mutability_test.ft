@@ -7,6 +7,7 @@
 /// Checks which operations need a mutable binding.
 import check_env;
 import library_env;
+import std.strbuf;
 
 fn expect(string source, string error) void {
     check_env.env mut* own e = check_env.make();
@@ -216,6 +217,126 @@ fn inactive_scopes() void {
     expect("$if (true) { i32 mut x = 0; } else { fn g() void { x++; } }", UNUSED);
     expect("$if (false) { fn g() void { x++; } } else { i32 mut x = 0; }", UNUSED);
     expect("$if (false) { i32 mut x = 0; fn g(i32 mut y) void {} }", "");
+}
+
+// Only names in all alternatives of a nested selector hide a spelling
+// outside that selector. An absent else adds an empty alternative.
+fn alternatives(string body, bool hidden) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "$if (true) { i32 mut x = 0; } $if (false) { ");
+    strbuf.append(&b, body);
+    strbuf.append(&b, " }");
+    expect(strbuf.view(&b), hidden ? UNUSED : "");
+}
+
+fn nested_declarations() void {
+    alternatives("fn f() void { x++; } $if (bad) { i32 x = 1; } else { i32 x = 2; }", true);
+    alternatives("$if (bad) { i32 x = 1; } else { i32 x = 2; } fn f() void { x++; }", true);
+    alternatives("i32* p = &x; $if (bad) { i32 x = 1; } else { fn x() void {} }", true);
+    alternatives("i32* p = &x; $if (bad) { i32 x = 1; }", false);
+    alternatives("i32* p = &x; $if (true) { i32 x = 1; } else {}", false);
+    alternatives("i32* p = &x; $if (bad) {} else { i32 x = 1; }", false);
+    alternatives("i32* p = &x; $if (bad) { i32 x = 1; } else { i32 y = 1; }", false);
+    alternatives("i32* p = &x; $if (a) { i32 x = 1; } else $if (b) { i32 x = 2; }", false);
+    alternatives("i32* p = &x; $if (a) { i32 x = 1; } else $if (b) {} else { i32 x = 2; }",
+                 false);
+    alternatives("i32* p=&x; $if(a){i32 x=1;}else $if(b){i32 x=2;}else{i32 x=3;}", true);
+    alternatives("$if (a) { i32 x = 1; } else { i32* p = &x; }", false);
+    alternatives("$if (a) { i32* p = &x; } else { i32 x = 1; }", false);
+    alternatives("$if (a) { i32 x = 1; } $if (b) { i32 x = 2; } i32* p = &x;", false);
+    alternatives("i32* p = &x; $if (a) { i32 x = 1; i32 x = 2; } else { i32 y = 1; }", false);
+    alternatives("$if (a) { i32* p = &x; } $if (b) { i32 x = 1; } else { i32 x = 2; }", true);
+    alternatives("i32* p = &x; $if (a) { $if (b) { i32 x = 1; } } else { i32 x = 2; }", false);
+    alternatives("i32* p = &x; $if (a) { i32 x = 1; } else { $if (b) { i32 x = 2; } }", false);
+    alternatives("i32* p=&x; $if(a){$if(b){i32 x=1;}else{i32 x=2;}}else{i32 x=3;}", true);
+    alternatives("i32* p=&x; $if(a){i32 x=1;}else{$if(b){i32 x=2;}else{i32 x=3;}}", true);
+    // Statement arms keep separate block scopes.
+    expect("fn f(i32 mut x) void { $if (false) { $if (bad) { i32 x=1; } else { i32 x=2; } x++; } }",
+           "");
+}
+
+// The condition limit applies to one chain. A missing name in the
+// middle must stay missing even if the last arm repeats the name.
+fn long_alternatives(bool gap) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "fn f() void { x++; } ");
+    for (u64 mut i = 0; i < 256; i++) {
+        strbuf.append(&b, i == 128 && gap ? "$if (bad) {} else " : "$if (bad) { i32 x=1; } else ");
+    }
+    strbuf.append(&b, "{ i32 x=2; }");
+    alternatives(strbuf.view(&b), !gap);
+}
+
+// Use the name that the import writes. The scan cannot load a missing
+// module to get this spelling.
+fn alternative_imports() void {
+    expect("$if(false){ import missing as x; $if(read(&x)){} } i32 mut x=0;", UNUSED);
+    expect("$if(false){ import missing.x; $if(read(&x)){} } i32 mut x=0;", UNUSED);
+    expect("$if(false){ import missing.{x, z}; $if(read(&x)){} } i32 mut x=0;", UNUSED);
+    expect("$if(false){ import missing.{y as x}; $if(read(&x)){} } i32 mut x=0;", UNUSED);
+    expect("$if(false){ import missing.{x as y}; $if(read(&x)){} } i32 mut x=0;", "");
+    expect("$if(false){ import missing.x as y; $if(read(&x)){} } i32 mut x=0;", "");
+    expect("$if(false){ $if(read(&x)){} import missing.{y as x}; } i32 mut x=0;", UNUSED);
+    expect("$if(false){ $if(a){import m.x;}else{import n as x;} $if(f(&x)){} } i32 mut x=0;",
+           UNUSED);
+    expect("$if(false){ $if(a){import m.x;}else{import n as y;} $if(f(&x)){} } i32 mut x=0;",
+           "");
+}
+
+// A selected import can name the global or the module that holds it.
+// Hiding the member name alone leaves a qualified use visible.
+fn selected_name(string header, string statement, string selector, bool hidden) void {
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add(e, "store.ft", "i32 mut x = 0;");
+    strbuf.append(&e->buf, header);
+    strbuf.append(&e->buf, " $if (false) { fn f() void { ");
+    strbuf.append(&e->buf, statement);
+    strbuf.append(&e->buf, " } ");
+    strbuf.append(&e->buf, selector);
+    strbuf.append(&e->buf, " }");
+    check_env.add(e, "main.ft", strbuf.view(&e->buf));
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft") == !hidden);
+    if (hidden) {
+        assert(check_env.reports(e) == 1);
+        assert(check_env.said(e, UNUSED));
+    } else {
+        assert(check_env.reports(e) == 0);
+    }
+}
+
+fn selected_imports() void {
+    string both = "$if (bad) { i32 y = 1; } else { i32 y = 2; }";
+    string partial = "$if (bad) { i32 y = 1; } else { i32 x = 2; }";
+    string member = "$if (bad) { i32 x = 1; } else { i32 x = 2; }";
+    selected_name("import store.x as y;", "y++;", both, true);
+    selected_name("import store.{x as y};", "y++;", both, true);
+    selected_name("import store.{x as y};", "y++;", partial, false);
+    selected_name("import store.{x as y};", "y++;", member, false);
+    selected_name("import store.x;", "x++;", member, true);
+    selected_name("import store as y;", "y.x++;", both, true);
+    selected_name("import store as y;", "y.x++;", partial, false);
+    selected_name("import store as y;", "y.x++;", member, false);
+}
+
+// Nest the last arm so a common name must pass through each parent.
+fn deep_alternatives(bool gap) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    strbuf.append(&b, "i32* p = &x; ");
+    for (u64 mut i = 0; i < 128; i++) {
+        strbuf.append(&b, "$if (bad) { i32 x = 1; } else { ");
+    }
+    if (!gap) {
+        strbuf.append(&b, "i32 x = 2;");
+    }
+    for (u64 mut i = 0; i < 128; i++) {
+        strbuf.append(&b, " }");
+    }
+    alternatives(strbuf.view(&b), !gap);
 }
 
 // A module name belongs to its whole arm. A local starts after its
@@ -535,6 +656,13 @@ fn main() i32 {
     inactive_headers();
     inactive_scopes();
     inactive_declarations();
+    nested_declarations();
+    long_alternatives(false);
+    long_alternatives(true);
+    alternative_imports();
+    selected_imports();
+    deep_alternatives(false);
+    deep_alternatives(true);
     inactive_signatures();
     check_env.run(inactive_import);
     inactive_imports();
