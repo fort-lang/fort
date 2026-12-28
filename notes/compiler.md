@@ -1579,8 +1579,11 @@ came here.
   and C1 failures both need a path. During the path proof only, select null
   or nonnull for each unchanged pointer parameter whose address the function
   never takes. Keep the choice across saved tests and require nonnull at
-  a dereference. Follow Boolean copies to a switch. The second pass can
-  retain a result that reaches a new arm (`pointer_choices` in `fir/bounds_test.ft`).
+  a dereference. Follow Boolean copies to a switch in postorder, even with
+  no pointer inputs. If the second pass keeps a new arm, run the last
+  predecessor separately. It can reach a later check on the original arm.
+  Keep the pointer choices of one path that reaches farthest in the block
+  (`boolean_paths` and `pointer_choices` in `test/fort/fir/bounds_test.ft`).
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
