@@ -1,0 +1,313 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| insert ok
+//| remove ok
+/// Check the declaration that the seeded generator emits after a single edit.
+import check_env;
+import generator;
+import std.str;
+import std.strbuf;
+
+string[5] READ = {
+    "// places: x:i32",
+    "fn main$() void {",
+    "    i32 mut* own mut x = null;",
+    "    del(x);",
+    "}",
+};
+
+string[6] WRITE = {
+    "// places: x:i32",
+    "fn main$() void {",
+    "    i32 mut* own mut x = null;",
+    "    x = new(i32);",
+    "    del(x);",
+    "}",
+};
+
+fn check_source(string@ lines, u64 index, string decl, string statement) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    generator.write_declarations(&text, lines);
+    if (index == 0) {
+        generator.write_case(&text, lines);
+    } else {
+        generator.write_seeded(&text, lines, index);
+    }
+    string source = strbuf.view(&text);
+    assert(str.find(source, decl) >= 0);
+    assert(str.find(source, statement) >= 0);
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    e->want_main = false;
+    assert(check_env.check_src(e, source));
+    assert(check_env.reports(e) == 0);
+}
+
+fn check_variant(string@ lines, u64 index, bool written, string statement) void {
+    string decl = written ? "i32 mut* own mut x = null;" : "i32 mut* own x = null;";
+    check_source(lines, index, decl, statement);
+}
+
+// Remove the assignment and keep the address. An address through a span or
+// pointer needs no marker on the binding. Fixed storage keeps the marker.
+fn address_cases() void {
+    string[6] mut span = {
+        "// places: s[0]:i32",
+        "fn use$(i32 mut* own mut@ data) void {",
+        "    i32 mut* own mut@ mut s = data;",
+        "    s = data;",
+        "    seeded_put(&s[0]);",
+        "}",
+    };
+    u64 mut remove = generator.seeded_count(span[..]) - 1;
+    check_source(span[..], remove, "i32 mut* own mut@ s = data;", span[4]);
+    span[4] = "    i32 mut* own mut@ mut* slot = &s;";
+    check_source(span[..], remove, span[2], span[4]);
+
+    // Insert the address before the two releases. The span
+    // owns its storage, so the type ends in "@ own".
+    string[6] owned = {
+        "// places: s[0]:i32",
+        "fn use$() void {",
+        "    i32 mut* own mut@ own mut s = new(i32 mut* own, 1);",
+        "    del(s[0]);",
+        "    del(s);",
+        "}",
+    };
+    check_source(owned[..], 8, "i32 mut* own mut@ own s = new(i32 mut* own, 1);",
+                 "seeded_put(&s[0]);");
+
+    string[7] mut field = {
+        "// places: p->item:i32",
+        "struct box { i32 mut* own item; }",
+        "fn use$(box mut* data) void {",
+        "    box mut* mut p = data;",
+        "    p = data;",
+        "    seeded_put(&p->item);",
+        "}",
+    };
+    remove = generator.seeded_count(field[..]) - 1;
+    check_source(field[..], remove, "box mut* p = data;", field[5]);
+    field[5] = "    box mut* mut* slot = &p;";
+    check_source(field[..], remove, field[3], field[5]);
+
+    string[8] fixed = {
+        "// places: a[0].item:i32",
+        "struct box { i32 mut* own item; }",
+        "fn use$() void {",
+        "    box[1] mut a = {};",
+        "    a[0].item = null;",
+        "    seeded_put(&a[0].item);",
+        "    del(a[0].item);",
+        "}",
+    };
+    check_source(fixed[..], generator.seeded_count(fixed[..]) - 2, fixed[3], fixed[5]);
+}
+
+// Remove the only assignment to t. The same field name has a different
+// type in each template. The variant contains no struct declarations.
+fn field_cases() void {
+    string[10] mut lines = {
+        "// places: t.cur[0]:i32",
+        "struct two {",
+        "    i32 mut* own mut@ cur;",
+        "    i32 mut* own mut@ other;",
+        "}",
+        "fn use$() void {",
+        "    two mut t = {};",
+        "    t.other = t.cur;",
+        "    seeded_put(&t.cur[0]);",
+        "}",
+    };
+    u64 remove = generator.seeded_count(lines[..]) - 1;
+    check_source(lines[..], remove, "two t = {};", lines[8]);
+    lines[8] = "    t.cur[0] = null;";
+    check_source(lines[..], remove, "two t = {};", lines[8]);
+    lines[8] = "    i32 mut* own mut@ v = t.cur[..];";
+    check_source(lines[..], remove, "two t = {};", lines[8]);
+    lines[8] = "    i32 mut* own mut@ mut* slot = &t.cur;";
+    check_source(lines[..], remove, lines[6], lines[8]);
+    lines[2] = "    i32 mut* own[1] cur;";
+    lines[8] = "    seeded_put(&t.cur[0]);";
+    check_source(lines[..], remove, lines[6], lines[8]);
+    lines[8] = "    t.cur[0] = null;";
+    check_source(lines[..], remove, lines[6], lines[8]);
+    lines[8] = "    i32 mut* own mut@ v = t.cur[..];";
+    check_source(lines[..], remove, lines[6], lines[8]);
+}
+
+// Follow a field on an element of a fixed array. The last index can
+// select either fixed storage or an element through a span.
+fn nested_fields() void {
+    string[8] mut lines = {
+        "// places: t.rows[0].cur[0]:i32",
+        "struct outer { i32 n; inner[1] rows; }",
+        "struct inner { i32 n; i32 mut* own mut@ cur; }",
+        "fn use$() void {",
+        "    outer mut t = {};",
+        "    t.n = 1;",
+        "    seeded_put(&t.rows[0].cur[0]);",
+        "}",
+    };
+    u64 remove = generator.seeded_count(lines[..]) - 1;
+    check_source(lines[..], remove, "outer t = {};", lines[6]);
+    lines[2] = "struct inner { i32 n; i32 mut* own[1] cur; }";
+    check_source(lines[..], remove, lines[4], lines[6]);
+    lines[1] = "struct outer { i32 n; inner mut@ rows; }";
+    check_source(lines[..], remove, "outer t = {};", lines[6]);
+    lines[1] = "struct outer { i32 n; inner mut* rows; }";
+    lines[6] = "    seeded_put(&t.rows->cur[0]);";
+    check_source(lines[..], remove, "outer t = {};", lines[6]);
+}
+
+// There are four inserts before the declaration. Check the other eight
+// inserts, before and after del, without the filter of the oracle.
+fn grouped_inserts(string@ lines, string marked, string plain, bool fixed) void {
+    for (u64 mut i = 5; i <= 12; i++) {
+        bool write = fixed && i != 6 && i != 10;
+        string[4] insert = {" = new(i32);", "del(", " = null;", "seeded_put(&"};
+        check_source(lines, i, write ? marked : plain, insert[(i - 5) % 4]);
+    }
+}
+
+fn grouped_places() void {
+    string[5] mut lines = READ;
+    lines[0] = "// places: (x):i32";
+    check_variant(lines[..], 8, true, "seeded_put(&(x));");
+    check_variant(lines[..], 5, true, "(x) = new(i32);");
+    lines[0] = "// places: (((x))):i32";
+    grouped_inserts(lines[..], lines[2], "i32 mut* own x = null;", true);
+
+    // A dereference has three inserts. Grouping it cannot add a call.
+    lines[0] = "// places: ((*(p))):i32";
+    lines[1] = "fn use$(i32 mut* own mut* data) void {";
+    lines[2] = "    i32 mut* own mut* mut p = data;";
+    lines[3] = "    del(*p);";
+    assert(generator.seeded_count(lines[..]) == 11);
+    for (u64 mut i = 4; i <= 9; i++) {
+        check_source(lines[..], i, "i32 mut* own mut* p = data;", lines[3]);
+    }
+
+    // The field and its element are both grouped. The field type
+    // determines whether the element shares the storage of t.
+    string[6] mut field = {
+        "// places: ((((t).items))[0]):i32",
+        "struct box { i32 mut* own[1] items; }",
+        "fn use$() void {",
+        "    box mut t = {};",
+        "    del(t.items[0]);",
+        "}",
+    };
+    grouped_inserts(field[..], field[3], "box t = {};", true);
+    field[1] = "struct box { i32 mut* own mut@ items; }";
+    grouped_inserts(field[..], field[3], "box t = {};", false);
+    field[0] = "// places: (((p))->items[0]):i32";
+    field[1] = "struct box { i32 mut* own[1] items; }";
+    field[2] = "fn use$(box mut* data) void {";
+    field[3] = "    box mut* mut p = data;";
+    field[4] = "    del(p->items[0]);";
+    grouped_inserts(field[..], field[3], "box mut* p = data;", false);
+    field[0] = "// places: ((*(p)).items[0]):i32";
+    grouped_inserts(field[..], field[3], "box mut* p = data;", false);
+
+    string[6] mut array = {
+        "// places: (((a)[0]).item):i32",
+        "struct box { i32 mut* own item; }",
+        "fn use$() void {",
+        "    box[1] mut a = {};",
+        "    del(a[0].item);",
+        "}",
+    };
+    grouped_inserts(array[..], array[3], "box[1] a = {};", true);
+    array[2] = "fn use$(box mut@ data) void {";
+    array[3] = "    box mut@ mut a = data;";
+    grouped_inserts(array[..], array[3], "box mut@ a = data;", false);
+}
+
+// Check both the generated declaration and the checker result before
+// the oracle can remove a variant. Only a write to fixed storage needs mut.
+fn grouped_types() void {
+    string[5] mut lines = {
+        "// places: a[0]:i32",
+        "fn use$() void {",
+        "    (i32 mut* own[1]) mut a = {};",
+        "    del(a[0]);",
+        "}",
+    };
+    grouped_inserts(lines[..], lines[2], "(i32 mut* own[1]) a = {};", true);
+    lines[0] = "// places: (((a))[0]):i32";
+    lines[2] = "    (((i32 mut* own)[1])) mut a = {};";
+    grouped_inserts(lines[..], lines[2], "(((i32 mut* own)[1])) a = {};", true);
+    lines[2] = "    ((i32 mut* own[1] mut)) a = {};";
+    grouped_inserts(lines[..], lines[2], "((i32 mut* own[1])) a = {};", true);
+
+    lines[1] = "fn use$(i32 mut* own mut@ data) void {";
+    lines[2] = "    (i32 mut* own mut@) mut a = data;";
+    grouped_inserts(lines[..], lines[2], "(i32 mut* own mut@) a = data;", false);
+    lines[2] = "    (((i32 mut* own) mut@) mut) a = data;";
+    grouped_inserts(lines[..], lines[2], "(((i32 mut* own) mut@)) a = data;", false);
+
+    // Index a fixed array of spans and a span of fixed arrays.
+    lines[0] = "// places: (((a)[0])[0]):i32";
+    lines[1] = "fn use$() void {";
+    lines[2] = "    ((i32 mut* own mut@)[1]) mut a = {};";
+    lines[3] = "    del(a[0][0]);";
+    grouped_inserts(lines[..], lines[2], "((i32 mut* own mut@)[1]) a = {};", false);
+    lines[2] = "    ((i32 mut* own[1]) mut@) mut a = {};";
+    grouped_inserts(lines[..], lines[2], "((i32 mut* own[1]) mut@) a = {};", false);
+    lines[2] = "    ((i32 mut* own[1])[1]) mut a = {};";
+    grouped_inserts(lines[..], lines[2], "((i32 mut* own[1])[1]) a = {};", true);
+}
+
+// A group around the element type must preserve the field lookup.
+fn grouped_fields() void {
+    string[7] mut lines = {
+        "// places: (((a[0]).items)[0]):i32",
+        "struct box { (i32 mut* own[1]) items; }",
+        "fn use$() void {",
+        "    ((box)[1]) mut a = {};",
+        "    del(a[0].items[0]);",
+        "}",
+        "",
+    };
+    string plain = "((box)[1]) a = {};";
+    grouped_inserts(lines[..6], lines[3], plain, true);
+    lines[1] = "struct box { ((i32 mut* own) mut@) items; }";
+    grouped_inserts(lines[..6], lines[3], plain, false);
+
+    // Remove the write to the field. The span header still belongs to a.
+    lines[4] = "    i32 mut* own mut@ mut* p = &((a[0]).items);";
+    lines[5] = "    (a[0]).items = *p;";
+    lines[6] = "}";
+    u64 remove = generator.seeded_count(lines[..]);
+    check_source(lines[..], remove, lines[3], lines[4]);
+    lines[4] = "    i32 mut* own mut@ s = ((a[0]).items)[..];";
+    check_source(lines[..], remove, plain, lines[4]);
+    lines[1] = "struct box { ((i32 mut* own)[1]) items; }";
+    check_source(lines[..], remove, lines[3], lines[4]);
+}
+
+fn main() i32 {
+    // Four insertions per point. The second point follows the declaration.
+    check_variant(READ[..], 0, false, "del(x);");
+    check_variant(READ[..], 5, true, "x = new(i32);");
+    check_variant(READ[..], 6, false, "del(x);\n    del(x);");
+    check_variant(READ[..], 7, true, "x = null;\n    del(x);");
+    check_variant(READ[..], 8, true, "seeded_put(&x);");
+    println("insert ok");
+    // The last two removals delete the store and the del, in that order.
+    u64 last = generator.seeded_count(WRITE[..]);
+    check_variant(WRITE[..], 0, true, "x = new(i32);");
+    check_variant(WRITE[..], last - 1, false, "x = null;\n    del(x);");
+    check_variant(WRITE[..], last, true, "x = new(i32);\n}");
+    address_cases();
+    field_cases();
+    nested_fields();
+    grouped_places();
+    grouped_types();
+    grouped_fields();
+    println("remove ok");
+    return 0;
+}
