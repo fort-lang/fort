@@ -207,8 +207,110 @@ came here.
   its position on the list `sized`. The outermost `resolve_sym` drains that list when it returns
   (`sized_drain`), and only then lays the struct out. A forced layout at depth > 0 reports an
   infinite size for `struct outer { inner[2]* p; } struct inner { outer o; }`, and a skip makes
-  the two declaration orders of one pair two programs. `check_limits_test.c` and
-  `check_limits_test.ft` hold both orders, the self-reference and that cycle.
+  the two declaration orders of one pair two programs. At 773b9b976, an address
+  and the initializer put the same array on the list twice. Mark the written type
+  complete when the first use checks its size. Keep its declaration with a deferred
+  check so that a size error invalidates the declaration. At e66e766eb, a size
+  error in a field could replace the struct type before layout began. Keep the
+  original struct or enum in `ast.sym.nominal`. References need that identity
+  after `ty` becomes the error type. Give a field its symbol before a query
+  reads its result type. See `check_limits_test.c`,
+  `check_limits_test.ft` and `address_sizes` in `check_length_errors_test.ft`.
+- **An address or fixed-array length needs no stored value** (D4.6). At 16b8e5f1f,
+  `K = B[N].len` before `N = A[K].len` hid an invalid index in `A`.
+  During a declaration, `query_type` follows the operand to its fixed extent. Publish a
+  variable, field or result type before layout. A field size or parameter can use that extent.
+  Keep the complete length expression for `check_pending`. Check its operand in the same
+  module after declarations and before bodies. At aa8f519a5 a partial operand check missed
+  casts of a null constant and owning results of indirect calls. Only a direct address
+  can use a variable before its initializer outside the query.
+  At 0913e1d77, a deferred index could name its own enum (D3.9). Keep the enclosing
+  declaration with the operand. Query both arms of a conditional for type cycles.
+  Keep the element type for independent bound and ownership checks. At 9e82a8457,
+  an index and a folded `sizeof` could keep values from declarations that later failed.
+  At e19531962, a dereference in one arm hid a failed layout. Return the error type
+  through each projection. Only an absent type can let the other arm supply a length.
+  At 773b9b976, a later operand could read a length before its index was checked.
+  At c0bc59520, an initializer could use a length after its index had failed.
+  Link operand names and stored types at the query without evaluating them.
+  Repeat the walk after declarations for forward references.
+  Record dependencies on direct addresses and on the
+  stored struct or enum in a projected array. An address can precede the first
+  pending length. If an extent fails, invalidate its cached written type. If a
+  field fails, invalidate its layout even if a pointer still names the struct.
+  At e66e766eb, an indirect call could use a failed signature in a body.
+  Check the stored types of the result and parameters at the call. The function
+  pointer still has its own size. At 2c2875a5a, a cast of `&P` to `X**`
+  depended on the layout of `X`. Keep the innermost reference and any inline
+  signature when following a written type. A cast reads through one reference.
+  Its layout guard adds no dependency. Check stored types in both conditional
+  arms on a cache hit. A failed size check also invalidates the cached extent.
+  At 7b521e128, a conditional or literal kept its array type after an input
+  failed. Count diagnostics and failed reads in deferred operands and in bodies.
+  A nested length can fold only if its own inputs succeed. A failed extent
+  gives no completed type. Record ownership on the allocation if its type
+  survived declaration checks. A valid count still gives an independent
+  bound and owner. Check initializer inputs once at value resolution even
+  when a type or size check failed. Include the elements of a typed literal.
+  At 2c2875a5a, a later initializer could read `N = A.len` after `A` failed.
+  Link each local use to its source at the query. Queue failed imports directly.
+  After a declaration or component check, `propagate_length_errors` clears
+  dependent constants before the next check (D14.2). Check pending operands
+  in dependency order. Group cycles with Tarjan's algorithm. Check outside
+  dependencies before the first member. At 7b521e128, a cycle could report
+  division by zero before another member failed an independent span bound.
+  For a cycle of multiple declarations, first check copies of its operands
+  without provisional values or the extents that use them. At c0bc59520,
+  a declared array type could still supply such an extent. Follow the reverse
+  lists from each provisional value through declared types in the component.
+  At d5490f695, a cached nested extent kept a provisional value. A call
+  also lost the type of a separate argument. Link a written type to its
+  enclosing type at first use. Withhold only the facts that a use reads.
+  At 5edc248c1, a length query could force a sibling dimension or a
+  parameter of an indexed function pointer. Select a written level in
+  the order of the type builder (D3.6). Cache the count on the suffix.
+  A failed dimension loses its count. A provisional one keeps its count
+  with the error type until the component check restores it or fails.
+  A fixed sibling can still supply a bound. At daf0d40e3 an early
+  length of `A->len` on an array skipped the arrow check. Follow the
+  requested dimension or signature part through the selectors. Require
+  the typed arms of a conditional to agree. Recheck the entire selection
+  after resolution, including the final dot or arrow.
+  At 6c528af15, the preliminary check converted 300 before it knew
+  the shift count in `300 >> J`. Defer conversion of an untyped result
+  that can still fold. A pending call result can give an independent
+  dimension when the arguments passed their checks. A disagreement
+  between conditional lengths supplies no count.
+  A reference has its own size. A size query can use a separate layout
+  with only the size and alignment of the references (D3.8). Check the
+  complete type when the outer declaration finishes. Only the full layout
+  gives field types, offsets and ownership. See `test/fort/check_dimension_test.ft`.
+  An initializer alone cannot change the declared type. An element that
+  fails its conversion invalidates the initializer even if it is constant.
+  Each parameter and field has its own type. A by-value field contributes
+  to the layout. A known failure in another extent invalidates the
+  declaration even when the query can read one dimension or a pointer size.
+  Link the written inputs once, including those in a cached group.
+  Use the new links as a work list for nested dimensions and aliases.
+  Read their names without evaluating the expressions.
+  At 6c528af15, 8192 uses of one forward constant in a size query
+  scanned its initializer 8192 times. Keep one pending declaration
+  per constant during the scan. Check it again when that input resolves
+  or fails. See `size_inputs` in `test/fort/check_dimension_test.ft`.
+  Clear the temporary use lists on field types before the operand check.
+  Keep the enclosing enum member on a temporary check. Only the full check can change the enum.
+  Restore the values if the independent checks succeed. Apply failures to
+  nested extents at once and to users after the component. The extra check
+  copies at most one operand at a time and skips cached type syntax.
+  Use indices for the walk and the reverse lists.
+  Remove each reverse list before invalidating its users. The time and space
+  for the lists are linear in the number of recorded uses and operands, with
+  expected constant time for a map lookup. See `test/fort/check_length_test.ft`,
+  `test/fort/check_length_order_test.ft` and `test/fort/check_length_errors_test.ft`.
+- **Keep constant header lengths on declarations** (D9.11).
+  At 3b24644ae, 8,000 span expressions on the last of 8,000 aliases made
+  `known_length` follow 64 million alias links. Read a folded string length from its value.
+  Copy `ast.sym.zero_header` from a resolved constant when an alias of `{}` resolves.
 - **The `$if` selector sizes no type** (D21.2). The selector (`comptime.ft`) runs before module
   closure and name collection, so it cannot use the checker's types or layouts. Until 2026-10-08
   a condition could use `sizeof(T)`, and the selector kept its own copy of the checker's type and

@@ -1,0 +1,1770 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| ok
+/// Checks a fixed dimension before and after resolution of its siblings.
+import fort.ast;
+import fort.check;
+import fort.check_stmt;
+import check_env;
+import fort.consts;
+import std.strbuf;
+import std.strmap;
+import fort.types;
+
+string READ = "fn read() u64 {return K;}";
+string OUTER = "u64 K=B.len;";
+string INNER = "u64 K=B[0].len;";
+string LAST = "u64 K=B[0][0].len;";
+string ROWS = "u8[2][1] A={};";
+string BAD_SPAN = "span bound 4 out of range for length 2";
+string HIGH = "u64 K=A[J..4][0].len;";
+string LOW = "u64 K=A[4..J][0].len;";
+string ALIAS = "u64 J=K;";
+string DIVIDE = "constant division by zero";
+string BAD_INDEX = "index 1 out of range for length 1";
+string CYCLE = "defined in terms of itself";
+
+fn finished(check_env.env* e) void {
+    assert(e->ck.declaration == null);
+    assert(e->ck.query.decl == null);
+    assert(e->ck.query.dimension == null);
+    assert(e->ck.query.written == null);
+    assert(e->ck.query.parent == 0);
+    assert(!e->ck.query.field_size);
+    assert(e->ck.failed_inputs == 0);
+    assert(e->ck.provisional == null);
+    assert(!e->ck.checking_lengths);
+    assert(e->ck.pending.len == 0);
+    assert(e->ck.pending.failed == 0);
+    assert(strmap.count(&e->ck.pending.users) == 0);
+    assert(e->ck.resolve_depth == 0);
+    assert(e->ck.suffix_top == 0);
+}
+
+fn constant(check_env.env mut* e, string name, i64 want) void {
+    i64 mut n = 0;
+    assert(check_env.init_int(e, name, &n));
+    assert(n == want);
+    ast.sym* s = check_env.sym_main(e, name);
+    assert(!s->error);
+    assert(s->ty == s->node->ty);
+    assert(s->node->b->ty == s->ty);
+    assert(check_env.has_ann(s->node->b, check.ANN_CONST));
+}
+
+fn invalid(check_env.env* e, string name) void {
+    ast.sym* s = check_env.sym_main(e, name);
+    assert(s->error);
+    assert(s->ty->kind == types.type_kind.k_error);
+    assert(s->node->ty == s->ty);
+    assert(!check_env.has_ann(s->node->b, check.ANN_CONST));
+    assert(check.check_node_value(&e->ck, s->node->b).kind == consts.cval_kind.cv_none);
+}
+
+fn show(check_env.env mut* e, string source) void {
+    println(source);
+    for (u64 mut i = 0; i < check_env.reports(e); i++) {
+        println(check_env.report_text(e, i));
+    }
+}
+
+// The parts can include a body that reads K before the declaration
+// of K or its source. Use all six orders of three distinct parts.
+fn orders(check_env.env mut* e, string query, string decl, string extra, i64 want,
+          string first, string second) void {
+    module_orders(e, "", query, decl, extra, want, first, second);
+}
+
+fn module_orders(check_env.env mut* e, string prefix, string query, string decl, string extra,
+                 i64 want, string first, string second) void {
+    string[3] parts = {query, decl, extra};
+    u64 mut count = 0;
+    for (u64 mut i = 0; i < 3; i++) {
+        for (u64 mut j = 0; j < 3; j++) {
+            if (j == i) {
+                continue;
+            }
+            strbuf.str_buf mut text = strbuf.create();
+            defer del(text.data);
+            if (prefix != "") {
+                check_env.add3(e, "tables.ft", "string[2] NAMES={};", "string[2][2] ROW={};",
+                               "fn names() string[2] {return NAMES;}");
+                strbuf.append(&text, prefix);
+                strbuf.append(&text, "\n");
+            }
+            strbuf.append(&text, parts[i]);
+            strbuf.append(&text, "\n");
+            strbuf.append(&text, parts[j]);
+            strbuf.append(&text, "\n");
+            strbuf.append(&text, parts[3-i-j]);
+            strbuf.append(&text, "\n");
+            string source = strbuf.view(&text);
+            u64 faults = first == "" ? 0 : (second == "" ? 1 : 2);
+            bool ok = check_env.check_decls(e, source);
+            if (ok != (faults == 0) || check_env.reports(e) != faults
+                || (faults > 0 && !check_env.said(e, first))
+                || (faults > 1 && !check_env.said(e, second))) {
+                show(e, source);
+                println("expected ", first, " ", second);
+                assert(false);
+            }
+            if (ok) {
+                constant(e, "K", want);
+            } else {
+                invalid(e, "K");
+            }
+            finished(e);
+            check_env.reopen(e);
+            count += 1;
+        }
+    }
+    assert(count == 6);
+}
+
+fn accepted(check_env.env mut* e, string query, string decl, i64 want) void {
+    orders(e, query, decl, READ, want, "", "");
+}
+
+// D3.6 reads fixed dimensions outside in. The outer dimension
+// can supply the inner one, or the inner dimension can supply it.
+fn independent_extents(check_env.env mut* e) void {
+    accepted(e, OUTER, "u8[2][K] B={};", 2);
+    accepted(e, INNER, "u8[K][2] B={};", 2);
+    accepted(e, "u64 K=B[1].len;", "u8[K][2] B={};", 2);
+    accepted(e, OUTER, "u8[2][K+1] B={};", 2);
+    accepted(e, INNER, "u8[K+1][2] B={};", 2);
+    accepted(e, OUTER, "u8[2][K][K+1] B={};", 2);
+    accepted(e, INNER, "u8[K][3][K+1] B={};", 3);
+    accepted(e, LAST, "u8[K+1][K][4] B={};", 4);
+    accepted(e, OUTER, "u8[1+1][K] B={};", 2);
+    accepted(e, INNER, "u8[K][sizeof(u16)] B={};", 2);
+    accepted(e, OUTER, "u8[sizeof(u32)][K] B={};", 4);
+    accepted(e, INNER, "u8[K][3-1] B={};", 2);
+    accepted(e, INNER, "u8[K][cast(5,u64)] B={};", 5);
+    accepted(e, OUTER, "u8[2][K] mut B={}; fn set() void {B[0][0]=1;}", 2);
+    accepted(e, INNER, "u8[K][2] mut B={}; fn set() void {B[0][0]=1;}", 2);
+    accepted(e, "u64 K=B.len+B.len;", "u8[2][K] B={};", 4);
+    accepted(e, "u64 K=B[0].len+B[1].len;", "u8[K][2] B={};", 4);
+    orders(e, OUTER, "u8[J][K] B={};", "u64 J=3;", 3, "", "");
+    orders(e, INNER, "u8[K][J] B={};", "u64 J=3;", 3, "", "");
+    orders(e, OUTER, "u8[2][J] B={};", ALIAS, 2, "", "");
+    orders(e, INNER, "u8[J][2] B={};", ALIAS, 2, "", "");
+    orders(e, OUTER, "u8[A.len][K] B={};", ROWS, 2, "", "");
+    orders(e, INNER, "u8[K][A.len] B={};", ROWS, 2, "", "");
+    orders(e, LAST, "u8[K][K][A[0].len] B={};", ROWS, 1, "", "");
+}
+
+// Parentheses move the next suffix group outside the first one.
+// Use unequal lengths so that a reversed order cannot pass.
+fn grouped_extents(check_env.env mut* e) void {
+    accepted(e, OUTER, "(u8[K])[2] B={};", 2);
+    accepted(e, INNER, "(u8[3])[K] B={};", 3);
+    accepted(e, INNER, "((u8)[3])[K] B={};", 3);
+    accepted(e, INNER, "((u8[3])[K]) B={};", 3);
+    accepted(e, INNER, "((u8[3]))[K] B={};", 3);
+    accepted(e, INNER, "(u8[3][K])[K+1] B={};", 3);
+    accepted(e, LAST, "(u8[3])[K][K+1] B={};", 3);
+    accepted(e, LAST, "((u8[3])[K])[K+1] B={};", 3);
+    accepted(e, OUTER, "((u8[K])[K+1])[3] B={};", 3);
+    accepted(e, INNER, "((u8[K])[3])[K+1] B={};", 3);
+    accepted(e, LAST, "(u8[K][3])[K+1] B={};", 3);
+    accepted(e, OUTER, "(u8*[K])[2] B={};", 2);
+    accepted(e, INNER, "(u8@[2])[K] B={};", 2);
+    accepted(e, INNER, "(u8*[2])[K] B={};", 2);
+    accepted(e, INNER, "(u8**[2])[K] B={};", 2);
+    accepted(e, INNER, "(u8*@[2])[K] B={};", 2);
+    accepted(e, INNER, "(u8@*[2])[K] B={};", 2);
+}
+
+// A reference after the dimensions applies to the whole array.
+// A reference before them applies only to the base.
+fn pointer_extents(check_env.env mut* e) void {
+    string arrow = "u64 K=P->len;";
+    string star = "u64 K=(*P).len;";
+    string index = "u64 K=(*P)[0].len;";
+    accepted(e, arrow, "u8[2][K]* P=null;", 2);
+    accepted(e, star, "u8[2][K]* P=null;", 2);
+    accepted(e, index, "u8[K][2]* P=null;", 2);
+    accepted(e, index, "(u8[3])[K]* P=null;", 3);
+    accepted(e, arrow, "(u8[K])[3]* P=null;", 3);
+    accepted(e, arrow, "(u8[K][2]*)[3]* P=null;", 3);
+    accepted(e, arrow, "((u8[2][K])*) P=null;", 2);
+    accepted(e, arrow, "u8*[2][K]* P=null;", 2);
+    accepted(e, index, "u8*[K][2]* P=null;", 2);
+    accepted(e, "u64 K=(**P).len;", "u8[2][K]** P=null;", 2);
+    accepted(e, "u64 K=(*P)->len;", "u8[2][K]** P=null;", 2);
+    accepted(e, "u64 K=P[0]->len;", "(u8[2]*)[K] P={};", 2);
+    accepted(e, "u64 K=(*P[0]).len;", "(u8[2]*)[K] P={};", 2);
+    accepted(e, "u64 K=(*P[0])[0].len;", "(u8[K][2]*)[K] P={};", 2);
+    accepted(e, "u64 K=(true?P:null)->len;", "u8[2][K]* P=null;", 2);
+    accepted(e, "u64 K=(true?null:P)->len;", "u8[2][K]* P=null;", 2);
+}
+
+fn projected_extents(check_env.env mut* e) void {
+    string array = "u8[K][2] B={};";
+    string outer = "u8[2][K] B={};";
+    accepted(e, "u64 K=(true?B:B).len;", outer, 2);
+    accepted(e, "u64 K=(false?B:B)[0].len;", array, 2);
+    accepted(e, "u64 K=(true?B[0]:B[1]).len;", array, 2);
+    accepted(e, "u64 K=B[..][0].len;", array, 2);
+    accepted(e, "u64 K=B[0..1][0].len;", array, 2);
+    accepted(e, "u64 K=B[1..][0].len;", array, 2);
+    orders(e, "u64 K=(true?B:B)[..][0].len;", array, READ, 0,
+           "a span of a fixed array needs an lvalue", "");
+    accepted(e, "u64 K=B[..][0][0].len;", "u8[K][K][2] B={};", 2);
+    accepted(e, "u64 K=B[0][..][0].len;", "u8[K][K][2] B={};", 2);
+    orders(e, "u64 K=(true?B:C).len;", outer, "u8[2][K] C={};", 2, "", "");
+    orders(e, "u64 K=(false?B:C)[0].len;", array, "u8[K][2] C={};", 2, "", "");
+}
+
+fn field_extents(check_env.env mut* e) void {
+    string outer = "struct R{u8[2][K] x;}";
+    string inner = "struct R{u8[K][2] x;}";
+    string pointer = "R* P=null;";
+    string place = "R r={};";
+    orders(e, "u64 K=P->x.len;", outer, pointer, 2, "", "");
+    orders(e, "u64 K=(*P).x.len;", outer, pointer, 2, "", "");
+    orders(e, "u64 K=P->x[0].len;", inner, pointer, 2, "", "");
+    orders(e, "u64 K=(*P).x[1].len;", inner, pointer, 2, "", "");
+    orders(e, "u64 K=r.x.len;", outer, place, 2, "", "");
+    orders(e, "u64 K=r.x[0].len;", inner, place, 2, "", "");
+    orders(e, "u64 K=P->x->len;", "struct R{u8[2][K]* x;}", pointer, 2, "", "");
+    orders(e, "u64 K=(*P->x)[0].len;", "struct R{(u8[2])[K]* x;}", pointer, 2, "", "");
+    orders(e, "u64 K=P->x[0]->len;", "struct R{(u8[2]*)[K] x;}", pointer, 2, "", "");
+    orders(e, "u64 K=P->x[0].len;", "struct R{(u8[2])[K] x;}", pointer, 2, "", "");
+    orders(e, "u64 K=P->x[0].len;", "struct R{u8[K][2][3] x;}", pointer, 2, "", "");
+}
+
+// A result can depend on a parameter, another dimension or both.
+// The call itself gets its complete signature in the full check.
+fn return_extents(check_env.env mut* e) void {
+    accepted(e, "u64 K=f().len;", "fn f() u8[2][K] {return u8[2][K]{};}", 2);
+    accepted(e, "u64 K=f()[0].len;", "fn f() u8[K][2] {return u8[K][2]{};}", 2);
+    accepted(e, "u64 K=f().len;", "fn() u8[2][K] f=null;", 2);
+    accepted(e, "u64 K=f()[0].len;", "fn() u8[K][2] f=null;", 2);
+    accepted(e, "u64 K=f[0]().len;", "(fn() u8[2][K])[1] f={};", 2);
+    accepted(e, "u64 K=f[0]()[0].len;", "(fn() u8[K][2])[1] f={};", 2);
+    accepted(e, "u64 K=(*f)[0]()[1].len;", "(fn() u8[K][2])[1]* f=null;", 2);
+    accepted(e, "u64 K=f[0](u8[2]{}).len;", "(fn(u8[K]) u8[2][K])[1] f={};", 2);
+    accepted(e, "u64 K=f[0](u8[2]{})[0].len;", "(fn(u8[K]) u8[K][2])[1] f={};", 2);
+    accepted(e, "u64 K=f[0](u8[2]{},null)[0].len;",
+             "(fn(u8[K],u8*) u8[K][2])[1] f={};", 2);
+    orders(e, "u64 K=P->f().len;", "struct R{fn() u8[2][K] f;}", "R* P=null;", 2, "", "");
+    orders(e, "u64 K=P->f[0]()[1].len;", "struct R{(fn() u8[K][2])[1] f;}",
+           "R* P=null;", 2, "", "");
+}
+
+fn literal_extents(check_env.env mut* e) void {
+    accepted(e, "u64 K=u8[2][K]{}.len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=u8[K][2]{}[0].len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=u8[K][2]{}[1].len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=(u8[2])[K]{}[1].len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=(u8[K])[2]{}.len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=u8[K][K][2]{}[0][0].len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=u8[2][K]{{1,2},{3,4}}.len;", "u64 L=K;", 2);
+    accepted(e, "u64 K=u8[K][2]{{1,2},{3,4}}[0].len;", "u64 L=K;", 2);
+    orders(e, "u64 K=u8[A.len][K]{}.len;", ROWS, READ, 2, "", "");
+    orders(e, "u64 K=u8[K][A.len]{}[0].len;", ROWS, READ, 2, "", "");
+}
+
+// A read of the selected dimension closes a real cycle. The
+// presence of an independent sibling cannot resolve that read.
+fn cyclic_extents(check_env.env mut* e) void {
+    orders(e, OUTER, "u8[K][2] B={};", READ, 0, CYCLE, "");
+    orders(e, INNER, "u8[2][K] B={};", READ, 0, CYCLE, "");
+    orders(e, LAST, "u8[2][3][K] B={};", READ, 0, CYCLE, "");
+    orders(e, INNER, "u8[2][K][3] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "(u8[2])[K] B={};", READ, 0, CYCLE, "");
+    orders(e, INNER, "(u8[K])[2] B={};", READ, 0, CYCLE, "");
+    orders(e, LAST, "(u8[K])[2][3] B={};", READ, 0, CYCLE, "");
+    orders(e, LAST, "((u8[K])[2])[3] B={};", READ, 0, CYCLE, "");
+    orders(e, "u64 K=P->len;", "u8[K][2]* P=null;", READ, 0, CYCLE, "");
+    orders(e, "u64 K=(*P)[0].len;", "u8[2][K]* P=null;", READ, 0, CYCLE, "");
+    orders(e, "u64 K=P[0]->len;", "(u8[K]*)[2] P={};", READ, 0, CYCLE, "");
+    orders(e, "u64 K=B[..][0].len;", "u8[2][K] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[J][2] B={};", ALIAS, 0, CYCLE, "");
+    orders(e, INNER, "u8[2][J] B={};", ALIAS, 0, CYCLE, "");
+    orders(e, OUTER, "u8[K+1][2] B={};", READ, 0, CYCLE, "");
+    orders(e, INNER, "u8[2][K+1] B={};", READ, 0, CYCLE, "");
+}
+
+// Refuse invalid selected dimensions without forcing a second
+// read of K. A failure in a sibling still invalidates K.
+fn failed_extents(check_env.env mut* e) void {
+    string zero = "an array length must be greater than 0";
+    string missing = "unknown name 'bad'";
+    string read = "fn f() u64 {return 1/(K-2);}";
+    orders(e, OUTER, "u8[0][K] B={};", READ, 0, zero, "");
+    orders(e, INNER, "u8[K][0] B={};", READ, 0, zero, "");
+    orders(e, OUTER, "u8[1/0][K] B={};", READ, 0, DIVIDE, "");
+    orders(e, INNER, "u8[K][1/0] B={};", READ, 0, DIVIDE, "");
+    orders(e, OUTER, "u8[bad][K] B={};", READ, 0, missing, "");
+    orders(e, INNER, "u8[K][bad] B={};", READ, 0, missing, "");
+    orders(e, OUTER, "u8[2][0] B={};", read, 0, zero, "");
+    orders(e, INNER, "u8[0][2] B={};", read, 0, zero, "");
+    orders(e, OUTER, "u8[2][1/0] B={};", read, 0, DIVIDE, "");
+    orders(e, INNER, "u8[1/0][2] B={};", read, 0, DIVIDE, "");
+    orders(e, OUTER, "u8[2][bad] B={};", read, 0, missing, "");
+    orders(e, INNER, "u8[bad][2] B={};", read, 0, missing, "");
+    orders(e, OUTER, "u8[0][1/0] B={};", read, 0, zero, DIVIDE);
+    orders(e, INNER, "u8[1/0][0] B={};", read, 0, zero, DIVIDE);
+    orders(e, OUTER, "u8[bad][1/0] B={};", read, 0, missing, DIVIDE);
+    orders(e, INNER, "u8[1/0][bad] B={};", read, 0, missing, DIVIDE);
+    orders(e, OUTER, "u8[bad][2][0] B={};", read, 0, missing, zero);
+    orders(e, INNER, "(u8[bad])[0] B={};", read, 0, missing, zero);
+    orders(e, LAST, "u8[0][1][bad] B={};", read, 0, missing, zero);
+}
+
+// An early length does not bypass the initializer or its element
+// conversions. A body can use K only after declaration checks.
+fn failed_values(check_env.env mut* e) void {
+    string read = "fn f() u64 {return 1/(K-2);}";
+    string too_big = "constant 300 does not fit u8";
+    string missing = "unknown name 'bad'";
+    string literal = "u64 K=u8[K][2]{{1,2},{3,300}}[0].len;";
+    orders(e, OUTER, "u8[2][K] B={{1,2},{3,300}};", read, 0, too_big, "");
+    orders(e, INNER, "u8[K][2] B={{1,2},{3,300}};", read, 0, too_big, "");
+    orders(e, OUTER, "u8[2][K] B={{1,300},{3,4}};", read, 0, too_big, "");
+    orders(e, INNER, "u8[K][2] B={{1,300},{3,4}};", read, 0, too_big, "");
+    orders(e, OUTER, "u8[2][K] B={{1,2},{3,bad}};", read, 0, missing, "");
+    orders(e, INNER, "u8[K][2] B={{1,2},{3,bad}};", read, 0, missing, "");
+    orders(e, OUTER, "u8[2][K] B={{1/0,2},{3,300}};", read, 0, too_big, DIVIDE);
+    orders(e, INNER, "u8[K][2] B={{1/0,2},{3,300}};", read, 0, too_big, DIVIDE);
+    orders(e, literal, ALIAS, read, 0, too_big, "");
+    orders(e, "u64 K=u8[2][K]{{1,300},{3,4}}.len;", ALIAS, read, 0, too_big, "");
+    accepted(e, OUTER, "u8[2][K] B={{1,2},{3,255}};", 2);
+    accepted(e, INNER, "u8[K][2] B={{1,2},{3,255}};", 2);
+}
+
+// The full check must use the final dimensions. The invalid index
+// is a constant just beyond the restored bound.
+fn restored_bounds(check_env.env mut* e) void {
+    string bad = "index 2 out of range for u8[2][2]";
+    string high = "span bound 3 out of range for length 2";
+    string array = "u8[K][2] B={};";
+    orders(e, "u64 K=B[2].len;", array, READ, 0, bad, "");
+    orders(e, "u64 K=B[1+1].len;", array, READ, 0, bad, "");
+    orders(e, "u64 K=B[K].len;", array, READ, 0, bad, "");
+    orders(e, "u64 K=B[..3][0].len;", array, READ, 0, high, "");
+    orders(e, "u64 K=B[3..][0].len;", array, READ, 0, high, "");
+    orders(e, "u64 K=B[0..K+1][0].len;", array, READ, 0, high, "");
+    orders(e, "u64 K=(*P)[2].len;", "u8[K][2]* P=null;", READ, 0, bad, "");
+    orders(e, "u64 K=P->x[2].len;", "struct R{u8[K][2] x;}", "R* P=null;", 0, bad, "");
+    orders(e, "u64 K=u8[K][2]{}[2].len;", READ, ALIAS, 0, bad, "");
+    orders(e, "u64 K=f()[2].len;", "fn() u8[K][2] f=null;", READ, 0, bad, "");
+    orders(e, "u64 K=f[0]()[2].len;", "(fn() u8[K][2])[1] f={};", READ, 0, bad, "");
+    accepted(e, "u64 K=B[K-1].len;", array, 2);
+    accepted(e, "u64 K=B[..K][1].len;", array, 2);
+    accepted(e, "u64 K=B[K-1..][0].len;", array, 2);
+}
+
+// A failed sibling span prevents values in the cycle from
+// supplying bounds. The other fixed dimensions remain available.
+fn partial_bounds(check_env.env mut* e) void {
+    string first = "u64 J=u8[1][K][1]{}[1][0].len;";
+    string second = "u64 J=u8[K][1][1]{}[0][1].len;";
+    string both = "u64 J=u8[1][K][1]{}[1][1].len;";
+    string grouped = "u64 J=(u8[K][1])[1]{}[1][0].len;";
+    string nested = "u64 J=(u8[1][1])[K]{}[0][1].len;";
+    orders(e, HIGH, first, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, LOW, first, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, HIGH, second, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, LOW, second, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, HIGH, both, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, LOW, both, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, HIGH, grouped, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, LOW, grouped, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, HIGH, nested, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, LOW, nested, ROWS, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, HIGH, "u64 J=u8[1][K][1]{}[0][1].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, LOW, "u64 J=u8[1][K][1]{}[0][1].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[K][1][1]{}[1][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, LOW, "u64 J=u8[K][1][1]{}[1][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[K][K][1]{}[1][1].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[1][K][1]{}[0][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[K][1][1]{}[0][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[K][K][1]{}[0][0].len;", ROWS, 0, BAD_SPAN, "");
+    string good = "u64 K=A[J].len;";
+    orders(e, good, "u64 J=u8[1][K][1]{}[0][0].len;", ROWS, 1, "", "");
+    orders(e, good, "u64 J=u8[K][1][1]{}[0][0].len;", ROWS, 1, "", "");
+    orders(e, good, "u64 J=u8[K][K][1]{}[0][0].len;", ROWS, 1, "", "");
+}
+
+// One invalid span stops the cycle from using J. The width of a
+// reference is independent of any suffixes inside that reference.
+fn pointer_sizes(check_env.env mut* e) void {
+    orders(e, "u64 K=A[1/(sizeof(u8[J]*)-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]@)-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]**)-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]@@)-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]@*)-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]*@)-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J][2]*)-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[2][J]@)-16)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[4..1/(sizeof(u8[J]*)-8)][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[4..1/(sizeof(u8[J]@)-16)][0].len;", ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(u8[J]*)-8)].len;", ROWS, ALIAS, 0, DIVIDE, "");
+    orders(e, "u64 K=A[1/(sizeof(u8[J]@)-16)].len;", ROWS, ALIAS, 0, DIVIDE, "");
+    orders(e, "u64 K=A[sizeof(u8[J]*)-8].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof(u8[J]@)-16].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof(u8[J]@*)-8].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof(u8[J]*@)-16].len;", ROWS, ALIAS, 1, "", "");
+}
+
+// The outer dimensions count references. Each contributes its
+// factor once. The type size check also applies behind a group.
+fn grouped_sizes(check_env.env mut* e) void {
+    orders(e, "u64 K=A[1/(sizeof((u8[J]*)[2])-16)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((u8[J]@)[2])-32)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((u8[J]*)[2][3])-48)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(((u8[J]*)[2])[3])-48)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(((u8[J])@)[2])-32)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(((u8[J])*@)[2])-32)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((u8*[J])[2]*)-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((u8[J]*)[2]@)-16)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((u8[J]@)[2]*)-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[sizeof((u8[J]*)[2])-16].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof((u8[J]@)[2])-32].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof((u8[J]*)[2][3])-48].len;", ROWS, ALIAS, 1, "", "");
+    // Eight times this outer count exceeds the object size limit.
+    // The check cannot trap or fold a wrapped size of zero.
+    orders(e, "u64 K=A[1/sizeof((u8[J]*)[2305843009213693952])..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/sizeof((u8[J]@)[1152921504606846976])..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, "");
+}
+
+// The parameter and result types belong to a function pointer.
+// A call needs both types. A size query needs only the pointer.
+fn signature_sizes(check_env.env mut* e) void {
+    orders(e, "u64 K=A[1/(sizeof(fn(u8[J]) u8)-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(fn() u8[J])-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(fn(u8[J]) u8[J])-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof(fn(u8[J],bool) u8[J])-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((fn() u8[J])[2])-16)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((fn(u8[J]) u8)[3])-24)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(sizeof((fn() u8[J])@)-16)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[sizeof(fn(u8[J]) u8)-8].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof(fn() u8[J])-8].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof((fn() u8[J])[2])-16].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof((fn(u8[J]) u8)[3])-24].len;", ROWS, ALIAS, 1, "", "");
+}
+
+// When J counts the references the object size is unavailable.
+// Without the bad span the cycle checks the original size.
+fn dependent_sizes(check_env.env mut* e) void {
+    orders(e, "u64 K=A[1/(sizeof(u8[J])-1)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof(u8*[J])-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof(u8@[J])-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof(u8*[J][2])-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof(u8*[2][J])-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof((u8[1]*)[J])-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof((u8[J]*)[J])-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof((u8[J]@)[J])-16)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof((fn() u8)[J])-8)..4][0].len;", ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof((fn() u8[J])[J])-8)..4][0].len;",
+           ROWS, ALIAS, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(sizeof(u8*[J])-8)].len;", ROWS, ALIAS, 0, DIVIDE, "");
+    orders(e, "u64 K=A[1/(sizeof(u8@[J])-16)].len;", ROWS, ALIAS, 0, DIVIDE, "");
+    orders(e, "u64 K=A[sizeof(u8*[J])-8].len;", ROWS, ALIAS, 1, "", "");
+    orders(e, "u64 K=A[sizeof(u8@[J])-16].len;", ROWS, ALIAS, 1, "", "");
+}
+
+// A partial type can still supply the bound for a span. The inner
+// dimension does not supply the outer bound after a projection.
+fn partial_spans(check_env.env mut* e) void {
+    string span = "span bound 2 out of range for length 1";
+    string upper = "u64 J=u8[1][K][1]{}[0..2][0][0].len;";
+    string lower = "u64 J=u8[1][K][1]{}[2..][0][0].len;";
+    string inner = "u64 J=u8[K][1][1]{}[0][0..2][0].len;";
+    orders(e, HIGH, upper, ROWS, 0, BAD_SPAN, span);
+    orders(e, LOW, upper, ROWS, 0, BAD_SPAN, span);
+    orders(e, HIGH, lower, ROWS, 0, BAD_SPAN, span);
+    orders(e, LOW, lower, ROWS, 0, BAD_SPAN, span);
+    orders(e, HIGH, inner, ROWS, 0, BAD_SPAN, span);
+    orders(e, LOW, inner, ROWS, 0, BAD_SPAN, span);
+    orders(e, HIGH, "u64 J=u8[K][1][1]{}[0..2][0][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, LOW, "u64 J=u8[K][1][1]{}[0..2][0][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, HIGH, "u64 J=u8[1][K][1]{}[0][0..2][0].len;", ROWS, 0, BAD_SPAN, "");
+    orders(e, LOW, "u64 J=u8[1][K][1]{}[0][0..2][0].len;", ROWS, 0, BAD_SPAN, "");
+}
+
+// A different unavailable dimension cannot make B.len unknown.
+// A pending initializer must still fail after the component check.
+fn partial_names(check_env.env mut* e) void {
+    string name = "u64 K=A[1/(B.len-1)..4][0].len;";
+    string arrow = "u64 K=A[1/(B->len-1)..4][0].len;";
+    orders(e, name, "u8[1][K] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, name, "(u8[K])[1] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, name, "u8[1][2][K] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, name, "u8[1][K][2] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, name, "u8[1][K][K] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, arrow, "u8[1][K]* B=null;", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, arrow, "(u8[K])[1]* B=null;", ROWS, 0, BAD_SPAN, DIVIDE);
+    orders(e, name, "u8[K][1] B={};", ROWS, 0, BAD_SPAN, "");
+    orders(e, name, "(u8[1])[K] B={};", ROWS, 0, BAD_SPAN, "");
+    orders(e, arrow, "u8[K][1]* B=null;", ROWS, 0, BAD_SPAN, "");
+    orders(e, name, "u8[sizeof(u8[K])][1] B={};", ROWS, 0, BAD_SPAN, "");
+    orders(e, name, "u8[1][sizeof(u8[K])] B={};", ROWS, 0, BAD_SPAN, DIVIDE);
+}
+
+// Check the source suffix and its folded expression. A valid
+// dimension has neither a provisional marker nor an active query.
+fn dimension(check_env.env mut* e, ast.node mut* written, u64 depth, u64 want) void {
+    ast.node* part = check.written_part(written, depth);
+    assert(part != null && part->kind == ast.ast_kind.k_type_suffix);
+    assert(cast(part->op, types.suffix_kind) == types.suffix_kind.s_array);
+    assert(check_env.has_ann(part, check.ANN_RESOLVED));
+    assert(!check_env.has_ann(part, check.ANN_RESOLVING));
+    assert(part->ty == null);
+    assert(part->aux == want);
+    assert(part->a != null && check_env.has_ann(part->a, check.ANN_CONST));
+    u64 mut actual = 0;
+    assert(consts.cv_to_u64(check.check_node_value(&e->ck, part->a), &actual));
+    assert(actual == want);
+}
+
+fn reference(ast.node mut* written, u64 depth, types.suffix_kind kind) void {
+    ast.node* part = check.written_part(written, depth);
+    assert(part != null && part->kind == ast.ast_kind.k_type_suffix);
+    assert(cast(part->op, types.suffix_kind) == kind);
+    assert(part->a == null);
+    assert(part->aux == 0);
+    assert(!check_env.has_ann(part, check.ANN_RESOLVED));
+    assert(!check_env.has_ann(part, check.ANN_RESOLVING));
+}
+
+// Compare the path through the written groups with the path
+// through the final type nodes. Include both reference groups.
+fn suffix_order(check_env.env mut* e) void {
+    assert(check_env.check_decls(e, "((u8*@[2][3]*)[4])[5]@ B={};"));
+    ast.sym* b = check_env.sym_main(e, "B");
+    ast.node mut* written = b->node->a;
+    reference(written, 0, types.suffix_kind.s_span);
+    dimension(e, written, 1, 5);
+    dimension(e, written, 2, 4);
+    reference(written, 3, types.suffix_kind.s_ptr);
+    dimension(e, written, 4, 2);
+    dimension(e, written, 5, 3);
+    reference(written, 6, types.suffix_kind.s_span);
+    reference(written, 7, types.suffix_kind.s_ptr);
+    assert(check.written_part(written, 8)->kind == ast.ast_kind.k_type_prim);
+    assert(check.written_part(written, 9) == null);
+    types.node* span = b->ty;
+    assert(span->kind == types.type_kind.k_span);
+    assert(span->elem->kind == types.type_kind.k_array);
+    assert(span->elem->len == 5);
+    assert(span->elem->elem->kind == types.type_kind.k_array);
+    assert(span->elem->elem->len == 4);
+    types.node* pointer = span->elem->elem->elem;
+    assert(pointer->kind == types.type_kind.k_ptr);
+    assert(pointer->elem->kind == types.type_kind.k_array);
+    assert(pointer->elem->len == 2);
+    assert(pointer->elem->elem->kind == types.type_kind.k_array);
+    assert(pointer->elem->elem->len == 3);
+    types.node* inner = pointer->elem->elem->elem;
+    assert(inner->kind == types.type_kind.k_span);
+    assert(inner->elem->kind == types.type_kind.k_ptr);
+    assert(inner->elem->elem->kind == types.type_kind.k_prim);
+    assert(types.type_sizeof(span) == 16);
+    assert(types.type_sizeof(span->elem) == 160);
+    assert(types.type_sizeof(pointer->elem) == 96);
+    finished(e);
+}
+
+// A second check of the same tree must clear the cached count,
+// the failure marker and the state of an active query.
+fn repeat_check(check_env.env mut* e) void {
+    string source = "u64 K=B.len; u8[2][K+1] B={}; u64 M=sizeof(u8[K][K+1]);";
+    assert(check_env.check_decls(e, source));
+    constant(e, "K", 2);
+    constant(e, "M", 6);
+    ast.node mut* written = check_env.sym_main(e, "B")->node->a;
+    dimension(e, written, 0, 2);
+    dimension(e, written, 1, 3);
+    assert(check_env.decl_type(e, "B") == "u8[2][3]");
+    ast.node mut* first = check.written_part(written, 0);
+    ast.node mut* second = check.written_part(written, 1);
+    first->aux = 8;
+    second->aux = 0;
+    second->ann |= check.ANN_RESOLVING;
+    second->ty = types.type_error(&e->ck.types);
+    check_stmt.check_module(&e->ck, check_env.module_at(e, "main"));
+    assert(check_env.reports(e) == 0);
+    dimension(e, written, 0, 2);
+    dimension(e, written, 1, 3);
+    constant(e, "K", 2);
+    constant(e, "M", 6);
+    assert(check_env.decl_type(e, "B") == "u8[2][3]");
+    finished(e);
+}
+
+// Keep the field offset on the declaration and the extent on
+// the suffix. Both remain valid after the layout check.
+fn field_layout(check_env.env mut* e) void {
+    string source = "u64 K=P->x.len; struct R{u8[2][K] x;u32 y;} R* P=null; u64 M=sizeof(R);";
+    assert(check_env.check_decls(e, source));
+    constant(e, "K", 2);
+    constant(e, "M", 8);
+    ast.sym* r = check_env.sym_main(e, "R");
+    assert(!r->error);
+    assert(ast.ast_len(r->node) == 2);
+    ast.node* x = ast.ast_child(r->node, 0);
+    ast.node* y = ast.ast_child(r->node, 1);
+    assert(x->aux == 0);
+    assert(y->aux == 4);
+    assert(x->a->aux == 0);
+    assert(y->a->aux == 0);
+    dimension(e, x->a, 0, 2);
+    dimension(e, x->a, 1, 2);
+    assert(types.type_sizeof(x->ty) == 4);
+    assert(types.type_sizeof(r->ty) == 8);
+    assert(types.type_alignof(r->ty) == 4);
+    assert(check_env.field_offset(e, "R", "x") == 0);
+    assert(check_env.field_offset(e, "R", "y") == 4);
+    finished(e);
+}
+
+// A valid cycle uses the exact literal type after the independent
+// operand check. The selected dimension is the last of the three.
+fn restored_literal(check_env.env mut* e) void {
+    string source = "u8[2][1] A={}; u64 K=A[J].len; u64 J=u8[1][K][1]{}[0][0].len;";
+    assert(check_env.check_decls(e, source));
+    constant(e, "K", 1);
+    constant(e, "J", 1);
+    ast.node* index = check_env.sym_main(e, "J")->node->b->a;
+    assert(index->kind == ast.ast_kind.k_index);
+    assert(index->a->kind == ast.ast_kind.k_index);
+    ast.node* literal = index->a->a;
+    assert(literal->kind == ast.ast_kind.k_array_lit);
+    assert(literal->ty == literal->a->ty);
+    assert(literal->ty == literal->b->ty);
+    assert(literal->ty->elem == index->a->ty);
+    assert(index->a->ty->elem == index->ty);
+    assert(index->ty->kind == types.type_kind.k_array);
+    assert(index->ty->len == 1);
+    dimension(e, literal->a, 0, 1);
+    dimension(e, literal->a, 1, 1);
+    dimension(e, literal->a, 2, 1);
+    assert(check.written_part(literal->a, 1)->a->sym == check_env.sym_main(e, "K"));
+    finished(e);
+}
+
+// A permanent failure invalidates the dependent dimension and
+// its enclosing literal. It cannot become a cached count later.
+fn invalidated_dimension(check_env.env mut* e) void {
+    string source = "u8[1][1] A={}; u64 N=A[1].len; u64 K=u8[N][2]{{1,2}}.len;";
+    assert(!check_env.check_decls(e, source));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "index 1 out of range for u8[1][1]"));
+    invalid(e, "N");
+    invalid(e, "K");
+    ast.node* literal = check_env.sym_main(e, "K")->node->b->a;
+    assert(literal->kind == ast.ast_kind.k_array_lit);
+    assert(literal->ty->kind == types.type_kind.k_error);
+    assert(literal->a->ty == literal->ty);
+    ast.node* bad = check.written_part(literal->a, 0);
+    assert(bad->aux == 0);
+    assert(bad->ty == literal->ty);
+    assert(!check_env.has_ann(bad->a, check.ANN_CONST));
+    dimension(e, literal->a, 1, 2);
+    finished(e);
+}
+
+// Check the final operator as well as the expression that supplies its
+// operand. A valid arrow takes the same length as a dereference and dot.
+fn operators(check_env.env mut* e) void {
+    string array = "u8[2][3] A={};";
+    string pointer = "u8[2][3]* P=null;";
+    string deep = "u8[2][3][4] A={};";
+    string record = "struct R{u8[2][3] x;}";
+    string arrow = "'->' needs a pointer";
+    string dot = "'.' on a pointer";
+    string deref = "cannot dereference";
+    orders(e, "u64 K=A->len;", array, READ, 0, arrow, "");
+    orders(e, "u64 K=(true?A:A)->len;", array, READ, 0, arrow, "");
+    orders(e, "u64 K=A[0]->len;", deep, READ, 0, arrow, "");
+    orders(e, "u64 K=A[..][0]->len;", deep, READ, 0, arrow, "");
+    orders(e, "u64 K=B.x->len;", "R B={};", record, 0, arrow, "");
+    orders(e, "u64 K=P->x->len;", "R* P=null;", record, 0, arrow, "");
+    orders(e, "u64 K=B->x.len;", "R B={};", record, 0, arrow, "");
+    orders(e, "u64 K=P.x.len;", "R* P=null;", record, 0, dot, "");
+    orders(e, "u64 K=P.len;", pointer, READ, 0, dot, "");
+    orders(e, "u64 K=(&A).len;", array, READ, 0, dot, "");
+    orders(e, "u64 K=(*A).len;", array, READ, 0, deref, "");
+    orders(e, "u64 K=(*A[0]).len;", deep, READ, 0, deref, "");
+    orders(e, "u64 K=(*P)->len;", pointer, READ, 0, arrow, "");
+    orders(e, "u64 K=P[0].len;", pointer, READ, 0, "cannot be indexed", "");
+    orders(e, "u64 K=(&A)[0].len;", array, READ, 0, "cannot be indexed", "");
+    orders(e, "u64 K=(&u8[2][3]{})->len;", array, READ, 0, "requires an lvalue", "");
+    orders(e, "u64 K=A[2]->len;", deep, READ, 0, "index 2", arrow);
+    accepted(e, "u64 K=A.len;", array, 2);
+    accepted(e, "u64 K=A[0].len;", array, 3);
+    accepted(e, "u64 K=A[..][0].len;", deep, 3);
+    accepted(e, "u64 K=(&A)->len;", array, 2);
+    accepted(e, "u64 K=(&A[0])->len;", array, 3);
+    accepted(e, "u64 K=(*P).len;", pointer, 2);
+    accepted(e, "u64 K=P->len;", pointer, 2);
+    accepted(e, "u64 K=(*P)[0].len;", pointer, 3);
+    orders(e, "u64 K=B.x.len;", "R B={};", record, 2, "", "");
+    orders(e, "u64 K=P->x.len;", "R* P=null;", record, 2, "", "");
+}
+
+// An earlier conversion error can leave no new diagnostic at a use.
+// The aggregate must still fail, including a typed or nested literal.
+fn failed_parts(check_env.env mut* e) void {
+    string bad = "u8 BAD=300;";
+    string good = "u8 BAD=1;";
+    string too_big = "constant 300 does not fit u8";
+    string field = "u64 K=B.x.len;";
+    string record = "struct R{u8[1] x;}";
+    string item = "u8[1] B={BAD+0};";
+    string read = "u64 K=B.len;";
+    string pair = "u8[2] B={BAD+0,301};";
+    orders(e, read, bad, item, 0, too_big, "");
+    orders(e, read, bad, "u8[1] B={BAD};", 0, too_big, "");
+    orders(e, read, bad, "u8[1] B=u8[1]{BAD+0};", 0, too_big, "");
+    orders(e, read, bad, "u8[1][1] B={{BAD+0}};", 0, too_big, "");
+    orders(e, read, bad, "u8[1][1] B={u8[1]{BAD+0}};", 0, too_big, "");
+    orders(e, read, bad, "u8[1][1] B=u8[1][1]{{BAD+0}};", 0, too_big, "");
+    orders(e, read, bad, "u8[1] mut B={BAD+0};", 0, too_big, "");
+    orders(e, read, bad, pair, 0, too_big, "constant 301 does not fit u8");
+    orders(e, read, bad, "u8[2] B={BAD+0,1/0};", 0, too_big, DIVIDE);
+    orders(e, field, bad, "struct R{u8[1] x;} R B={{BAD+0}};", 0, too_big, "");
+    orders(e, field, bad, "struct R{u8[1] x;} R B={.x={BAD+0}};", 0, too_big, "");
+    orders(e, field, bad, "struct R{u8[1] x;} R B=R{.x={BAD+0}};", 0, too_big, "");
+    orders(e, read, good, item, 1, "", "");
+    orders(e, read, good, "u8[1] B=u8[1]{BAD+0};", 1, "", "");
+    orders(e, read, good, "u8[1][1] B={{BAD+0}};", 1, "", "");
+    orders(e, field, good, "struct R{u8[1] x;} R B=R{.x={BAD+0}};", 1, "", "");
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, record);
+    strbuf.append(&text, bad);
+    strbuf.append(&text, "R B={.x={BAD+0}};");
+    strbuf.append(&text, field);
+    assert(!check_env.check_decls(e, strbuf.view(&text)));
+    assert(check_env.reports(e) == 1 && check_env.said(e, too_big));
+    invalid(e, "BAD");
+    invalid(e, "B");
+    invalid(e, "K");
+    finished(e);
+}
+
+// A checked arm and a written arm supply the same dimension. The
+// condition and both full types still take their normal checks.
+fn conditional_extents(check_env.env mut* e) void {
+    string c = "u8[2][2] C={};";
+    string b = "u8[2][K] B={};";
+    string index = "u8[K][2] B={};";
+    string x = "u64 K=(true?B:C).len;";
+    string y = "u64 K=(false?C:B).len;";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, x, b, c, 2, "", "");
+    orders(e, y, b, c, 2, "", "");
+    orders(e, "u64 K=(true?C:B).len;", b, c, 2, "", "");
+    orders(e, "u64 K=(true?B:C)[0].len;", index, c, 2, "", "");
+    orders(e, "u64 K=(false?C:B)[1].len;", index, c, 2, "", "");
+    orders(e, "u64 K=(true?B[0]:C[0]).len;", index, c, 2, "", "");
+    orders(e, "u64 K=(true?B:C)[..][0].len;", index, c, 0, "needs an lvalue", "");
+    orders(e, "u64 K=(true?B:C[..][0]).len;", b, "u8[1][2][2] C={};", 2, "", "");
+    orders(e, "u64 K=(false?C:(true?B:C)).len;", b, c, 2, "", "");
+    orders(e, "u64 K=(true?&B:&C)->len;", b, c, 2, "", "");
+    orders(e, "u64 K=(*(true?&C:&B)).len;", b, c, 2, "", "");
+    orders(e, "u64 K=(true?P:Q)->len;", "u8[2][K]* P=null;", "u8[2][2]* Q=null;", 2, "", "");
+    orders(e, x, b, "u8[2][3] C={};", 0, mismatch, "");
+    orders(e, y, b, "u16[2][2] C={};", 0, mismatch, "");
+    orders(e, "u64 K=(1?B:C).len;", b, c, 0, "a condition", "");
+    orders(e, "u64 K=(true?B:C)[2].len;", index, c, 0, "index 2", "");
+    orders(e, x, "u8[K][2] B={};", c, 0, CYCLE, "");
+    orders(e, y, "u8[K][2] B={};", c, 0, CYCLE, "");
+}
+
+fn addressed_extents(check_env.env mut* e) void {
+    string b = "u8[2][K] B={};";
+    string index = "u8[K][2] B={};";
+    string x = "u64 K=(&B)->len;";
+    string y = "u64 K=(&B[0])->len;";
+    accepted(e, x, b, 2);
+    accepted(e, y, index, 2);
+    accepted(e, x, "(u8[K])[2] B={};", 2);
+    accepted(e, y, "(u8[2])[K] B={};", 2);
+    accepted(e, "u64 K=(*&B).len;", b, 2);
+    accepted(e, "u64 K=(*&B)[0].len;", index, 2);
+    accepted(e, "u64 K=(*&B[0]).len;", index, 2);
+    accepted(e, "u64 K=(&B[..][0])->len;", index, 2);
+    accepted(e, "u64 K=(&(*P))->len;", "u8[2][K]* P=null;", 2);
+    accepted(e, "u64 K=(&(*P)[0])->len;", "u8[K][2]* P=null;", 2);
+    orders(e, x, index, READ, 0, CYCLE, "");
+    orders(e, y, b, READ, 0, CYCLE, "");
+    orders(e, "u64 K=(&B[2])->len;", index, READ, 0, "index 2", "");
+    orders(e, "u64 K=(&B[..3][0])->len;", index, READ, 0, "span bound 3", "");
+    orders(e, "u64 K=(&(true?B:B))->len;", b, READ, 0, "requires an lvalue", "");
+}
+
+fn member_extents(check_env.env mut* e) void {
+    string r = "struct R{u8[2] x;}";
+    string b = "R[K] B={};";
+    string alias = "R[K]* P=null;";
+    string rev = "struct R{u8[2][K] x;}";
+    string w = "struct W{R r;}";
+    string field = "u64 K=B[0].x.len;";
+    orders(e, field, b, r, 2, "", "");
+    orders(e, "u64 K=B[1].x.len;", b, r, 2, "", "");
+    orders(e, "u64 K=B[..][0].x.len;", b, r, 2, "", "");
+    orders(e, "u64 K=(true?B:B)[0].x.len;", b, r, 2, "", "");
+    orders(e, "u64 K=(&B[0])->x.len;", b, r, 2, "", "");
+    orders(e, "u64 K=(&B[0].x)->len;", b, r, 2, "", "");
+    orders(e, "u64 K=(*P)[0].x.len;", alias, r, 2, "", "");
+    orders(e, "u64 K=(*P)[..][1].x.len;", alias, r, 2, "", "");
+    orders(e, "u64 K=P[0]->x.len;", "R*[K] P={};", r, 2, "", "");
+    orders(e, "u64 K=(*P[0]).x.len;", "R*[K] P={};", r, 2, "", "");
+    orders(e, field, b, rev, 2, "", "");
+    orders(e, "u64 K=B[0].x[0].len;", b, "struct R{u8[K][2] x;}", 2, "", "");
+    orders(e, "u64 K=V[0].r.x.len;", "W[K] V={}; struct R{u8[2] x;}", w, 2, "", "");
+    orders(e, "u64 K=V[0].r.x.len;", "W[K] V={}; struct R{u8[2][K] x;}", w, 2, "", "");
+    orders(e, "u64 K=V[0].r[0].x.len;", "W[K] V={}; struct R{u8[2] x;}",
+           "struct W{R[K] r;}", 2, "", "");
+    orders(e, "u64 K=B[2].x.len;", b, r, 0, "index 2", "");
+    orders(e, "u64 K=B[..3][0].x.len;", b, r, 0, "span bound 3", "");
+    orders(e, field, b, "struct R{u8[K] x;}", 0, CYCLE, "");
+}
+
+string FUNCTIONS = "(fn(u8[K]) u8[1])[1] F={};";
+string SLICED = "u64 K=F[..][0](u8[1]{}).len;";
+
+fn callable_extents(check_env.env mut* e) void {
+    string f = "fn f() u8[2][K]{return u8[2][K]{};}";
+    string g = "fn g() u8[2][2]{return u8[2][2]{};}";
+    string t = "u64 K=(true?f:f)().len;";
+    string p = "fn() u8[2][K] P=null;";
+    string x = "u64 K=F.len;";
+    accepted(e, x, "(fn(u8[K]) u8)[1] F={};", 1);
+    accepted(e, x, "(fn() u8[K])[2] F={};", 2);
+    accepted(e, x, "((fn(u8[K]) u8[K]))[3] F={};", 3);
+    accepted(e, x, "(fn(fn() u8[K]) u8[K])[4] F={};", 4);
+    accepted(e, "u64 K=F[0].len;", "(fn(u8[K]) u8)[K][2] F={};", 2);
+    accepted(e, SLICED, FUNCTIONS, 1);
+    accepted(e, "u64 K=F[..][..][0](u8[1]{}).len;", FUNCTIONS, 1);
+    orders(e, "u64 K=(true?F:F)[..][0](u8[1]{}).len;", FUNCTIONS, READ, 0,
+           "needs an lvalue", "");
+    accepted(e, "u64 K=(true?F[..][0]:F[0])(u8[1]{}).len;", FUNCTIONS, 1);
+    accepted(e, "u64 K=(*&F[..][0])(u8[1]{}).len;", FUNCTIONS, 1);
+    accepted(e, "u64 K=(*&F)[..][0](u8[1]{}).len;", FUNCTIONS, 1);
+    accepted(e, "u64 K=F[..][0]().len;", "(fn() u8[2][K])[1] F={};", 2);
+    accepted(e, "u64 K=F[..][0]()[0].len;", "(fn() u8[K][2])[1] F={};", 2);
+    accepted(e, "u64 K=F[0]()[0]().len;", "(fn() (fn() u8[2][K])[1])[1] F={};", 2);
+    accepted(e, t, f, 2);
+    accepted(e, "u64 K=(false?f:f)()[0].len;", "fn f() u8[K][2]{return u8[K][2]{};}", 2);
+    accepted(e, "u64 K=(true?P:P)().len;", p, 2);
+    accepted(e, "u64 K=(true?P:null)().len;", p, 2);
+    accepted(e, "u64 K=(false?null:P)().len;", p, 2);
+    orders(e, "u64 K=(true?f:g)().len;", f, g, 2, "", "");
+    orders(e, "u64 K=(true?g:f)().len;", f, g, 2, "", "");
+    orders(e, "u64 K=(true?f:P)().len;", p, f, 2, "", "");
+    orders(e, "u64 K=(true?P:f)().len;", p, f, 2, "", "");
+    orders(e, "u64 K=R[0].f[..][0](u8[1]{}).len;", "S[K] R={};",
+           "struct S{(fn(u8[K]) u8[1])[1] f;}", 1, "", "");
+    orders(e, "u64 K=F[..2][0](u8[1]{}).len;", FUNCTIONS, READ, 0, "span bound 2", "");
+    orders(e, "u64 K=F[..][0]().len;", FUNCTIONS, READ, 0, "takes 1 argument", "");
+    orders(e, "u64 K=F[..][0](u8[2]{}).len;", FUNCTIONS, READ, 0, "the argument expects", "");
+    orders(e, x, "(fn() u8)[K] F={};", READ, 0, CYCLE, "");
+    orders(e, t, "fn f() u8[K][2]{return u8[K][2]{};}", READ, 0, "itself", "");
+}
+
+fn pending_parts(check_env.env mut* e) void {
+    string f = "(fn(u8[K],bool) u8[1])[1] F={};";
+    string p = "u8[1][K]* B=null;";
+    string target = "an integer constant does not become bool";
+    string result = "index 1 out of range for u8[1]";
+    string arity = "takes 1 argument";
+    string two = "takes 2 arguments";
+    orders(e, "u64 K=A[F[0]().len..4][0].len;", FUNCTIONS, ROWS, 0, arity, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][0]().len..4][0].len;", FUNCTIONS, ROWS, 0, arity, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][0]().len..4][0].len;", f, ROWS, 0, two, BAD_SPAN);
+    orders(e, "u64 K=A[(true?F:F)[0]().len..4][0].len;", f, ROWS, 0, two, BAD_SPAN);
+    orders(e, "u64 K=A[(true?F[0]:F[0])().len..4][0].len;", f, ROWS, 0, two, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][0](u8[1]{},0).len..4][0].len;", f, ROWS, 0, target, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][..][0](u8[1]{},0).len..4][0].len;", f, ROWS, 0, target, BAD_SPAN);
+    orders(e, "u64 K=A[(*&F)[..][0](u8[1]{},0).len..4][0].len;", f, ROWS, 0, target, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][0](u8[1]{})[1]..4][0].len;", FUNCTIONS, ROWS, 0, result, BAD_SPAN);
+    orders(e, "u64 K=A[F[..][..][0](u8[1]{})[1]..4][0].len;", FUNCTIONS, ROWS, 0,
+           result, BAD_SPAN);
+    orders(e, "u64 K=A[1/((*B).len-1)..4][0].len;", p, ROWS, 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/(B->len-1)..4][0].len;", p, ROWS, 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/((*&*B).len-1)..4][0].len;", p, ROWS, 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/((&*B)->len-1)..4][0].len;", p, ROWS, 0, DIVIDE, BAD_SPAN);
+    orders(e, HIGH, "u64 J=(true?B:B)[1][0].len; u8[1][K][1] B={};", ROWS, 0, BAD_INDEX, BAD_SPAN);
+    orders(e, HIGH, "u8[1][K][1] B={}; u64 J=(true?B:B)[1][0].len;", ROWS, 0, BAD_INDEX, BAD_SPAN);
+    orders(e, HIGH, "u64 J=(true?B:B)[..2][0][0].len; u8[1][K][1] B={};", ROWS, 0,
+           "span bound 2 out of range for length 1", BAD_SPAN);
+}
+
+string SIZE_B = "u8[sizeof(S)] B={};";
+string SIZE_QUERY = "u64 K=sizeof(S);";
+string SIZE_RECORD = "struct S{u8[K]* p;}";
+string SIZE_FAIL = "fn f() u64 {return 1/(K-8);}";
+
+// The size of the reference supplies a length in its own target.
+// Check the same type in a field and in the argument of sizeof.
+fn inline_sizes(check_env.env mut* e) void {
+    accepted(e, OUTER, "u8[sizeof(u8[K]*)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(u8[K]@)] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof(u8[K]**)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(u8[K]@@)] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof(u8[K]*@)] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof(u8[K]@*)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(u8[K][K]*)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof((u8[K]*)[2])] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof((u8[K]@)[2])] B={};", 32);
+    accepted(e, OUTER, "u8[sizeof((u8[K]*)[2][3])] B={};", 48);
+    accepted(e, OUTER, "u8[sizeof(((u8[K]@)[2])[3])] B={};", 96);
+    accepted(e, OUTER, "u8[sizeof((u8[K]@)[2][3]*)] B={};", 8);
+    accepted(e, INNER, "u8[1][sizeof(u8[K]*)] B={};", 8);
+    accepted(e, INNER, "u8[1][sizeof(u8[K]@)] B={};", 16);
+    accepted(e, INNER, "u8[1][sizeof((u8[K]*)[3])] B={};", 24);
+    accepted(e, OUTER, "u8[sizeof(fn() u8[K])] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(fn(u8[K]) u8)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(fn(u8[K]) u8[K])] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof((fn(u8[K]) u8[K])[3])] B={};", 24);
+    accepted(e, OUTER, "u8[sizeof((fn() u8[K])[3]@)] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof(fn(fn(u8[K]) void) void)] B={};", 8);
+    accepted(e, OUTER, "u8[sizeof(u8[sizeof(u8[K]*)]@)] B={};", 16);
+    accepted(e, OUTER, "u8[sizeof((u8[K]*)[sizeof(u8[K]@)])] B={};", 128);
+    orders(e, OUTER, "u8[sizeof(u8[J]*)] B={};", ALIAS, 8, "", "");
+    orders(e, OUTER, "u8[sizeof(u8[J]@)] B={};", ALIAS, 16, "", "");
+    orders(e, OUTER, "u8[sizeof((u8[J]*)[2])] B={};", ALIAS, 16, "", "");
+    orders(e, OUTER, "u8[sizeof(fn() u8[J])] B={};", ALIAS, 8, "", "");
+    orders(e, OUTER, "u8[sizeof(fn(u8[J]) void)] B={};", ALIAS, 8, "", "");
+}
+
+fn stored_references(check_env.env mut* e) void {
+    orders(e, OUTER, SIZE_RECORD, SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[K]@ p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8[K]* own p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[K] mut@ own p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8[K]** p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[K]@@ p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8[K]*@ p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8[K]@* p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[K][K]* p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{(u8[K]*)[2] p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{(u8[K]@)[2] p;}", SIZE_B, 32, "", "");
+    orders(e, OUTER, "struct S{((u8[K]*)[3])[2] p;}", SIZE_B, 48, "", "");
+    orders(e, OUTER, "struct S{(u8[K]*)[2][3] p;}", SIZE_B, 48, "", "");
+    orders(e, OUTER, "struct S{(u8[K]*)[2][3]@ p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{fn(u8[K]) u8 p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{fn() u8[K] p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{fn(u8[K]) u8[K] p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{(fn(u8[K]) u8[K])[2] p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{S[K]* p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{S[K]@ p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{fn(S[K]) S p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[J]* p;} u64 J=K;", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[sizeof(S)]* p;}", SIZE_B, 8, "", "");
+    orders(e, OUTER, "struct S{u8[sizeof(u8[K]*)]* p;}", SIZE_B, 8, "", "");
+    orders(e, SIZE_QUERY, SIZE_RECORD, READ, 8, "", "");
+    orders(e, SIZE_QUERY, "struct S{u8[K]@ p;}", READ, 16, "", "");
+    orders(e, SIZE_QUERY, "struct S{fn() u8[K] p;}", READ, 8, "", "");
+}
+
+// A stored array multiplies the reference size. A stored struct
+// needs the alignment and tail padding of each field.
+fn aggregate_sizes(check_env.env mut* e) void {
+    string s = "struct S{u8 a; u8[K]* p; u16 b;}";
+    string child = "struct R{u8[K]* p;}";
+    string member = "struct S{u8 a; R r; u16 b;}";
+    string pair = "struct R{u8 a; u8[K]* p; u16 b;}";
+    orders(e, OUTER, s, SIZE_B, 24, "", "");
+    orders(e, OUTER, "struct S{u8[K]* p;u16 b;u8 a;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8 a;u16 b;u8[K]* p;}", SIZE_B, 16, "", "");
+    orders(e, OUTER, "struct S{u8[K]* p;u16 b;u8[K]@ q;}", SIZE_B, 32, "", "");
+    orders(e, OUTER, "struct S{u8 a;u8[K]* p;u8[K]@ q;}", SIZE_B, 32, "", "");
+    orders(e, OUTER, "struct S{u8 a;u8[K]@ p;u8 b;}", SIZE_B, 32, "", "");
+    orders(e, OUTER, "struct S{u32 a;fn() u8[K] p;u8 b;}", SIZE_B, 24, "", "");
+    orders(e, OUTER, "struct S{u8 a;(u8[K]*)[2] p;u16 b;}", SIZE_B, 32, "", "");
+    orders(e, OUTER, SIZE_RECORD, "u8[sizeof(S[3])] B={};", 24, "", "");
+    orders(e, OUTER, s, "u8[sizeof(S[3])] B={};", 72, "", "");
+    orders(e, OUTER, s, "u8[sizeof(S[2][3])] B={};", 144, "", "");
+    orders(e, OUTER, s, "u8[sizeof((S[2])[3])] B={};", 144, "", "");
+    orders(e, SIZE_QUERY, member, child, 24, "", "");
+    orders(e, SIZE_QUERY, member, pair, 40, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[2] r;}", child, 16, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[2] r;}", pair, 48, "", "");
+    orders(e, SIZE_QUERY, "struct S{R a;R b;}", child, 16, "", "");
+    orders(e, SIZE_QUERY, "struct S{R a;R b;}", pair, 48, "", "");
+    orders(e, SIZE_QUERY, "struct S{R a;R[3] b;}", pair, 96, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[2] a;R[3] b;}", pair, 120, "", "");
+    orders(e, SIZE_QUERY, "struct S{R a;R[K]* b;}", pair, 32, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[K]@ a;R b;}", pair, 40, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[K]* a;R[K]@ b;}", child, 24, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[K]* a;}", "struct R{S x;}", 8, "", "");
+    orders(e, SIZE_QUERY, "struct S{R[K]@ a;}", "struct R{S x;}", 16, "", "");
+    orders(e, SIZE_QUERY, "struct S{R r;}", "struct R{S[K]* a;}", 8, "", "");
+    orders(e, SIZE_QUERY, "struct S{R r;}", "struct R{S[K]@ a;}", 16, "", "");
+}
+
+fn storage_cycles(check_env.env mut* e) void {
+    string too_large = "type is too large";
+    string zero = "an array length must be greater than 0";
+    string bad = "unknown name 'bad'";
+    string missing = "unknown type 'bad'";
+    string direct = "u64 K=1/(sizeof(S)-8);";
+    orders(e, OUTER, "u8[sizeof(u8[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof(u8*[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof(u8@[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof((u8[1]*)[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof((fn() void)[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof((fn() u8[K])[K])] B={};", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof(u8*[J])] B={};", ALIAS, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof((u8[J]*)[J])] B={};", ALIAS, 0, CYCLE, "");
+    orders(e, SIZE_QUERY, "struct S{u8[K]* p;u8[K] x;}", READ, 0, CYCLE, "");
+    orders(e, OUTER, "u8[sizeof(u8[1/(K-8)]*)] B={};", SIZE_FAIL, 0, DIVIDE, "");
+    orders(e, OUTER, "u8[sizeof(u8[1/(K-16)]@)] B={};", READ, 0, DIVIDE, "");
+    orders(e, OUTER, "u8[sizeof(fn() u8[1/(K-8)])] B={};", SIZE_FAIL, 0, DIVIDE, "");
+    orders(e, OUTER, "struct S{u8[1/(K-8)]* p;}", SIZE_B, 0, DIVIDE, "");
+    orders(e, OUTER, "struct S{u8[1/(K-16)]@ p;}", SIZE_B, 0, DIVIDE, "");
+    orders(e, OUTER, "struct S{fn() u8[1/(K-8)] p;}", SIZE_B, 0, DIVIDE, "");
+    orders(e, OUTER, "struct S{u8[K-8]* p;}", SIZE_B, 0, zero, "");
+    orders(e, OUTER, "u8[sizeof(u8[K-8]*)] B={};", SIZE_FAIL, 0, zero, "");
+    orders(e, OUTER, "u8[sizeof(u8[K-16]@)] B={};", READ, 0, zero, "");
+    orders(e, OUTER, "u8[sizeof(bad[K]*)] B={};", SIZE_FAIL, 0, missing, "");
+    orders(e, OUTER, "u8[sizeof(u8[K+bad]*)] B={};", SIZE_FAIL, 0, bad, "");
+    orders(e, OUTER, "u8[sizeof(u64[K][4611686018427387904]*)] B={};", SIZE_FAIL,
+           0, too_large, "");
+    orders(e, OUTER, "struct S{u64[K][4611686018427387904]* p;}", SIZE_B, 0, too_large, "");
+    orders(e, direct, "struct S{u8[0]* p;}", READ, 0, zero, "");
+    orders(e, direct, "struct S{bad* p;}", READ, 0, missing, "");
+    orders(e, "u64 K=1/(sizeof(u8[0]*)-8);", ALIAS, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(bad*)-8);", ALIAS, READ, 0, missing, "");
+    orders(e, "u64 K=1/(B.len-2);", "bad[2] B={};", READ, 0, missing, "");
+    orders(e, "u64 K=1/(B.len-2);", "bad[2][1] B={};", READ, 0, missing, "");
+    orders(e, "u64 K=1/(B.x.len-2);", "struct R{bad[2] x;}", "R B={};", 0, missing, "");
+}
+
+// The complete layout must keep all field identities. The size
+// calculation alone gives no ownership or mutability information.
+fn record_layout(check_env.env mut* e, string name, u64 size, u64 align) types.node* {
+    ast.sym* s = check_env.sym_main(e, name);
+    assert(s != null && !s->error);
+    assert(s->ty == s->nominal);
+    assert(s->node->ty == s->ty);
+    assert(s->ty->kind == types.type_kind.k_struct);
+    assert(types.type_layout_state(s->ty) == types.layout_state.l_resolved);
+    assert(types.type_sizeof(s->ty) == size);
+    assert(types.type_alignof(s->ty) == align);
+    assert(types.field_count(s->ty) == ast.ast_len(s->node));
+    for (u64 mut i = 0; i < types.field_count(s->ty); i++) {
+        ast.node* field = ast.ast_child(s->node, i);
+        types.field slot = types.field_at(s->ty, i);
+        assert(field->kind == ast.ast_kind.k_field_decl);
+        assert(slot.name == field->name);
+        assert(slot.at == field->aux);
+        assert(slot.ty == field->ty);
+        assert(slot.ty == field->a->ty);
+        assert(slot.ty == field->sym->ty);
+        ast.sym* owner = field->sym->owner;
+        assert(owner == s);
+        assert(!field->sym->error);
+        assert(!check_env.has_ann(field, check.ANN_RESOLVING));
+    }
+    return s->ty;
+}
+
+fn padded_record(check_env.env mut* e) void {
+    string source = "u64 K=B.len; struct S{u8 a;u8[K]* p;u16 b;} u8[sizeof(S)] B={};";
+    assert(check_env.check_decls(e, source));
+    assert(check_env.reports(e) == 0);
+    constant(e, "K", 24);
+    types.node* record = record_layout(e, "S", 24, 8);
+    assert(types.field_count(record) == 3);
+    assert(types.field_at(record, 0).at == 0);
+    assert(types.field_at(record, 1).at == 8);
+    assert(types.field_at(record, 2).at == 16);
+    types.node* pointer = types.field_at(record, 1).ty;
+    assert(pointer->kind == types.type_kind.k_ptr);
+    assert(!pointer->is_own);
+    assert(!pointer->is_mut);
+    assert(pointer->elem == check_env.sym_main(e, "B")->ty);
+    assert(pointer->elem->len == 24);
+    ast.node* field = ast.ast_child(check_env.sym_main(e, "S")->node, 1);
+    reference(field->a, 0, types.suffix_kind.s_ptr);
+    dimension(e, field->a, 1, 24);
+    ast.node mut* array = check_env.sym_main(e, "B")->node->a;
+    dimension(e, array, 0, 24);
+    ast.node* size = check.written_part(array, 0)->a;
+    assert(size->kind == ast.ast_kind.k_sizeof);
+    assert(size->a->ty == record);
+    assert(types.type_pointer_count(record) == 1);
+    assert(types.type_owner_count(record) == 0);
+    assert(!types.type_is_owning_aggregate(record));
+    assert(e->ck.sized_len == 0 && !e->ck.sized_draining);
+    finished(e);
+}
+
+// A size through an array of structs still uses the element layout.
+// The reference target takes the result of that same size expression.
+fn owned_record(check_env.env mut* e) void {
+    string source = "u64 K=sizeof(S); struct S{u8 a;R[2] p;u16 b;} struct R{u8[K] mut@ own v;}";
+    assert(check_env.check_decls(e, source));
+    constant(e, "K", 48);
+    types.node* parent = record_layout(e, "S", 48, 8);
+    types.node* child = record_layout(e, "R", 16, 8);
+    assert(types.field_at(parent, 0).at == 0);
+    assert(types.field_at(parent, 1).at == 8);
+    assert(types.field_at(parent, 2).at == 40);
+    types.node* pair = types.field_at(parent, 1).ty;
+    assert(pair->kind == types.type_kind.k_array);
+    assert(pair->len == 2 && pair->elem == child);
+    types.node* span = types.field_at(child, 0).ty;
+    assert(span->kind == types.type_kind.k_span);
+    assert(span->is_mut && span->is_own);
+    assert(span->elem->kind == types.type_kind.k_array);
+    assert(span->elem->len == 48);
+    assert(types.type_pointer_count(parent) == 2);
+    assert(types.type_owner_count(parent) == 2);
+    assert(types.type_owner_depth(parent) == 3);
+    assert(types.type_is_owning_aggregate(parent));
+    assert(types.type_pointer_count(child) == 1);
+    assert(types.type_owner_count(child) == 1);
+    assert(types.type_owner_depth(child) == 1);
+    assert(types.type_is_owning_aggregate(child));
+    ast.node* field = ast.ast_child(check_env.sym_main(e, "R")->node, 0);
+    reference(field->a, 0, types.suffix_kind.s_span);
+    dimension(e, field->a, 1, 48);
+    finished(e);
+}
+
+fn signature_record(check_env.env mut* e) void {
+    string source = "u64 K=B.len; struct S{(fn(u8[K]) u16[K])[2] f;} u8[sizeof(S)] B={};";
+    assert(check_env.check_decls(e, source));
+    constant(e, "K", 16);
+    types.node* record = record_layout(e, "S", 16, 8);
+    types.node* array = types.field_at(record, 0).ty;
+    assert(array->kind == types.type_kind.k_array);
+    assert(array->len == 2);
+    types.node* f = array->elem;
+    assert(f->kind == types.type_kind.k_fn);
+    assert(f->params.len == 1);
+    assert(f->params[0] == check_env.sym_main(e, "B")->ty);
+    assert(f->params[0]->len == 16);
+    assert(f->elem->kind == types.type_kind.k_array);
+    assert(f->elem->len == 16);
+    assert(types.type_sizeof(f->elem) == 32);
+    assert(types.type_pointer_count(record) == 2);
+    assert(!types.type_is_owning_aggregate(record));
+    ast.node* field = ast.ast_child(check_env.sym_main(e, "S")->node, 0);
+    dimension(e, field->a, 0, 2);
+    ast.node* sig = check.written_part(field->a, 1);
+    assert(sig->kind == ast.ast_kind.k_type_fn);
+    assert(sig->ty == f);
+    assert(sig->a->ty == f->elem);
+    assert(ast.ast_child(sig, 0)->ty == f->params[0]);
+    finished(e);
+}
+
+// Check a second visit to the same syntax. No former field type or
+// constant value can replace a dimension computed on this visit.
+fn repeat_layout(check_env.env mut* e) void {
+    string source = "u64 K=sizeof(S); struct S{S[K]* p;} u64 M=sizeof(S[3]);";
+    assert(check_env.check_decls(e, source));
+    for (u64 mut i = 0; i < 2; i++) {
+        assert(check_env.reports(e) == 0);
+        constant(e, "K", 8);
+        constant(e, "M", 24);
+        types.node* record = record_layout(e, "S", 8, 8);
+        types.node* pointer = types.field_at(record, 0).ty;
+        assert(pointer->kind == types.type_kind.k_ptr);
+        assert(pointer->elem->kind == types.type_kind.k_array);
+        assert(pointer->elem->len == 8);
+        assert(pointer->elem->elem == record);
+        ast.node* field = ast.ast_child(check_env.sym_main(e, "S")->node, 0);
+        dimension(e, field->a, 1, 8);
+        assert(e->ck.sized_len == 0);
+        assert(!e->ck.sized_draining);
+        finished(e);
+        if (i == 0) {
+            ast.node mut* suffix = check.written_part(field->a, 1);
+            suffix->aux = 9;
+            suffix->ty = types.type_error(&e->ck.types);
+            check_stmt.check_module(&e->ck, check_env.module_at(e, "main"));
+        }
+    }
+}
+
+fn size_dependencies(check_env.env mut* e) void {
+    string bad = "u64 K=B.len; u8[sizeof(u8[K-8]*)] B={}; u64 L=1/(K-8);";
+    assert(!check_env.check_decls(e, bad));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "an array length must be greater than 0"));
+    invalid(e, "K");
+    invalid(e, "B");
+    invalid(e, "L");
+    ast.node mut* written = check_env.sym_main(e, "B")->node->a;
+    ast.node* suffix = check.written_part(written, 0);
+    assert(suffix->aux == 0);
+    assert(suffix->ty->kind == types.type_kind.k_error);
+    assert(!check_env.has_ann(suffix->a, check.ANN_CONST));
+    assert(suffix->a->ty->kind == types.type_kind.k_error);
+    assert(e->ck.sized_len == 0);
+    finished(e);
+    check_env.reopen(e);
+    string field = "u64 K=B.len; struct S{u8[K-8]* p;} u8[sizeof(S)] B={}; u64 L=1/(K-8);";
+    assert(!check_env.check_decls(e, field));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, "an array length must be greater than 0"));
+    invalid(e, "K");
+    invalid(e, "B");
+    invalid(e, "L");
+    ast.sym* s = check_env.sym_main(e, "S");
+    assert(s->error && s->ty->kind == types.type_kind.k_error);
+    assert(types.type_layout_state(s->nominal) == types.layout_state.l_error);
+    assert(e->ck.sized_len == 0);
+    finished(e);
+    check_env.reopen(e);
+    string valid = "u64 K=B.len; u8[sizeof(u8[K-7]*)] B={}; u64 L=1/(K-7);";
+    assert(check_env.check_decls(e, valid));
+    constant(e, "K", 8);
+    constant(e, "L", 1);
+    dimension(e, check_env.sym_main(e, "B")->node->a, 0, 8);
+    ast.node mut* size = check_env.sym_main(e, "B")->node->a;
+    ast.node mut* target = check.written_part(size, 0)->a->a;
+    assert(target->ty->kind == types.type_kind.k_ptr);
+    assert(target->ty->elem->len == 1);
+    dimension(e, target, 1, 1);
+    assert(e->ck.sized_len == 0);
+    finished(e);
+}
+
+// Read one cast dimension before the source and the rest of the
+// target. The final check still validates the complete conversion.
+fn cast_extents(check_env.env mut* e) void {
+    string cast_outer = "u64 K=cast(&C,u8[2][K]*)->len;";
+    string cast_inner = "u64 K=(*cast(&C,u8[K+1][2]*))[1].len;";
+    string square = "u8[2][2] C={};";
+    string rows = "u8[3][2] C={};";
+    string cols = "u8[2][3] C={};";
+    accepted(e, cast_outer, square, 2);
+    accepted(e, cast_outer, "u8[K][K] C={};", 2);
+    accepted(e, cast_inner, rows, 2);
+    accepted(e, cast_inner, "u8[K+1][K] C={};", 2);
+    accepted(e, "u64 K=(*cast(&C,u8[2][K+1]*)).len;", cols, 2);
+    accepted(e, "u64 K=cast(&C,(u8[K+1])[2]*)->len;", cols, 2);
+    accepted(e, "u64 K=(*cast(&C,(u8[2])[K+1]*))[1].len;", rows, 2);
+    accepted(e, "u64 K=(true?cast(&C,u8[2][K]*):null)->len;", square, 2);
+    orders(e, "u64 K=cast(&C,u8[K][2]*)->len;", square, READ, 0, CYCLE, "");
+    orders(e, "u64 K=(*cast(&C,u8[2][K]*))[0].len;", square, READ, 0, CYCLE, "");
+    orders(e, "u64 K=(*cast(&C,u8[K+1][2]*))[3].len;", rows, READ, 0,
+           "index 3 out of range for u8[3][2]", "");
+    orders(e, cast_outer, "u8[2] C={};", READ, 0, "never makes the pointee larger", "");
+    orders(e, "u64 K=cast(&C,u16[2][K]*)->len;", "u8[8] C={};", READ, 0,
+           "never makes the alignment larger", "");
+    orders(e, "u64 K=cast(&C,u8[2][K] mut*)->len;", square, READ, 0, "never adds 'mut'", "");
+    orders(e, "u64 K=cast(&C,u8[2][K]* own)->len;", square, READ, 0, "never adds 'own'", "");
+    orders(e, "u64 K=cast(0,u8[2][K]*)->len;", square, READ, 0,
+           "never makes a pointer from an integer", "");
+    orders(e, "u64 K=cast(null,u8[2][K]*)->len;", square, READ, 0,
+           "'null' is not a cast operand", "");
+    orders(e, "u64 K=cast(&C,u8[2][K-2]*)->len;", square, READ, 0,
+           "an array length must be greater than 0", "");
+    orders(e, "u64 K=cast(&C,u8[2][K/0]*)->len;", square, READ, 0, DIVIDE, "");
+}
+
+// Both names denote the same imported array. Its written type
+// supplies a dimension even when the local array is still pending.
+fn imported_extents(check_env.env mut* e) void {
+    string qualified = "import tables;";
+    string aliased = "import tables as t;";
+    string direct = "import tables.NAMES as C;";
+    string names = "string[K][2] B={};";
+    string left = "u64 K=(true?B[0]:tables.NAMES).len;";
+    string right = "u64 K=(false?tables.NAMES:B[1]).len;";
+    module_orders(e, qualified, left, names, READ, 2, "", "");
+    module_orders(e, qualified, right, names, READ, 2, "", "");
+    module_orders(e, aliased, "u64 K=(true?B[0]:t.NAMES).len;", names, READ, 2, "", "");
+    module_orders(e, direct, "u64 K=(true?B[0]:C).len;", names, READ, 2, "", "");
+    module_orders(e, qualified, "u64 K=(true?B[0]:tables.ROW[1]).len;", names, READ, 2, "", "");
+    module_orders(e, qualified, "u64 K=(false?tables.names():B[0]).len;", names, READ, 2, "", "");
+    module_orders(e, qualified, left, "u8[K][2] B={};", READ, 0,
+                  "'?:' takes two operands of the same type", "");
+    module_orders(e, qualified, "u64 K=(true?B[2]:tables.NAMES).len;", names, READ, 0,
+                  "index 2 out of range", "");
+    module_orders(e, qualified, "u64 K=tables.UNKNOWN.len;", names, READ, 0,
+                  "has no declaration named 'UNKNOWN'", "");
+    module_orders(e, qualified, "u64 K=tables.NAMES->len;", names, READ, 0,
+                  "'->' needs a pointer", "");
+}
+
+// D6.6 also applies when the untyped arm is a conditional. A
+// typed pointer still has to agree with the other arm.
+fn null_extents(check_env.env mut* e) void {
+    string pointer = "u8[2][K]* P=null;";
+    string left = "u64 K=(true?P:(false?null:null))->len;";
+    string right = "u64 K=(false?(true?null:null):P)->len;";
+    string inner = "u64 K=(*(true?P:(false?null:null)))[0].len;";
+    string mismatch = "u64 K=(true?P:(false?null:Q))->len;";
+    accepted(e, left, pointer, 2);
+    accepted(e, right, pointer, 2);
+    accepted(e, left, "u8[2][K] mut* P=null;", 2);
+    accepted(e, inner, "u8[K][2]* P=null;", 2);
+    accepted(e, "u64 K=(true?P:(false?null:(true?null:null)))->len;", pointer, 2);
+    accepted(e, "u64 K=(true?(false?P:null):(false?null:null))->len;", pointer, 2);
+    accepted(e, "u64 K=(true?P:(false?null:null))().len;", "fn() u8[2][K] P=null;", 2);
+    accepted(e, "u64 K=(true?P:(false?null:null))(u8[2]{}).len;",
+             "fn(u8[K]) u8[2] P=null;", 2);
+    orders(e, mismatch, pointer, "u8[2][2]* Q=null;", 2, "", "");
+    orders(e, mismatch, pointer, "u16[2][2]* Q=null;", 0,
+           "'?:' takes two operands of the same type", "");
+    orders(e, left, "u8[K][2]* P=null;", READ, 0, CYCLE, "");
+    orders(e, inner, pointer, READ, 0, CYCLE, "");
+    orders(e, left, "u8[2][2] P={};", READ, 0, "'null' needs a pointer type", "");
+    orders(e, "u64 K=(true?P:(0?null:null))->len;", pointer, READ, 0,
+           "a condition must be bool", "");
+    orders(e, "u64 K=(true?P:(false?null:null)).len;", "u8[2][2]* P=null;", READ, 0,
+           "'.' on a pointer", "");
+}
+
+// An invalid upper bound leaves the independent lower bound to
+// check. A pending type can still supply the selected dimension.
+fn partial_projections(check_env.env mut* e) void {
+    string direct = "u64 K=A[1/((true?B:B).len-1)..4][0].len;";
+    string nested = "u64 K=A[1/((true?B:(false?B:B)).len-1)..4][0].len;";
+    string swapped = "u64 K=A[4..1/((false?B:B).len-1)][0].len;";
+    string index = "u64 K=A[1/(B[0].len-1)..4][0].len;";
+    string arm = "u64 K=A[1/((true?B[0]:B[0]).len-1)..4][0].len;";
+    string chain = "u64 K=A[1/((true?B:B)[0].len-1)..4][0].len;";
+    string slice = "u64 K=A[1/(B[..][0].len-1)..4][0].len;";
+    string ptr = "u64 K=A[1/((true?P:(false?null:null))->len-1)..4][0].len;";
+    string array = "u8[1][K] B={};";
+    string inner = "u8[K][1] B={};";
+    string deep = "u8[1][1][K] B={};";
+    orders(e, direct, ROWS, array, 0, BAD_SPAN, DIVIDE);
+    orders(e, nested, ROWS, array, 0, BAD_SPAN, DIVIDE);
+    orders(e, swapped, ROWS, array, 0, BAD_SPAN, DIVIDE);
+    orders(e, index, ROWS, inner, 0, BAD_SPAN, DIVIDE);
+    orders(e, index, ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, arm, ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, chain, ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, slice, ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, ptr, ROWS, "u8[1][K]* P=null;", 0, BAD_SPAN, DIVIDE);
+    orders(e, direct, ROWS, "(u8[K])[1] B={};", 0, BAD_SPAN, DIVIDE);
+    orders(e, index, ROWS, "(u8[1])[K] B={};", 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/((*&B[0]).len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/((&B[0])->len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(B[0].x.len-1)..4][0].len;", ROWS, "struct S{u8[1] x;} S[K] B={};",
+           0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(B[0].len.len-1)..4][0].len;", ROWS,
+           "struct S{u8[1] len;} S[K] B={};", 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/((true?B.x:B.x).len-1)..4][0].len;", ROWS,
+           "struct S{u8[1][K] x;} S B={};", 0, BAD_SPAN, DIVIDE);
+    orders(e, "u64 K=A[1/(cast(&B,u8[1][1]*)->len-1)..4][0].len;", ROWS, array,
+           0, BAD_SPAN, DIVIDE);
+    orders(e, direct, ROWS, inner, 0, BAD_SPAN, "");
+    orders(e, nested, ROWS, inner, 0, BAD_SPAN, "");
+    orders(e, swapped, ROWS, inner, 0, BAD_SPAN, "");
+    orders(e, index, ROWS, array, 0, BAD_SPAN, "");
+    orders(e, arm, ROWS, array, 0, BAD_SPAN, "");
+    orders(e, chain, ROWS, array, 0, BAD_SPAN, "");
+    orders(e, slice, ROWS, array, 0, BAD_SPAN, "");
+    orders(e, ptr, ROWS, "u8[K][1]* P=null;", 0, BAD_SPAN, "");
+}
+
+// Failure of a value operand must prevent a dependent division.
+// Independent errors in the same operand still need a diagnostic.
+fn failed_projections(check_env.env mut* e) void {
+    string array = "u8[1][K] B={};";
+    string deep = "u8[1][1][K] B={};";
+    string bad = "unknown name 'bad'";
+    string high = "span bound 2 out of range for length 1";
+    orders(e, "u64 K=A[1/((K==1?B:B).len-1)..4][0].len;", ROWS, array, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/((0?B:B).len-1)..4][0].len;", ROWS, array, 0,
+           BAD_SPAN, "a condition must be bool");
+    orders(e, "u64 K=A[1/((true?B:f()).len-1)..4][0].len;", ROWS,
+           "u8[1][K] B={};fn f() void{}", 0, BAD_SPAN, "'f' has no value");
+    orders(e, "u64 K=A[1/(B[K].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(B[1].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, BAD_INDEX);
+    orders(e, "u64 K=A[1/(B[bad].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, bad);
+    orders(e, "u64 K=A[1/(B[..K][0].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(B[K..][0].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(B[..2][0].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, high);
+    orders(e, "u64 K=A[1/(B[2..][0].len-1)..4][0].len;", ROWS, deep, 0, BAD_SPAN, high);
+    orders(e, "u64 K=A[1/((true?B[0]:B[1]).len-1)..4][0].len;", ROWS, deep,
+           0, BAD_SPAN, BAD_INDEX);
+    orders(e, "u64 K=A[1/((true?B[1]:B[0]).len-1)..4][0].len;", ROWS, deep,
+           0, BAD_SPAN, BAD_INDEX);
+    orders(e, "u64 K=A[1/((true?B[0]:B[K]).len-1)..4][0].len;", ROWS, deep,
+           0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/((true?B[K]:B[0]).len-1)..4][0].len;", ROWS, deep,
+           0, BAD_SPAN, "");
+}
+
+// The size of a reference can supply its own target length. A
+// direct reference to the enclosing enum is still invalid (D3.9).
+fn enum_sizes(check_env.env mut* e) void {
+    string value = "u64 K=cast(E.a,u64);";
+    string own_enum = "'E' is defined in terms of itself";
+    string self = "enum E{a=sizeof(u8[cast(E.a,u64)]*),}";
+    string other = "enum E{a=sizeof(u8[cast(D.b,u64)]*),}";
+    string member = "enum D{b=1,}";
+    string late = "u64 N=M;u64 M=1;";
+    string ptr = "enum E{a=sizeof(u8[cast(E.a,u64)][N]*),}";
+    string span = "enum E{a=sizeof(u8[N][cast(E.a,u64)]@),}";
+    string signature = "enum E{a=sizeof(fn(u8[N]) u8[cast(E.a,u64)]),}";
+    orders(e, value, self, READ, 0, own_enum, "");
+    orders(e, value, ptr, late, 0, own_enum, "");
+    orders(e, value, span, late, 0, own_enum, "");
+    orders(e, value, signature, late, 0, own_enum, "");
+    orders(e, value, ptr, "u64 N=cast(E.a,u64);", 0, own_enum, "");
+    orders(e, value, span, "u64 N=cast(E.a,u64);", 0, own_enum, "");
+    orders(e, value, signature, "u64 N=cast(E.a,u64);", 0, own_enum, "");
+    orders(e, value, "enum E{a=sizeof(u8[cast(E.b,u64)]*),b=8,}", READ, 0, own_enum, "");
+    orders(e, value, "enum E{a=1/(sizeof(u8[cast(E.a,u64)]*)-8),}", READ, 0, own_enum, "");
+    orders(e, value, other, member, 8, "", "");
+    orders(e, value, "enum E{a=sizeof(u8[cast(D.b,u64)]@),}", member, 16, "", "");
+    orders(e, value, "enum E{a=sizeof(fn(u8[cast(D.b,u64)]) u8),}", member, 8, "", "");
+    orders(e, value, "enum E{a=sizeof(D*),}", member, 8, "", "");
+    orders(e, value, "enum E{a=sizeof(u8[N]*),}", "u64 N=2;", 8, "", "");
+    orders(e, value, "enum E{a=sizeof(u8[N]*),}", "u64 N=cast(E.a,u64);", 8, "", "");
+    orders(e, value, "enum E{a=sizeof(S),}", "struct S{u8[cast(E.a,u64)]* p;}", 8, "", "");
+}
+
+// A second name can put the size on the deferred list. An
+// earlier failure still prevents use of the provisional size.
+fn failed_size_inputs(check_env.env mut* e) void {
+    string bad = "u8 BAD=300;";
+    string good = "u8 BAD=1;";
+    string fault = "constant 300 does not fit u8";
+    string next = "u64 N=1;";
+    string alias = "u64 N=K;";
+    string outer = "u64 K=1/(sizeof(u8[BAD][N]*)-8);";
+    string inner = "u64 K=1/(sizeof(u8[N][BAD]*)-8);";
+    string grouped = "u64 K=1/(sizeof((u8[BAD])[N]*)-8);";
+    string pair = "u64 K=1/(sizeof((u8[N][BAD]*)[2])-16);";
+    string span = "u64 K=1/(sizeof(u8[BAD][N]@)-16);";
+    string param = "u64 K=1/(sizeof(fn(u8[BAD]) u8[N])-8);";
+    string result = "u64 K=1/(sizeof(fn(u8[N]) u8[BAD])-8);";
+    string together = "u64 K=1/(sizeof(u8[N+cast(BAD,u64)]*)-8);";
+    orders(e, outer, bad, next, 0, fault, "");
+    orders(e, inner, bad, next, 0, fault, "");
+    orders(e, grouped, bad, next, 0, fault, "");
+    orders(e, pair, bad, next, 0, fault, "");
+    orders(e, span, bad, next, 0, fault, "");
+    orders(e, param, bad, next, 0, fault, "");
+    orders(e, result, bad, next, 0, fault, "");
+    orders(e, together, bad, next, 0, fault, "");
+    orders(e, outer, bad, alias, 0, fault, "");
+    orders(e, inner, bad, alias, 0, fault, "");
+    orders(e, grouped, bad, alias, 0, fault, "");
+    orders(e, pair, bad, alias, 0, fault, "");
+    orders(e, span, bad, alias, 0, fault, "");
+    orders(e, param, bad, alias, 0, fault, "");
+    orders(e, result, bad, alias, 0, fault, "");
+    orders(e, together, bad, alias, 0, fault, "");
+    orders(e, "u64 K=1/(sizeof(u8[K][BAD]*)-8);", bad, READ, 0, fault, "");
+    orders(e, "u64 K=1/(sizeof(u8[BAD][K]*)-8);", bad, READ, 0, fault, "");
+    orders(e, "u64 K=1/(sizeof(u8[K+cast(BAD,u64)]*)-8);", bad, READ, 0, fault, "");
+    orders(e, outer, bad, "u64 N=0;", 0, fault, "an array length must be greater than 0");
+    orders(e, inner, bad, "u64 N=bad;", 0, fault, "unknown name 'bad'");
+    orders(e, "u64 K=1/(sizeof(u8[bad][K]*)-8);", next, READ, 0, "unknown name 'bad'", "");
+    orders(e, outer, good, next, 0, DIVIDE, "");
+    orders(e, inner, good, next, 0, DIVIDE, "");
+    orders(e, grouped, good, next, 0, DIVIDE, "");
+    orders(e, pair, good, next, 0, DIVIDE, "");
+    orders(e, span, good, next, 0, DIVIDE, "");
+    orders(e, param, good, next, 0, DIVIDE, "");
+    orders(e, result, good, next, 0, DIVIDE, "");
+    orders(e, together, good, next, 0, DIVIDE, "");
+    orders(e, "u64 K=sizeof(u8[BAD][N]*);", good, alias, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[N][BAD]@);", good, alias, 16, "", "");
+    orders(e, "u64 K=sizeof(fn(u8[BAD]) u8[N]);", good, alias, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[N][BAD]);", good, alias, 0, CYCLE, "");
+}
+
+// The argument gets its type after the shift folds. A check that
+// converts 300 before it knows J would reject the first six orders.
+fn argument_inputs(check_env.env mut* e) void {
+    string f = "fn f(u8 x) u8[1]{return u8[1]{};}";
+    string good = "u64 K=f(300 >> J).len;";
+    orders(e, good, ALIAS, f, 1, "", "");
+    orders(e, "u64 K=f(510 >> J).len;", ALIAS, f, 1, "", "");
+    orders(e, "u64 K=f(512 >> J).len;", ALIAS, f, 0, "constant 256 does not fit u8", "");
+    orders(e, "u64 K=f((300 >> J)+1).len;", ALIAS, f, 1, "", "");
+    orders(e, "u64 K=f(600 >> (J+1)).len;", ALIAS, f, 1, "", "");
+    orders(e, "u64 K=f(J==1?150:300).len;", ALIAS, f, 1, "", "");
+    orders(e, "u64 K=f(J==1?300:150).len;", ALIAS, f, 0, "constant 300 does not fit u8", "");
+    orders(e, "u64 K=f(300 >> J,1/0).len;", ALIAS,
+           "fn f(u8 x,u8 y) u8[1]{return u8[1]{};}", 0, DIVIDE, "");
+    orders(e, "u64 K=f(300 >> (J+63)).len;", ALIAS, f, 0, "constant shift count", "");
+
+    check_env.add3(e, "main.ft", good, ALIAS, f);
+    e->want_main = false;
+    assert(check_env.check_entry(e, "main.ft"));
+    for (u64 mut i = 0; i < 2; i++) {
+        constant(e, "K", 1);
+        constant(e, "J", 1);
+        ast.node* call = check_env.sym_main(e, "K")->node->b->a;
+        assert(call->kind == ast.ast_kind.k_call);
+        ast.node* arg = ast.ast_child(call, 0);
+        assert(check_env.type_text(e, arg->ty) == "u8");
+        assert(check_env.has_ann(arg, check.ANN_CONST));
+        consts.cval folded = check.check_node_value(&e->ck, arg);
+        assert(consts.cv_is_int(folded) && folded.mag == 150 && !consts.cv_is_neg(folded));
+        finished(e);
+        if (i == 0) {
+            assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
+        }
+    }
+}
+
+// A pointer can supply its size before its target type is complete.
+// Each field still requires the names in that type to succeed.
+fn field_inputs(check_env.env mut* e) void {
+    string bad = "u8 BAD=300;";
+    string fault = "constant 300 does not fit u8";
+    string ptr = "u64 K=1/(sizeof(S)-8);";
+    string span = "u64 K=1/(sizeof(S)-16);";
+    orders(e, ptr, bad, "struct S{u8[BAD][K]* p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{u8[K][BAD]* p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{(u8[BAD])[K]* p;}", 0, fault, "");
+    orders(e, span, bad, "struct S{u8[BAD][K]@ p;}", 0, fault, "");
+    orders(e, span, bad, "struct S{(u8[K][BAD]*)[2] p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{fn(u8[BAD]) u8[K] p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{fn(u8[K]) u8[BAD] p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{T t;} struct T{u8[BAD][K]* p;}", 0, fault, "");
+    orders(e, ptr, bad, "struct S{u8[1/0][BAD][K]* p;}", 0, fault, DIVIDE);
+    orders(e, ptr, "u8 BAD=1;", "struct S{u8[BAD][K]* p;}", 0, DIVIDE, "");
+    orders(e, "u64 K=sizeof(S);", "u8 N=1;", "struct S{u8[N][K]* p;}", 8, "", "");
+    orders(e, "u64 K=sizeof(S);", "u8 N=1;", "struct S{u8[N][K]@ p;}", 16, "", "");
+}
+
+// When K precedes both other declarations, the division error
+// precedes the conversion error. Keep the earlier diagnostic.
+fn forward_inputs(check_env.env mut* e) void {
+    string bad = "u8 BAD=300;";
+    string array = "u8[1][BAD] B={};";
+    string query = "u64 K=1/(B.len-1);";
+    string[3] parts = {bad, array, query};
+    for (u64 mut i = 0; i < 3; i++) {
+        for (u64 mut j = 0; j < 3; j++) {
+            if (i == j) {
+                continue;
+            }
+            check_env.add3(e, "main.ft", parts[i], parts[j], parts[3-i-j]);
+            e->want_main = false;
+            assert(!check_env.check_entry(e, "main.ft"));
+            assert(check_env.reports(e) == (i == 2 ? 2 : 1));
+            assert(check_env.said(e, "constant 300 does not fit u8"));
+            if (i == 2) {
+                assert(check_env.report_text(e, 0) == "1:8: constant division by zero");
+            }
+            invalid(e, "K");
+            invalid(e, "B");
+            finished(e);
+            check_env.reopen(e);
+        }
+    }
+    // BAD fails between the first query and a dependent read.
+    assert(!check_env.check_decls(e, "u64 K=B.len;u8 BAD=300;u64 L=1/(K-1);u8[1][BAD] B={};"));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "constant 300 does not fit u8"));
+    invalid(e, "K");
+    invalid(e, "L");
+    check_env.reopen(e);
+    assert(!check_env.check_decls(e, "u8 BAD=300;u64 K=1/(f().len-1);fn f() u8[1][BAD]{}"));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "constant 300 does not fit u8"));
+    check_env.reopen(e);
+    // A forward extent can depend on another forward declaration.
+    string nested = "u8 BAD=300;u64 K=1/(B.len-1);u8[1][C.len] B={};u8[1][BAD] C={};";
+    assert(!check_env.check_decls(e, nested));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "constant 300 does not fit u8"));
+    invalid(e, "K");
+    check_env.reopen(e);
+    string alias = "u8 BAD=300;u64 K=1/(B.len-1);u8[1][N] B={};u64 N=M;u64 M=BAD;";
+    assert(!check_env.check_decls(e, alias));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "constant 300 does not fit u8"));
+    invalid(e, "K");
+    check_env.reopen(e);
+    check_env.add(e, "other.ft", bad);
+    assert(!check_env.check_decls(e, "import other;u64 K=1/(B.len-1);u8[1][other.BAD] B={};"));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "constant 300 does not fit u8"));
+    invalid(e, "K");
+    finished(e);
+}
+
+// A dimension can use a failed layout even behind a pointer. The
+// pointer itself only needs the identity of the type it points to.
+fn stored_inputs(check_env.env mut* e) void {
+    string bad = "struct Z{bad z;}";
+    string array = "u64 K=1/(B.len-1);";
+    string size = "u64 K=1/(sizeof(S)-8);";
+    check_env.add3(e, "main.ft", bad, array, "u8[1][sizeof(Z)] B={};");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "unknown type 'bad'"));
+    invalid(e, "K");
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", bad, size, "struct S{u8[sizeof(Z)][K]* p;}");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 1 && check_env.said(e, "unknown type 'bad'"));
+    invalid(e, "K");
+    check_env.reopen(e);
+    check_env.add3(e, "main.ft", bad, size, "struct S{Z[K]* p;}");
+    e->want_main = false;
+    assert(!check_env.check_entry(e, "main.ft"));
+    assert(check_env.reports(e) == 2 && check_env.said(e, "unknown type 'bad'"));
+    assert(check_env.said(e, DIVIDE));
+    finished(e);
+}
+
+fn call_inputs(check_env.env mut* e) void {
+    string f = "fn f() u8[1][K]{return u8[1][K]{};}";
+    string low = "u64 K=A[1/(f().len-1)..4][0].len;";
+    string high = "u64 K=A[4..1/(f().len-1)][0].len;";
+    orders(e, low, ROWS, f, 0, DIVIDE, BAD_SPAN);
+    orders(e, high, ROWS, f, 0, DIVIDE, BAD_SPAN);
+    orders(e, low, ROWS, "fn() u8[1][K] f=null;", 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/(F[0]().len-1)..4][0].len;", ROWS,
+           "(fn() u8[1][K])[2] F={};", 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/((true?f:f)().len-1)..4][0].len;", ROWS, f, 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/(f()[0].len-1)..4][0].len;", ROWS,
+           "fn f() u8[K][1]{return u8[K][1]{};}", 0, DIVIDE, BAD_SPAN);
+    // A pending outer count or a failed argument cannot supply the length.
+    orders(e, low, ROWS, "fn f() u8[K][1]{return u8[K][1]{};}", 0, BAD_SPAN, "");
+    orders(e, "u64 K=A[1/(f(K).len-1)..4][0].len;", ROWS,
+           "fn f(u64 x) u8[1][K]{return u8[1][K]{};}", 0, BAD_SPAN, "");
+}
+
+fn disagreeing_inputs(check_env.env mut* e) void {
+    string a = "u8[1] A={};";
+    string b = "u8[2] B={};";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, "u64 K=1/((false?A:B).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?B:A).len-2);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:(true?A:B)).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?(true?A:B):A).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B).len-1);", a, "u8[1] B={};", 0, DIVIDE, "");
+}
+
+fn scan_inputs(check_env.env mut* e, check.size_inputs* scan) void {
+    ast.node* written = check_env.sym_main(e, "K")->node->b->a;
+    ast.sym mut* n = check_env.sym_main(e, "N");
+    ast.node mut* m = check_env.sym_main(e, "M")->node;
+    assert(check.pending_name(&e->ck, written, scan) == null);
+    assert(scan->waiting->len == 0);
+    m->ann &= ~check.ANN_RESOLVED;
+    n->node->ann &= ~check.ANN_RESOLVED;
+    ast.node* declaration = n->node;
+    ast.node* dependency = m;
+    assert(check.pending_name(&e->ck, written, scan) == declaration);
+    assert(scan->waiting->len == 1 && scan->waiting->items[0] == dependency);
+    assert(strmap.count(scan->names) == 1);
+    n->error = true;
+    assert(check.pending_name(&e->ck, written, scan) == null);
+}
+
+// A shared pending name occupies one slot. A resolved or failed
+// declaration takes precedence over the saved answer.
+fn size_inputs(check_env.env mut* e) void {
+    string sum = "u64 K=sizeof(u8[(N+N)+(N+N)]*);u64 N=(M+M)+(M+M);u64 M=1;";
+    assert(check_env.open_module(e, sum));
+    assert(check_env.reports(e) == 0);
+    constant(e, "K", 8);
+    constant(e, "N", 4);
+    strmap.str_map mut names = strmap.create();
+    defer del(names.entries);
+    check.node_list mut waiting = check.node_list{};
+    defer del(waiting.items);
+    check.size_inputs scan = check.size_inputs{&names, &waiting};
+    scan_inputs(e, &scan);
+    e->ck.require_main = false;
+    assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
+    constant(e, "K", 8);
+    constant(e, "N", 4);
+    finished(e);
+    check_env.reopen(e);
+    // The middle dimension resolves M. The last N must check the
+    // initializer again before K can use the size.
+    string change = "u64 K=1/(sizeof(u8[N][M][N]*)-8); u8 N=M+300; u8 M=1;";
+    assert(!check_env.check_decls(e, change));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.report_text(e, 0) == "1:42: constant 300 does not fit u8");
+    invalid(e, "K");
+    invalid(e, "N");
+    finished(e);
+}
+
+fn main() i32 {
+    check_env.run(argument_inputs);
+    check_env.run(field_inputs);
+    check_env.run(forward_inputs);
+    check_env.run(stored_inputs);
+    check_env.run(call_inputs);
+    check_env.run(disagreeing_inputs);
+    check_env.run(size_inputs);
+    check_env.run(enum_sizes);
+    check_env.run(failed_size_inputs);
+    check_env.run(partial_projections);
+    check_env.run(failed_projections);
+    check_env.run(cast_extents);
+    check_env.run(imported_extents);
+    check_env.run(null_extents);
+    check_env.run(padded_record);
+    check_env.run(owned_record);
+    check_env.run(signature_record);
+    check_env.run(repeat_layout);
+    check_env.run(size_dependencies);
+    check_env.run(inline_sizes);
+    check_env.run(stored_references);
+    check_env.run(aggregate_sizes);
+    check_env.run(storage_cycles);
+    check_env.run(conditional_extents);
+    check_env.run(addressed_extents);
+    check_env.run(member_extents);
+    check_env.run(callable_extents);
+    check_env.run(pending_parts);
+    check_env.run(operators);
+    check_env.run(failed_parts);
+    check_env.run(suffix_order);
+    check_env.run(repeat_check);
+    check_env.run(field_layout);
+    check_env.run(restored_literal);
+    check_env.run(invalidated_dimension);
+    check_env.run(pointer_sizes);
+    check_env.run(grouped_sizes);
+    check_env.run(signature_sizes);
+    check_env.run(dependent_sizes);
+    check_env.run(partial_spans);
+    check_env.run(partial_names);
+    check_env.run(cyclic_extents);
+    check_env.run(failed_extents);
+    check_env.run(failed_values);
+    check_env.run(restored_bounds);
+    check_env.run(partial_bounds);
+    check_env.run(independent_extents);
+    check_env.run(grouped_extents);
+    check_env.run(pointer_extents);
+    check_env.run(projected_extents);
+    check_env.run(field_extents);
+    check_env.run(return_extents);
+    check_env.run(literal_extents);
+    println("ok");
+    return 0;
+}
