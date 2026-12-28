@@ -267,6 +267,7 @@ struct use_mask {
 struct use_scan {
     check.checker* ck;
     ast.node* chain;
+    bool declarations;
 }
 
 // Look up only the spelling at the start of a possible write or view.
@@ -327,10 +328,20 @@ fn drop_mask(use_mask mut* own p) void {
 fn scan_in_scope(use_scan* scan, use_mask mut* inner, ast.node* n) void {
     use_mask* outer = inner->parent;
     if (n->kind == ast.ast_kind.k_block) {
+        // A module name hides the spelling throughout its arm (D7.10).
+        // Each nested selector collects the names of its own arms.
+        if (scan->declarations) {
+            for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+                ast.node* decl = ast.ast_child(n, i);
+                if (decl->name != "") {
+                    strmap.put(&inner->names, decl->name, 1);
+                }
+            }
+        }
         for (u64 mut i = 0; i < ast.ast_len(n); i++) {
             ast.node* child = ast.ast_child(n, i);
             scan_uses(scan, inner, child);
-            if (child->kind == ast.ast_kind.k_var_decl) {
+            if (!scan->declarations && child->kind == ast.ast_kind.k_var_decl) {
                 strmap.put(&inner->names, child->name, 1);
             }
         }
@@ -343,7 +354,8 @@ fn scan_in_scope(use_scan* scan, use_mask mut* inner, ast.node* n) void {
             scan_uses(scan, outer, param->a);
             strmap.put(&inner->names, param->name, 1);
         }
-        scan_uses(scan, inner, n->b);
+        use_scan body = {scan->ck, scan->chain, false};
+        scan_uses(&body, inner, n->b);
         return;
     }
     if (n->kind == ast.ast_kind.k_range_for) {
@@ -390,9 +402,9 @@ fn scan_uses(use_scan* scan, use_mask* mask, ast.node* mut n) void {
     }
 }
 
-fn inactive_uses(check.checker* ck, ast.node* chain) void {
+fn inactive_uses(check.checker* ck, ast.node* chain, bool declarations) void {
     ast.node* other = (chain->flags & ast.FLAG_SELECT_THEN) != 0 ? chain->c : chain->b;
-    use_scan scan = {ck, chain};
+    use_scan scan = {ck, chain, declarations};
     scan_uses(&scan, null, other);
 }
 
@@ -401,7 +413,7 @@ fn inactive_uses(check.checker* ck, ast.node* chain) void {
 fn check_compile_if(check.checker mut* ck, ast.node mut* n) void {
     ast.node mut* mut current = n;
     while (current != null && current->kind == ast.ast_kind.k_compile_if) {
-        inactive_uses(ck, current);
+        inactive_uses(ck, current, false);
         if ((current->flags & ast.FLAG_SELECT_THEN) != 0) {
             check_block(ck, current->b);
             return;
@@ -1112,7 +1124,7 @@ fn check_module_bodies(check.checker mut* ck, modules.module* m) void {
 fn check_declaration_body(check.checker mut* ck, ast.node mut* decl) void {
     ast.node mut* mut current = decl;
     while (current->kind == ast.ast_kind.k_compile_if) {
-        inactive_uses(ck, current);
+        inactive_uses(ck, current, true);
         if ((current->flags & ast.FLAG_SELECT_THEN) != 0) {
             check_declaration_bodies(ck, current->b);
             return;

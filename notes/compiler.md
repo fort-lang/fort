@@ -220,8 +220,10 @@ came here.
 - **A use of level-0 `mut` belongs to a binding** (D5.1, D21.2). A later module can write
   a global. Keep `ast.sym.used_mut` until `check_program` has checked the complete unit.
   In inactive arms, `mark_possible_use` in `src/fort/check_stmt.ft` follows the spelling
-  and scope of a visible binding through fixed storage. A function field can hold a fixed
-  array on another target. Only a known reference adds a storage level. See
+  and scope of a visible binding through fixed storage. Collect module names before
+  scanning the arm (D7.10). A local hides a name only after its declaration (D7.9).
+  A function field can hold a fixed array on another target. Only a known reference
+  adds a storage level. See
   `test/lang/run/mutability/011_inactive_function_field.ft`. Keep this scan separate from
   name resolution. A missing import can cause `check_type_at` to skip array lengths
   and `check_brace` to skip an initializer. Call `skipped_views` in the current scope
