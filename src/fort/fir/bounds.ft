@@ -75,6 +75,8 @@ struct input {
     bool reachable;
     u32 witness;
     pointers selected;
+    u64 prefix;
+    pointers example;
     branch_use branch;
     u32 visits;
     u64 finish;
@@ -634,12 +636,6 @@ fn pointer_inputs(state mut* s) void {
             v->pointer = n;
         }
     }
-    if (n != 0) {
-        for (u64 mut i = 0; i < s->ordered; i++) {
-            u32 b = s->order[i];
-            s->blocks[cast(b, u64)].branch = result_branch(s, b);
-        }
-    }
 }
 
 fn tested_pointer(state* s, fir.operand p, fir.operand other) u64 {
@@ -870,8 +866,12 @@ fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
     s->epoch += 1;
     s->reachable = true;
     u64 mut errors = 0;
+    u64 mut prefix = 1;
     for (u32 mut i = 0; i < fir.block_statement_count(s->f, b); i++) {
         errors += statement(s, fir.block_statement(s->f, b, i), out);
+        if (s->sampling && s->reportable) {
+            prefix += 1;
+        }
     }
     if (s->reportable) {
         fir.terminator* t = &fir.block_at(s->f, b)->term;
@@ -879,6 +879,20 @@ fn walk(state mut* s, u32 b, diag.sink mut* out) u64 {
             s->reportable = through_operand(s, t->cond);
         } else if (t->kind == fir.term_kind.tk_check_overwrite) {
             s->reportable = through_place(s, t->place);
+        }
+    }
+    if (s->sampling) {
+        // Count entry, the statements reached and the terminator. A later
+        // path can stop at a null dereference before an earlier path did.
+        input mut* block = &s->blocks[cast(b, u64)];
+        if (s->reportable) {
+            prefix += 1;
+        }
+        // A replay fills gaps. Keep an equally long path for the loop
+        // trace, which can need its pointer choices beyond this block.
+        if (prefix > block->prefix || (prefix == block->prefix && block->witness == 2)) {
+            block->prefix = prefix;
+            block->example = block->selected;
         }
     }
     return errors;
@@ -978,8 +992,9 @@ fn follow(state mut* s, fir.terminator* t, u32 edge) void {
 
 fn load(state mut* s, u32 b) void {
     u64 first = cast(b, u64) * s->facts.len;
-    s->reportable = s->blocks[cast(b, u64)].witness != 0;
-    s->selected = s->blocks[cast(b, u64)].selected;
+    input* block = &s->blocks[cast(b, u64)];
+    s->reportable = s->sampling || block->prefix != 0;
+    s->selected = s->sampling ? block->selected : block->example;
     for (u64 mut i = 1; i <= s->slots; i++) {
         s->origins[i] = s->copies[cast(b, u64) * s->slots + i - 1];
     }
@@ -1010,7 +1025,9 @@ fn postorder(state mut* s) void {
         } else {
             s->order[s->ordered] = top->block;
             s->ordered += 1;
-            s->blocks[cast(top->block, u64)].finish = s->ordered + 1;
+            input mut* done = &s->blocks[cast(top->block, u64)];
+            done->finish = s->ordered + 1;
+            done->branch = result_branch(s, top->block);
             depth -= 1;
         }
     }
@@ -1326,8 +1343,10 @@ fn new_arm(state* s, u32 b, sample@ paths) bool {
 }
 
 // Keep one feasible predecessor per pass. Never join their choices. A
-// back edge cannot supply a path through a widened exit.
-fn witness(state mut* s, sample mut@ paths, u32 pass) void {
+// back edge cannot supply a path through a widened exit. Return true if
+// a new arm displaced the last predecessor.
+fn witness(state mut* s, sample mut@ paths, u32 pass) bool {
+    bool mut displaced = false;
     s->blocks[0].witness = pass;
     for (u64 mut i = 1; i <= s->slots; i++) {
         bool param = fir.local_at(s->f, s->names[i])->kind == fir.local_kind.lk_param;
@@ -1378,8 +1397,9 @@ fn witness(state mut* s, sample mut@ paths, u32 pass) void {
                 s->choices[i] = sample{domain, binding_of(s, id, x)};
             }
             s->selected = prior;
-            if (feasible(s, t, k, pass == 2) || strict_exit(s, b, t, k)) {
-                if (dest->witness == pass && new_arm(s, to, paths)) {
+            if (feasible(s, t, k, pass != 1) || strict_exit(s, b, t, k)) {
+                if (pass == 2 && dest->witness == pass && new_arm(s, to, paths)) {
+                    displaced = true;
                     continue;
                 }
                 dest->witness = pass;
@@ -1391,6 +1411,7 @@ fn witness(state mut* s, sample mut@ paths, u32 pass) void {
             }
         }
     }
+    return displaced;
 }
 
 fn is_guard(fir.terminator* t) bool {
@@ -1498,7 +1519,7 @@ fn loop_guard(state* s, u32 head, fir.rvalue_kind kind) fir.statement* {
     if (t->kind != fir.term_kind.tk_switch || t->arms_len != 1
         || t->cond.kind != fir.operand_kind.ok_copy || fir.block_statement_count(f, head) != 1
         || preds.incoming != 2 || preds.first >= head || preds.last <= head
-        || s->blocks[cast(preds.first, u64)].witness == 0
+        || s->blocks[cast(preds.first, u64)].prefix == 0
         || fir.block_at(f, preds.first)->term.kind != fir.term_kind.tk_goto
         || fir.block_at(f, preds.last)->term.kind != fir.term_kind.tk_goto) {
         return null;
@@ -1658,7 +1679,10 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
     pointer_inputs(&s);
     s.sampling = true;
     witness(&s, paths, 1);
-    witness(&s, paths, 2);
+    if (witness(&s, paths, 2)) {
+        // The last predecessor can reach another check on the original arm.
+        witness(&s, paths, 3);
+    }
     s.sampling = false;
     u64 mut errors = 0;
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
