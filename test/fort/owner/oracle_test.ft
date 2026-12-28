@@ -6608,7 +6608,10 @@ fn write_batch(batch mut* bt) void {
         }
         it->first = line;
         if (bt->kind == family.fm_seeded) {
-            generator.write_seeded(b, bt->lines, it->index);
+            if (!generator.write_seeded(b, bt->lines, it->index)) {
+                it->dropped = true;
+                continue;
+            }
         } else {
             generator.write_shape(b, it->index);
         }
@@ -8156,12 +8159,67 @@ fn forced_rows(string name) u64 {
     return rows;
 }
 
+// Variants 9 through 12 insert a statement before the first label.
+// Remove the label in the last item. Keep both valid neighbors.
+fn switch_edits(check_env.env mut* c, string label) void {
+    string[8] lines = {
+        "// places: x:i32",
+        "fn use$(i32 i) void {",
+        "    i32 mut* own mut x = null;",
+        "    switch (i) {",
+        label,
+        "        del(x);",
+        "    }",
+        "}",
+    };
+    batch mut* own bt = batch_make(family.fm_seeded, lines[..], 7);
+    defer batch_drop_made(move(bt));
+    for (u64 mut i = 0; i < 6; i++) {
+        bt->items[i].index = 8 + i;
+    }
+    bt->items[6].index = generator.seeded_count(lines[..]) - 1;
+    prepare(c, bt);
+    for (u64 mut i = 0; i < bt->items.len; i++) {
+        assert(bt->items[i].dropped == (i != 0 && i != 5));
+    }
+    string source = strbuf.view(&bt->text);
+    assert(str.find(source, "fn use_8(") >= 0);
+    assert(str.find(source, "fn use_9(") < 0);
+    assert(str.find(source, "fn use_13(") >= 0);
+}
+
+// A direct field store still needs the marker after the release leaves.
+fn imported_edit(check_env.env mut* c) void {
+    string[7] lines = {
+        "// places: b.data:u8,4",
+        "import std.strbuf;",
+        "fn use$() void {",
+        "    strbuf.str_buf mut b = {};",
+        "    b.len = 0;",
+        "    strbuf.free(&b);",
+        "}",
+    };
+    batch mut* own bt = batch_make(family.fm_seeded, lines[..], 1);
+    defer batch_drop_made(move(bt));
+    bt->items[0].index = generator.seeded_count(lines[..]);
+    write_batch(bt);
+    string source = strbuf.view(&bt->text);
+    assert(str.find(source, lines[3]) >= 0);
+    assert(str.find(source, lines[4]) >= 0);
+    assert(str.find(source, lines[5]) < 0);
+    assert(check_batch(c, bt));
+    assert(!bt->items[0].dropped);
+}
+
 fn main() i32 {
     if (!disposition.is_complete()) {
         panic("oracle_test: the disposition table does not name each event kind of fir.shadow");
     }
     check_env.env mut* own c = check_env.make();
     defer check_env.drop_made(move(c));
+    switch_edits(c, "    case 1:");
+    switch_edits(c, "    default:");
+    imported_edit(c);
     counts mut hand = counts{};
     run_cases(c, HAND[..], HAND_NAMES[..], "hand ", &hand);
     run_cases(c, ITEMS[..], ITEM_NAMES[..], "item ", &hand);
