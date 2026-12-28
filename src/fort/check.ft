@@ -1264,6 +1264,12 @@ fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage
         i += 1;
     }
     if (!ok) {
+        // A failed base or length leaves the remaining suffixes unchecked.
+        // Their lengths can still take writable views in the current scope.
+        while (i < count) {
+            skipped_views(ck, ast.ast_child(n, i));
+            i += 1;
+        }
         ck->suffix_top = first;
         n->ty = types.type_error(&ck->types);
         return type_result(n->ty, false);
@@ -3210,6 +3216,89 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
 
 // ---- unary, indexing and span expressions ------------------------------------------
 
+// A field or fixed array element shares the storage of its base. A qualified
+// name can denote a global in a module that the checker has already checked.
+fn use_mut(ast.node* mut n) void {
+    while (n != null) {
+        if (n->sym != null && n->sym->mut0) {
+            n->sym->used_mut = true;
+            return;
+        }
+        if (n->kind != ast.ast_kind.k_field
+            && !(n->kind == ast.ast_kind.k_index && n->a->ty != null
+                 && n->a->ty->kind == types.type_kind.k_array)) {
+            return;
+        }
+        n = n->a;
+    }
+}
+
+// Only a resolved layout gives the type of a field on a fixed path.
+fn fixed_field(types.node* t, string name) types.node* {
+    if (t->kind == types.type_kind.k_struct
+        && types.type_layout_state(t) == types.layout_state.l_resolved) {
+        for (types.field f : types.fields_of(t)) {
+            if (f.name == name) {
+                return f.ty;
+            }
+        }
+    }
+    return null;
+}
+
+// A failed import can leave an index without a type. Follow the declared
+// storage without checking the index again. Keep the expression in error.
+fn fixed_type(ast.node* n, types.node* root) types.node* {
+    if (n->kind == ast.ast_kind.k_ident) {
+        return root;
+    }
+    types.node* t = fixed_type(n->a, root);
+    if (check_poisoned(t)) {
+        return null;
+    }
+    if (n->kind == ast.ast_kind.k_field) {
+        return fixed_field(t, n->name);
+    }
+    return t->kind == types.type_kind.k_array ? t->elem : null;
+}
+
+fn recover_mut(checker* ck, ast.node* n, bool span) void {
+    ast.node* mut root = n;
+    while (root->kind == ast.ast_kind.k_field || root->kind == ast.ast_kind.k_index) {
+        root = root->a;
+    }
+    if (root->kind != ast.ast_kind.k_ident) {
+        return;
+    }
+    ast.sym mut* s = sym_of_binding(ck, lookup(ck, root->name));
+    if (s == null || !s->mut0 || s->used_mut || s->error) {
+        return;
+    }
+    types.node* t = fixed_type(n, s->ty);
+    if (!check_poisoned(t) && (!span || t->kind == types.type_kind.k_array)) {
+        s->used_mut = true;
+    }
+}
+
+// Skipped type suffixes and initializers introduce no bindings. Scan the
+// syntax for writable views without checking or annotating any expression.
+fn skipped_views(checker* ck, ast.node* n) void {
+    if (n == null) {
+        return;
+    }
+    if (n->kind == ast.ast_kind.k_span
+        || (n->kind == ast.ast_kind.k_unary && op_of(n->op) == lexer.tok_kind.amp)) {
+        recover_mut(ck, n->a, n->kind == ast.ast_kind.k_span);
+    }
+    skipped_views(ck, n->a);
+    skipped_views(ck, n->b);
+    skipped_views(ck, n->c);
+    skipped_views(ck, n->d);
+    for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+        skipped_views(ck, ast.ast_child(n, i));
+    }
+}
+
 fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
     expr mut a = expr{};
     if (op_of(n->op) == lexer.tok_kind.amp) {
@@ -3222,6 +3311,7 @@ fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
         check_operand(ck, n->a, &a);
         ck->addr_only = outer_addr_only;
         if (check_poisoned(a.ty)) {
+            recover_mut(ck, n->a, false);
             return;
         }
         // the operand node names the function: the result of the call `f()` names `f`, and
@@ -3235,6 +3325,9 @@ fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
         if (!a.lvalue) {
             check_error(ck, n->loc, "'&' requires an lvalue");
             return;
+        }
+        if (a.is_mut) {
+            use_mut(n->a);
         }
         out->ty = types.type_ptr(&ck->types, a.ty, false, a.is_mut);
         out->init_const = a.sym != null
@@ -3454,6 +3547,7 @@ fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
         ok = false;
     }
     if (check_poisoned(a.ty) || !ok) {
+        recover_mut(ck, n->a, true);
         return;
     }
     if (check_owning_temporary(ck, n->loc, &a, "a span of it leaves no owner")) {
@@ -3496,6 +3590,9 @@ fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
     bool mut is_mut = a.ty->is_mut;
     if (a.ty->kind == types.type_kind.k_array) {
         is_mut = a.is_mut;
+        if (is_mut) {
+            use_mut(n->a);
+        }
     }
     out->ty = types.type_span(&ck->types, elem, false, is_mut);
 }
@@ -4896,6 +4993,7 @@ fn check_brace(checker mut* ck, ast.node mut* n, types.node* t, expr mut* out) v
     out->ty = t;
     out->init_const = true;
     if (check_poisoned(t)) {
+        skipped_views(ck, n);
         out->ty = types.type_error(&ck->types);
         return;
     }

@@ -217,6 +217,17 @@ came here.
   reports the first `sizeof` of each condition of a chain before the chain evaluates, and of each
   reached initializer and `.len` array length. Do not add a rule to the selector that needs a type
   or a layout: give the facts a `$cfg` key (D21.1) instead. `fail/control/013` holds the forms.
+- **A use of level-0 `mut` belongs to a binding** (D5.1, D21.2). A later module can write
+  a global. Keep `ast.sym.used_mut` until `check_program` has checked the complete unit.
+  In inactive arms, `mark_possible_use` in `src/fort/check_stmt.ft` follows the spelling
+  and scope of a visible binding through fixed storage. A function field can hold a fixed
+  array on another target. Only a known reference adds a storage level. See
+  `test/lang/run/mutability/011_inactive_function_field.ft`. Keep this scan separate from
+  name resolution. A missing import can cause `check_type_at` to skip array lengths
+  and `check_brace` to skip an initializer. Call `skipped_views` in the current scope
+  on the skipped syntax. It finds addresses and fixed array views without checking
+  expressions again (D14.2). See
+  `test/fort/check_mutability_test.ft` for shadowing, imports and separate modules.
 - **An untyped constant reports at the point a context fixes its type, so every position that is
   no context must ask for its default type.** `untyped()` gives an untyped integer in
   `[2^63, 2^64 - 1]` the error type and reports nothing, because D4.5 leaves that report to the
