@@ -8211,6 +8211,45 @@ fn imported_edit(check_env.env mut* c) void {
     assert(!bt->items[0].dropped);
 }
 
+// Removing the only store to a global must not make a variant depend
+// on a store in another item. Zero means that the first item stands alone.
+fn global_batch(check_env.env mut* c, string@ lines, u64 first, u64 second) void {
+    batch mut* own bt = batch_make(family.fm_seeded, lines, second == 0 ? 1 : 2);
+    defer batch_drop_made(move(bt));
+    bt->items[0].index = first;
+    if (second != 0) {
+        bt->items[1].index = second;
+    }
+    write_batch(bt);
+    string text = strbuf.view(&bt->text);
+    if (first == 52 && second == 0) {
+        assert(str.find(text, "i32 mut* own mut* mut H = null;") >= 0);
+        assert(str.find(text, "fn main_52(") >= 0);
+        assert(str.find(text, "H = &x;") < 0);
+    }
+    assert(check_batch(c, bt));
+    for (u64 mut i = 0; i < bt->items.len; i++) {
+        assert(!bt->items[i].dropped);
+    }
+}
+
+fn global_edits(check_env.env mut* c) void {
+    assert(HAND_NAMES[50] == "k2o");
+    string@ lines = case_lines(HAND[..], 50);
+    global_batch(c, lines, 52, 0);
+    global_batch(c, lines, 54, 0);
+    global_batch(c, lines, 52, 54);
+    global_batch(c, lines, 54, 52);
+    // The same removal can leave G, H or GP with no other use.
+    global_batch(c, case_lines(HAND[..], 39), 109, 0);
+    global_batch(c, case_lines(HAND[..], 40), 109, 0);
+    global_batch(c, case_lines(HAND[..], 41), 118, 0);
+    global_batch(c, case_lines(HAND[..], 46), 83, 0);
+    global_batch(c, case_lines(HAND[..], 52), 34, 0);
+    assert(USE_NAMES[23] == "global_ptr");
+    global_batch(c, case_lines(USE_CASES[..], 23), 31, 0);
+}
+
 fn main() i32 {
     if (!disposition.is_complete()) {
         panic("oracle_test: the disposition table does not name each event kind of fir.shadow");
@@ -8220,6 +8259,7 @@ fn main() i32 {
     switch_edits(c, "    case 1:");
     switch_edits(c, "    default:");
     imported_edit(c);
+    global_edits(c);
     counts mut hand = counts{};
     run_cases(c, HAND[..], HAND_NAMES[..], "hand ", &hand);
     run_cases(c, ITEMS[..], ITEM_NAMES[..], "item ", &hand);

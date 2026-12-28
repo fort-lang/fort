@@ -704,13 +704,60 @@ fn shared_declarations(strbuf.str_buf mut* b, string@ lines, line_kind@ kinds) v
     }
 }
 
+// Keep the helper name out of the template. A longer name contains
+// each earlier candidate. Each replacement for `$` contains a digit.
+fn helper_name(strbuf.str_buf mut* b, string@ lines) void {
+    u64 start = b->len;
+    strbuf.append(b, "seeded_globals");
+    for (u64 mut i = 0; i < lines.len; i++) {
+        while (str.find(lines[i], strbuf.view(b)[start..]) >= 0) {
+            strbuf.push(b, '_');
+        }
+    }
+}
+
+// A variant can remove the only store to a shared global. Take its
+// address in a separate inactive function (D5.1, D21.2). This adds no
+// selected symbol, code or ownership operation to the program.
+fn global_addresses(strbuf.str_buf mut* b, string source, string@ lines) void {
+    parse_env.env mut* own e = parse_env.make();
+    defer parse_env.drop_made(move(e));
+    ast.node* module = parse_env.parse(e, source);
+    assert(parse_env.errors(e) == 0);
+    for (u64 mut i = 0; i < ast.ast_len(module); i++) {
+        ast.node* decl = ast.ast_child(module, i);
+        if (decl->kind != ast.ast_kind.k_var_decl || binding_marker(decl->a) == null) {
+            continue;
+        }
+        if (b->len == 0) {
+            strbuf.append(b, " $if (false) { fn ");
+            helper_name(b, lines);
+            strbuf.append(b, "() void {");
+        }
+        strbuf.append(b, " if (&");
+        strbuf.append(b, decl->name);
+        strbuf.append(b, " == null) {}");
+    }
+    if (b->len != 0) {
+        strbuf.append(b, " } }");
+    }
+}
+
 /// Appends the declarations of the hand case `lines` and SEEDED_PRELUDE: the part of a batch of
 /// its variants that comes once.
 fn write_declarations(strbuf.str_buf mut* b, string@ lines) void {
     line_kind[MOST_LINES] mut kinds = {};
     classify(lines, kinds[..lines.len]);
+    u64 start = b->len;
     shared_declarations(b, lines, kinds[..lines.len]);
-    write_lines(b, SEEDED_PRELUDE[..]);
+    strbuf.str_buf mut uses = strbuf.create();
+    defer del(uses.data);
+    global_addresses(&uses, strbuf.view(b)[start..], lines);
+    // Keep the line numbers of the variants.
+    write_lines(b, SEEDED_PRELUDE[..SEEDED_PRELUDE.len - 1]);
+    strbuf.append(b, SEEDED_PRELUDE[SEEDED_PRELUDE.len - 1]);
+    strbuf.append(b, strbuf.view(&uses));
+    strbuf.push(b, '\n');
 }
 
 /// Appends the functions of variant `variant` of the hand case `lines`, from 1 to seeded_count,
