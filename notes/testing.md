@@ -1051,6 +1051,10 @@ bullet at a time and without a rewrite.
   An insertion before the first switch label broke the syntax of a seeded variant.
   Keep that item out of the shared text. Check the two adjacent items and retain
   the marker assertion in `check_batch`. See `switch_edits` in `test/fort/owner/oracle_test.ft`.
+  Variant 52 of `k2o` lost the only write to `H`. It passed beside variant 54 and failed
+  alone. Give each shared mutable global an address use in the inactive prelude arm
+  (D21.2). Keep the original declarations and line numbers. Test the isolated item
+  and both orders of the pair in `global_edits`.
   **The test holds refinement R6 of the kill rules too** (D17.11, Borrows; `owner.alias`). The
   hand cases `k2` and `k2r` to `k2l` bring the address of a memory local `x` to a store through a
   pointer by each path of R6: a call argument and a call result, a memory local that a callee
