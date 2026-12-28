@@ -30,10 +30,10 @@ import std.strbuf;
 // text. The stage2 language corpus gives a second check.
 
 // The two locals every probe starts from, and the loads of them.
-string A_F64 = "    f64 mut a = 3.5;";
-string B_F64 = "    f64 mut b = 0.5;";
-string A_F32 = "    f32 mut a = 3.5;";
-string B_F32 = "    f32 mut b = 0.5;";
+string A_F64 = "    f64 a = 3.5;";
+string B_F64 = "    f64 b = 0.5;";
+string A_F32 = "    f32 a = 3.5;";
+string B_F32 = "    f32 b = 0.5;";
 string LOAD_A = "  %t0 = load double, ptr %a.0, align 8\n";
 string LOAD_B = "  %t1 = load double, ptr %b.1, align 8\n";
 string LOAD_A32 = "  %t0 = load float, ptr %a.0, align 4\n";
@@ -104,7 +104,7 @@ fn probe_conv(string one, string two, string three, string name, string x1, stri
 // text is `0x` and the sixteen hex digits of the binary64 pattern, which is
 // the form LLVM 18 reads a float constant in.
 fn a_float_constant_is_the_hex_form_of_its_pattern() void {
-    want_const(A_F64, B_F64, "    f64 mut c = 0.1;", "c", "double", "0x3FB999999999999A");
+    want_const(A_F64, B_F64, "    f64 c = 0.1;", "c", "double", "0x3FB999999999999A");
 }
 
 // An f32 constant carries the binary64 pattern of the binary32 value, whose
@@ -112,7 +112,7 @@ fn a_float_constant_is_the_hex_form_of_its_pattern() void {
 // the type holds exactly. And a wrong value here would still look like a
 // constant of 0.1.
 fn an_f32_constant_is_a_binary64_the_type_holds_exactly() void {
-    want_const(A_F32, B_F32, "    f32 mut c = 0.1;", "c", "float", "0x3FB99999A0000000");
+    want_const(A_F32, B_F32, "    f32 c = 0.1;", "c", "float", "0x3FB99999A0000000");
 }
 
 // The same for a constant folded from an expression, and for an integer
@@ -136,12 +136,12 @@ fn want_const(string one, string two, string three, string name, string ty, stri
 }
 
 fn a_folded_expression_and_an_integer_take_the_float_form() void {
-    want_const(A_F64, B_F64, "    f64 mut c = 1.0 / 3.0;", "c", "double",
+    want_const(A_F64, B_F64, "    f64 c = 1.0 / 3.0;", "c", "double",
                "0x3FD5555555555555");
     // An untyped integer takes the float type of its context and is emitted in
     // the float form.
-    want_const(A_F64, B_F64, "    f64 mut c = 7;", "c", "double", "0x401C000000000000");
-    want_const(A_F32, B_F32, "    f32 mut c = 3;", "c", "float", "0x4008000000000000");
+    want_const(A_F64, B_F64, "    f64 c = 7;", "c", "double", "0x401C000000000000");
+    want_const(A_F32, B_F32, "    f32 c = 3;", "c", "float", "0x4008000000000000");
 }
 
 fn constants() void {
@@ -157,13 +157,13 @@ fn constants() void {
 // so integer overflow intrinsics and division checks have no float form. No instruction carries
 // a fast-math flag.
 fn the_four_operations_are_the_f_instructions() void {
-    probe3(A_F64, B_F64, "    f64 mut c = a + b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    f64 c = a + b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fadd double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    f64 mut c = a - b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    f64 c = a - b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fsub double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    f64 mut c = a * b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    f64 c = a * b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fmul double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    f64 mut c = a / b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    f64 c = a / b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fdiv double %t0, %t1\n");
 }
 
@@ -173,7 +173,7 @@ fn the_four_operations_are_the_f_instructions() void {
 fn a_float_division_has_no_zero_check() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    assert(open3(e, A_F64, B_F64, "    f64 mut c = a / b;"));
+    assert(open3(e, A_F64, B_F64, "    f64 c = a / b;"));
     string got = gen_env.main_text(e);
     gen_env.expect_in(got, gen_env.join3(e, LOAD_A, LOAD_B, "  %t2 = fdiv double %t0, %t1\n"));
     assert(str.find(got, "br i1") < 0);
@@ -182,17 +182,17 @@ fn a_float_division_has_no_zero_check() void {
 
 // The same four in binary32, which differ only in the type text.
 fn the_same_four_in_binary32() void {
-    probe3(A_F32, B_F32, "    f32 mut c = a + b;", "c", LOAD_A32, LOAD_B32,
+    probe3(A_F32, B_F32, "    f32 c = a + b;", "c", LOAD_A32, LOAD_B32,
            "  %t2 = fadd float %t0, %t1\n");
-    probe3(A_F32, B_F32, "    f32 mut c = a / b;", "c", LOAD_A32, LOAD_B32,
+    probe3(A_F32, B_F32, "    f32 c = a / b;", "c", LOAD_A32, LOAD_B32,
            "  %t2 = fdiv float %t0, %t1\n");
 }
 
 // Unary minus is `fneg` and not a subtraction from zero: the two differ on a
 // zero and on the sign bit of a NaN.
 fn unary_minus_is_fneg() void {
-    probe2(A_F64, B_F64, "    f64 mut c = -a;", "c", LOAD_A, "  %t1 = fneg double %t0\n");
-    probe2(A_F32, B_F32, "    f32 mut c = -a;", "c", LOAD_A32, "  %t1 = fneg float %t0\n");
+    probe2(A_F64, B_F64, "    f64 c = -a;", "c", LOAD_A, "  %t1 = fneg double %t0\n");
+    probe2(A_F32, B_F32, "    f32 c = -a;", "c", LOAD_A32, "  %t1 = fneg float %t0\n");
 }
 
 fn arithmetic() void {
@@ -209,24 +209,24 @@ fn arithmetic() void {
 // true and NaN == NaN false. `one` in place of `une` would answer false for
 // both, and no program that compares two numbers could tell.
 fn equality_is_oeq_and_inequality_is_une() void {
-    probe3(A_F64, B_F64, "    bool mut c = a == b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a == b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp oeq double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    bool mut c = a != b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a != b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp une double %t0, %t1\n");
 }
 
 // The four orderings are the ordered predicates, so every comparison with a NaN
 // is false whichever way it is written.
 fn the_orderings_are_ordered_predicates() void {
-    probe3(A_F64, B_F64, "    bool mut c = a < b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a < b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp olt double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    bool mut c = a <= b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a <= b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp ole double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    bool mut c = a > b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a > b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp ogt double %t0, %t1\n");
-    probe3(A_F64, B_F64, "    bool mut c = a >= b;", "c", LOAD_A, LOAD_B,
+    probe3(A_F64, B_F64, "    bool c = a >= b;", "c", LOAD_A, LOAD_B,
            "  %t2 = fcmp oge double %t0, %t1\n");
-    probe3(A_F32, B_F32, "    bool mut c = a < b;", "c", LOAD_A32, LOAD_B32,
+    probe3(A_F32, B_F32, "    bool c = a < b;", "c", LOAD_A32, LOAD_B32,
            "  %t2 = fcmp olt float %t0, %t1\n");
 }
 
@@ -241,22 +241,22 @@ fn comparisons() void {
 // Between the two float types: `fptrunc` down and `fpext` up, and nothing at
 // all for the identity.
 fn the_float_types_convert_with_fptrunc_and_fpext() void {
-    probe2(A_F64, B_F64, "    f32 mut c = cast(a, f32);", "c", LOAD_A,
+    probe2(A_F64, B_F64, "    f32 c = cast(a, f32);", "c", LOAD_A,
            "  %t1 = fptrunc double %t0 to float\n");
-    probe2(A_F32, B_F32, "    f64 mut c = cast(a, f64);", "c", LOAD_A32,
+    probe2(A_F32, B_F32, "    f64 c = cast(a, f64);", "c", LOAD_A32,
            "  %t1 = fpext float %t0 to double\n");
-    probe1(A_F64, B_F64, "    f64 mut c = cast(a, f64);", "c", LOAD_A);
+    probe1(A_F64, B_F64, "    f64 c = cast(a, f64);", "c", LOAD_A);
 }
 
 // An integer to a float widens by the source's signedness: `sitofp` for a
 // signed source and `uitofp` for an unsigned one.
 fn an_integer_converts_with_sitofp_or_uitofp() void {
-    probe2("    i32 mut a = 3;", B_F64, "    f64 mut c = cast(a, f64);", "c",
+    probe2("    i32 a = 3;", B_F64, "    f64 c = cast(a, f64);", "c",
            "  %t0 = load i32, ptr %a.0, align 4\n", "  %t1 = sitofp i32 %t0 to double\n");
-    probe2("    u64 mut a = 3;", B_F64, "    f64 mut c = cast(a, f64);", "c",
+    probe2("    u64 a = 3;", B_F64, "    f64 c = cast(a, f64);", "c",
            "  %t0 = load i64, ptr %a.0, align 8\n",
                         "  %t1 = uitofp i64 %t0 to double\n");
-    probe2("    i16 mut a = 3;", B_F32, "    f32 mut c = cast(a, f32);", "c",
+    probe2("    i16 a = 3;", B_F32, "    f32 c = cast(a, f32);", "c",
            "  %t0 = load i16, ptr %a.0, align 2\n",
                         "  %t1 = sitofp i16 %t0 to float\n");
 }
@@ -268,16 +268,16 @@ fn a_float_to_an_integer_is_the_saturating_intrinsic() void {
     // Each slot follows the intrinsic family order at the target width, counting from
     // IN_FPCONV_FIRST. The order is fptosi from f32, fptosi from f64, fptoui from f32, and
     // fptoui from f64. Each family uses `i8 i16 i32 i64`.
-    probe_conv(A_F64, B_F64, "    i32 mut c = cast(a, i32);", "c", LOAD_A,
+    probe_conv(A_F64, B_F64, "    i32 c = cast(a, i32);", "c", LOAD_A,
                "  %t1 = call i32 @llvm.fptosi.sat.i32.f64(double %t0)\n",
                gen.IN_FPCONV_FIRST + gen.FP_SI_F64 * gen.FP_WIDTHS + 2);
-    probe_conv(A_F64, B_F64, "    u8 mut c = cast(a, u8);", "c", LOAD_A,
+    probe_conv(A_F64, B_F64, "    u8 c = cast(a, u8);", "c", LOAD_A,
                "  %t1 = call i8 @llvm.fptoui.sat.i8.f64(double %t0)\n",
                gen.IN_FPCONV_FIRST + gen.FP_UI_F64 * gen.FP_WIDTHS + 0);
-    probe_conv(A_F32, B_F32, "    i64 mut c = cast(a, i64);", "c", LOAD_A32,
+    probe_conv(A_F32, B_F32, "    i64 c = cast(a, i64);", "c", LOAD_A32,
                "  %t1 = call i64 @llvm.fptosi.sat.i64.f32(float %t0)\n",
                gen.IN_FPCONV_FIRST + gen.FP_SI_F32 * gen.FP_WIDTHS + 3);
-    probe_conv(A_F32, B_F32, "    u16 mut c = cast(a, u16);", "c", LOAD_A32,
+    probe_conv(A_F32, B_F32, "    u16 c = cast(a, u16);", "c", LOAD_A32,
                "  %t1 = call i16 @llvm.fptoui.sat.i16.f32(float %t0)\n",
                gen.IN_FPCONV_FIRST + gen.FP_UI_F32 * gen.FP_WIDTHS + 1);
 }
@@ -364,7 +364,7 @@ fn a_float_global_holds_its_constant() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
     string[4] src = {"f64 SCALE = 3.5;\n", "f32 mut STEP = 0.5;\n", "fn main() i32 {\n",
-                     "    return 0;\n}\n"};
+                     "    STEP = 0.25; return 0;\n}\n"};
     assert(gen_env.open_module(e, gen_env.join_lines(e, src[..])));
     assert(gen_fir.gen_program(&e->g, &e->c.ck, &e->c.m.set));
     gen_env.expect_blocks(e, gen_env.module_text(e));
@@ -403,8 +403,8 @@ fn a_float_aggregate_is_zeroinitializer_only_for_positive_zeros() void {
 fn the_conversion_intrinsics_are_declared_in_the_order_of_item_8() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[5] src = {"fn main() i32 {\n", "    f64 mut a = 3.5;\n",
-                     "    i32 mut b = cast(a, i32);\n", "    u8 mut c = cast(a, u8);\n",
+    string[5] src = {"fn main() i32 {\n", "    f64 a = 3.5;\n",
+                     "    i32 b = cast(a, i32);\n", "    u8 c = cast(a, u8);\n",
                      "    return 0;\n}\n"};
     assert(gen_env.open_module(e, gen_env.join_lines(e, src[..])));
     assert(gen_fir.gen_program(&e->g, &e->c.ck, &e->c.m.set));
@@ -425,11 +425,11 @@ fn the_conversion_intrinsics_are_declared_in_the_order_of_item_8() void {
 fn no_float_instruction_carries_a_fast_math_flag() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[13] src = {"fn main() i32 {\n", "    f64 mut a = 3.5;\n", "    f64 mut b = 0.5;\n",
-                      "    f64 mut c = a + b - a * b / a;\n", "    f64 mut d = -c;\n",
-                      "    f32 mut g = cast(d, f32);\n", "    f64 mut h = cast(g, f64);\n",
-                      "    i64 mut k = cast(h, i64);\n", "    f64 mut m = cast(k, f64);\n",
-                      "    bool mut p = a < b;\n", "    bool mut q = a == b;\n",
+    string[13] src = {"fn main() i32 {\n", "    f64 a = 3.5;\n", "    f64 b = 0.5;\n",
+                      "    f64 c = a + b - a * b / a;\n", "    f64 d = -c;\n",
+                      "    f32 g = cast(d, f32);\n", "    f64 h = cast(g, f64);\n",
+                      "    i64 k = cast(h, i64);\n", "    f64 m = cast(k, f64);\n",
+                      "    bool p = a < b;\n", "    bool q = a == b;\n",
                       "    println(a, g, m, p, q);\n", "    return 0;\n}\n"};
     assert(gen_env.open_module_rt(e, gen_env.join_lines(e, src[..])));
     assert(gen_fir.gen_program(&e->g, &e->c.ck, &e->c.m.set));
