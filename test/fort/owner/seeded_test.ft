@@ -289,6 +289,163 @@ fn grouped_fields() void {
     check_source(lines[..], remove, lines[3], lines[4]);
 }
 
+// Remove the first increment. Each remaining write needs the marker.
+// A similar token in a read, a literal or a comment has no such effect.
+fn operator_cases() void {
+    string[6] mut lines = {
+        "// places:",
+        "fn use$() void {",
+        "    i32 mut i = 1;",
+        "    i++;",
+        "    i--;",
+        "}",
+    };
+    u64 remove = generator.seeded_count(lines[..]) - 1;
+    string[16] writes = {
+        "    i--;", "    i++;", "    i = 1;", "    i += 1;",
+        "    i -= 1;", "    i *= 1;", "    i /= 1;", "    i %= 1;",
+        "    i +%= 1;", "    i -%= 1;", "    i *%= 1;", "    i &= 1;",
+        "    i |= 1;", "    i ^= 1;", "    i <<= 1;", "    i >>= 1;",
+    };
+    for (u64 mut k = 0; k < writes.len; k++) {
+        lines[4] = writes[k];
+        check_source(lines[..], remove, lines[2], writes[k]);
+    }
+    lines[4] = "    defer (i)-=1;";
+    check_source(lines[..], remove, lines[2], lines[4]);
+    string[7] reads = {
+        "    bool b = i == 1 || i != 0;",
+        "    bool b = i <= 1 && i >= 0;",
+        "    i32 j = i >> 1 | i << 1;",
+        "    i32 j = i +% 1 -% 1 *% 1;",
+        "    i32 j = 1&i;",
+        "    println(i); // i = 1; i--; &i",
+        "    println(\"i++ i -= 1;\");",
+    };
+    for (u64 mut k = 0; k < reads.len; k++) {
+        lines[4] = reads[k];
+        check_source(lines[..], remove, "i32 i = 1;", reads[k]);
+    }
+}
+
+// A field name and a longer identifier do not refer to the local i.
+// An address in a nested block does. Check the result before filtering.
+fn name_cases() void {
+    string[7] mut lines = {
+        "// places:",
+        "struct row { i32 i; }",
+        "fn use$(row mut* p) void {",
+        "    i32 mut i = 1;",
+        "    i++;",
+        "    p->i -= 1;",
+        "}",
+    };
+    string plain = "i32 i = 1;";
+    check_source(lines[..], 2, plain, lines[5]);
+    lines[5] = "    i32 mut ii = i; ii++;";
+    check_source(lines[..], 2, plain, lines[5]);
+    lines[5] = "    row mut r = {.i = i}; r.i = 2;";
+    check_source(lines[..], 2, plain, lines[5]);
+    lines[5] = "    if (true) { i32 mut* a = & ((i)); }";
+    check_source(lines[..], 2, lines[3], lines[5]);
+    lines[5] = "    if (true) { i32 mut* a = &p->i; }";
+    check_source(lines[..], 2, plain, lines[5]);
+    lines[5] = "    if (true) { i32 mut* a = &p->i; *a = i; }";
+    check_source(lines[..], 2, plain, lines[5]);
+}
+
+// The two declarations have the same spelling. A write counts only in
+// the block of its declaration and in the blocks that it contains.
+fn sibling_cases() void {
+    string[12] mut lines = {
+        "// places: x:i32",
+        "fn use$() void {",
+        "    {",
+        "        i32 mut* own mut x = null;",
+        "        x = null;",
+        "    }",
+        "    {",
+        "        i32 mut* own mut x = null;",
+        "        x = null;",
+        "        del(x);",
+        "    }",
+        "}",
+    };
+    u64 last = generator.seeded_count(lines[..]);
+    check_source(lines[..], last - 3, "i32 mut* own x = null;\n    }",
+                 "i32 mut* own mut x = null;\n        x = null;");
+    check_source(lines[..], last - 1, "i32 mut* own x = null;\n        del(x);",
+                 "i32 mut* own mut x = null;\n        x = null;");
+    lines[6] = "    if (true) {";
+    lines[8] = "        if (true) { ((x))=null; }";
+    check_source(lines[..], generator.seeded_count(lines[..]) - 2,
+                 "i32 mut* own x = null;\n    }", lines[8]);
+    lines[6] = "    defer {";
+    lines[8] = "        del(x);";
+    lines[9] = "        x = null;";
+    check_source(lines[..], last - 3, "i32 mut* own x = null;\n    }", lines[9]);
+}
+
+fn parameter_cases() void {
+    string[5] mut lines = {
+        "// places: x:i32",
+        "fn take$(i32 mut* own mut x) void {",
+        "    del(x);",
+        "    x = null;",
+        "}",
+    };
+    u64 last = generator.seeded_count(lines[..]);
+    check_source(lines[..], last, "(i32 mut* own x) void", lines[2]);
+    lines[3] = "    del(x); x = null;";
+    check_source(lines[..], last - 1, "(i32 mut* own mut x) void", lines[3]);
+    lines[3] = "    return;";
+    check_source(lines[..], 4, "(i32 mut* own mut x) void", "seeded_put(&x);");
+    check_source(lines[..], 2, "(i32 mut* own x) void", "del(x);");
+    lines[1] = "fn take$((i32 mut* own mut) x, i32 mut y, (i32 mut) z) void {";
+    lines[2] = "    if (true) { y += 1; } del(x);";
+    lines[3] = "    z--;";
+    check_source(lines[..], last - 1, "((i32 mut* own) x, i32 mut y, (i32) z)", lines[2]);
+    lines[2] = "    z = 1;";
+    lines[3] = "    del(x); x = null;";
+    check_source(lines[..], last - 1, "((i32 mut* own mut) x, i32 y, (i32) z)", lines[3]);
+
+    string[6] mut pair = {
+        "// places:",
+        "fn first$(i32 mut x) void {",
+        "    x--;",
+        "}",
+        "fn second$(i32 mut x) void { x++; }",
+        "fn third$(i32 mut x) void { println(x); }",
+    };
+    check_source(pair[..], 1, "first_1(i32 x) void", "second_1(i32 mut x) void");
+    check_source(pair[..], 1, "third_1(i32 x) void", "println(x);");
+    pair[1] = "fn first$((i32[1]) mut a, i32 mut@ mut s) void {";
+    pair[2] = "    a[0] += 1; s[0] += 1;";
+    check_source(pair[..], 0, "((i32[1]) mut a, i32 mut@ s)", pair[2]);
+    pair[2] = "    i32 mut@ v = a[..]; i32 mut@ w = s[..];";
+    check_source(pair[..], 0, "((i32[1]) mut a, i32 mut@ s)", pair[2]);
+}
+
+// The initializer, the condition and the step belong to one loop.
+// A later loop can use the same name for a separate binding.
+fn loop_cases() void {
+    string[8] mut lines = {
+        "// places:",
+        "fn use$(i32@ data) void {",
+        "    for (i32 mut i = 1; i > 0;) {",
+        "        i--;",
+        "    }",
+        "    for (i32 mut i = 0; i < 1; i++) {}",
+        "    for (i32 mut i : data) { i++; }",
+        "}",
+    };
+    check_source(lines[..], 1, "for (i32 i = 1;", lines[5]);
+    check_source(lines[..], 0, lines[2], lines[3]);
+    lines[2] = "    for (i32 mut i : data) {";
+    check_source(lines[..], 1, "for (i32 i : data) {\n    }", lines[6]);
+    check_source(lines[..], 0, lines[2], lines[3]);
+}
+
 fn main() i32 {
     // Four insertions per point. The second point follows the declaration.
     check_variant(READ[..], 0, false, "del(x);");
@@ -308,6 +465,11 @@ fn main() i32 {
     grouped_places();
     grouped_types();
     grouped_fields();
+    operator_cases();
+    name_cases();
+    sibling_cases();
+    parameter_cases();
+    loop_cases();
     println("remove ok");
     return 0;
 }

@@ -1043,8 +1043,10 @@ bullet at a time and without a rewrite.
   more than 8 minutes before it was stopped, with no line of output past its buffer.
   Parentheses around a place, a type or an array element type preserve its storage.
   A missing marker can make the checker reject `seeded_put(&a[0])` for a fixed array.
-  A span needs no marker for this operation. Check the generated declaration and the
-  result before the oracle filters variants. See `test/fort/owner/seeded_test.ft`.
+  A span needs no marker for this operation. A text search missed decrements and
+  counted writes in sibling blocks. Use the parsed syntax of each edit to find
+  writes in the scope of a local or parameter. Check the generated declaration
+  and the result before the oracle filters variants. See `test/fort/owner/seeded_test.ft`.
   **The test holds refinement R6 of the kill rules too** (D17.11, Borrows; `owner.alias`). The
   hand cases `k2` and `k2r` to `k2l` bring the address of a memory local `x` to a store through a
   pointer by each path of R6: a call argument and a call result, a memory local that a callee
