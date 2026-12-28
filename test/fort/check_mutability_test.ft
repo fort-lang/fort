@@ -201,6 +201,61 @@ fn inactive_headers() void {
     expect("fn f(i32[2] mut x) void { $if (false) { $if (x.len == 2) {} } }", UNUSED);
 }
 
+// The selector can skip expressions even when it reaches the condition.
+fn selector_operands() void {
+    expect("fn f(i32 mut x) void { $if ((i32 mut*)[1]{&x}.len == 1) {} }", "");
+    expect("fn f(i32[2] mut x) void { $if ((i32 mut@)[1]{x[..]}.len == 0) {} }", "");
+    expect("fn f(i32 mut x) void { $if (i32[(i32 mut*)[1]{&x}.len]{}.len == 1) {} }", "");
+    expect("fn f(i32 mut x) void { $if (false && bad(&(x))) {} }", "");
+    expect("fn f(i32[2] mut x) void { $if (true || bad(x[lo..hi])) {} }", "");
+    expect("fn f(i32 mut x) void { $if (true ? true : bad(&x)) {} }", "");
+    expect("fn f(i32 mut x) void { $if (false ? bad(&x) : true) {} }", "");
+    expect("fn f(i32 mut x) void { $if (false) {} else $if (true || bad(&x)) {} }", "");
+    expect("fn f(i32 mut x) void { $if (true) { $if (true || bad(&x)) {} } }", "");
+    expect("fn f(i32 mut x) void { $if (false) { $if (bad(&x)) {} } }", "");
+    expect("fn f(i32[2] mut x) void { $if (true || bad(x[0])) {} else { x[i]++; } }", "");
+    expect("fn f(i32 mut x) void { $if (true || bad(x)) {} }", UNUSED);
+    expect("fn f(i32 mut* mut x) void { $if (true || bad(&*x)) {} }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if (true || bad(x[..])) {} }", UNUSED);
+    expect("fn f(i32 mut@ mut x) void { $if ((i32 mut*)[1]{&x[0]}.len == 1) {} }", UNUSED);
+    expect("fn f(i32 mut x, i32 mut y) void { $if (true || bad(&y)) {} }", UNUSED);
+}
+
+fn selector_scopes() void {
+    expect("i32 mut x = 0; $if (true || bad(&x)) {}", "");
+    expect("$if (true || bad(&x)) {} i32 mut x = 0;", "");
+    expect("$if (true || bad(&x)) { i32 mut x = 0; }", UNUSED);
+    expect("$if (true || bad(&x)) {} else { import missing; } i32 mut x = 0;", "");
+    expect("fn f() void { i32 mut x = 0; $if (true || bad(&x)) {} }", "");
+    expect("fn f() void { $if (true || bad(&x)) {} i32 mut x = 0; }", UNUSED);
+    expect("fn f() void { $if (true || bad(&x)) { i32 mut x = 0; } }", UNUSED);
+    expect("i32 mut x = 0; fn f(i32 x) void { $if (true || bad(&x)) {} }", UNUSED);
+    expect("i32 mut x = 0; fn f() void { i32 x = 1; $if (true || bad(&x)) {} }", UNUSED);
+    expect("i32 mut x = 0; fn f() void { $if (true || bad(&x)) {} i32 x = 1; }", "");
+    expect("i32 mut x = 0; fn f(i32@ a) void { for (i32 x : a) { $if (true || g(&x)) {} } }",
+           UNUSED);
+    expect("fn f(i32 mut x) void { $if (false) { i32 x = 0; $if (g(&x)) {} } }", UNUSED);
+}
+
+fn selector_imports(check_env.env mut* e) void {
+    string store = "i32[2] mut x = {};";
+    check_env.add(e, "store.ft", store);
+    e->want_main = false;
+    assert(check_env.check_src(e, "import store as m; $if ((i32 mut@)[1]{m.x[..]}.len == 1) {}"));
+    check_env.reopen(e);
+    check_env.add(e, "store.ft", store);
+    e->want_main = false;
+    string use = "import store.x as y; fn f() void { $if (true || bad(&y[0])) {} }";
+    assert(check_env.check_src(e, use));
+    check_env.reopen(e);
+    check_env.add(e, "store.ft", store);
+    e->want_main = false;
+    string hidden = "import store as m; fn f(i32 m) void { $if (true || bad(&m.x)) {} }";
+    assert(!check_env.check_src(e, hidden));
+    assert(check_env.reports(e) == 1);
+    assert(check_env.said(e, UNUSED));
+}
+
 fn inactive_scopes() void {
     expect("fn f(i32 mut x) void { $if (false) { i32 x = 0; x++; } }", UNUSED);
     expect("fn f(i32 mut x) void { $if (false) { for (i32 x : bad) { x++; } } }", UNUSED);
@@ -465,6 +520,8 @@ fn failed_indices() void {
     failed_use(local, "i32@ v = x[missing.i..]; }", false);
     failed_use(array, "i32@ v = x[..missing.i]; }", false);
     failed_use(rows, "x[missing.i][0]--; }", false);
+    failed_use(records, "$if (true || missing.test(&x[missing.i].a[0])) {} }", false);
+    failed_use(records, "$if (true || missing.test(&x[missing.i].s[0])) {} }", true);
     failed_use(records, "x[missing.i].a[0]++; }", false);
     failed_use(records, "x[missing.i].a[missing.i] = 1; }", false);
     failed_use(records, "i32* q = &x[missing.i].a[0]; }", false);
@@ -654,6 +711,9 @@ fn main() i32 {
     inactive_function_fields();
     inactive_names();
     inactive_headers();
+    selector_operands();
+    selector_scopes();
+    check_env.run(selector_imports);
     inactive_scopes();
     inactive_declarations();
     nested_declarations();
