@@ -488,6 +488,28 @@ fn a_slice_ptr_needs_its_null_check(lower_env.env mut* e) void {
 
 // ---- where a fact ends --------------------------------------------------------------------------
 
+// A write through an alias ends the fact before and after the mode pass.
+// For bounds, also test the retained proof in the merged block.
+fn stale_alias(lower_env.env mut* e, string@ text, string what, u32 block) void {
+    for (pass_env.mode build : pass_env.MODES) {
+        fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text);
+        defer fir.module_drop_made(move(m));
+        fir.func mut* f = &m->funcs.items[0];
+        e->rt.null_exempt = false;
+        fir_verify.violation mut v = fir_verify.violation{};
+        assert(fir_verify.find_violation(f, &e->rt, &v));
+        assert(v.rule == fir_verify.RULE_V17 && v.what == what);
+        assert(v.block == block && v.position == 1);
+        if (what == fir_verify.V17_INDEX) {
+            fir.block_mut(f, block - 1)->term.proved_safe = true;
+        }
+        pass_env.build_proved(f, build.release);
+        assert(fir_verify.find_violation(f, &e->rt, &v));
+        assert(v.rule == fir_verify.RULE_V17 && v.what == what);
+        assert(v.block == 1 && v.position + 1 == fir.block_statement_count(f, 1));
+    }
+}
+
 // A write to a local ends each fact that reads the local: an assignment, a `move` operand, a
 // `live`, a `dead`, and a write to the index of an element. A write to a part of the local ends the
 // fact of another part too.
@@ -566,6 +588,20 @@ fn a_write_to_the_local_ends_its_fact(lower_env.env mut* e) void {
         "bb1: { live(_3); _0 = copy (*_3); return; }",
     };
     red(e, PTR, t63[..], d, 1, 1);
+    // The second live clears q. The address in _4 still names its storage.
+    string[7] cleared = {
+        PTR, "let _2: bool; let _3 (q): i32 mut*; let _4: i32 mut* mut*;",
+        "bb0: { live(_3); _3 = copy _1; _4 = addr mut(_3);",
+        "_2 = eq(copy (*_4), const null i32 mut*);", THEN_BB1,
+        "bb1: { live(_3); _0 = copy (*(*_4)); return; }", "}",
+    };
+    stale_alias(e, cleared[..], d, 1);
+    // A private live and a scalar result store cannot change q.
+    string[6] private = {
+        cleared[1], "let _5 (x): i32;", cleared[2], cleared[3], THEN_BB1,
+        "bb1: { live(_5); _0 = const i32 0; _0 = copy (*(*_4)); return; }",
+    };
+    green(e, PTR, private[..]);
     // the index of an element
     string[6] t64 = {
         "let _3: bool; let _4: u64; let _5: bool;",
@@ -1120,6 +1156,30 @@ fn index_checks(lower_env.env mut* e) void {
     red(e, SPAN, between[..], d, 1, 0);
 }
 
+// In s = f(&s), the result _0 and (*_1) can name the same span.
+// A write to either header ends the check of the other.
+fn result_alias(lower_env.env mut* e) void {
+    string[9] result = {
+        "fn main.result(_1 (p): i32@ mut*, _2 (i): u64) -> i32@ {",
+        "let _3: bool; let _4: bool;",
+        "bb0: { _3 = eq(copy _1, const null i32@ mut*);",
+        "check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _4 = ge(copy _2, copy (*_1).1);",
+        "check(copy _4, bounds, const i64 0, copy (*_1).1) -> bb2; }",
+        "bb2: { _0 = const zero i32@;",
+        "global main.total = copy (*_1)[_2]; return; }", "}",
+    };
+    stale_alias(e, result[..], fir_verify.V17_INDEX, 2);
+    string[9] argument = {
+        result[0], result[1], result[2], result[3],
+        "bb1: { _0 = copy (*_1); _4 = ge(copy _2, copy _0.1);",
+        "check(copy _4, bounds, const i64 0, copy _0.1) -> bb2; }",
+        "bb2: { (*_1) = const zero i32@;",
+        "global main.total = copy _0[_2]; return; }", "}",
+    };
+    stale_alias(e, argument[..], fir_verify.V17_INDEX, 2);
+}
+
 // A range loop tests the length in the predecessor. Only its true arm
 // establishes the fact. Another path to the same block must also prove it.
 fn range_checks(lower_env.env mut* e) void {
@@ -1167,6 +1227,7 @@ fn main() i32 {
     a_terminator_needs_the_null_check_of_its_operands(e);
     each_pointer_of_a_place_needs_its_own_check(e);
     index_checks(e);
+    result_alias(e);
     range_checks(e);
     proved_index(e, false);
     proved_index(e, true);
