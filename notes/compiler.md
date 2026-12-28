@@ -221,7 +221,10 @@ came here.
   a global. Keep `ast.sym.used_mut` until `check_program` has checked the complete unit.
   In inactive arms, `mark_possible_use` in `src/fort/check_stmt.ft` follows the spelling
   and scope of a visible binding through fixed storage. Collect module names before
-  scanning the arm (D7.10). A local hides a name only after its declaration (D7.9).
+  scanning the arm (D7.10). A nested selector hides a spelling in its parent only
+  if each arm declares it. A missing `else` leaves a path with no declaration.
+  Count the written names of imports without loading them. A local hides a name
+  only after its declaration (D7.9).
   A function field can hold a fixed array on another target. Only a known reference
   adds a storage level. See
   `test/lang/run/mutability/011_inactive_function_field.ft`. Keep this scan separate from

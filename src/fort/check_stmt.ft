@@ -325,18 +325,73 @@ fn drop_mask(use_mask mut* own p) void {
     strmap.drop(move(mask.names));
 }
 
+// A name hides an outer spelling only if all arms declare it. The
+// count for a name is the number of consecutive arms from the first
+// that declared it. Only the final else can pass it to the parent.
+struct arm_names {
+    strmap.str_map mut* counts;
+    i64 arm;
+    arm_names* parent;
+}
+
+fn record_name(arm_names* mut names, string name) void {
+    while (names != null) {
+        i64 mut seen = 0;
+        strmap.get(names->counts, name, &seen);
+        if (seen != names->arm) {
+            // A previous arm missed the name, or this arm already has it.
+            return;
+        }
+        strmap.put(names->counts, name, seen + 1);
+        names = names->parent;
+    }
+}
+
+fn common_names(arm_names* outer, ast.node* chain) void {
+    use_mask mut* own common = new(use_mask);
+    count_arms(outer, chain, &common->names);
+    drop_mask(move(common));
+}
+
+fn count_arms(arm_names* outer, ast.node* mut chain, strmap.str_map mut* counts) void {
+    arm_names mut inner = {counts, 0, null};
+    while (chain != null && chain->kind == ast.ast_kind.k_compile_if) {
+        module_names(&inner, chain->b);
+        inner.arm += 1;
+        chain = chain->c;
+    }
+    if (chain != null) {
+        inner.parent = outer;
+        module_names(&inner, chain);
+    }
+}
+
+// Use the spelling of an import. Never resolve an inactive path.
+fn module_names(arm_names* names, ast.node* block) void {
+    for (u64 mut i = 0; i < ast.ast_len(block); i++) {
+        ast.node* decl = ast.ast_child(block, i);
+        if (decl->kind == ast.ast_kind.k_compile_if) {
+            common_names(names, decl);
+        } else if (decl->kind == ast.ast_kind.k_import) {
+            if (ast.ast_len(decl) == 0) {
+                record_name(names, check.bound_name(decl, null));
+            }
+            for (u64 mut j = 0; j < ast.ast_len(decl); j++) {
+                record_name(names, check.bound_name(decl, ast.ast_child(decl, j)));
+            }
+        } else if (decl->name != "") {
+            record_name(names, decl->name);
+        }
+    }
+}
+
 fn scan_in_scope(use_scan* scan, use_mask mut* inner, ast.node* n) void {
     use_mask* outer = inner->parent;
     if (n->kind == ast.ast_kind.k_block) {
         // A module name hides the spelling throughout its arm (D7.10).
-        // Each nested selector collects the names of its own arms.
         if (scan->declarations) {
-            for (u64 mut i = 0; i < ast.ast_len(n); i++) {
-                ast.node* decl = ast.ast_child(n, i);
-                if (decl->name != "") {
-                    strmap.put(&inner->names, decl->name, 1);
-                }
-            }
+            arm_names names = {&inner->names, 0, null};
+            module_names(&names, n);
         }
         for (u64 mut i = 0; i < ast.ast_len(n); i++) {
             ast.node* child = ast.ast_child(n, i);
