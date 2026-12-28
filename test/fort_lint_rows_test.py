@@ -350,7 +350,8 @@ class Rules(unittest.TestCase):
         gate_text = ("import extern;\nimport std.str;\nimport sink3;\n\n"
                      "(fn (fn (char*) string) u64)[2] mut table = {sink3.keep, sink3.keep};\n\n"
                      "// C call table[i+1]: a function of fort code; its argument is sink3.empty.\n"
-                     "fn hidden(u64 i) u64 {\n    u64 a = table[i+1](sink3.empty);\n"
+                     "fn hidden(u64 i) u64 {\n    table[0] = sink3.keep;\n"
+                     "    u64 a = table[i+1](sink3.empty);\n"
                      "    return a + table[i + 1](str.from_cstr);\n}\n")
         self.check({"sink3.ft": sink, "hidden.ft": gate_text}, [
             ("hidden.ft", 7, "the call rows of fn 'hidden' count 1 call(s) of 'table[i+1]', and "
@@ -605,7 +606,8 @@ class Rules(unittest.TestCase):
         head = ("import extern;\n\n// C: strlen, ISO C11 7.24.6.3, strlen(3).\n// gives: a count. "
                 "writes: nothing. keeps: no pointer.\n// calls: no fort function. frees: nothing."
                 "\nextern fn strlen(char* s) u64;\n\nchar* mut name = null;\nchar* FIXED = null;"
-                "\ni32 mut count = 0;\nchar[4] mut buf = {};\n\n")
+                "\ni32 mut count = 0;\nchar[4] mut buf = {};\n\n"
+                "fn reset() void {\n    name = null;\n    count = 0;\n}\n\n")
         plain = (head + "// C call strlen: name.\nfn plain() u64 {\n    return strlen(name);\n}\n"
                  "\n// C call strlen: &buf[0].\nfn nested() u64 {\n"
                  "    return strlen(cast(&buf[0], char*)) + cast(count, u64);\n}\n"
@@ -632,7 +634,8 @@ class Rules(unittest.TestCase):
                "// gives: a count. writes: nothing. keeps: no pointer.\n"
                "// calls: no fort function. frees: nothing.\nextern fn strlen(char* s) u64;\n\n"
                "struct holder {\n    char* p;\n    u64 n;\n}\n\nchar* mut name = null;\n"
-               "char*[2] mut names = {};\nu64 mut count = 0;\n\n")
+               "char*[2] mut names = {};\nu64 mut count = 0;\n\n"
+               "fn reset() void {\n    name = null;\n    names[0] = null;\n    count = 0;\n}\n\n")
 
     def test_a_mut_global_in_a_literal_or_an_index_of_an_argument_is_reported(self):
         # The search for the call of a name does not stop at the `{` of a struct or array
@@ -778,6 +781,7 @@ class Rules(unittest.TestCase):
 
     # A struct with a field of each function type that a program calls through.
     HOOKS = ("struct hooks {\n    fn (i64) i64 g;\n    fn (fn (char*) u64) u64 cb;\n}\n\n")
+    MUT_NAME = "char* mut name = null;\nchar* mut* NAME_SLOT = &name;\n\n"
     A_ROW = "// C call %(row)s: the row of the call.\n"
 
     # One program for each place of the lint that takes the callee of a call: (the site, as the
@@ -813,14 +817,14 @@ class Rules(unittest.TestCase):
          "fn f(fn (fn (char*) u64) u64 cb, hooks h) u64", "(m.takep)", []),
         # A `mut` global between the brackets of a call of an extern and of a boundary function.
         (("mut_global_to_c", "call_callee", "an extern"), ("strlen", "m.strlen"),
-         "char* mut name = null;\n\n", A_ROW, "fn f() u64", "(name)",
+         MUT_NAME, A_ROW, "fn f() u64", "(name)",
          [("(name)", "fn 'f' gives the `mut` global 'name'")]),
         (("mut_global_to_c", "call_callee", "a boundary function"), ("takep", "m.takep"),
-         "char* mut name = null;\n\n", A_ROW, "fn f() u64", "(name)",
+         MUT_NAME, A_ROW, "fn f() u64", "(name)",
          [("(name)", "fn 'f' gives the `mut` global 'name'")]),
         # The callee of a call inside the callee: the call is through its result, a function
         # pointer, and D9.8 names the `mut` global there as not seen.
-        (("mut_global_to_c", "named_call"), ("pick", "m.pick"), "char* mut name = null;\n\n",
+        (("mut_global_to_c", "named_call"), ("pick", "m.pick"), MUT_NAME,
          "// C call m.get_hook: no argument.\n" + A_ROW +
          "// C call %(row)s(hook): a function pointer that C gave.\n",
          "fn f() u64", "(hook)(name)", []),
@@ -1805,7 +1809,7 @@ class Rules(unittest.TestCase):
     def test_the_result_is_the_type_after_the_parameter_list(self):
         # A pointer in a parameter is no result. The result starts after the `)` that closes
         # the parameter list, also when a parameter holds a function type with its own `)`.
-        head = "import extern;\n\ni64 mut count = 0;\n\n"
+        head = "import extern;\n\ni64 mut count = 0;\ni64 mut* COUNT_SLOT = &count;\n\n"
         cases = (
             ("fn f(i64* p, i64@ s, string t) i64 {\n    return count;\n}\n", False),
             ("fn f(fn (i64*) i64* g) i64 {\n    return count;\n}\n", False),

@@ -25,22 +25,23 @@ fn open_point(gen_env.env mut* e) bool {
     strbuf.append(&b, "struct point {\n    i32 x;\n    i32 y;\n}\n");
     strbuf.append(&b, "fn main() i32 {\n");
     strbuf.append(&b, "    point mut p = point{1, 2};\n");
-    strbuf.append(&b, "    i32 mut c = p.x;\n");
-    strbuf.append(&b, "    point mut* mut q = &p;\n");
-    strbuf.append(&b, "    i32 mut d = q->y;\n");
+    strbuf.append(&b, "    i32 c = p.x;\n");
+    strbuf.append(&b, "    point mut* q = &p;\n");
+    strbuf.append(&b, "    i32 d = q->y;\n");
     strbuf.append(&b, "    return 0;\n}\n");
     return gen_env.open_src(e, strbuf.view(&b));
 }
 
 string ARR = "    i32[3] mut arr = {1, 2, 3};";
-string IDX = "    i32 mut i = 1;";
+string FIXED_ARR = "    i32[3] arr = {1, 2, 3};";
+string IDX = "    i32 i = 1;";
 
 // ---- the index ------------------------------------------------------------------------
 
 fn an_index_into_an_array_is_checked_against_its_written_length() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {ARR, IDX, "    i32 mut a = arr[i];"};
+    string[3] mut lines = {FIXED_ARR, IDX, "    i32     a = arr[i];"};
     assert(gen_env.open_lines(e, lines[..]));
     // the index is extended by its own signedness, so a negative one
     // fails the same unsigned compare, and a fixed array's length is a
@@ -66,7 +67,7 @@ fn an_index_into_an_array_is_checked_against_its_written_length() void {
 fn an_index_into_a_span_reads_the_length_out_of_its_header() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[4] mut lines = {ARR, IDX, "    i32 mut@ mut sp = arr[..];", "    i32 mut b = sp[i];"};
+    string[4] mut lines = {ARR, IDX, "    i32 mut@ sp = arr[..];", "    i32     b = sp[i];"};
     assert(gen_env.open_lines(e, lines[..]));
     // a span's elements are reached through its `.ptr`, and its
     // length is the header field the check compares against. The check reads
@@ -97,7 +98,7 @@ fn an_index_into_a_span_reads_the_length_out_of_its_header() void {
 fn release_keeps_the_bounds_check() void {
     gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {ARR, IDX, "    i32 mut a = arr[i];"};
+    string[3] mut lines = {FIXED_ARR, IDX, "    i32     a = arr[i];"};
     assert(gen_env.open_lines(e, lines[..]));
     string got = gen_env.main_text(e);
     assert(str.find(got, "br i1") >= 0);
@@ -109,7 +110,7 @@ fn release_keeps_the_bounds_check() void {
 fn a_span_of_an_array_checks_both_bounds_in_one_branch() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {ARR, IDX, "    i32 mut@ mut sp = arr[..];"};
+    string[3] mut lines = {ARR, IDX, "    i32 mut@     sp = arr[..];"};
     assert(gen_env.open_lines(e, lines[..]));
     // `0 <= lo <= hi <= len` in one branch, both compares unsigned,
     // and an absent low bound is zero and an absent high one the length.
@@ -161,7 +162,7 @@ fn a_field_of_a_value_and_a_field_behind_a_pointer_are_one_shape() void {
 fn the_pseudo_fields_of_a_span_are_its_header_fields() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[4] mut lines = {ARR, IDX, "    i32 mut@ mut sp = arr[..];", "    u64 mut n = sp.len;"};
+    string[4] mut lines = {ARR, IDX, "    i32 mut@ sp = arr[..];", "    u64 n = sp.len;"};
     assert(gen_env.open_lines(e, lines[..]));
     // `.len` and `.ptr` are the two header fields and not a load of a struct
     // member the user declared.
@@ -196,8 +197,8 @@ fn a_designated_literal_zeroes_the_place_first() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
     strbuf.append(&b, "struct point {\n    i32 x;\n    i32 y;\n}\n");
-    strbuf.append(&b, "fn main() i32 {\n    point mut z = point{.y = 5};\n");
-    strbuf.append(&b, "    i32[2] mut arr = {};\n    return 0;\n}\n");
+    strbuf.append(&b, "fn main() i32 {\n    point z = point{.y = 5};\n");
+    strbuf.append(&b, "    i32[2] arr = {};\n    return 0;\n}\n");
     assert(gen_env.open_src(e, strbuf.view(&b)));
     // Omitted fields are zeroed, so the designated form memsets the place
     // before it writes the members it names.
@@ -216,7 +217,7 @@ fn a_designated_literal_zeroes_the_place_first() void {
 fn an_array_literal_writes_one_element_at_a_time() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[2] mut lines = {ARR, IDX};
+    string[2] mut lines = {FIXED_ARR, IDX};
     assert(gen_env.open_lines(e, lines[..]));
     // the array shape, with the element index a literal.
     gen_env.expect_in(
@@ -233,7 +234,7 @@ fn an_array_literal_writes_one_element_at_a_time() void {
 fn a_string_value_is_its_two_header_fields() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[2] mut lines = {"    string mut s = \"hi\";", IDX};
+    string[2] mut lines = {"    string s = \"hi\";", IDX};
     assert(gen_env.open_lines(e, lines[..]));
     // The bytes and the length the trailing NUL excludes.
     gen_env.expect_in(
@@ -255,13 +256,13 @@ fn open_own(gen_env.env mut* e) bool {
     strbuf.str_buf mut b = strbuf.create();
     defer del(b.data);
     strbuf.append(&b, "fn main() i32 {\n");
-    strbuf.append(&b, "    i32 mut* own mut p = new(i32);\n");
-    strbuf.append(&b, "    i32 mut@ own mut s = new(i32, 3);\n");
-    strbuf.append(&b, "    i32 mut@ own mut t = move(s);\n");
+    strbuf.append(&b, "    i32 mut* own     p = new(i32);\n");
+    strbuf.append(&b, "    i32 mut@ own     s = new(i32, 3);\n");
+    strbuf.append(&b, "    i32 mut@ own t = move(s);\n");
     strbuf.append(&b, "    del(p);\n");
     strbuf.append(&b, "    del(s);\n");
     strbuf.append(&b, "    del(new(i32));\n");
-    strbuf.append(&b, "    i32 mut* own mut u = move(p);\n");
+    strbuf.append(&b, "    i32 mut* own u = move(p);\n");
     strbuf.append(&b, "    del(t);\n");
     strbuf.append(&b, "    del(u);\n");
     strbuf.append(&b, "    return 0;\n}\n");
@@ -307,7 +308,7 @@ fn new_of_a_span_writes_the_header_it_allocated() void {
 fn an_unsigned_count_needs_no_branch_at_all() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {"    u64 mut m = 3;", "    i32 mut@ own mut s = new(i32, m);",
+    string[3] mut lines = {"    u64 m = 3;", "    i32 mut@ own     s = new(i32, m);",
                            "    del(s);"};
     assert(gen_env.open_lines(e, lines[..]));
     // An unsigned count is never negative. So the check is on the signed path
@@ -332,7 +333,7 @@ fn an_unsigned_count_needs_no_branch_at_all() void {
 fn a_negative_count_is_checked_and_the_check_survives_release_mode() void {
     gen_env.env mut* own e = gen_env.make_with(gen.gen_options{true, ""});
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {"    i32 mut n = 3;", "    i32 mut@ own mut s = new(i32, n);",
+    string[3] mut lines = {"    i32 n = 3;", "    i32 mut@ own     s = new(i32, n);",
                            "    del(s);"};
     assert(gen_env.open_lines(e, lines[..]));
     // Release mode keeps the allocation-count check and reports the signed source value.
@@ -396,8 +397,8 @@ fn move_of_an_aggregate_goes_through_an_intermediate() void {
 fn an_arrow_reaches_the_header_the_pointer_points_at() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {"    string mut s = \"hi\";", "    string mut* mut q = &s;",
-                           "    u64 mut n = q->len;"};
+    string[3] mut lines = {"    string mut s = \"hi\";", "    string mut* q = &s;",
+                           "    u64 n = q->len;"};
     assert(gen_env.open_lines(e, lines[..]));
     // `p->f` is `(*p).f`, so the pointer is loaded and the header field is
     // read where it reaches. The `.len` is that field and not a member the
@@ -425,8 +426,8 @@ fn a_span_of_a_pointer_is_refused_in_main() void {
 fn a_written_high_bound_makes_the_length_a_read_of_its_own() void {
     gen_env.env mut* own e = gen_env.make();
     defer gen_env.drop_made(move(e));
-    string[3] mut lines = {ARR, "    i32 mut@ mut sp = arr[..];",
-                           "    i32 mut@ mut v = sp[1..3];"};
+    string[3] mut lines = {ARR, "    i32 mut@ sp = arr[..];",
+                           "    i32 mut@     v = sp[1..3];"};
     assert(gen_env.open_lines(e, lines[..]));
     // The length is read after the bounds the source writes, so the check holds against the
     // length the operation sees. With both bounds written it is a load of its own. This is
