@@ -7,6 +7,10 @@
 // A shape takes no parameter. A variant of the seeded family is a whole program, whose functions
 // carry the number of the variant in their names. A function of the typed family takes the inputs
 // that its `drive` gives. The generator keeps no state: the same index gives the same text.
+import fort.ast;
+import fort.lexer;
+import fort.types;
+import parse_env;
 import std.str;
 import std.strbuf;
 
@@ -503,208 +507,191 @@ fn append_renamed(strbuf.str_buf mut* b, string line, u64 variant) void {
     }
 }
 
-// Read the field type from the original template. A struct starts with
-// "struct name {". Each field fits on one line and ends with a semicolon.
-// The template can put several fields on that line.
-fn template_field(string@ source_lines, string owner, string name) string {
-    bool mut inside = false;
-    for (u64 mut k = 0; k < source_lines.len; k++) {
-        string line = source_lines[k];
-        u64 mut start = 0;
-        if (!inside) {
-            if (!str.starts_with(line, "struct ")) {
-                continue;
-            }
-            i64 open = str.index_of(line, '{');
-            if (open < 8 || line[7..cast(open, u64) - 1] != owner) {
-                continue;
-            }
-            inside = true;
-            start = cast(open, u64) + 1;
-        }
-        while (start < line.len) {
-            if (line[start] == '}') {
-                return "";
-            }
-            if (line[start] == ' ') {
-                start += 1;
-                continue;
-            }
-            i64 end = str.index_of(line[start..], ';');
-            if (end < 0) {
-                break;
-            }
-            string field = line[start..start + cast(end, u64)];
-            i64 space = str.last_index_of(field, ' ');
-            if (space >= 0 && field[cast(space, u64) + 1..] == name) {
-                return field[..cast(space, u64)];
-            }
-            start += cast(end, u64) + 1;
-        }
-    }
-    return "";
+// Keep bindings in declaration order for the source edit. The links
+// contain only the names in scope. Slot zero ends the list.
+struct binding {
+    ast.node* decl;
+    u64 previous;
+    bool used;
 }
 
-// Each fixed dimension keeps the element in the same storage. A reference
-// ends the count. Only a struct name can match the owner of a field.
+struct bindings {
+    ast.node* module;
+    binding mut@ slots;
+    u64 count;
+    u64 last;
+}
+
+fn bind(bindings mut* names, ast.node* decl) void {
+    names->count += 1;
+    names->slots[names->count] = binding{decl, names->last, false};
+    names->last = names->count;
+}
+
+// Each fixed dimension keeps the element in the same storage. Stop at
+// the first reference. Only a struct name can supply a field type.
 struct storage {
-    string base;
+    u64 slot;
     u64 dimensions;
+    string base;
 }
 
-fn storage_of(string declared) storage {
-    string mut ty = ungroup(declared);
+fn storage_of(u64 slot, ast.node* mut ty) storage {
     u64 mut dimensions = 0;
-    while (str.ends_with(ty, "]")) {
-        u64 mut end = ty.len - 1;
-        u64 mut depth = 1;
-        while (end > 0 && depth > 0) {
-            end -= 1;
-            if (ty[end] == '[') {
-                depth -= 1;
-            } else if (ty[end] == ']') {
-                depth += 1;
+    while (ty->kind == ast.ast_kind.k_type) {
+        for (u64 mut i = ast.ast_len(ty); i > 0; i--) {
+            if (ast.ast_child(ty, i - 1)->op != cast(types.suffix_kind.s_array, i32)) {
+                return storage{slot, dimensions, ""};
+            }
+            dimensions += 1;
+        }
+        ty = ty->a;
+    }
+    return storage{slot, dimensions, ty->name};
+}
+
+fn field_storage(ast.node* module, storage owner, string name) storage {
+    for (u64 mut i = 0; i < ast.ast_len(module); i++) {
+        ast.node* decl = ast.ast_child(module, i);
+        if (decl->kind == ast.ast_kind.k_struct_decl && decl->name == owner.base) {
+            for (u64 mut j = 0; j < ast.ast_len(decl); j++) {
+                ast.node* field = ast.ast_child(decl, j);
+                if (field->name == name) {
+                    return storage_of(owner.slot, field->a);
+                }
             }
         }
-        if (depth != 0) {
-            break;
-        }
-        dimensions += 1;
-        ty = ungroup(ty[..end]);
     }
-    return storage{ty, dimensions};
+    return storage{};
 }
 
-// A seeded statement can add or remove the only write to a local. The
-// templates use a simple name, fields and array elements for a destination.
-// A store through a pointer or span does not write the local.
-fn writes_local(string@ source_lines, string line, string name, storage declared) bool {
-    for (u64 mut i = 0; i + name.len <= line.len; i++) {
-        if (line[i..i + name.len] != name || (i > 0 && is_word(line[i - 1]))) {
-            continue;
-        }
-        u64 mut end = i + name.len;
-        if (end < line.len && is_word(line[end])) {
-            continue;
-        }
-        if ((i > 0 && (line[i - 1] == '*' || line[i - 1] == '.'))
-            || (i >= 2 && line[i - 2..i] == "->")) {
-            continue;
-        }
-        u64 mut start = i;
-        storage mut part = declared;
-        while (end < line.len) {
-            // A group can enclose the root, a prefix or the whole place.
-            // The parentheses of a call belong to the callee.
-            if (line[end] == ')' && start > 0 && line[start - 1] == '('
-                && (start < 2 || !is_word(line[start - 2]))) {
-                start -= 1;
-                end += 1;
-            } else if (line[end] == '[') {
-                // Only a fixed array keeps the element in the same storage.
-                if (part.dimensions == 0) {
-                    break;
-                }
-                i64 close = str.index_of(line[end..], ']');
-                if (close < 0) {
-                    break;
-                }
-                if (str.find(line[end..end + cast(close, u64)], "..") >= 0) {
-                    return true;
-                }
-                part.dimensions -= 1;
-                end += cast(close, u64) + 1;
-            } else if (line[end] == '.') {
-                end += 1;
-                u64 field = end;
-                while (end < line.len && is_word(line[end])) {
-                    end += 1;
-                }
-                string ty = template_field(source_lines, part.base, line[field..end]);
-                part = storage_of(ty);
-            } else {
-                break;
+// A field or fixed index can extend the path from a binding. An arrow,
+// a dereference or an index through a span reaches other storage.
+fn destination(bindings* names, ast.node* n) storage {
+    if (n->kind == ast.ast_kind.k_ident) {
+        u64 mut i = names->last;
+        while (i != 0) {
+            binding item = names->slots[i];
+            if (item.decl->name == n->name) {
+                return storage_of(i, item.decl->a);
             }
+            i = item.previous;
         }
-        if (start > 0 && line[start - 1] == '*') {
-            continue;
+    } else if (n->kind == ast.ast_kind.k_index) {
+        storage mut part = destination(names, n->a);
+        if (part.dimensions > 0) {
+            part.dimensions -= 1;
+            return part;
         }
-        string rest = line[end..];
-        // A remaining index selects a span element. An arrow follows a pointer.
-        // Neither address refers to the binding or its fixed storage.
-        if (str.starts_with(rest, "[") || str.starts_with(rest, "->")) {
-            continue;
-        }
-        if (start > 0 && line[start - 1] == '&') {
-            return true;
-        }
-        if (str.starts_with(rest, " = ") || str.starts_with(rest, " += ")
-            || str.starts_with(rest, "++")) {
-            return true;
+    } else if (n->kind == ast.ast_kind.k_field) {
+        storage part = destination(names, n->a);
+        if (part.base != "" && part.dimensions == 0) {
+            return field_storage(names->module, part, n->name);
         }
     }
-    return false;
+    return storage{};
 }
 
-// Return the offset of a marker to omit from the declaration, or NONE.
-// Each template puts one declaration on a line. A loop declares its counter
-// and increments it on the same line. The functions do not shadow locals.
-fn optional_marker(string@ source_lines, string@ lines, u64 decl) u64 {
-    string line = lines[decl];
-    if (!str.starts_with(line, "    ") || str.find(line, "for (") >= 0) {
-        return NONE;
+// A declaration becomes visible after its initializer. A loop binding
+// ends with its loop. A block restores the names in scope at its start.
+fn scan_body(bindings mut* names, ast.node* n) void {
+    if (n == null) {
+        return;
     }
-    i64 assign = str.find(line, " = ");
-    if (assign < 0) {
-        return NONE;
-    }
-    u64 end = cast(assign, u64);
-    u64 mut start = end;
-    while (start > 0 && is_word(line[start - 1])) {
-        start -= 1;
-    }
-    if (start == end || start == 0 || line[start - 1] != ' ') {
-        return NONE;
-    }
-    u64 mut first = 0;
-    while (line[first] == ' ') {
-        first += 1;
-    }
-    // A group can include the binding marker. Keep its parentheses.
-    u64 mut limit = start - 1;
-    while (first < limit && line[first] == '(' && line[limit - 1] == ')') {
-        first += 1;
-        limit -= 1;
-    }
-    if (!str.ends_with(line[..limit], " mut")) {
-        return NONE;
-    }
-    u64 at = limit - 4;
-    storage declared = storage_of(line[first..at]);
-    for (u64 mut i = decl + 1; i < lines.len && lines[i] != "}"; i++) {
-        if (writes_local(source_lines, lines[i], line[start..end], declared)) {
-            return NONE;
+    u64 outer = names->last;
+    if (n->kind == ast.ast_kind.k_assign || n->kind == ast.ast_kind.k_incdec
+        || (n->kind == ast.ast_kind.k_unary && n->op == cast(lexer.tok_kind.amp, i32))
+        || n->kind == ast.ast_kind.k_span) {
+        storage part = destination(names, n->a);
+        if (part.slot != 0 && (n->kind != ast.ast_kind.k_span || part.dimensions > 0)) {
+            names->slots[part.slot].used = true;
         }
     }
-    return at;
+    scan_body(names, n->a);
+    scan_body(names, n->b);
+    if (n->kind == ast.ast_kind.k_var_decl || n->kind == ast.ast_kind.k_range_for) {
+        bind(names, n);
+    }
+    scan_body(names, n->c);
+    scan_body(names, n->d);
+    for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+        scan_body(names, ast.ast_child(n, i));
+    }
+    if (n->kind == ast.ast_kind.k_block || n->kind == ast.ast_kind.k_for
+        || n->kind == ast.ast_kind.k_range_for) {
+        names->last = outer;
+    }
 }
 
-fn append_variant(strbuf.str_buf mut* b, string@ source_lines, string@ lines, u64 variant) void {
-    for (u64 mut i = 0; i < lines.len; i++) {
-        u64 at = optional_marker(source_lines, lines, i);
-        if (at == NONE) {
-            append_renamed(b, lines[i], variant);
-        } else {
-            append_renamed(b, lines[i][..at], variant);
-            append_renamed(b, lines[i][at + 4..], variant);
+// The last suffix or its enclosing group can carry the outer marker.
+// Keep a marker on the pointee or on a span element.
+fn binding_marker(ast.node* mut ty) ast.node* {
+    while (ty->kind == ast.ast_kind.k_type) {
+        if (ast.ast_len(ty) != 0) {
+            ast.node* suffix = ast.ast_child(ty, ast.ast_len(ty) - 1);
+            return ast.ast_is_mut(suffix) ? suffix : null;
         }
-        strbuf.push(b, '\n');
+        if (ast.ast_is_mut(ty)) {
+            return ty;
+        }
+        ty = ty->a;
     }
+    return null;
+}
+
+// Parse the edited template before the oracle checks it. Use only syntax.
+// The shared declarations supply field types but stay outside the edit.
+fn append_edited(strbuf.str_buf mut* b, string source, u64 mut start) void {
+    parse_env.env mut* own e = parse_env.make();
+    defer parse_env.drop_made(move(e));
+    ast.node* module = parse_env.parse(e, source);
+    assert(parse_env.errors(e) == 0);
+    // Each binding has a name token. EOF leaves room for slot zero.
+    binding mut@ own slots = new(binding, lexer.tokvec_count(&e->toks));
+    defer del(slots);
+    bindings mut names = {module, slots, 0, 0};
+    for (u64 mut i = 0; i < ast.ast_len(module); i++) {
+        ast.node* decl = ast.ast_child(module, i);
+        if (decl->kind == ast.ast_kind.k_fn_decl && decl->b != null) {
+            names.last = 0;
+            for (u64 mut j = 0; j < ast.ast_len(decl); j++) {
+                bind(&names, ast.ast_child(decl, j));
+            }
+            scan_body(&names, decl->b);
+        }
+    }
+    for (u64 mut i = 1; i <= names.count; i++) {
+        ast.node* marker = binding_marker(slots[i].decl->a);
+        if (slots[i].used || marker == null) {
+            continue;
+        }
+        u64 end = parse_env.offset_of(e, marker->loc.end_line, marker->loc.end_col);
+        assert(source[end - 3..end] == "mut");
+        u64 first = source[end - 4] == ' ' ? end - 4 : end - 3;
+        strbuf.append(b, source[start..first]);
+        start = end;
+    }
+    strbuf.append(b, source[start..]);
 }
 
 /// Appends the hand case with the function number 0 and the original line numbers.
 fn write_case(strbuf.str_buf mut* b, string@ lines) void {
-    append_variant(b, lines, lines, 0);
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    for (u64 mut i = 0; i < lines.len; i++) {
+        append_renamed(&text, lines[i], 0);
+        strbuf.push(&text, '\n');
+    }
+    append_edited(b, strbuf.view(&text), 0);
+}
+
+fn shared_declarations(strbuf.str_buf mut* b, string@ lines, line_kind@ kinds) void {
+    for (u64 mut i = 0; i < lines.len; i++) {
+        if (kinds[i] == line_kind.lk_declaration) {
+            strbuf.append(b, lines[i]);
+            strbuf.push(b, '\n');
+        }
+    }
 }
 
 /// Appends the declarations of the hand case `lines` and SEEDED_PRELUDE: the part of a batch of
@@ -712,12 +699,7 @@ fn write_case(strbuf.str_buf mut* b, string@ lines) void {
 fn write_declarations(strbuf.str_buf mut* b, string@ lines) void {
     line_kind[MOST_LINES] mut kinds = {};
     classify(lines, kinds[..lines.len]);
-    for (u64 mut i = 0; i < lines.len; i++) {
-        if (kinds[i] == line_kind.lk_declaration) {
-            strbuf.append(b, lines[i]);
-            strbuf.push(b, '\n');
-        }
-    }
+    shared_declarations(b, lines, kinds[..lines.len]);
     write_lines(b, SEEDED_PRELUDE[..]);
 }
 
@@ -744,10 +726,10 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
     } else {
         remove = variant - 1 - points * inserts;
     }
-    string[MOST_LINES + 1] mut selected = {};
-    u64 mut count = 0;
-    strbuf.str_buf mut added = strbuf.create();
-    defer del(added.data);
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    shared_declarations(&text, lines, kinds[..lines.len]);
+    u64 start = text.len;
     u64 mut at_point = 0;
     u64 mut at_removable = 0;
     for (u64 mut i = 0; i < lines.len; i++) {
@@ -756,10 +738,12 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
         }
         if (is_point(kinds[i])) {
             if (at_point == point) {
-                indent(&added, 1);
+                strbuf.str_buf mut added = strbuf.create();
+                defer del(added.data);
+                indent(&text, 1);
                 write_insert(&added, places[..n], statement);
-                selected[count] = strbuf.view(&added);
-                count += 1;
+                append_renamed(&text, strbuf.view(&added), variant);
+                strbuf.push(&text, '\n');
             }
             at_point += 1;
         }
@@ -769,10 +753,10 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
                 continue;
             }
         }
-        selected[count] = lines[i];
-        count += 1;
+        append_renamed(&text, lines[i], variant);
+        strbuf.push(&text, '\n');
     }
-    append_variant(b, lines, selected[..count], variant);
+    append_edited(b, strbuf.view(&text), start);
 }
 
 // No point and no line.
