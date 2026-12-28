@@ -858,6 +858,9 @@ came here.
     address before a call that can end the fact, including string equality.
     `fir_passes.merge_chain` keeps the fact where a proved guard stood. A later
     write still ends it. See `proved_index` in `test/fort/fir_verify_null_test.ft`.
+  - The caller can pass an alias of an aggregate result to the callee. Mark that
+    result as escaped at entry. Each `live` clears storage. Apply the write rule
+    to aliases as well. See `stale_alias` in `test/fort/fir_verify_null_test.ft`.
   - The lowering asks `fir_verify.null_sites_of` for the remaining uses with no fact.
     `fir_lower.repair_null_checks` inserts the checks in one pass. Keep the flag local
     on each dereference projection to recover the position of that access. A search by
@@ -2489,7 +2492,7 @@ fn main() i32 {
   undefined." No function carries `null_pointer_is_valid`, so the address 0 is in no range. Guard:
   the null check (D10.5, D10.6). The lowering writes `_f = eq(copy p, const null T)` and `check(copy
   _f, null, const false)` before each place through a pointer (`deref_place`, `fir_lower.ft:1794`),
-  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2354`) refuses each dereference
+  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2358`) refuses each dereference
   that no check comes before on a path. No build mode removes the check (`term_removable`,
   `fir.ft:1874`). A failed check calls `std.rt.fail_null` (`std/rt.ft:874`), which writes `null
   dereference` and ends with `abort`. The rows `lower-deref` and `v17-store-place` of

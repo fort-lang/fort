@@ -1728,7 +1728,7 @@ string V17_REPORTED = "a null check that reports the other operation";
 
 // A V17 fact proves a non-null value or a valid index into a header. `loose` says that
 // the place reads storage that a call or a write through a pointer can change: the place reads
-// memory to find its storage, or it reads a global or a local whose address the function takes.
+// memory to find its storage, or it reads a global or an escaped local.
 struct null_fact {
     fir.place place;
     bool loose;
@@ -1737,8 +1737,8 @@ struct null_fact {
 }
 
 // What V17 reads of one function. `items[..len]` holds one fact for each place that a null check
-// of the function tests, and `items.len` is the capacity. `taken` holds each local whose address
-// an `addr` or a `slice` takes. `held` holds each temporary that is never null: no statement
+// of the function tests, and `items.len` is the capacity. `taken` holds each escaped local.
+// `held` holds each temporary that is never null: no statement
 // takes its address, and each assignment of it is `_n = addr(p)`. `read` holds each local that a
 // fact reads as its base or as an index. `loose` holds the number of each loose fact.
 struct null_facts {
@@ -1844,6 +1844,9 @@ fn null_roles(fir.func* f, fir_flow.bits mut* taken, fir_flow.bits mut* held) vo
     while (n < fir.local_count(f)) {
         if (fir.local_at(f, n)->kind == fir.local_kind.lk_temp) {
             fir_flow.bits_set(held, n);
+        } else if (aggregate_result(fir.local_at(f, n))) {
+            // The caller can pass the result address as an argument (spec/fir.md 14).
+            fir_flow.bits_set(taken, n);
         }
         n += 1;
     }
@@ -2041,9 +2044,8 @@ fn end_local(null_walk mut* nw, u32 n) void {
 }
 
 // A write to the place `p`, or the emptying of it. A write to fixed storage of a local ends each
-// fact that reads the local, a part of the local included. A write to each other place, and a
-// write to a local whose address the function takes, ends each loose fact as well, because a
-// pointer can reach the storage.
+// fact that reads the local, a part of the local included. A write to escaped or indirect
+// storage also ends each loose fact. A pointer can reach that storage.
 fn null_write(null_walk mut* nw, fir.place p) void {
     if (fir.place_fixed(nw->facts->f, p)) {
         end_local(nw, p.local);
@@ -2213,7 +2215,7 @@ fn null_rvalue(null_walk mut* nw, fir.rvalue r, u32 position) void {
 
 // The statement `s` at `position`. An assignment evaluates its rvalue, then the place of its
 // destination, and then writes it. A `del` evaluates its place, empties it and frees storage.
-// `live` and `dead` start and end the storage of a local.
+// Each `live` writes zeros that an alias can read. A `dead` writes no bytes.
 fn null_statement(null_walk mut* nw, fir.statement* s, u32 position) void {
     switch (s->kind) {
     case fir.stmt_kind.st_assign:
@@ -2224,7 +2226,9 @@ fn null_statement(null_walk mut* nw, fir.statement* s, u32 position) void {
         null_place(nw, s->place, position);
         null_write(nw, s->place);
         end_loose(nw);
-    case fir.stmt_kind.st_live, fir.stmt_kind.st_dead:
+    case fir.stmt_kind.st_live:
+        null_write(nw, fir.place_local(s->local));
+    case fir.stmt_kind.st_dead:
         end_local(nw, s->local);
     }
 }

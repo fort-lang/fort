@@ -1030,12 +1030,12 @@ that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
   between statements. Adjust the position when merging blocks.
 - **The end of a fact.** A write to fixed storage of a local, a part of the local included, ends
   each fact whose place reads that local as its base or as an index. A `move` operand and a `del`
-  write their place, and `live` and `dead` of a local end each fact that reads it. A fact is
-  loose when its place designates no fixed storage, as a place of a global and a place behind a
-  pointer do, or when it reads a local whose address an `addr` or a `slice` of a fixed array
-  takes. A call, an `alloc`, a `regrow`, a `del`, a write to a place
-  that designates no fixed storage, and a write to a local whose address the function takes end
-  each loose fact: a callee or a pointer can reach that storage.
+  write their place. A `live` writes zeros to the local (section 12.2). A `dead` ends each
+  fact that reads the local. A fact is loose if its place designates no fixed storage
+  or if it reads an escaped local. V17 treats the aggregate result and each local whose
+  address an `addr` or a `slice` of a fixed array takes as escaped from entry (section 14).
+  A call, an `alloc`, a `regrow` or a `del` ends each loose fact. A write to an escaped local
+  or to a place that designates no fixed storage also ends each loose fact.
 - **The values that are never null.** Two values need no fact. The first is a temporary whose
   address no statement takes and whose each assignment is `_n = addr(p)`: the address of a place
   is not null, and the evaluation of `p` took its own checks. The second is a callee `const fn
