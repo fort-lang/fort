@@ -225,6 +225,10 @@ came here.
   if each arm declares it. A missing `else` leaves a path with no declaration.
   Count the written names of imports without loading them. A local hides a name
   only after its declaration (D7.9).
+  Scan the condition of a reached selector in its enclosing scope. A fixed-array
+  `.len` skips the initializer. The operators `&&`, `||` and `?:` can also skip operands.
+  Use the same syntax scan as for a condition in an inactive arm. See
+  `test/lang/run/mutability/012_selector_operands.ft`.
   A function field can hold a fixed array on another target. Only a known reference
   adds a storage level. See
   `test/lang/run/mutability/011_inactive_function_field.ft`. Keep this scan separate from
