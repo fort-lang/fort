@@ -861,6 +861,11 @@ came here.
   - The caller can pass an alias of an aggregate result to the callee. Mark that
     result as escaped at entry. Each `live` clears storage. Apply the write rule
     to aliases as well. See `stale_alias` in `test/fort/fir_verify_null_test.ft`.
+  - V17 indexes a fact by place and index local. Retain its number when the table
+    grows. Keep one list per local for the base, projection indices and bounds
+    index. For 4000 reads of `s[0]`, the lowering makes 4000 index temporaries.
+    A scan per assignment visited 32 million facts across both walks at 54927132d.
+    See `nested_index` and `proof_growth` in `test/fort/fir_verify_null_test.ft`.
   - The lowering asks `fir_verify.null_sites_of` for the remaining uses with no fact.
     `fir_lower.repair_null_checks` inserts the checks in one pass. Keep the flag local
     on each dereference projection to recover the position of that access. A search by
@@ -2492,7 +2497,7 @@ fn main() i32 {
   undefined." No function carries `null_pointer_is_valid`, so the address 0 is in no range. Guard:
   the null check (D10.5, D10.6). The lowering writes `_f = eq(copy p, const null T)` and `check(copy
   _f, null, const false)` before each place through a pointer (`deref_place`, `fir_lower.ft:1794`),
-  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2358`) refuses each dereference
+  and rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2402`) refuses each dereference
   that no check comes before on a path. No build mode removes the check (`term_removable`,
   `fir.ft:1874`). A failed check calls `std.rt.fail_null` (`std/rt.ft:874`), which writes `null
   dereference` and ends with `abort`. The rows `lower-deref` and `v17-store-place` of
