@@ -446,6 +446,68 @@ fn loop_cases() void {
     check_source(lines[..], 0, lines[2], lines[3]);
 }
 
+// The generator sees the import and the body. Only the checker has
+// the field declarations. Remove the other use of the marker.
+fn imported_field(string@ lines, bool written) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    generator.write_declarations(&text, lines);
+    generator.write_seeded(&text, lines, generator.seeded_count(lines));
+    string source = strbuf.view(&text);
+    assert(str.find(source, " b = {};") >= 0);
+    assert((str.find(source, lines[3]) >= 0) == written);
+    assert(str.find(source, lines[4]) >= 0);
+    check_env.env mut* own e = check_env.make();
+    defer check_env.drop_made(move(e));
+    check_env.add2(e, "buffers.ft", "struct leaf { u64 len; u8 mut@ data; } ",
+                   "struct buf { u64 len; leaf inner; leaf mut* p; u8 mut@ data; }");
+    e->want_main = false;
+    assert(check_env.check_src(e, source));
+    assert(check_env.reports(e) == 0);
+}
+
+fn imported_fields() void {
+    string[7] mut lines = {
+        "// places:",
+        "import buffers;",
+        "fn f$() void {",
+        "    buffers.buf mut b = {};",
+        "    b.len = 0;",
+        "    buffers.buf mut* root = &b;",
+        "}",
+    };
+    imported_field(lines[..], true);
+    lines[4] = "    b.len--;";
+    imported_field(lines[..], true);
+    lines[4] = "    u64 mut* slot = &b.len;";
+    imported_field(lines[..], true);
+    lines[4] = "    b.inner.len += 1;";
+    imported_field(lines[..], true);
+    lines[4] = "    u64 mut* slot = &((b).inner).len;";
+    imported_field(lines[..], true);
+    lines[4] = "    b.p->len++;";
+    imported_field(lines[..], false);
+    lines[4] = "    u64 mut* slot = &(*b.p).len;";
+    imported_field(lines[..], false);
+    lines[4] = "    b.data[0] = 1;";
+    imported_field(lines[..], false);
+    lines[4] = "    u8 mut* slot = &b.inner.data[0];";
+    imported_field(lines[..], false);
+    lines[4] = "    u8 mut@ s = b.data[..];";
+    imported_field(lines[..], false);
+    lines[4] = "    u8 mut@ mut* slot = &b.data;";
+    imported_field(lines[..], true);
+    lines[4] = "    u64 n = b.inner.len;";
+    imported_field(lines[..], false);
+    lines[1] = "import buffers.{buf as row};";
+    lines[3] = "    (row[1]) mut b = {};";
+    lines[5] = "    (row[1]) mut* root = &b;";
+    lines[4] = "    b[0].inner.len = 0;";
+    imported_field(lines[..], true);
+    lines[4] = "    b[0].inner.data[0] = 1;";
+    imported_field(lines[..], false);
+}
+
 fn main() i32 {
     // Four insertions per point. The second point follows the declaration.
     check_variant(READ[..], 0, false, "del(x);");
@@ -470,6 +532,7 @@ fn main() i32 {
     sibling_cases();
     parameter_cases();
     loop_cases();
+    imported_fields();
     println("remove ok");
     return 0;
 }

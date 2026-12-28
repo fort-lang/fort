@@ -547,7 +547,8 @@ fn storage_of(u64 slot, ast.node* mut ty) storage {
         }
         ty = ty->a;
     }
-    return storage{slot, dimensions, ty->name};
+    // A qualified type cannot name a struct in this template.
+    return storage{slot, dimensions, ty->a == null ? ty->name : ""};
 }
 
 fn field_storage(ast.node* module, storage owner, string name) storage {
@@ -562,7 +563,9 @@ fn field_storage(ast.node* module, storage owner, string name) storage {
             }
         }
     }
-    return storage{};
+    // An imported field belongs to the struct. Its type is unknown,
+    // so a further field can use the slot but an index cannot.
+    return storage{owner.slot, 0, ""};
 }
 
 // A field or fixed index can extend the path from a binding. An arrow,
@@ -585,7 +588,7 @@ fn destination(bindings* names, ast.node* n) storage {
         }
     } else if (n->kind == ast.ast_kind.k_field) {
         storage part = destination(names, n->a);
-        if (part.base != "" && part.dimensions == 0) {
+        if (part.slot != 0 && part.dimensions == 0) {
             return field_storage(names->module, part, n->name);
         }
     }
@@ -641,10 +644,16 @@ fn binding_marker(ast.node* mut ty) ast.node* {
 
 // Parse the edited template before the oracle checks it. Use only syntax.
 // The shared declarations supply field types but stay outside the edit.
-fn append_edited(strbuf.str_buf mut* b, string source, u64 mut start) void {
+fn append_edited(strbuf.str_buf mut* b, string source, u64 mut start) bool {
     parse_env.env mut* own e = parse_env.make();
     defer parse_env.drop_made(move(e));
     ast.node* module = parse_env.parse(e, source);
+    // Only an edited variant has a prefix of shared declarations.
+    // A misplaced statement can break its syntax. Leave the batch
+    // untouched so recovery cannot affect the next item.
+    if (start != 0 && parse_env.errors(e) != 0) {
+        return false;
+    }
     assert(parse_env.errors(e) == 0);
     // Each binding has a name token. EOF leaves room for slot zero.
     binding mut@ own slots = new(binding, lexer.tokvec_count(&e->toks));
@@ -672,6 +681,7 @@ fn append_edited(strbuf.str_buf mut* b, string source, u64 mut start) void {
         start = end;
     }
     strbuf.append(b, source[start..]);
+    return true;
 }
 
 /// Appends the hand case with the function number 0 and the original line numbers.
@@ -705,7 +715,8 @@ fn write_declarations(strbuf.str_buf mut* b, string@ lines) void {
 
 /// Appends the functions of variant `variant` of the hand case `lines`, from 1 to seeded_count,
 /// in the order of seeded_count. The entry of the variant is `main_` and its number.
-fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
+/// Returns false without appending text if the edit breaks the syntax.
+fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) bool {
     place[MOST_PLACES] mut places = {};
     u64 n = read_places(lines, places[..]);
     line_kind[MOST_LINES] mut kinds = {};
@@ -756,7 +767,7 @@ fn write_seeded(strbuf.str_buf mut* b, string@ lines, u64 variant) void {
         append_renamed(&text, lines[i], variant);
         strbuf.push(&text, '\n');
     }
-    append_edited(b, strbuf.view(&text), start);
+    return append_edited(b, strbuf.view(&text), start);
 }
 
 // No point and no line.

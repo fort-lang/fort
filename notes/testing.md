@@ -1045,8 +1045,12 @@ bullet at a time and without a rewrite.
   A missing marker can make the checker reject `seeded_put(&a[0])` for a fixed array.
   A span needs no marker for this operation. A text search missed decrements and
   counted writes in sibling blocks. Use the parsed syntax of each edit to find
-  writes in the scope of a local or parameter. Check the generated declaration
-  and the result before the oracle filters variants. See `test/fort/owner/seeded_test.ft`.
+  writes in the scope of a local or parameter. A direct store to an imported field
+  uses the binding. Follow an index only for a known fixed array. Check the generated
+  declaration before the oracle filters variants. See `test/fort/owner/seeded_test.ft`.
+  An insertion before the first switch label broke the syntax of a seeded variant.
+  Keep that item out of the shared text. Check the two adjacent items and retain
+  the marker assertion in `check_batch`. See `switch_edits` in `test/fort/owner/oracle_test.ft`.
   **The test holds refinement R6 of the kill rules too** (D17.11, Borrows; `owner.alias`). The
   hand cases `k2` and `k2r` to `k2l` bring the address of a memory local `x` to a store through a
   pointer by each path of R6: a call argument and a call result, a memory local that a callee
