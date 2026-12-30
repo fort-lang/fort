@@ -17,6 +17,10 @@
 //| indirect views ok
 //| global aliases ok
 //| indirect owners ok
+//| nested calls ok
+//| view calls ok
+//| external calls ok
+//| call paths ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
 
 import capture;
@@ -2075,6 +2079,216 @@ fn indirect_owners() void {
     reject(source[..], owner.issue_kind.ik_store, 5, 8);
 }
 
+// Only the second pointer permits a write. The callee can still change
+// the owner through the first, read-only pointer.
+fn nested_calls() void {
+    string[9] deep = {
+        "fn clear(i32 mut* own mut** pp) void { del(**pp); }",
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = new(i32);",
+        "    i32 mut* own mut* q = &p;",
+        "    clear(&q);",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(deep[..], 6, 14, prover.operation_kind.op_call, 5, 5);
+    string[10] longer = {
+        "fn clear(i32 mut* own mut*** ppp) void { del(***ppp); }",
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own mut* q = &p;",
+        "    i32 mut* own mut** r = &q;",
+        "    i32* v = p;",
+        "    clear(&r);",
+        "    i32 n = *v;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    stale(longer[..], 7, 13, prover.operation_kind.op_call, 6, 5);
+    string[11] child = {
+        "struct box { i32 mut* own a; }",
+        "fn clear(box mut* own* p) void { del((*p)->a); }",
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    b->a = new(i32);",
+        "    i32* v = b->a;",
+        "    clear(&b);",
+        "    i32 n = *v;",
+        "    del(b->a); del(b);",
+        "    return n;",
+        "}",
+    };
+    stale(child[..], 8, 13, prover.operation_kind.op_call, 7, 5);
+    string[11] fill = {
+        "struct box { i32 mut* own a; }",
+        "fn fill(box mut** pp) i32 mut* own {",
+        "    (*pp)->a = new(i32);",
+        "    return new(i32);",
+        "}",
+        "fn probe() void {",
+        "    box mut* own b = new(box);",
+        "    box mut* r = b;",
+        "    b->a = fill(&r);",
+        "    del(b->a); del(b);",
+        "}",
+    };
+    // The first issue is in the callee. The saved destination also needs a proof.
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_store,
+        .line = 3, .col = 14, .next = owner.issue_kind.ik_store, .next_line = 9, .next_col = 10};
+    modes(fill[..], want, false);
+}
+
+fn view_calls() void {
+    string[7] mut swap = {
+        "fn swap(i32* mut* dest, i32* p) void { *dest = p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* mut v = null;",
+        "    swap(&v, p);",
+        "    del(p);",
+        "    return *v;",
+        "}",
+    };
+    stale(swap[..], 6, 12, prover.operation_kind.op_del, 5, 5);
+    swap[4] = "    defer del(p);";
+    accept(swap[..]);
+    swap[4] = "    i32 n = 3; v = &n; del(p);";
+    accept(swap[..]);
+    string[8] read = {
+        "fn inspect(i32 mut* own* src) i32 { return **src; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* v = p;",
+        "    i32 n = inspect(&p);",
+        "    i32 k = *v;",
+        "    del(p);",
+        "    return n + k;",
+        "}",
+    };
+    accept(read[..]);
+    string[10] disjoint = {
+        "fn clear(i32 mut* own mut** pp) void { del(**pp); }",
+        "fn probe(i32 mut* own mut p, i32 mut* own mut q) i32 {",
+        "    i32 mut* own mut* a = &p;",
+        "    i32 mut* own mut* b = &q;",
+        "    clear(&a);",
+        "    i32 n = **b;",
+        "    del(p);",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    accept(disjoint[..]);
+}
+
+// A call with no pointer arguments can reach earlier escapes and inputs.
+fn external_calls() void {
+    string[10] mut global = {
+        "i32 mut* own mut* mut g = null;",
+        "fn clear() void { del(*g); }",
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    g = &p;",
+        "    clear();",
+        "    g = null;",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(global[..], 7, 14, prover.operation_kind.op_call, 5, 5);
+    global[1] = "fn clear(i32 n) void { if (n == 0) { del(*g); } }";
+    global[4] = "    clear(0);";
+    read_error(global[..], 7, 14, prover.operation_kind.op_call, 5, 5);
+    string[11] input = {
+        "struct box { i32 mut* own a; }",
+        "box mut* g = null;",
+        "fn refill() i32 mut* own {",
+        "    g->a = new(i32);",
+        "    return new(i32);",
+        "}",
+        "fn probe(box mut* b) void {",
+        "    del(b->a);",
+        "    b->a = refill();",
+        "    del(b->a);",
+        "}",
+    };
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_store,
+        .line = 4, .col = 10, .next = owner.issue_kind.ik_store, .next_line = 9, .next_col = 10};
+    modes(input[..], want, false);
+    string[8] local = {
+        "fn touch() void { }",
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    i32 mut* own mut* a = &p;",
+        "    touch();",
+        "    i32 n = **a;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    accept(local[..]);
+}
+
+// An access cycle cannot hide another reachable slot or prevent convergence.
+fn call_paths() void {
+    string[12] cycle = {
+        "struct link { link mut* next; i32 mut* own p; }",
+        "fn clear(link mut* b) void { del(b->next->p); }",
+        "fn probe() i32 {",
+        "    link mut* own a = new(link);",
+        "    a->next = a;",
+        "    a->p = new(i32);",
+        "    i32* v = a->p;",
+        "    clear(a);",
+        "    i32 n = *v;",
+        "    del(a->p); del(a);",
+        "    return n;",
+        "}",
+    };
+    stale(cycle[..], 9, 13, prover.operation_kind.op_call, 8, 5);
+    string[10] mut transfer = {
+        "struct pair { i32 mut* own p; i32* q; }",
+        "fn drop(pair b) void { del(b.p); }",
+        "fn probe(i32 mut* own p, i32 mut* own q) i32 {",
+        "    i32* v = q;",
+        "    pair b = pair{move(p), q};",
+        "    drop(move(b));",
+        "    i32 n = *v;",
+        "    del(q);",
+        "    return n;",
+        "}",
+    };
+    accept(transfer[..]);
+    transfer[3] = "    i32* v = p;";
+    stale(transfer[..], 7, 13, prover.operation_kind.op_call, 6, 5);
+    string[7] mut release = {
+        "fn clear(i32 mut* own mut* q) void { del(*q); }",
+        "fn probe() void {",
+        "    i32 mut* own mut p = null;",
+        "    clear(&p);",
+        "    p = new(i32);",
+        "    del(p);",
+        "}",
+    };
+    accept(release[..]);
+    release[0] = "fn clear(i32 mut* own mut* q) void { del(*q); *q = new(i32); }";
+    reject(release[..], owner.issue_kind.ik_store, 5, 7);
+    string[12] previous = {
+        "i32 mut* own mut* mut g = null;",
+        "fn save(i32 mut* own mut* p) void { g = p; }",
+        "fn clear() void { del(*g); g = null; }",
+        "fn probe() i32 {",
+        "    i32 mut* own mut p = null;",
+        "    save(&p);",
+        "    p = new(i32);",
+        "    clear();",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(previous[..], 9, 14, prover.operation_kind.op_call, 8, 5);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2118,5 +2332,13 @@ fn main() i32 {
     println("global aliases ok");
     indirect_owners();
     println("indirect owners ok");
+    nested_calls();
+    println("nested calls ok");
+    view_calls();
+    println("view calls ok");
+    external_calls();
+    println("external calls ok");
+    call_paths();
+    println("call paths ok");
     return 0;
 }

@@ -1646,8 +1646,15 @@ came here.
   (`test/fort/fir/owner_test.ft`). A guard and its operation can read the same view.
   Match the place to the access in its source operand before comparing issue locations.
   In `q->x + q->x`, the two arrows need separate issues after a release.
-  A missing call summary cannot prove that a transferred
-  allocation survives or that a callee empties a slot.
+  A missing call summary cannot prove that a transferred allocation survives or that a
+  callee empties a slot. Follow the arguments, input pointees and earlier escapes before
+  changing the slots. A read-only slot can still contain a pointer to writable storage.
+  A release-only function can clear an owner through memory but cannot refill it (D17.9).
+  At an unknown destination, join the stored references into compatible pointees and
+  local slots whose addresses the function took. An address of one field leaves its
+  siblings separate. Keep that access to storage when the value changes.
+  A heap release cannot end static or local storage. Keep the object of a span when an
+  index selects a field of its summary element (`test/fort/fir/owner_test.ft`).
   The lowering sets `statement.drain` on the initial move of an lvalue and on the final
   release of `del(s, d)`. Preserve both marks through block copies and merges.
   The final release alone has the same operands as `del(s)`. The candidate needs the mark

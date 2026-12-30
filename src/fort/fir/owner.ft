@@ -51,6 +51,7 @@ struct candidate {
 struct walk {
     fir.func* f;
     slots.layout mut* layout;
+    release.table* calls;
     slots.fact mut@ state;
     result mut* out;
     slots.event site;
@@ -400,14 +401,29 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
     }
 }
 
-// An indirect update with no unique target can reach any address-taken local.
-fn affect_exposed(walk* w, slots.fact v) void {
-    slots.layout* l = w->layout;
-    for (u64 mut i = 0; i < l->fixed; i++) {
-        if (is_exposed(w, i) && l->items[i].ty->is_own) {
-            invalidate(w, w->state[i]);
-            slots.merge(&w->state[i], v);
+// A callee can follow an immutable pointer to a slot that holds a mutable pointer.
+// Distinguish access to the slot from permission to replace its value.
+fn expose(walk* w, types.node* t, slots.fact v) void {
+    if ((v.flags & slots.OCCUPIED) == 0) {
+        return;
+    }
+    bool typed = t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span;
+    if (!typed && t->kind != types.type_kind.k_voidptr) {
+        return;
+    }
+    slots.target d = v.to;
+    bool unknown = d.object == 0 || d.count == 0;
+    if (unknown && typed && types.type_pointer_count(t->elem) == 0) {
+        return;
+    }
+    u8 access = t->is_mut ? slots.WRITABLE : slots.SHARED;
+    u64 n = unknown ? w->state.len : slots.extent(w->layout, d);
+    for (u64 mut k = 0; k < n; k++) {
+        u64 i = unknown ? k : slots.position(w->layout, d, k);
+        if (unknown && !(typed ? has_alias(w, t->elem, i, t->is_mut) : is_exposed(w, i))) {
+            continue;
         }
+        w->state[i].access |= access;
     }
 }
 
@@ -416,6 +432,12 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
     types.node* t = fir.place_type(w->f, p);
     if (types.type_owner_count(t) > 0) {
         check_empty(w, d, p, issue_kind.ik_store);
+    }
+    // An untracked destination can be global storage.
+    if (d.object == 0) {
+        for (u64 mut k = 0; k < values.len; k++) {
+            expose(w, slots.member(w->layout, t, k), values[k]);
+        }
     }
     if (d.object == 0 && fir.place_indirect(w->f, p)) {
         // No unique address survives the join. Each compatible slot can keep
@@ -465,30 +487,39 @@ fn release_value(walk* w, fir.statement* s, slots.fact v) void {
     }
 }
 
-// Without a summary the call can release a transferred allocation. A writable argument
-// can also expose the slot itself. Neither effect establishes an empty destination.
-fn call_effect(walk* w, slots.fact arg, bool take, types.node* t) void {
-    if (take) {
-        invalidate(w, arg);
+// Without a summary, earlier escapes and input objects remain reachable even
+// on a call with no arguments. Follow each slot once before changing any value.
+fn call_effects(walk* w, fir.rvalue r) void {
+    bool mut@ own seen = new(bool, w->state.len);
+    defer del(seen);
+    bool mut changed = true;
+    while (changed) {
+        changed = false;
+        for (u64 mut i = 0; i < w->state.len; i++) {
+            if (!seen[i] && (w->state[i].access & (slots.SHARED | slots.WRITABLE)) != 0) {
+                seen[i] = true;
+                expose(w, w->layout->items[i].ty, w->state[i]);
+                changed = true;
+            }
+        }
     }
-    slots.target d = arg.to;
-    slots.fact mut v = slots.input(slots.target{});
-    v.flags |= slots.MOVED | slots.DELETED;
-    v.vacated = w->site;
-    bool typed = t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span;
-    bool aggregate = t->kind == types.type_kind.k_struct || t->kind == types.type_kind.k_array;
-    bool writable = typed ? t->is_mut && types.type_owner_count(t->elem) > 0
-        : aggregate || t->is_mut;
-    if (d.object == 0 && writable && (arg.flags & slots.OCCUPIED) != 0) {
-        affect_exposed(w, v);
-    }
-    u64 n = slots.extent(w->layout, d);
-    for (u64 mut k = 0; k < n; k++) {
-        u64 i = slots.position(w->layout, d, k);
+    bool only_release = w->calls != null && r.callee == fir.callee_kind.cl_fn
+        && release.is_release_only(w->calls, r.callee_sym);
+    for (u64 mut i = 0; i < w->state.len; i++) {
+        if ((w->state[i].access & slots.WRITABLE) == 0) {
+            continue;
+        }
+        slots.fact mut v = slots.input(slots.target{});
         if (w->layout->items[i].ty->is_own) {
             invalidate(w, w->state[i]);
-            slots.merge(&w->state[i], v);
+            // A release-only function can clear an owner but cannot refill it.
+            if (only_release) {
+                v = slots.zero();
+            }
+            v.flags |= slots.MOVED | slots.DELETED;
+            v.vacated = w->site;
         }
+        slots.merge(&w->state[i], v);
     }
 }
 
@@ -513,10 +544,15 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
             types.node* t = fir.operand_type(w->f, o);
             u64 n = slots.width(w->layout, t);
             for (u64 mut j = 0; j < n; j++) {
-                call_effect(w, values[at + j], o.kind == fir.operand_kind.ok_move, t);
+                types.node* part = slots.member(w->layout, t, j);
+                if (part->is_own && o.kind == fir.operand_kind.ok_move) {
+                    invalidate(w, values[at + j]);
+                }
+                expose(w, part, values[at + j]);
             }
             at += n;
         }
+        call_effects(w, r);
     }
 }
 
@@ -618,16 +654,22 @@ fn transfer(walk mut* w, u32 b, slots.fact@ input) void {
 }
 
 fn initialize(slots.layout* l, slots.fact mut@ entry) void {
-    for (u64 mut i = 0; i < l->len; i++) {
+    // A field of an input object carries its own entry value. Releasing it
+    // preserves the containing object and the addresses of its sibling fields.
+    for (u64 mut i = l->fixed; i < l->len; i++) {
+        entry[i] = slots.input(slots.target{.object = l->locals.len + i + 1});
+    }
+    for (u64 mut i = 0; i < l->fixed; i++) {
         slots.slot info = l->items[i];
-        if (i >= l->fixed) {
-            // A field of an input object carries its own entry value. Releasing it
-            // preserves the containing object and the addresses of its sibling fields.
-            entry[i] = slots.input(slots.target{.object = l->locals.len + i + 1});
-        } else if (fir.local_at(l->places.f, info.local)->kind == fir.local_kind.lk_param) {
+        if (fir.local_at(l->places.f, info.local)->kind == fir.local_kind.lk_param) {
             entry[i] = slots.input(info.pointee);
             // A write through .ptr can also update only part of the span.
             entry[i].to.weak = info.ty->kind == types.type_kind.k_span;
+            // An input pointee can also be reachable through a global.
+            for (u64 mut k = 0; k < info.pointee.count; k++) {
+                entry[info.pointee.first + k].access = info.ty->is_mut
+                    ? slots.WRITABLE : slots.SHARED;
+            }
         } else {
             entry[i] = slots.zero();
         }
@@ -685,6 +727,10 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
 }
 
 fn check_locals(fir.func* f, result mut* out) void {
+    check_body(f, null, out);
+}
+
+fn check_body(fir.func* f, release.table* calls, result mut* out) void {
     slots.layout mut* own l = slots.make(f);
     defer slots.drop_made(move(l));
     u64 n = f->blocks.len;
@@ -697,7 +743,7 @@ fn check_locals(fir.func* f, result mut* out) void {
     reached[0] = true;
     slots.fact mut@ own state = new(slots.fact, size);
     defer del(state);
-    walk mut w = walk{.f = f, .layout = l, .state = state};
+    walk mut w = walk{.f = f, .layout = l, .calls = calls, .state = state};
     fir_flow.work_list mut* own wl = new(fir_flow.work_list);
     defer fir_flow.work_list_drop_made(move(wl));
     wl->ring = new(u32, n);
@@ -751,7 +797,7 @@ fn visit(candidate mut* c, release.table* calls, u64 index, fir.func* f,
             }
         }
     }
-    check_locals(f, &out);
+    check_body(f, calls, &out);
     c->visited += 1;
     c->unresolved += out.unresolved;
     c->errors += out.len;
