@@ -2036,6 +2036,14 @@ fn record_header(null_facts mut* facts, fir.bound_proof proof) u64 {
     return k;
 }
 
+// The flag and reporting cast write after the comparison reads its operands.
+// Either write to an escaped local can change a loose header or index.
+fn keeps_header(null_facts* facts, u64 k, fir.bound_proof proof) bool {
+    return !facts->items[k].loose
+        || (!fir_flow.bits_get(facts->taken, proof.flag)
+            && !fir_flow.bits_get(facts->taken, proof.report));
+}
+
 // A bounds check continues only on success. A range loop or a drain uses the
 // true arm of `index < length`. Never give that fact to the other edge.
 fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) void {
@@ -2062,7 +2070,10 @@ fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) vo
             }
             target = yes.target;
         }
-        entry[cast(target, u64)] = record_header(facts, proof) + 1;
+        u64 k = record_header(facts, proof);
+        if (keeps_header(facts, k, proof)) {
+            entry[cast(target, u64)] = k + 1;
+        }
     }
 }
 
@@ -2305,8 +2316,8 @@ fn null_terminator(null_walk mut* nw, fir.terminator* t, u32 position) void {
     }
 }
 
-// Walks the items of block `b` in order. A block that ends in a null check that follows its test
-// gives the fact of the tested place at its end.
+// Walk the items of block `b` in order. The flag write can end a loose fact
+// between the comparison and its check.
 fn null_block(null_walk mut* nw, u32 b) void {
     fir.func* f = nw->facts->f;
     fir.block* bl = fir.block_at(f, b);
@@ -2324,7 +2335,9 @@ fn null_block(null_walk mut* nw, u32 b) void {
                && bl->proofs.items[j].position == i) {
             fir.bound_proof proof = bl->proofs.items[j];
             u64 k = null_fact_of(nw->facts, proof.header, cast(proof.index, u64) + 1);
-            fir_flow.bits_set(nw->at, cast(k, u32));
+            if (keeps_header(nw->facts, k, proof)) {
+                fir_flow.bits_set(nw->at, cast(k, u32));
+            }
             j += 1;
         }
         if (i == count) {
@@ -2336,7 +2349,11 @@ fn null_block(null_walk mut* nw, u32 b) void {
     null_terminator(nw, &bl->term, count);
     fir.place mut p = fir.place{};
     if (fir.null_test(f, b, &p)) {
-        fir_flow.bits_set(nw->at, cast(null_fact_of(nw->facts, p, 0), u32));
+        u64 k = null_fact_of(nw->facts, p, 0);
+        u32 flag = bl->term.cond.place.local;
+        if (!nw->facts->items[k].loose || !fir_flow.bits_get(nw->facts->taken, flag)) {
+            fir_flow.bits_set(nw->at, cast(k, u32));
+        }
     }
 }
 

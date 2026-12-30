@@ -1776,8 +1776,8 @@ fn read_term_args(func* f, read_cursor mut* c, terminator* t) void {
 
 /// Whether block `b` of `f` ends in a null check that follows its test: the last statement is
 /// `_f = eq(copy p, const null T)` and the terminator is `check(copy _f, null, c)`. *out is `p`.
-/// The continuation of the check has no other predecessor (V11), so `p` is not null at its start
-/// (spec/fir.md 8). The rule V17 and the work of the proof of D17.11 read this form.
+/// This query identifies the test for the verifier, the ownership pass and the interpreter.
+/// The verifier also checks whether the flag write can change `p`.
 fn null_test(func* f, u32 b, place mut* out) bool {
     terminator* t = &block_at(f, b)->term;
     u32 count = block_statement_count(f, b);
@@ -1804,7 +1804,7 @@ fn null_test(func* f, u32 b, place mut* out) bool {
 
 // The last comparison before a bounds check or a loop test must read the index
 // local and field 1 of a span or string. Only the reporting cast can come between
-// the comparison and a check. Its whole local cannot change the header or index.
+// the comparison and a check. Keep both destinations for the alias check.
 fn header_test(func* f, u32 b, bound_proof mut* out) bool {
     terminator* t = &block_at(f, b)->term;
     bool loop = t->kind == term_kind.tk_switch;
@@ -1853,7 +1853,7 @@ fn header_test(func* f, u32 b, bound_proof mut* out) bool {
         || (kind != types.type_kind.k_span && kind != types.type_kind.k_string)) {
         return false;
     }
-    *out = bound_proof{header, index.place.local, 0};
+    *out = bound_proof{header, index.place.local, 0, test->place.local, report->place.local};
     return true;
 }
 
@@ -2002,12 +2002,15 @@ fn check_reported(check_kind kind, u32 i, types.table mut* tt) types.node* {
 
 // ---- blocks ----------------------------------------------------------------------------
 
-// A removed bounds check proves that index is below header.len before statement
-// position. The verifier uses this fact at the same point in the merged block.
+// A removed bounds check compared index with header.len before statement position.
+// The verifier checks the flag and reporting writes even after a block merge.
+// Without a reporting cast, report names the flag too.
 struct bound_proof {
     place header;
     u32 index;
     u32 position;
+    u32 flag;
+    u32 report;
 }
 
 struct bound_proofs {
