@@ -202,7 +202,8 @@ fn exposed(slots.layout* l, u64 i) bool {
 }
 
 fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting) void {
-    if (w->out == null) {
+    // A scalar cast can hide reference slots. Only a raw write needs their range.
+    if (w->out == null || types.type_pointer_count(fir.place_type(w->f, p)) == 0) {
         return;
     }
     bool indirect = src.object == 0 && p.base == fir.base_kind.bk_local
@@ -317,7 +318,7 @@ fn invalidate(walk* w, slots.fact v) void {
         // Two owner slots can hold one origin on opposite paths. A move preserves
         // exclusivity. Only a duplicate can still own it on the releasing path.
         bool duplicate = ((other->flags | v.flags) & slots.DUPLICATE) != 0;
-        bool same = (loan || duplicate) && !other->to.frame
+        bool same = (loan || duplicate) && !other->to.nonheap
             && (unknown || other->to.object == v.to.object);
         if (same && (other->flags & slots.OCCUPIED) != 0) {
             other->released = slots.first(other->released, w->site);
@@ -328,7 +329,9 @@ fn invalidate(walk* w, slots.fact v) void {
 fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool deleting) void {
     if (o.kind == fir.operand_kind.ok_const) {
         for (u64 mut i = 0; i < values.len; i++) {
-            values[i] = place.is_zero_constant(o) ? slots.zero() : slots.input(slots.target{});
+            // The only nonzero reference constants name static data or code.
+            values[i] = place.is_zero_constant(o) ? slots.zero()
+                : slots.input(slots.target{.nonheap = true});
         }
         return;
     }
@@ -427,7 +430,7 @@ fn call_effect(walk* w, slots.fact arg, bool take, types.node* t) void {
     bool aggregate = t->kind == types.type_kind.k_struct || t->kind == types.type_kind.k_array;
     bool writable = typed ? t->is_mut && types.type_owner_count(t->elem) > 0
         : aggregate || t->is_mut;
-    if (d.object == 0 && (d.frame || writable) && (arg.flags & slots.OCCUPIED) != 0) {
+    if (d.object == 0 && writable && (arg.flags & slots.OCCUPIED) != 0) {
         affect_exposed(w, v, true);
     }
     u64 n = slots.extent(w->layout, d);
@@ -566,6 +569,8 @@ fn initialize(slots.layout* l, slots.fact mut@ entry) void {
             entry[i] = slots.input(slots.target{.object = l->locals.len + i + 1});
         } else if (fir.local_at(l->places.f, info.local)->kind == fir.local_kind.lk_param) {
             entry[i] = slots.input(info.pointee);
+            // A write through .ptr can also update only part of the span.
+            entry[i].to.weak = info.ty->kind == types.type_kind.k_span;
         } else {
             entry[i] = slots.zero();
         }

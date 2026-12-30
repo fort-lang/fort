@@ -135,9 +135,9 @@ fn targets() void {
     slots.fact x = slots.input(slots.target{1, 2, 1, false, true, 0});
     slots.fact y = slots.input(slots.target{2, 5, 1, false, true, 0});
     slots.fact either = slots.join(x, y);
-    assert(either.to.frame && either.to.object == 0);
-    assert(!slots.join(x, slots.input(other)).to.frame);
-    assert(!slots.join(slots.input(unknown), either).to.frame);
+    assert(either.to.nonheap && either.to.object == 0);
+    assert(!slots.join(x, slots.input(other)).to.nonheap);
+    assert(!slots.join(slots.input(unknown), either).to.nonheap);
     slots.fact[6] choices = {x, y, either, slots.zero(), slots.input(unknown), slots.input(other)};
     laws(choices[..]);
     // The operand number distinguishes two moves in the same statement.
@@ -376,6 +376,34 @@ fn positions() void {
     }
 }
 
+fn span_layout() void {
+    string[5] source = {
+        "struct item { i32 x; i32* loan; i32 mut* own child; }",
+        "fn probe(item mut@ items, i32* p) void {",
+        "    items[7].loan = p;",
+        "    del(items[0].child);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    slots.target span = state[l->locals[1].first].to;
+    assert(span.weak && span.count == 2 && span.axis == 0);
+    assert(span.object != 0 && span.first >= l->fixed);
+    assert(!l->items[span.first].ty->is_own);
+    assert(l->items[span.first + 1].ty->is_own);
+    assert(state[span.first].to.object != span.object);
+    assert(state[span.first + 1].to.object != span.object);
+    assert(state[span.first + 1].to.object != state[span.first].to.object);
+    assert(!state[l->locals[2].first].to.weak);
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -387,6 +415,7 @@ fn main() i32 {
     literal();
     println("arrays ok");
     positions();
+    span_layout();
     println("layout ok");
     return 0;
 }

@@ -10,6 +10,9 @@
 //| access locations ok
 //| aliases ok
 //| array fields ok
+//| static views ok
+//| span views ok
+//| scalar prefix ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
 
 import capture;
@@ -1735,6 +1738,127 @@ fn access_conditions() void {
     accept(use[..]);
 }
 
+// A heap release cannot end static storage. A joined view can still name the heap.
+fn static_views() void {
+    string[5] text = {
+        "fn probe(i32 mut* own p) char {",
+        "    string s = \"hello\";",
+        "    del(p);",
+        "    return s[0];",
+        "}",
+    };
+    accept(text[..]);
+    string[6] pass = {
+        "fn free(i32 mut* own p) void { del(p); }",
+        "fn probe(i32 mut* own p) char {",
+        "    string s = \"hello\";",
+        "    free(move(p));",
+        "    return s[0];",
+        "}",
+    };
+    accept(pass[..]);
+    string[5] alternatives = {
+        "fn probe(bool c, i32 mut* own p) char {",
+        "    string s = c ? \"one\" : \"two\";",
+        "    del(p);",
+        "    return s[0];",
+        "}",
+    };
+    accept(alternatives[..]);
+    string[5] mixed = {
+        "fn probe(bool c, string own p) char {",
+        "    string s = c ? \"one\" : p;",
+        "    del(p);",
+        "    return s[0];",
+        "}",
+    };
+    stale(mixed[..], 4, 13, prover.operation_kind.op_del, 3, 5);
+    string[6] code = {
+        "fn helper() i32 { return 42; }",
+        "fn probe(i32 mut* own p) bool {",
+        "    fn () i32 f = helper;",
+        "    del(p);",
+        "    return f != null;",
+        "}",
+    };
+    accept(code[..]);
+}
+
+// The element summary belongs to the span. The scalar field has no reference slots.
+fn span_views() void {
+    string box = "struct box { i32 mut* own p; i32 x; }";
+    string drop = "fn drop(box b) void { del(b.p); }";
+    string[9] mut view = {
+        box,
+        drop,
+        "fn probe(box mut@ own data, i32 mut* own q) i32 {",
+        "    i32* v = &data[0].x;",
+        "    del(q);",
+        "    i32 n = *v;",
+        "    del(data, drop);",
+        "    return n;",
+        "}",
+    };
+    accept(view[..]);
+    view[4] = "    del(data, drop);";
+    view[6] = "    del(q);";
+    stale(view[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+    string[7] held = {
+        box,
+        drop,
+        "fn free(i32 mut* own q) i32 { del(q); return 2; }",
+        "fn probe(box mut@ own data, i32 mut* own q, u64 i) void {",
+        "    data[i].x = free(move(q));",
+        "    del(data, drop);",
+        "}",
+    };
+    accept(held[..]);
+    string[7] element = {
+        box,
+        drop,
+        "fn probe(box mut@ own data, u64 i) void {",
+        "    del(data[i].p);",
+        "    data[0].p = new(i32);",
+        "    del(data, drop);",
+        "}",
+    };
+    reject(element[..], owner.issue_kind.ik_store, 5, 15);
+}
+
+fn scalar_prefix() void {
+    string box = "struct box { i32 x; i32 mut* own p; }";
+    string[7] prefix = {
+        box,
+        "fn probe() i32 {",
+        "    box b = box{7, new(i32)};",
+        "    i32* xp = cast(&b, i32*);",
+        "    del(b.p);",
+        "    return *xp;",
+        "}",
+    };
+    accept(prefix[..]);
+    string[7] hidden = {
+        "struct pair { i32 x; i32* v; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    pair b = pair{7, p};",
+        "    i32* xp = cast(&b, i32*);",
+        "    del(p);",
+        "    return *xp;",
+        "}",
+    };
+    accept(hidden[..]);
+    string[7] dead = {
+        box,
+        "fn probe() i32 {",
+        "    box mut* own b = new(box);",
+        "    i32* xp = cast(b, i32*);",
+        "    del(b);",
+        "    return *xp;",
+        "}",
+    };
+    stale(dead[..], 6, 12, prover.operation_kind.op_del, 5, 5);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -1764,5 +1888,11 @@ fn main() i32 {
     array_moves();
     array_paths();
     println("array fields ok");
+    static_views();
+    println("static views ok");
+    span_views();
+    println("span views ok");
+    scalar_prefix();
+    println("scalar prefix ok");
     return 0;
 }
