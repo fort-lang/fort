@@ -404,6 +404,46 @@ fn span_layout() void {
     assert(!state[l->locals[2].first].to.weak);
 }
 
+// The lowering gives the count and the storage the same source location.
+// Inspect the operand number on the saved view before the report selects a token.
+fn regrow_operand() void {
+    string[4] source = {
+        "fn probe(i32 mut@ own mut s, i32* view, u64 count) void {",
+        "    s = regrow(move(s), count);",
+        "    del(s);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    u64 view = l->locals[2].first;
+    state[view] = state[l->locals[1].first];
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind != fir.stmt_kind.st_assign || s->value.kind != fir.rvalue_kind.rv_regrow) {
+                continue;
+            }
+            assert(s->value.ops_len == 2);
+            fir.operand old = fir.rvalue_operand(f, s->value, 0);
+            assert(old.kind == fir.operand_kind.ok_move);
+            state[l->locals[cast(old.place.local, u64)].first] = state[view];
+            w.site = slots.event{.block = b, .index = i, .present = true};
+            owner.assign(&w, s);
+            assert(slots.is_same_event(state[view].released, slots.event{b, i, 0, true}));
+            return;
+        }
+    }
+    panic("missing regrow");
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -416,6 +456,7 @@ fn main() i32 {
     println("arrays ok");
     positions();
     span_layout();
+    regrow_operand();
     println("layout ok");
     return 0;
 }

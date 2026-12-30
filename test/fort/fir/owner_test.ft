@@ -13,6 +13,7 @@
 //| static views ok
 //| span views ok
 //| scalar prefix ok
+//| callee reads ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
 
 import capture;
@@ -29,6 +30,7 @@ import std.sys;
 
 struct observation {
     u64 bodies;
+    u64 unresolved;
     u64 errors;
     u64 production;
     owner.issue_kind kind;
@@ -117,8 +119,9 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
     defer del(errors);
     string own output = capture.text("out.txt");
     defer del(output);
-    bool mut matches = seen.bodies >= 2 && c.selected == c.visited && c.unresolved == 0
-        && c.errors == want.errors && seen.errors == want.errors;
+    bool mut matches = seen.bodies >= 2 && c.selected == c.visited
+        && c.unresolved == want.unresolved && c.errors == want.errors
+        && seen.errors == want.errors;
     if (want.errors > 0) {
         matches = matches && seen.kind == want.kind && seen.line == want.line
             && seen.col == want.col && seen.op == want.op
@@ -130,7 +133,7 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
             && seen.next_origin_line == want.next_origin_line
             && seen.next_origin_col == want.next_origin_col;
     }
-    bool reject = want.errors > 0 || broken_drop || seen.production > 0;
+    bool reject = want.unresolved > 0 || want.errors > 0 || broken_drop || seen.production > 0;
     if (!matches || status != (reject ? 1 : 0)) {
         string own program = capture.text("main.ft");
         defer del(program);
@@ -1859,6 +1862,44 @@ fn scalar_prefix() void {
     stale(dead[..], 6, 12, prover.operation_kind.op_del, 5, 5);
 }
 
+// The callee and its first argument each read the same released pointer.
+// An unresolved indirect call stops output even when its operands are live.
+fn callee_reads() void {
+    string[6] mut source = {
+        "struct box { fn (i32) i32 f; i32 x; }",
+        "fn probe(box mut* own p) i32 {",
+        "    box* q = p;",
+        "    del(p);",
+        "    return q->f(q->x);",
+        "}",
+    };
+    observation want = observation{.unresolved = 1, .errors = 2,
+        .kind = owner.issue_kind.ik_stale, .line = 5, .col = 13,
+        .op = prover.operation_kind.op_del, .origin_line = 4, .origin_col = 5,
+        .next = owner.issue_kind.ik_stale, .next_line = 5, .next_col = 18,
+        .next_op = prover.operation_kind.op_del, .next_origin_line = 4, .next_origin_col = 5};
+    modes(source[..], want, false);
+    source[4] = "    return q->f(1);";
+    observation one = observation{.unresolved = 1, .errors = 1,
+        .kind = owner.issue_kind.ik_stale, .line = 5, .col = 13,
+        .op = prover.operation_kind.op_del, .origin_line = 4, .origin_col = 5};
+    modes(source[..], one, false);
+    source[0] = "struct box { fn () i32 f; i32 x; }";
+    source[4] = "    return q->f();";
+    modes(source[..], one, false);
+    source[3] = "    defer del(p);";
+    modes(source[..], observation{.unresolved = 1}, false);
+    string[6] code = {
+        "fn helper() i32 { return 42; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    fn () i32 f = helper;",
+        "    del(p);",
+        "    return f();",
+        "}",
+    };
+    modes(code[..], observation{.unresolved = 1}, false);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -1894,5 +1935,7 @@ fn main() i32 {
     println("span views ok");
     scalar_prefix();
     println("scalar prefix ok");
+    callee_reads();
+    println("callee reads ok");
     return 0;
 }

@@ -79,7 +79,7 @@ fn record(walk* w, issue_kind kind, fir.place p, slots.event cause) void {
 
 // A shift converts its count before it reads the left operand. The division checks
 // compare the divisor with 0 and -1 and the dividend with the minimum signed value.
-fn right_operand(walk* w, ast.node* n) bool {
+fn is_right_operand(walk* w, ast.node* n) bool {
     slots.event s = w->site;
     if (s.index < fir.block_statement_count(w->f, s.block)) {
         fir.rvalue r = fir.block_statement(w->f, s.block, s.index)->value;
@@ -110,7 +110,7 @@ fn stale_access(walk* w, ast.node* n, fir.place p) ast.node* {
     } else if (n->kind == ast.ast_kind.k_do_while || n->kind == ast.ast_kind.k_for) {
         e = n->b;
     } else if (n->kind == ast.ast_kind.k_binary) {
-        e = right_operand(w, n) ? n->b : n->a;
+        e = is_right_operand(w, n) ? n->b : n->a;
     } else if ((n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)
         && w->site.index < fir.block_statement_count(w->f, w->site.block)
         && fir.block_statement(w->f, w->site.block, w->site.index)->value.kind
@@ -125,8 +125,13 @@ fn stale_access(walk* w, ast.node* n, fir.place p) ast.node* {
         e = w->site.operand == place.NO_LOCAL ? n->a : n->b;
     } else if (n->kind == ast.ast_kind.k_call_stmt) {
         return stale_access(w, n->a, p);
-    } else if (n->kind == ast.ast_kind.k_call && cast(w->site.operand, u64) < ast.ast_len(n)) {
-        e = ast.ast_child(n, cast(w->site.operand, u64));
+    } else if (n->kind == ast.ast_kind.k_call) {
+        u64 index = cast(w->site.operand, u64);
+        if (index < ast.ast_len(n)) {
+            e = ast.ast_child(n, index);
+        } else if (index == ast.ast_len(n)) {
+            e = n->a;
+        }
     }
     while (e != null) {
         bool deref = e->kind == ast.ast_kind.k_unary
@@ -196,7 +201,7 @@ fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 loca
     out->len += 1;
 }
 
-fn exposed(slots.layout* l, u64 i) bool {
+fn is_exposed(slots.layout* l, u64 i) bool {
     slots.slot info = l->items[i];
     return info.ty->is_own && l->places.locals[cast(info.local, u64)].memory;
 }
@@ -211,7 +216,7 @@ fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting
     u64 end = indirect ? w->layout->fixed : slots.extent(w->layout, src);
     for (u64 mut k = 0; k < end; k++) {
         u64 i = indirect ? k : slots.position(w->layout, src, k);
-        if (indirect && !exposed(w->layout, i)) {
+        if (indirect && !is_exposed(w->layout, i)) {
             continue;
         }
         slots.fact v = w->state[i];
@@ -367,7 +372,7 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
 fn affect_exposed(walk* w, slots.fact v, bool release) void {
     slots.layout* l = w->layout;
     for (u64 mut i = 0; i < l->fixed; i++) {
-        if (exposed(l, i)) {
+        if (is_exposed(l, i)) {
             if (release) {
                 invalidate(w, w->state[i]);
             }
@@ -481,11 +486,14 @@ fn assign(walk mut* w, fir.statement* s) void {
     slots.fact mut@ own values = new(slots.fact, total > n ? total : n);
     defer del(values);
     if (r.kind == fir.rvalue_kind.rv_call && r.callee == fir.callee_kind.cl_value) {
+        // Reserve the index after the last argument for the callee.
+        w->site.operand = r.ops_len;
         load(w, r.callee_op, values[..0], false, false);
     }
     operands(w, s, values);
     if (r.kind == fir.rvalue_kind.rv_alloc || r.kind == fir.rvalue_kind.rv_regrow) {
         if (r.kind == fir.rvalue_kind.rv_regrow) {
+            w->site.operand = 0;
             invalidate(w, values[0]);
         }
         slots.target d = resolve(w, s->place);
@@ -578,7 +586,7 @@ fn initialize(slots.layout* l, slots.fact mut@ entry) void {
 }
 
 // Copying or inverting a flag cannot change the slot that supplied the test.
-fn only_flags(place.survey* c, u32 b, u32 start) bool {
+fn has_only_flags(place.survey* c, u32 b, u32 start) bool {
     for (u32 mut i = start; i < fir.block_statement_count(c->f, b); i++) {
         fir.statement* s = fir.block_statement(c->f, b, i);
         if (s->kind != fir.stmt_kind.st_assign || !place.is_flag(c, fir.operand_copy(s->place))) {
@@ -599,7 +607,7 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
     place.test mut edge = place.test{};
     slots.target mut d = slots.target{};
     if (place.find_test(&w->layout->places, b, &edge)
-        && only_flags(&w->layout->places, b, edge.index + 1)) {
+        && has_only_flags(&w->layout->places, b, edge.index + 1)) {
         d = resolve(w, edge.place);
     }
     bool refine = d.count == 1 && !d.weak;
