@@ -448,6 +448,54 @@ fn regrow_operand() void {
     panic("missing regrow");
 }
 
+// A possible duplicate remains a possible duplicate after regrow. No storage
+// history or permissions move into the new span with the reference value.
+fn regrow_facts() void {
+    string[6] source = {
+        "struct box { i32 mut* own child; i32* view; }",
+        "fn drop(box b) void { del(b.child); }",
+        "fn probe(box mut@ own mut s, box mut@ own t) void {",
+        "    s = regrow(move(s), 2);",
+        "    del(s, drop); del(t, drop);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.fact old = state[l->locals[1].first];
+    slots.target dest = state[l->locals[2].first].to;
+    assert(old.to.count == 2 && dest.count == 2 && old.to.first != dest.first);
+    slots.fact mut child = owner.raw_word();
+    child.access = slots.RAW;
+    child.flags |= slots.MOVED;
+    child.vacated = slots.event{1, 2, 0, true};
+    child.released = slots.event{3, 4, 0, true};
+    state[old.to.first] = child;
+    slots.fact live = slots.fact{.flags = slots.OCCUPIED, .to = l->locals[1]};
+    state[old.to.first + 1] = live;
+    state[dest.first] = slots.zero();
+    state[dest.first + 1] = slots.zero();
+    types.node* elem = fir.local_at(f, 1)->ty->elem;
+    owner.transfer_elements(&w, old, elem, dest);
+    slots.fact mut expect = owner.raw_word();
+    expect.released = child.released;
+    same(state[dest.first], expect);
+    same(state[dest.first + 1], slots.input(l->locals[1]));
+    owner.transfer_elements(&w, slots.input(slots.target{}), elem, dest);
+    same(state[dest.first], expect);
+    same(state[dest.first + 1], slots.input(slots.target{}));
+    owner.transfer_elements(&w, slots.zero(), elem, dest);
+    same(state[dest.first], slots.zero());
+    same(state[dest.first + 1], slots.zero());
+}
+
 // A copied pointer does not create a second object in its reserved range.
 // Verify the active slots before and after a fresh allocation.
 fn active_storage() void {
@@ -622,6 +670,7 @@ fn main() i32 {
     positions();
     span_layout();
     regrow_operand();
+    regrow_facts();
     active_storage();
     call_access();
     call_releases();

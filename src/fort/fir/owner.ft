@@ -369,6 +369,40 @@ fn invalidate(walk* w, slots.fact v) void {
     }
 }
 
+// A transfer carries the reference and its lifetime. History and permissions
+// belong to the source storage.
+fn transferred_value(slots.fact v) slots.fact {
+    return slots.fact{.flags = (v.flags & (slots.EMPTY | slots.OCCUPIED | slots.DUPLICATE))
+                      | slots.READY, .to = v.to, .released = v.released};
+}
+
+// The old storage has ended. Its elements now include any loans of that storage
+// that the release invalidated. A longer span also contributes zero elements.
+fn transfer_elements(walk* w, slots.fact old, types.node* t, slots.target to) void {
+    for (u64 mut i = 0; i < to.count; i++) {
+        slots.fact mut v = slots.zero();
+        if ((old.flags & slots.OCCUPIED) != 0) {
+            if (old.to.count == to.count) {
+                u64 n = slots.extent(w->layout, old.to);
+                for (u64 mut k = i; k < n; k += to.count) {
+                    slots.merge(&v, w->state[slots.position(w->layout, old.to, k)]);
+                }
+            } else {
+                // A join can lose the unique source. Match the same field of
+                // each possible element, including the input spans.
+                v = slots.input(slots.target{});
+                for (u64 mut k = 0; k < w->layout->fixed; k++) {
+                    slots.slot src = w->layout->items[k];
+                    if (src.pointee.count == to.count && types.type_equal(src.ty->elem, t)) {
+                        slots.merge(&v, w->state[src.pointee.first + i]);
+                    }
+                }
+            }
+        }
+        update(w, to.first + i, transferred_value(v), false);
+    }
+}
+
 fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool deleting) void {
     if (o.kind == fir.operand_kind.ok_const) {
         for (u64 mut i = 0; i < values.len; i++) {
@@ -391,11 +425,7 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
                 v = slots.join(v, w->state[slots.position(w->layout, src, j)]);
             }
         }
-        // History belongs to the storage. The value carries the referent and its lifetime.
-        v.flags = (v.flags & (slots.EMPTY | slots.OCCUPIED | slots.DUPLICATE)) | slots.READY;
-        v.vacated = slots.event{};
-        v.access = 0;
-        values[i] = v;
+        values[i] = transferred_value(v);
     }
     if (take) {
         u8 history = deleting ? slots.DELETED : slots.MOVED;
@@ -673,8 +703,11 @@ fn assign(walk mut* w, fir.statement* s) void {
         slots.target mut to = slots.target{};
         if (!d.weak && d.count == 1 && d.first < w->layout->fixed) {
             to = w->layout->items[d.first].pointee;
-            replace(w, to, r.kind == fir.rvalue_kind.rv_alloc
-                    ? slots.zero() : slots.input(slots.target{}));
+            if (r.kind == fir.rvalue_kind.rv_alloc) {
+                replace(w, to, slots.zero());
+            } else {
+                transfer_elements(w, values[0], r.ty, to);
+            }
         }
         values[0] = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = to};
     } else if (r.kind == fir.rvalue_kind.rv_call || n > total) {

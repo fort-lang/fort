@@ -1636,6 +1636,9 @@ came here.
   of that target. An address of the slot still reads its current value. A store tests the
   destination after the operand effects and resets only the slots that it writes.
   A whole move clears ordinary view fields to zero. Keep move history only on owner slots.
+  For `regrow`, end the old storage before copying the element facts. A view of an old
+  element can occur in the elements themselves. Keep the release witness when moving
+  it and join the zero elements of the extension (`test/fort/fir/owner_test.ft`).
   For `items[i].right`, an unknown index selects the right field of each possible element.
   Keep the stride of each array dimension when a later projection narrows the range.
   Join corresponding slots for reads and writes (`test/fort/fir/slots_test.ft`).

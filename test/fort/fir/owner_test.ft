@@ -2372,6 +2372,84 @@ fn call_releases() void {
     accept(aggregate[..]);
 }
 
+// The new span can contain both transferred elements and zero elements.
+fn regrown_views() void {
+    string[10] mut first = {
+        "struct box { i32* view; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut@ own mut s = new(box, 1);",
+        "    s[0].view = p;",
+        "    del(p);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].view;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(first[..], 7, 13, prover.operation_kind.op_del, 5, 5);
+    first[5] = "    s = regrow(move(s), 1);";
+    stale(first[..], 7, 13, prover.operation_kind.op_del, 5, 5);
+    first[4] = "    defer del(p);";
+    accept(first[..]);
+    first[5] = "    s = regrow(move(s), 2); del(p);";
+    first[4] = "";
+    stale(first[..], 7, 13, prover.operation_kind.op_del, 6, 29);
+
+    string[10] mut self = {
+        "struct box { i32 x; i32* view; }",
+        "fn probe() i32 {",
+        "    box mut@ own mut s = new(box, 1);",
+        "    s[0].view = &s[0].x;",
+        "    s = regrow(move(s), 1);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].view;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(self[..], 7, 13, prover.operation_kind.op_move, 5, 9);
+    self[3] = "    i32 x = 4; s[0].view = &x;";
+    accept(self[..]);
+
+    string[12] mut pair = {
+        "struct box { i32* first; i32* second; }",
+        "fn probe(i32 mut* own a, i32 mut* own b) i32 {",
+        "    box mut@ own mut s = new(box, 1);",
+        "    s[0].first = a;",
+        "    s[0].second = b;",
+        "    del(a);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].second;",
+        "    del(s);",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    accept(pair[..]);
+    pair[7] = "    i32 n = *s[0].first;";
+    stale(pair[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+    pair[5] = "    del(b);";
+    pair[9] = "    del(a);";
+    accept(pair[..]);
+
+    string[11] mut joined = {
+        "struct box { i32* view; }",
+        "fn probe(i32 mut* own p, bool c) i32 {",
+        "    box mut@ own mut s = {};",
+        "    if (c) { s = new(box, 1); } else { s = new(box, 1); }",
+        "    s[0].view = p;",
+        "    del(p);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].view;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(joined[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+    joined[4] = "    i32 x = 7; s[0].view = &x;";
+    accept(joined[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2404,6 +2482,7 @@ fn main() i32 {
     static_views();
     println("static views ok");
     span_views();
+    regrown_views();
     println("span views ok");
     scalar_prefix();
     println("scalar prefix ok");
