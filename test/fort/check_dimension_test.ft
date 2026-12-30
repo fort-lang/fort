@@ -1711,7 +1711,102 @@ fn size_inputs(check_env.env mut* e) void {
     finished(e);
 }
 
+// A declaration can fail through a name in an initializer, a field
+// extent or a member. The arithmetic uses a length or size from that
+// declaration. The conversion at BAD is the only error.
+fn failed_forward_name(check_env.env mut* e, string query, string decl, string extra) void {
+    string[3] parts = {query, decl, extra};
+    for (u64 mut i = 0; i < 3; i++) {
+        for (u64 mut j = 0; j < 3; j++) {
+            if (i == j) {
+                continue;
+            }
+            strbuf.str_buf mut buf = strbuf.create();
+            defer del(buf.data);
+            strbuf.append(&buf, "u8 BAD=300;\n");
+            strbuf.append(&buf, parts[i]);
+            strbuf.append(&buf, "\n");
+            strbuf.append(&buf, parts[j]);
+            strbuf.append(&buf, "\n");
+            strbuf.append(&buf, parts[3-i-j]);
+            string source = strbuf.view(&buf);
+            bool ok = check_env.check_decls(e, source);
+            if (ok || check_env.reports(e) != 1) {
+                show(e, source);
+                assert(false);
+            }
+            assert(check_env.report_text(e, 0) == "1:8: constant 300 does not fit u8");
+            invalid(e, "BAD");
+            invalid(e, "K");
+            finished(e);
+            check_env.reopen(e);
+        }
+    }
+}
+
+fn member_inputs(check_env.env mut* e) void {
+    string index = "u64 K=1/(A[N].len-1);";
+    string member = "u64 K=1/(A[cast(E.a,u64)].len-1);";
+    string length = "u64 K=1/(B.len-1);";
+    string size = "u64 K=1/(sizeof(S)-8);";
+    string t = "struct T{u8[BAD] a;}";
+    failed_forward_name(e, index, "u64 N=BAD;", ROWS);
+    failed_forward_name(e, index, "u64 N=M;u64 M=BAD;", ROWS);
+    failed_forward_name(e, index, "u64 N=BAD+0;", ROWS);
+    failed_forward_name(e, index, "u64 N=sizeof(T);", "struct T{u8[BAD] a;} u8[2][1] A={};");
+    failed_forward_name(e, member, "enum E{a=BAD,}", ROWS);
+    failed_forward_name(e, member, "enum E{a=0,b=BAD,}", ROWS);
+    failed_forward_name(e, member, "enum E{a=N,} u64 N=BAD;", ROWS);
+    failed_forward_name(e, length, "u8[1][sizeof(T)] B={};", t);
+    failed_forward_name(e, length, "u8[1][sizeof(T)] B={};", "struct T{u8[BAD]* a;}");
+    failed_forward_name(e, length, "u8[1][sizeof(T)] B={};", "struct T{u8[BAD]@ a;}");
+    failed_forward_name(e, length, "u8[1][sizeof(T)] B={};", "struct T{fn(u8[BAD]) u8 a;}");
+    failed_forward_name(e, length, "u8[1][sizeof(T)] B={};", "struct T{R r;}struct R{u8[BAD] x;}");
+    failed_forward_name(e, length, "u8[1][cast(E.a,u64)] B={};", "enum E{a=BAD,}");
+    failed_forward_name(e, size, "struct S{u8[sizeof(T)][K]* p;}", t);
+    failed_forward_name(e, size, "struct S{u8[K][sizeof(T)]* p;}", t);
+    failed_forward_name(e, size, "struct S{fn(u8[sizeof(T)]) u8[K] p;}", t);
+    failed_forward_name(e, size, "struct S{u8[cast(E.a,u64)][K]* p;}", "enum E{a=BAD,}");
+    // A field reached through a pointer alone needs no target layout.
+    orders(e, "u64 K=sizeof(S);", "struct S{T* p;}", "struct T{S s;}", 8, "", "");
+    orders(e, "u64 K=sizeof(S);", "struct S{T* p;}", "struct T{u8[K] x;}", 8, "", "");
+    orders(e, "u64 K=A[N].len;", "u64 N=K;", ROWS, 1, "", "");
+    orders(e, "u64 K=A[cast(E.a,u64)].len;", "enum E{a=K,}", ROWS, 1, "", "");
+    failed_forward_name(e, length, "u8[1] B={BAD};", READ);
+}
+
+// The parameter and the inner result dimension both depend on K.
+// Check the argument first. A valid argument permits the division.
+fn parameter_inputs(check_env.env mut* e) void {
+    string f = "fn f(u8[J] x) u8[1][J]{return u8[1][J]{};}";
+    string p = "fn(u8[J]) u8[1][J] f=null;";
+    string args = "u64 J=K;u8[3] B={};u8[2][2] A={};";
+    string good = "u64 J=K;u8[2] B={};u8[2][2] A={};";
+    string fixed = "u64 J=2;u8[3] B={};u8[2][2] A={};";
+    string low = "u64 K=A[1/(f(B).len-1)..2][0].len;";
+    string high = "u64 K=A[0..1/(f(B).len-1)][0].len;";
+    string bad = "the argument expects u8[2], not u8[3]";
+    orders(e, low, args, f, 0, bad, "");
+    orders(e, high, args, f, 0, bad, "");
+    orders(e, low, args, p, 0, bad, "");
+    orders(e, high, args, p, 0, bad, "");
+    orders(e, low, fixed, f, 0, bad, "");
+    orders(e, low, fixed, p, 0, bad, "");
+    orders(e, low, good, f, 0, DIVIDE, "");
+    orders(e, high, good, p, 0, DIVIDE, "");
+    orders(e, "u64 K=A[f(B).len].len;", good, f, 2, "", "");
+    orders(e, "u64 K=A[f(B).len].len;", args, f, 0, bad, "");
+    orders(e, "u64 K=A[1/(f(B,0).len-1)..2][0].len;", args,
+           "fn(u8[J],u8) u8[1][J] f=null;", 0, bad, "");
+    orders(e, "u64 K=A[1/(f(0,B).len-1)..2][0].len;", args,
+           "fn(u8,u8[J]) u8[1][J] f=null;", 0, bad, "");
+    orders(e, "u64 K=A[1/(f(0).len-1)..4][0].len;", args,
+           "fn(u8) u8[1][J] f=null;", 0, DIVIDE, BAD_SPAN);
+}
+
 fn main() i32 {
+    check_env.run(member_inputs);
+    check_env.run(parameter_inputs);
     check_env.run(argument_inputs);
     check_env.run(field_inputs);
     check_env.run(forward_inputs);

@@ -4048,10 +4048,31 @@ fn link_extent_names(checker mut* ck, ast.node* n) void {
 }
 
 fn link_written(checker mut* ck, ast.sym mut* s) void {
-    if (s->linked_extents || s->error || s->ty != null) {
+    ast.node mut* d = s->node;
+    if (s->error || s->linked_extents || d == null
+        || (resolved(d) && d->kind != ast.ast_kind.k_field_decl)) {
         return;
     }
     s->linked_extents = true;
+    if (d->kind == ast.ast_kind.k_var_decl) {
+        ck->declaration = d;
+        input_scan mut scan = input_scan{.linking = true};
+        deferred_names(ck, d->b, &scan);
+    }
+    if (s->nominal != null) {
+        ck->declaration = d;
+        input_scan mut scan = input_scan{.linking = true};
+        for (u64 mut i = 0; i < ast.ast_len(d); i++) {
+            ast.node mut* member = ast_child_mut(d, i);
+            if (member->kind == ast.ast_kind.k_field_decl) {
+                declare_field(ck, s, member);
+                link_written(ck, member->sym);
+            } else if (member->kind == ast.ast_kind.k_enum_member) {
+                deferred_names(ck, member->a, &scan);
+            }
+        }
+        return;
+    }
     // Invalidate the owner. A field still needs its full type check
     // to diagnose independent errors in the remaining dimensions.
     ck->declaration = length_owner(s->node)->node;
@@ -4067,9 +4088,6 @@ fn link_written(checker mut* ck, ast.sym mut* s) void {
 // links as a work list. Follow the names in each type and initializer
 // once. Do not resolve the declarations or evaluate the expressions.
 fn link_extents(checker mut* ck, ast.sym mut* s) void {
-    if (s->linked_extents || s->error || s->ty != null) {
-        return;
-    }
     ast.node mut* outer = ck->declaration;
     type_query query = ck->query;
     ck->query = type_query{};
@@ -4083,16 +4101,8 @@ fn link_extents(checker mut* ck, ast.sym mut* s) void {
             continue;
         }
         ast.node mut* d = input->node;
-        if (d == null || resolved(d) || resolving(d)
-            || (d->kind != ast.ast_kind.k_var_decl && d->kind != ast.ast_kind.k_fn_decl)) {
-            continue;
-        }
-        link_written(ck, d->sym);
-        if (d->kind == ast.ast_kind.k_var_decl && !input->linked_initializer) {
-            d->sym->linked_initializer = true;
-            ck->declaration = d;
-            input_scan mut scan = input_scan{.linking = true};
-            deferred_names(ck, d->b, &scan);
+        if (d != null && !resolving(d)) {
+            link_written(ck, d->sym);
         }
     }
     ck->query = query;
@@ -4106,9 +4116,7 @@ fn deferred_symbol(checker mut* ck, scope.binding* b, input_scan mut* scan,
                    bool builtin) projection {
     ast.sym mut* s = sym_of_binding(ck, b);
     if (scan != null) {
-        if (!scan->linking && s != null && s->node != null && owning_module(s) == ck->module_sym
-            && (s->node->kind == ast.ast_kind.k_var_decl
-                || s->node->kind == ast.ast_kind.k_fn_decl)) {
+        if (!scan->linking && s != null && owning_module(s) == ck->module_sym) {
             link_extents(ck, s);
         }
         if (s == null && !builtin) {
@@ -6857,6 +6865,9 @@ fn check_call(checker mut* ck, ast.node mut* n, expr mut* out) void {
             // An untyped argument needs a target before conversion.
             if (target == null) {
                 valid = false;
+                if (ck->provisional != null) {
+                    ck->failed_inputs += 1;
+                }
             } else if (valid || stored_layout(ck, target, null)) {
                 convert(ck, value, &arg, target, "the argument");
             }
@@ -8090,7 +8101,14 @@ fn resolve_var(checker mut* ck, ast.sym mut* s, need request) bool {
     }
     if (s->error) {
         if (decl->b != null) {
-            check_literal_inputs(ck, decl->b);
+            // A failed initializer input can precede the type check.
+            // Use the type for the other elements if it is available.
+            if (decl->b->kind == ast.ast_kind.k_brace_init && check_layout(ck, written->ty)) {
+                expr mut ignored = expr{};
+                check_initializer(ck, decl->b, written->ty, "the initializer", &ignored);
+            } else {
+                check_literal_inputs(ck, decl->b);
+            }
             fail_declaration(ck, decl);
         }
         return true;
