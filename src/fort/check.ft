@@ -4091,9 +4091,8 @@ fn available_inputs(checker mut* ck, ast.node mut* use) bool {
 // the names in the remaining extents without reading their values.
 // Only failure crosses these links. The full type check records which
 // values contribute to each dimension.
-fn link_extent_names(checker mut* ck, ast.node* n) void {
-    input_scan mut scan = input_scan{.linking = true};
-    projection p = deferred_type(ck, n, true, &scan);
+fn link_extent_names(checker mut* ck, ast.node* n, input_scan mut* scan) void {
+    projection p = deferred_type(ck, n, true, scan);
     if (p.reference == 0 && p.ty != null) {
         stored_type(ck, p.ty, null);
     }
@@ -4106,14 +4105,11 @@ fn link_written(checker mut* ck, ast.sym mut* s) void {
         return;
     }
     s->linked_extents = true;
-    if (d->kind == ast.ast_kind.k_var_decl) {
-        ck->declaration = d;
-        input_scan mut scan = input_scan{.linking = true};
-        deferred_names(ck, d->b, &scan);
-    }
+    // A field still needs its full type check to diagnose independent
+    // errors. Link the field inputs to the enclosing declaration.
+    ck->declaration = length_owner(d)->node;
+    input_scan mut scan = input_scan{.linking = true};
     if (s->nominal != null) {
-        ck->declaration = d;
-        input_scan mut scan = input_scan{.linking = true};
         for (u64 mut i = 0; i < ast.ast_len(d); i++) {
             ast.node mut* member = ast_child_mut(d, i);
             if (member->kind == ast.ast_kind.k_field_decl) {
@@ -4123,16 +4119,21 @@ fn link_written(checker mut* ck, ast.sym mut* s) void {
                 deferred_names(ck, member->a, &scan);
             }
         }
-        return;
-    }
-    // Invalidate the owner. A field still needs its full type check
-    // to diagnose independent errors in the remaining dimensions.
-    ck->declaration = length_owner(s->node)->node;
-    link_extent_names(ck, s->node->a);
-    if (s->node->kind == ast.ast_kind.k_fn_decl) {
-        for (u64 mut i = 0; i < ast.ast_len(s->node); i++) {
-            link_extent_names(ck, parameter_type(s->node, i));
+    } else {
+        if (d->kind == ast.ast_kind.k_var_decl) {
+            deferred_names(ck, d->b, &scan);
         }
+        link_extent_names(ck, d->a, &scan);
+        if (d->kind == ast.ast_kind.k_fn_decl) {
+            for (u64 mut i = 0; i < ast.ast_len(d); i++) {
+                link_extent_names(ck, parameter_type(d, i), &scan);
+            }
+        }
+    }
+    // A missing name has no symbol to fail later. The full check
+    // of the declaration reports the original error.
+    if (scan.missing) {
+        fail_declaration(ck, ck->declaration);
     }
 }
 

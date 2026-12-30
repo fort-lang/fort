@@ -1964,7 +1964,59 @@ fn forward_sizes(check_env.env mut* e) void {
     orders(e, "u64 K=sizeof(u8[N]*);", "u64 N=M+1;", "u64 M=N;", 0, CYCLE, "");
 }
 
+// A missing input cannot send a failure through a symbol. The
+// declaration itself must stop the query and still report the error.
+fn missing_inputs(check_env.env mut* e) void {
+    string length = "u64 K=1/(B.len-2);";
+    string size = "u64 K=1/(sizeof(S)-8);";
+    string name = "unknown name 'bad'";
+    string ty = "unknown type 'bad'";
+    string later = "u64 J=L;u64 L=1;";
+    string field = "struct S{bad[J]* p;}";
+    orders(e, length, "u8[2][bad] B={};", READ, 0, name, "");
+    orders(e, length, "u8[2][bad+1] B={};", READ, 0, name, "");
+    orders(e, length, "(u8[bad])[2] B={};", READ, 0, name, "");
+    orders(e, length, "u8[2][N] B={};", "u64 N=bad;", 0, name, "");
+    orders(e, length, "u8[2][N] B={};", "u64 N=M;u64 M=bad;", 0, name, "");
+    orders(e, length, "u8[2] B={bad};", READ, 0, "needs 2 elements, 1 given", "");
+    orders(e, length, "u8[2] B={bad,0};", READ, 0, name, "");
+    orders(e, length, "u8[2] B={0,bad};", READ, 0, name, "");
+    orders(e, length, "u8[2] B={bad,300};", READ, 0, name, "constant 300 does not fit u8");
+    orders(e, length, "u8[2] B=u8[2]{0,bad};", READ, 0, name, "");
+    orders(e, length, "u8[2] B=C;", "u8[2] C={0,bad};", 0, name, "");
+    orders(e, length, "bad[2] B={};", READ, 0, ty, "");
+    orders(e, length, "bad*[2] B={};", READ, 0, ty, "");
+    orders(e, length, "(fn(bad) i32)[2] B={};", READ, 0, ty, "");
+    orders(e, length, "(fn() bad)[2] B={};", READ, 0, ty, "");
+    orders(e, length, "S[2] B={};", "struct S{u8[bad] x;}", 0, name, "");
+    orders(e, length, "S[2] B={};", "struct S{bad* x;}", 0, ty, "");
+    orders(e, length, "E[2] B={};", "enum E{a=bad,}", 0, name, "");
+    orders(e, length, "E[2] B={};", "enum E{a,b=bad,c}", 0, name, "");
+    orders(e, length, "E[2] B={};", "enum E{a=N} i32 N=bad;", 0, name, "");
+    orders(e, size, field, later, 0, ty, "");
+    orders(e, size, "struct S{bad[K]* p;}", READ, 0, ty, "");
+    orders(e, size, "struct S{u8[J][bad]* p;}", later, 0, name, "");
+    orders(e, size, "struct S{fn(bad[J]) void p;}", later, 0, ty, "");
+    orders(e, size, "struct S{fn() bad[J] p;}", later, 0, ty, "");
+    orders(e, "u64 K=1/(f().len-2);", "fn f(bad b) u8[2]{return u8[2]{};}",
+           READ, 0, ty, "");
+    orders(e, "u64 K=1/(f().len-2);", "fn f() u8[2][bad]{return u8[2][1]{};}",
+           READ, 0, name, "");
+    orders(e, "u64 K=1/(B.len+B.len-4);", "u8[2] B={0,bad};", READ, 0, name, "");
+    orders(e, "u64 K=1/(B.len+C.len-4);", "u8[2] B={0,bad};", "u8[2] C=B;",
+           0, name, "");
+    module_orders(e, "import tables;", length, "u8[2][tables.bad] B={};", READ,
+                  0, "has no declaration named 'bad'", "");
+    module_orders(e, "import tables;", length, "tables.bad[2] B={};", READ,
+                  0, "has no declaration named 'bad'", "");
+    module_orders(e, "import tables;", length, "u8[2] B={0,tables.bad};", READ,
+                  0, "has no declaration named 'bad'", "");
+    orders(e, length, "u8[2] B={0,1};", READ, 0, DIVIDE, "");
+    orders(e, size, "struct S{u8[J]* p;}", later, 0, DIVIDE, "");
+}
+
 fn main() i32 {
+    check_env.run(missing_inputs);
     check_env.run(imported_sizes);
     check_env.run(forward_sizes);
     check_env.run(element_inputs);
