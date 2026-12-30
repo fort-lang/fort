@@ -1656,7 +1656,13 @@ came here.
   (`boolean_paths` and `pointer_choices` in `test/fort/fir/bounds_test.ft`).
   In `fir.bounds`, use that path to prove reachability only. Test integer traps
   on the stable input. Both division and remainder fail for a zero divisor
-  or the signed pair MIN and -1. Fold overflow flags at the operand width
+  or the signed pair MIN and -1. To pass the second check on a witness path,
+  exclude MIN for the dividend or -1 for the divisor. Try the dividend first.
+  On replay, try the divisor above -1. If the range crosses -1, one more pass
+  tries the lower side. Keep the choices on separate paths. In `blocked` and `remainder`
+  in `test/fort/fir/bounds_driver_test.ft`, the two equalities cannot both hold
+  after the check. For `x / x`, one value cannot equal two distinct constants.
+  Fold overflow flags at the operand width
   with `consts.cv_typed_add`, `cv_typed_sub` and `cv_typed_mul`. Test the shift
   count before truncation. A range of negative counts can have a constant
   failure flag and still need the dynamic mode rules. Neither shift nor overflow
