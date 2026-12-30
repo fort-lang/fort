@@ -1016,10 +1016,11 @@ that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
   The entry `std.rt.regrow` takes a null header as no storage (D12.2).
 - **The fact.** A block gives the fact of the place `p` at its end when its last statement is
   `_f = eq(copy p, const null T)`, where `_f` is a whole local, and its terminator is
-  `check(copy _f, null, c)`. The continuation of a `check` has one predecessor (V11), so `p` is
-  not null there. `c` is `const true` when `p` has a function type and `const false` for each
-  other type. A check of this form with another `c` is a violation: it would report the wrong
-  operation. A use needs the fact of the same place: the same base and the same projections.
+  `check(copy _f, null, c)`. The continuation of a `check` has one predecessor (V11).
+  The fact holds there if the flag write preserves it. For a function type,
+  `c` is `const true`. For each other type, `c` is `const false`. A different
+  value violates the rule because it reports the wrong operation. A use needs
+  the fact of the same place with the same base and projections.
 - **The bounds fact.** The comparison `_f = ge(copy _i, copy p.1)` and a `bounds` check
   of `_f` with length `p.1` prove `p[_i]` in the continuation. Only the reporting cast
   `_j = cast<i64>(copy _i)` can come between the comparison and the check.
@@ -1036,9 +1037,9 @@ that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
   address an `addr` or a `slice` of a fixed array takes as escaped from entry (section 14).
   A call, an `alloc`, a `regrow` or a `del` ends each loose fact. A write to an escaped local
   or to a place that designates no fixed storage also ends each loose fact.
-  The comparison reads its operands before it writes the flag. Apply the write rule
-  to the new fact for the flag and for the optional reporting cast. Apply the same
-  rule on the true edge of a loop and at a retained proof.
+  The comparison reads its operands before it writes the flag. If the flag or
+  the optional reporting cast writes to an escaped local, the comparison gives
+  no loose fact. This also applies to the true edge of a loop and to a retained proof.
 - **The values that are never null.** Two values need no fact. The first is a temporary whose
   address no statement takes and whose each assignment is `_n = addr(p)`: the address of a place
   is not null, and the evaluation of `p` took its own checks. The second is a callee `const fn
@@ -1423,9 +1424,10 @@ order of `toolchain.md` 6 item 22.
   that returned stands before the fault that ends the run. A `use after move` stands at the `check`
   of the kind `null` that fails on the null that a vacated slot gave, before the line `null
   dereference` or `null call` of the runtime entry. The run reads the tag of the pointer at the
-  test of the check, so it reports the event only for a check whose condition is the result of the
-  last statement of its block, an `eq` (section 8). A load through such a null with no check
-  before it reports the event before its fault. A `double release` and an `invalid release` stand
+  test of the check. It reports the event only when the check reads the flag of
+  `eq(copy p, const null T)` in the last statement of its block (section 8).
+  An unchecked load through such a null reports the event before its fault.
+  A `double release` and an `invalid release` stand
   before the runtime error `invalid release`, which ends the run with `abort`. A `use after
   release` ends no run.
 
