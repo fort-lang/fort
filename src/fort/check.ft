@@ -3483,12 +3483,14 @@ struct request {
     request* next;
     string name;
     u64 index;
+    bool compare;
 }
 
 struct answer {
     bool known;
     bool untyped_null;
     bool disagreement;
+    bool ready;
     u64 count;
     types.node* ty;
 }
@@ -3540,6 +3542,7 @@ fn read_dimension(checker mut* ck, ast.node mut* decl, ast.node mut* written,
 fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut written,
                   request* mut q, bool mut literal) answer {
     u64 mut depth = 0;
+    bool mut ready = q->compare;
     while (true) {
         ast.node mut* part = written_part(written, depth);
         if (part == null) {
@@ -3548,7 +3551,9 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
         if (part->kind == ast.ast_kind.k_type_suffix) {
             types.suffix_kind kind = cast(part->op, types.suffix_kind);
             if (q->kind == selection.length && kind == types.suffix_kind.s_array) {
-                return read_dimension(ck, decl, written, part, depth, literal);
+                answer mut bound = read_dimension(ck, decl, written, part, depth, literal);
+                bound.ready = ready && ready_arm(ck, written);
+                return bound;
             }
             if (kind == types.suffix_kind.s_ptr ? q->kind != selection.pointee
                 : q->kind != selection.element) {
@@ -3571,6 +3576,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (q->kind != selection.call) {
                 return answer{};
             }
+            ready = ready && ready_arm(ck, written);
             written = part->a;
             depth = 0;
         } else if (part->kind == ast.ast_kind.k_type_name && q->kind == selection.field) {
@@ -3587,6 +3593,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
                 return answer{};
             }
             declare_field(ck, owner, decl);
+            ready = ready && ready_arm(ck, written);
             written = decl->a;
             literal = false;
             depth = 0;
@@ -3611,15 +3618,37 @@ fn select_symbol(checker mut* ck, scope.binding* b, request* q) answer {
     return select_written(ck, s->node, s->node->a, q, false);
 }
 
+// A conditional needs both complete types when they are available.
+// Do not force an extent that can depend on the requested count.
+fn ready_arm(checker mut* ck, ast.node* mut n) bool {
+    while (n->kind == ast.ast_kind.k_type && n->ty == null) {
+        for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+            ast.node* suffix = ast.ast_child(n, i);
+            if (suffix->a != null && !resolved(suffix) && pending_type(ck, suffix->a)) {
+                return false;
+            }
+        }
+        n = n->a;
+    }
+    return n->ty != null || n->kind != ast.ast_kind.k_type_fn || !pending_type(ck, n);
+}
+
 fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
     if (n->kind == ast.ast_kind.k_ternary) {
-        answer left = select_part(ck, n->b, q);
-        answer right = select_part(ck, n->c, q);
-        if (left.untyped_null) {
-            return right;
-        }
-        if (right.untyped_null) {
-            return left;
+        request mut arm = *q;
+        arm.compare = !ck->checking_lengths;
+        answer left = select_part(ck, n->b, &arm);
+        answer right = select_part(ck, n->c, &arm);
+        if (left.untyped_null || right.untyped_null) {
+            if (left.untyped_null && right.untyped_null) {
+                return left;
+            }
+            answer other = left.untyped_null ? right : left;
+            if (other.known && (q->kind == selection.length || q->kind == selection.element
+                || q->kind == selection.field)) {
+                return answer{.disagreement = true};
+            }
+            return other;
         }
         if (left.disagreement || right.disagreement) {
             return answer{.disagreement = true};
@@ -3632,9 +3661,11 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
             // Zero can be a failed extent. Its diagnostic already exists.
             return answer{.disagreement = left.count != 0 && right.count != 0};
         }
-        return left;
+        answer mut combined = left;
+        combined.ready = left.ready && right.ready;
+        return combined;
     }
-    request mut step = request{.next = q};
+    request mut step = request{.next = q, .compare = q->compare};
     switch (n->kind) {
     case ast.ast_kind.k_ident:
         return select_symbol(ck, lookup(ck, n->name), q);
@@ -3652,7 +3683,8 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         step.kind = selection.field;
         step.name = n->name;
         if (n->kind == ast.ast_kind.k_arrow) {
-            request deref = request{.kind = selection.pointee, .next = &step};
+            request deref = request{.kind = selection.pointee, .next = &step,
+                                    .compare = q->compare};
             return select_part(ck, n->a, &deref);
         }
     case ast.ast_kind.k_call:
@@ -3681,13 +3713,21 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
 fn query_dimension(checker mut* ck, ast.node mut* n, bool arrow) answer {
     request bound = request{.kind = selection.length};
     request deref = request{.kind = selection.pointee, .next = &bound};
-    return select_part(ck, n, arrow ? &deref : &bound);
+    answer result = select_part(ck, n, arrow ? &deref : &bound);
+    // Equal counts alone do not establish equal element types.
+    // Compare the complete arms when no dimension still needs this count.
+    return result.ready ? answer{} : result;
 }
 
 // A call selects the result inside a signature. Carry the selection
 // through indexing and indirection without resolving its parameters.
 fn query_type(checker mut* ck, ast.node mut* n, bool call) types.node* {
     return query_part(ck, n, call, 0);
+}
+
+fn null_arm(ast.node* n) bool {
+    return n->kind == ast.ast_kind.k_null
+        || (n->kind == ast.ast_kind.k_ternary && null_arm(n->b) && null_arm(n->c));
 }
 
 fn query_part(checker mut* ck, ast.node mut* n, bool call, u64 depth) types.node* {
@@ -3704,10 +3744,19 @@ fn query_part(checker mut* ck, ast.node mut* n, bool call, u64 depth) types.node
         // no type. The full check still requires the two arms to agree.
         types.node* left = query_part(ck, n->b, call, depth);
         types.node* right = query_part(ck, n->c, call, depth);
-        if (left == null || (right != null && check_poisoned(right))) {
+        if (left == null || right == null) {
+            types.node* t = left == null ? right : left;
+            ast.node* missing = left == null ? n->b : n->c;
+            if (check_poisoned(t) || (null_arm(missing) && ((call && depth == 0)
+                || types.type_assignable(t, types.type_null(&ck->types))))) {
+                return t;
+            }
+            return null;
+        }
+        if (check_poisoned(right)) {
             return right;
         }
-        if (right != null && !check_poisoned(left)
+        if (!check_poisoned(left)
             && !types.type_equal(check_lend(ck, left), check_lend(ck, right))) {
             return types.type_error(&ck->types);
         }
