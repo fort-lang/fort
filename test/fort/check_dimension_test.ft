@@ -8,6 +8,7 @@ import fort.check;
 import fort.check_stmt;
 import check_env;
 import fort.consts;
+import std.str;
 import std.strbuf;
 import std.strmap;
 import fort.types;
@@ -2015,7 +2016,288 @@ fn missing_inputs(check_env.env mut* e) void {
     orders(e, size, "struct S{u8[J]* p;}", later, 0, DIVIDE, "");
 }
 
+// K supplies a dimension to both arms. Their element types are
+// independent of K. A bad pair gives no count to the division.
+fn pending_elements(check_env.env mut* e) void {
+    string l = "u64 K=1/((false?A:B).len-1);";
+    string r = "u64 K=1/((true?B:A).len-1);";
+    string a = "u8[1][K] A={};";
+    string b = "u16[1][K] B={};";
+    string same = "u8[1][K] B={};";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, l, a, b, 0, mismatch, "");
+    orders(e, r, a, b, 0, mismatch, "");
+    orders(e, l, a, same, 0, DIVIDE, "");
+    orders(e, r, a, same, 0, DIVIDE, "");
+    orders(e, l, a, "u16[1][2] B={};", 0, mismatch, "");
+    orders(e, r, a, "u16[1][2] B={};", 0, mismatch, "");
+    orders(e, l, "u8[1][2] A={};", b, 0, mismatch, "");
+    orders(e, l, a, "u8[1] B={};", 0, mismatch, "");
+    orders(e, l, a, "u8[1][K][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "u8*[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "u8@[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "string[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "char[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "bool[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "i8[1][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "(u16[K])[1] B={};", 0, mismatch, "");
+    orders(e, r, "(u8[K])[1] A={};", b, 0, mismatch, "");
+    orders(e, l, "((u8)[K])[1] A={};", same, 0, DIVIDE, "");
+    orders(e, r, a, "((u8)[K])[1] B={};", 0, DIVIDE, "");
+    orders(e, l, "u8[1][K][2] A={};", "u8[1][K][3] B={};", 0, mismatch, "");
+    orders(e, r, "u8[1][2][K] A={};", "u8[1][3][K] B={};", 0, mismatch, "");
+    orders(e, l, "u8[1][2][K] A={};", "(u8[K])[1][2] B={};", 0, DIVIDE, "");
+    orders(e, l, "struct S{u8 x;} S[1][K] A={};", "struct T{u8 x;} T[1][K] B={};",
+           0, mismatch, "");
+    orders(e, l, "struct S{u8 x;} S[1][K] A={};", "S[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, "enum E{x} E[1][K] A={};", "enum D{x} D[1][K] B={};", 0, mismatch, "");
+    orders(e, l, "enum E{x} E[1][K] A={};", "E[1][K] B={};", 0, DIVIDE, "");
+    orders(e, "u64 K=1/((true?A:(true?A:B)).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?(false?B:A):A).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?(true?A:A):B).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?(false?B:A):A).len-1);", a, same, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((true?&A:&B)->len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((*(false?&A:&B)).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((*(false?&A:&B)).len-1);", a, same, 0, DIVIDE, "");
+    orders(e, "u64 K=(true?A:B).len;", a, b, 0, mismatch, "");
+    orders(e, "u64 K=(true?A:B).len;", a, same, 1, "", "");
+    orders(e, "u64 K=(false?B:A).len;", a, "u8[1][1] B={};", 1, "", "");
+    orders(e, "u64 K=(false?B:A).len;", a, "u8[1][2] B={};", 0, mismatch, "");
+}
+
+// The pair has the same number of elements and the same base.
+// Compare markers, parameters and results before folding.
+fn pending_references(check_env.env mut* e) void {
+    string l = "u64 K=1/((false?A:B).len-1);";
+    string r = "u64 K=1/((true?B:A).len-1);";
+    string ptr = "u8*[1][K] A={};";
+    string writable = "u8 mut*[1][K] A={};";
+    string span = "u8@[1][K] A={};";
+    string function = "(fn(u8) i32)[1][K] A={};";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, l, ptr, "u8 mut*[1][K] B={};", 0, mismatch, "");
+    orders(e, r, ptr, "(u8 mut*)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, ptr, "(u8* own)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, ptr, "(u8*) own[1][K] B={};", 0, mismatch, "");
+    orders(e, l, ptr, "u8@[1][K] B={};", 0, mismatch, "");
+    orders(e, l, ptr, "(u8*)[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, writable, "(u8 mut*)[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, writable, "(u8) mut*[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, writable, "u8*[1][K] mut B={};", 0, mismatch, "");
+    orders(e, l, span, "u8 mut@[1][K] B={};", 0, mismatch, "");
+    orders(e, l, span, "u8@ own[1][K] B={};", 0, mismatch, "");
+    orders(e, l, span, "(u8@)[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, "u8* mut*[1][K] A={};", "u8 mut**[1][K] B={};", 0, mismatch, "");
+    orders(e, l, "u8* mut*[1][K] A={};", "(u8*) mut*[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, "(u8[1] mut*)[1][K] A={};", "(u8[1]*)[1][K] B={};", 0, mismatch, "");
+    orders(e, r, "(u8[1] mut*)[1][K] A={};", "((u8[1]) mut*)[1][K] B={};",
+           0, DIVIDE, "");
+    orders(e, l, "string own[1][K] A={};", "string[1][K] B={};", 0, mismatch, "");
+    orders(e, l, "string own[1][K] A={};", "(string) own[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, function, "(fn(u8) i64)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, function, "(fn(i8) i32)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, function, "(fn() i32)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, function, "(fn(u8,i32) i32)[1][K] B={};", 0, mismatch, "");
+    orders(e, l, function, "(fn(u8) i32)[1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, "(fn() u8[K])[1] A={};", "(fn() u16[K])[1] B={};", 0, mismatch, "");
+    orders(e, l, "(fn() u8[K])[1] A={};", "(fn() u8[K])[1] B={};", 0, DIVIDE, "");
+    orders(e, l, "(fn(u8[K]) i32)[1] A={};", "(fn(u16[K]) i32)[1] B={};",
+           0, mismatch, "");
+    orders(e, l, "(fn(fn() u8[K]) i32)[1] A={};", "(fn(fn() u16[K]) i32)[1] B={};",
+           0, mismatch, "");
+    orders(e, l, "(fn(fn() u8[K]) i32)[1] A={};", "(fn(fn() u8[K]) i32)[1] B={};",
+           0, DIVIDE, "");
+}
+
+fn projected_elements(check_env.env mut* e) void {
+    string l = "u64 K=1/((false?A:B).len-1);";
+    string r = "u64 K=1/((true?B:A).len-1);";
+    string index = "u64 K=1/((false?A[0]:B).len-1);";
+    string pair = "u64 K=1/((true?A[0]:B[0]).len-1);";
+    string after = "u64 K=1/((true?A:B)[0].len-1);";
+    string ptr = "u64 K=1/((true?A:B)->len-1);";
+    string a = "u8[1][J] A={};";
+    string b = "u16[1][J] B={};";
+    string later = "u16[1][J] B={};u64 J=L;u64 L=1;";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, l, a, later, 0, mismatch, "");
+    orders(e, r, a, later, 0, mismatch, "");
+    orders(e, l, "u8[1][J] A={};u64 J=L;u64 L=1;", b, 0, mismatch, "");
+    orders(e, l, "u8[1][J] A={};u64 L=1;u64 J=L;", b, 0, mismatch, "");
+    orders(e, l, a, "u16[1][J] B={};u64 L=1;u64 J=L;", 0, mismatch, "");
+    orders(e, l, a, "u8[1][J] B={};u64 J=L;u64 L=1;", 0, DIVIDE, "");
+    orders(e, l, a, "u16[1][J] B={};u64 J=K;", 0, mismatch, "");
+    orders(e, r, a, "u16[1][J] B={};u64 J=K;", 0, mismatch, "");
+    orders(e, l, a, "u8[1][J] B={};u64 J=K;", 0, DIVIDE, "");
+    orders(e, index, "u8[K][1] A={};", "u16[1] B={};", 0, "not u8[1] and u16[1]", "");
+    orders(e, index, "u8[K][1] A={};", "string[1] B={};", 0, "not u8[1] and string[1]", "");
+    orders(e, index, "u8[2][1][K] A={};", "u16[1][K] B={};", 0, mismatch, "");
+    orders(e, pair, "u8[K][1] A={};", "u16[K][1] B={};", 0, mismatch, "");
+    orders(e, pair, "u8[K][1] A={};", "u8[K][1] B={};", 0, DIVIDE, "");
+    orders(e, after, "u8[K][1] A={};", "u16[K][1] B={};", 0, mismatch, "");
+    orders(e, after, "u8[K][1] A={};", "u8[K][1] B={};", 0, DIVIDE, "");
+    orders(e, after, "u8[1][1][K] A={};", "u16[1][1][K] B={};", 0, mismatch, "");
+    orders(e, ptr, "u8[1][K]* A=null;", "u16[1][K]* B=null;", 0, mismatch, "");
+    orders(e, ptr, "u8[1][K]* A=null;", "u8[1][K]* B=null;", 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A.x:B.x).len-1);", "struct S{u8[1][K] x;} S A={};",
+           "struct T{u16[1][K] x;} T B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A->x:B->x).len-1);", "struct S{u8[1][K] x;} S* A=null;",
+           "struct T{u16[1][K] x;} T* B=null;", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?f():B).len-1);", "fn f() u8[1][K]{return u8[1][K]{};}",
+           "u16[1][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((true?f():g()).len-1);", "fn f() u8[1][K]{return u8[1][K]{};}",
+           "fn g() u16[1][K]{return u16[1][K]{};}", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?u8[1][K]{}:B).len-1);", "u16[1][K] B={};",
+           READ, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?A:u16[1][K]{}).len-1);", "u8[1][K] A={};",
+           READ, 0, mismatch, "");
+}
+
+// Without a provisional dimension, the probe can still compare
+// element types. A failed comparison leaves the other end to check.
+fn independent_arms(check_env.env mut* e) void {
+    string bad = "u8[1][K] B={};u16[1][K] C={};";
+    string same = "u8[1][K] B={};u8[1][K] C={};";
+    string l = "u64 K=A[1/((false?B:C).len-1)..4][0].len;";
+    string r = "u64 K=A[4..1/((true?C:B).len-1)][0].len;";
+    string at = "u64 K=A[1/((true?B:C).len-1)].len;";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, l, ROWS, bad, 0, mismatch, BAD_SPAN);
+    orders(e, r, ROWS, bad, 0, mismatch, BAD_SPAN);
+    orders(e, l, ROWS, same, 0, DIVIDE, BAD_SPAN);
+    orders(e, r, ROWS, same, 0, DIVIDE, BAD_SPAN);
+    orders(e, at, ROWS, bad, 0, mismatch, "");
+    orders(e, at, ROWS, same, 0, DIVIDE, "");
+    orders(e, l, ROWS, "u8[1][K] B={};u8[1] C={};", 0, mismatch, BAD_SPAN);
+    orders(e, l, ROWS, "u8[1][K] B={};u16[1][1] C={};", 0, mismatch, BAD_SPAN);
+    orders(e, l, ROWS, "u8*[1][K] B={};u8 mut*[1][K] C={};", 0, mismatch, BAD_SPAN);
+    orders(e, l, ROWS, "u8[1][K] B={};(u8[K])[1] C={};", 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[(true?B:C)[1][0]].len;", ROWS, bad, 0, mismatch, "");
+    orders(e, "u64 K=A[(true?B:C)[1][0]].len;", ROWS, same, 0, BAD_INDEX, "");
+    orders(e, "u64 K=A[1/((false?B[0]:C[0]).len-1)..4][0].len;", ROWS,
+           "u8[1][1][K] B={};u16[1][1][K] C={};", 0, mismatch, BAD_SPAN);
+    orders(e, "u64 K=A[1/((false?B[0]:C[0]).len-1)..4][0].len;", ROWS,
+           "u8[1][1][K] B={};u8[1][1][K] C={};", 0, DIVIDE, BAD_SPAN);
+    orders(e, "u64 K=A[1/((false?B:C)[0].len-1)..4][0].len;", ROWS,
+           "u8[1][1][K] B={};u16[1][1][K] C={};", 0, mismatch, BAD_SPAN);
+    orders(e, "u64 K=A[1/((false?B:C)[0].len-1)..4][0].len;", ROWS,
+           "u8[1][1][K] B={};u8[1][1][K] C={};", 0, DIVIDE, BAD_SPAN);
+}
+
+// A conditional can supply a function, a pointer to one or a
+// collection of functions. Only the first two accept null.
+fn null_calls(check_env.env mut* e) void {
+    string table = "(fn() u8[1]*)[1] F={};";
+    string span = "(fn() u8[1]*)@ F={};";
+    string pointer = "(fn() u8[1]*)* P=null;";
+    string function = "fn() u8[1]* P=null;";
+    string bad_move = "'move' needs an owning operand";
+    string bad_null = "'null' needs a pointer type";
+    string index = "u64 K=1/((true?F:null)[0]()->len-1);";
+    string callee = "u64 K=1/((true?F[0]:null)()->len-1);";
+    string direct = "u64 K=1/((true?P:null)()->len-1);";
+    string indirect = "u64 K=1/((*(true?P:null))()->len-1);";
+    orders(e, "u64 K=1/((true?move(F):null)[0]()->len-1);", table, READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((false?null:move(F))[0]()->len-1);", table, READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((true?move(F):(false?null:null))[0]()->len-1);",
+           table, READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((false?(true?null:null):move(F))[0]()->len-1);",
+           table, READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((true?move(F):null)[0][0]()->len-1);",
+           "(fn() u8[1]*)[1][1] F={};", READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((true?move(F):null)[0]()->len-1);", span, READ, 0, bad_move, "");
+    orders(e, "u64 K=1/((true?move(F):null)[0]()->len-1);",
+           "(fn() u8[1]*)@ own F={};", READ, 0, "cannot empty a module-level constant", "");
+    orders(e, "u64 K=1/((true?new(fn() u8[1]*,1):null)[0]()->len-1);",
+           table, READ, 0, bad_null, "");
+    orders(e, "u64 K=1/((false?null:new(fn() u8[1]*,1))[0]()->len-1);",
+           table, READ, 0, bad_null, "");
+    orders(e, "u64 K=1/((false?new(fn() u8[1]*,1):(true?null:null))[0]()->len-1);",
+           table, READ, 0, bad_null, "");
+    orders(e, "u64 K=1/((true?new(fn() u8[1],1):null)[0]().len-1);",
+           table, READ, 0, bad_null, "");
+    orders(e, index, table, READ, 0, bad_null, "");
+    orders(e, index, span, READ, 0, bad_null, "");
+    orders(e, callee, table, READ, 0, DIVIDE, "");
+    orders(e, direct, function, READ, 0, DIVIDE, "");
+    orders(e, indirect, pointer, READ, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?null:F[0])()->len-1);", table, READ, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?null:P)()->len-1);", function, READ, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((*(false?null:P))()->len-1);", pointer, READ, 0, DIVIDE, "");
+    orders(e, callee, "(fn() u8[1][K]*)[1] F={};", READ, 0, DIVIDE, "");
+    orders(e, direct, "fn() u8[1][K]* P=null;", READ, 0, DIVIDE, "");
+    orders(e, indirect, "(fn() u8[1][K]*)* P=null;", READ, 0, DIVIDE, "");
+    orders(e, "u64 K=(true?F[0]:null)()->len;", "(fn() u8[1][K]*)[1] F={};",
+           READ, 1, "", "");
+    orders(e, "u64 K=(true?P:null)()->len;", "fn() u8[1][K]* P=null;", READ, 1, "", "");
+    orders(e, "u64 K=(*(true?P:null))()->len;", "(fn() u8[1][K]*)* P=null;", READ, 1, "", "");
+}
+
+// Vary the position of the query, each arm and both declarations
+// of the shared dimension. The result must identify the conditional.
+fn alias_arms(check_env.env mut* e) void {
+    string[5] parts = {
+        "u64 K=1/((false?A:B).len-1);",
+        "u8[1][J] A={};",
+        "u16[1][J] B={};",
+        "u64 J=L;",
+        "u64 L=1;",
+    };
+    u64[5] mut order = {};
+    assert(permute_arms(e, parts[..], order[..], 0) == 120);
+}
+
+fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64 {
+    if (at < parts.len) {
+        u64 mut count = 0;
+        for (u64 mut i = 0; i < parts.len; i++) {
+            bool mut used = false;
+            for (u64 mut j = 0; j < at; j++) {
+                used = used || order[j] == i;
+            }
+            if (!used) {
+                order[at] = i;
+                count += permute_arms(e, parts, order, at + 1);
+            }
+        }
+        return count;
+    }
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    u64 mut line = 0;
+    for (u64 mut i = 0; i < parts.len; i++) {
+        if (order[i] == 0) {
+            line = i + 1;
+        }
+        strbuf.append(&text, parts[order[i]]);
+        strbuf.append(&text, "\n");
+    }
+    string source = strbuf.view(&text);
+    bool ok = check_env.check_decls(e, source);
+    strbuf.str_buf mut expected = strbuf.create();
+    defer del(expected.data);
+    strbuf.append_u64(&expected, line);
+    strbuf.append(&expected, ":16: '?:' takes two operands of the same type");
+    if (ok || check_env.reports(e) != 1
+        || !str.starts_with(check_env.report_text(e, 0), strbuf.view(&expected))) {
+        show(e, source);
+        assert(false);
+    }
+    invalid(e, "K");
+    constant(e, "L", 1);
+    constant(e, "J", 1);
+    finished(e);
+    check_env.reopen(e);
+    return 1;
+}
+
 fn main() i32 {
+    check_env.run(null_calls);
+    check_env.run(alias_arms);
+    check_env.run(pending_elements);
+    check_env.run(pending_references);
+    check_env.run(projected_elements);
+    check_env.run(independent_arms);
     check_env.run(missing_inputs);
     check_env.run(imported_sizes);
     check_env.run(forward_sizes);

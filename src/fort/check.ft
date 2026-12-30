@@ -3490,7 +3490,10 @@ struct answer {
     bool known;
     bool untyped_null;
     bool disagreement;
+    bool failed;
     bool ready;
+    ast.node mut* written;
+    u64 depth;
     u64 count;
     types.node* ty;
 }
@@ -3553,6 +3556,8 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (q->kind == selection.length && kind == types.suffix_kind.s_array) {
                 answer mut bound = read_dimension(ck, decl, written, part, depth, literal);
                 bound.ready = ready && ready_arm(ck, written);
+                bound.written = written;
+                bound.depth = depth;
                 return bound;
             }
             if (kind == types.suffix_kind.s_ptr ? q->kind != selection.pointee
@@ -3633,12 +3638,111 @@ fn ready_arm(checker mut* ck, ast.node* mut n) bool {
     return n->ty != null || n->kind != ast.ast_kind.k_type_fn || !pending_type(ck, n);
 }
 
+// A marker outside a group still marks the same storage. Count
+// backwards in source order. A reference reaches the last position
+// of any array group before it.
+fn part_flags(ast.node* mut written, u64 mut depth) u32 {
+    u32 mut flags = 0;
+    while (written->kind == ast.ast_kind.k_type) {
+        u64 count = ast.ast_len(written);
+        if (depth < count) {
+            return flags | ast.ast_child(written, count - depth - 1)->flags;
+        }
+        depth -= count;
+        if (depth == 0) {
+            flags |= written->flags;
+        }
+        written = written->a;
+    }
+    return flags;
+}
+
+// A sibling dimension may need the count under comparison. Compare
+// the parts that cannot change, without evaluating that dimension.
+fn different_parts(checker mut* ck, ast.node mut* a, u64 mut i,
+                   ast.node mut* b, u64 mut j) bool {
+    while (true) {
+        ast.node* x = written_part(a, i);
+        ast.node* y = written_part(b, j);
+        if (x == y) {
+            return false;
+        }
+        if (x->kind != y->kind || x->op != y->op) {
+            return true;
+        }
+        if (x->kind == ast.ast_kind.k_type_name) {
+            types.node* l = deferred_type(ck, x, false, null).ty;
+            types.node* r = deferred_type(ck, y, false, null).ty;
+            return !check_poisoned(l) && !check_poisoned(r) && !types.type_equal(l, r);
+        }
+        if (x->kind == ast.ast_kind.k_type_fn) {
+            if (ast.ast_len(x) != ast.ast_len(y) || different_parts(ck, x->a, 0, y->a, 0)) {
+                return true;
+            }
+            for (u64 mut k = 0; k < ast.ast_len(x); k++) {
+                if (different_parts(ck, ast_child_mut(x, k), 0, ast_child_mut(y, k), 0)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (x->kind == ast.ast_kind.k_type_string) {
+            return ((part_flags(a, i) ^ part_flags(b, j)) & ast.FLAG_OWN) != 0;
+        }
+        if (x->kind != ast.ast_kind.k_type_suffix) {
+            return false;
+        }
+        if (x->a == null) {
+            if (((part_flags(a, i) ^ part_flags(b, j)) & ast.FLAG_OWN) != 0
+                || ((part_flags(a, i + 1) ^ part_flags(b, j + 1)) & ast.FLAG_MUT) != 0) {
+                return true;
+            }
+        } else {
+            u64 l = extent_count(x);
+            u64 r = extent_count(y);
+            if (l != 0 && r != 0 && l != r) {
+                return true;
+            }
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+fn extent_count(ast.node* part) u64 {
+    if (resolved(part)) {
+        return part->ty == null ? part->aux : 0;
+    }
+    return part->a->kind == ast.ast_kind.k_int ? part->a->ival : 0;
+}
+
+// An index can remove the pending dimension. Print the remaining
+// array type when the base and the selected counts are complete.
+fn array_description(checker mut* ck, ast.node mut* written, u64 depth) types.node* {
+    ast.node mut* part = written_part(written, depth);
+    if (part->kind == ast.ast_kind.k_type_suffix && part->a != null) {
+        u64 count = extent_count(part);
+        types.node* t = array_description(ck, written, depth + 1);
+        return count == 0 || check_poisoned(t) ? null : types.type_array(&ck->types, t, count);
+    }
+    if (part->kind == ast.ast_kind.k_type_prim) {
+        return types.type_prim(&ck->types, cast(part->op, prim.prim_kind));
+    }
+    if (part->kind == ast.ast_kind.k_type_string) {
+        return types.type_string(&ck->types, (part_flags(written, depth) & ast.FLAG_OWN) != 0);
+    }
+    return null;
+}
+
 fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
     if (n->kind == ast.ast_kind.k_ternary) {
         request mut arm = *q;
         arm.compare = !ck->checking_lengths;
         answer left = select_part(ck, n->b, &arm);
         answer right = select_part(ck, n->c, &arm);
+        if (left.failed || right.failed) {
+            return answer{.failed = true};
+        }
         if (left.untyped_null || right.untyped_null) {
             if (left.untyped_null && right.untyped_null) {
                 return left;
@@ -3663,6 +3767,13 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         }
         answer mut combined = left;
         combined.ready = left.ready && right.ready;
+        if (!combined.ready && left.written != null && right.written != null
+            && different_parts(ck, left.written, left.depth, right.written, right.depth)) {
+            types.node* a = array_description(ck, left.written, left.depth);
+            types.node* b = array_description(ck, right.written, right.depth);
+            report_arms(ck, n, a, b);
+            return answer{.failed = true};
+        }
         return combined;
     }
     request mut step = request{.next = q, .compare = q->compare};
@@ -3749,8 +3860,10 @@ fn query_part(checker mut* ck, ast.node mut* n, bool call, u64 depth) types.node
         if (left == null || right == null) {
             types.node* t = left == null ? right : left;
             ast.node* missing = left == null ? n->b : n->c;
-            if (check_poisoned(t) || (null_arm(missing) && ((call && depth == 0)
-                || types.type_assignable(t, types.type_null(&ck->types))))) {
+            // A call query returns the result type. Only a direct
+            // call establishes that the arm itself is a function.
+            if (check_poisoned(t) || (null_arm(missing)
+                && (call ? depth == 0 : types.type_assignable(t, types.type_null(&ck->types))))) {
                 return t;
             }
             return null;
@@ -4754,6 +4867,9 @@ fn check_field(checker mut* ck, ast.node mut* n, expr mut* out, bool arrow) void
     }
     if (n->name == "len" && ck->resolve_depth != 0) {
         answer bound = query_dimension(ck, n->a, arrow);
+        if (bound.failed) {
+            return;
+        }
         if (bound.disagreement) {
             // Report the incompatible arms before this failure invalidates
             // a type that uses the length. Neither arm can give a count.
@@ -7297,6 +7413,18 @@ fn ternary_untyped(checker mut* ck, ast.node* n, expr* a, expr* b, expr mut* out
     }
 }
 
+fn report_arms(checker mut* ck, ast.node* n, types.node* a, types.node* b) void {
+    check_msg_begin(ck);
+    msg_str(ck, "'?:' takes two operands of the same type");
+    if (a != null && b != null) {
+        msg_str(ck, ", not ");
+        check_msg_type(ck, a);
+        msg_str(ck, " and ");
+        check_msg_type(ck, b);
+    }
+    check_msg_end(ck, n->loc);
+}
+
 // Checks `cond ? a : b`. The condition must be bool. An untyped arm adopts the
 // other arm's type. Both arms must then have one type, including mutability.
 //
@@ -7344,13 +7472,7 @@ fn check_ternary(checker mut* ck, ast.node mut* n, expr mut* out) void {
         rt = check_lend(ck, b.ty);
     }
     if (!types.type_equal(lt, rt)) {
-        // mutability levels included
-        check_msg_begin(ck);
-        msg_str(ck, "'?:' takes two operands of the same type, not ");
-        check_msg_type(ck, a.ty);
-        msg_str(ck, " and ");
-        check_msg_type(ck, b.ty);
-        check_msg_end(ck, n->loc);
+        report_arms(ck, n, a.ty, b.ty);
         return;
     }
     out->ty = lt;
