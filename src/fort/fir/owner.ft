@@ -204,24 +204,35 @@ fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 loca
 }
 
 fn is_exposed(walk* w, u64 i) bool {
-    return i >= w->layout->fixed || (w->state[i].access & slots.ADDRESSED) != 0;
+    // The layout reserves space for possible pointees. Only an input or an
+    // allocation gives those slots storage.
+    return i >= w->layout->fixed ? w->state[i].flags != 0
+        : (w->state[i].access & slots.ADDRESSED) != 0;
+}
+
+// Compare each field type once. An array repeats the same element type.
+fn has_member(types.node* t, types.node* slot, bool write) bool {
+    if (t->kind == types.type_kind.k_array) {
+        return t->len != 0 && has_member(t->elem, slot, write);
+    }
+    if (t->kind == types.type_kind.k_struct) {
+        if (types.type_pointer_count(t) == 0) {
+            return false;
+        }
+        u32 n = fir.struct_field_count(t);
+        for (u32 mut i = 0; i < n; i++) {
+            if (has_member(fir.struct_field_type(t, i), slot, write)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return write ? types.type_equal(t, slot) : types.type_assignable(t, slot);
 }
 
 // A read-only path can drop reference qualifiers. A write must keep the slot type.
 fn has_alias(walk* w, types.node* t, u64 i, bool write) bool {
-    slots.layout* l = w->layout;
-    if (!is_exposed(w, i)) {
-        return false;
-    }
-    types.node* slot = l->items[i].ty;
-    u64 n = slots.width(l, t);
-    for (u64 mut k = 0; k < n; k++) {
-        types.node* part = slots.member(l, t, k);
-        if (write ? types.type_equal(part, slot) : types.type_assignable(part, slot)) {
-            return true;
-        }
-    }
-    return false;
+    return is_exposed(w, i) && has_member(t, w->layout->items[i].ty, write);
 }
 
 fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting) void {
@@ -421,6 +432,9 @@ fn expose(walk* w, types.node* t, slots.fact v) void {
     u64 n = unknown ? w->state.len : slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
         u64 i = unknown ? k : slots.position(w->layout, d, k);
+        if ((w->state[i].access & access) != 0) {
+            continue;
+        }
         if (unknown && !(typed ? has_alias(w, t->elem, i, t->is_mut) : is_exposed(w, i))) {
             continue;
         }
@@ -660,21 +674,18 @@ fn transfer(walk mut* w, u32 b, slots.fact@ input) void {
 }
 
 fn initialize(slots.layout* l, slots.fact mut@ entry) void {
-    // A field of an input object carries its own entry value. Releasing it
-    // preserves the containing object and the addresses of its sibling fields.
-    for (u64 mut i = l->fixed; i < l->len; i++) {
-        entry[i] = slots.input(slots.target{.object = l->locals.len + i + 1});
-    }
     for (u64 mut i = 0; i < l->fixed; i++) {
         slots.slot info = l->items[i];
         if (fir.local_at(l->places.f, info.local)->kind == fir.local_kind.lk_param) {
             entry[i] = slots.input(info.pointee);
             // A write through .ptr can also update only part of the span.
             entry[i].to.weak = info.ty->kind == types.type_kind.k_span;
-            // An input pointee can also be reachable through a global.
+            // Each field of an input has a distinct entry value. Its slot
+            // can also be reachable through a global.
             for (u64 mut k = 0; k < info.pointee.count; k++) {
-                entry[info.pointee.first + k].access = info.ty->is_mut
-                    ? slots.WRITABLE : slots.SHARED;
+                u64 at = info.pointee.first + k;
+                entry[at] = slots.input(slots.target{.object = l->locals.len + at + 1});
+                entry[at].access = info.ty->is_mut ? slots.WRITABLE : slots.SHARED;
             }
         } else {
             entry[i] = slots.zero();

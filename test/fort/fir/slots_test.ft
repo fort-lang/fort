@@ -448,6 +448,52 @@ fn regrow_operand() void {
     panic("missing regrow");
 }
 
+// A copied pointer does not create a second object in its reserved range.
+// Verify the active slots before and after a fresh allocation.
+fn active_storage() void {
+    string[7] source = {
+        "struct cell { i32* view; i32 mut* own[3] items; }",
+        "fn probe(cell mut* a) void {",
+        "    cell mut* b = a;",
+        "    cell mut* own c = new(cell);",
+        "    c->view = b->view;",
+        "    del(c);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.target input = l->items[l->locals[1].first].pointee;
+    slots.target copy = l->items[l->locals[2].first].pointee;
+    slots.target fresh = l->items[l->locals[3].first].pointee;
+    assert(input.count == 2 && copy.count == 2 && fresh.count == 2);
+    types.node* cell = fir.local_at(f, 1)->ty->elem;
+    for (u64 mut i = 0; i < input.count; i++) {
+        assert(owner.has_alias(&w, cell, input.first + i, true));
+        assert(!owner.has_alias(&w, cell, copy.first + i, true));
+        assert(!owner.has_alias(&w, cell, fresh.first + i, true));
+    }
+    types.node* view = l->items[input.first].ty;
+    types.node* child = l->items[input.first + 1].ty;
+    assert(owner.has_member(cell, view, true));
+    assert(owner.has_member(cell, child, true));
+    assert(!owner.has_member(view, child, true));
+    assert(owner.has_member(view, child, false));
+    assert(!owner.has_member(cell, fir.local_at(f, 1)->ty, true));
+    owner.replace(&w, fresh, slots.zero());
+    for (u64 mut i = 0; i < fresh.count; i++) {
+        assert(owner.has_alias(&w, cell, fresh.first + i, true));
+        assert(!owner.is_exposed(&w, copy.first + i));
+    }
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -461,6 +507,7 @@ fn main() i32 {
     positions();
     span_layout();
     regrow_operand();
+    active_storage();
     println("layout ok");
     return 0;
 }
