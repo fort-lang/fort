@@ -36,7 +36,7 @@ struct removal {
     bool overwrite; // that check was `check(overwrite: p)`
     fir.place place;
     bool guarded;
-    fir.bound_proof proof;
+    fir.guard_proof proof;
 }
 
 // The mask that replaced a shift check: `_value = and(n, const i64 W - 1)`, the last statement of
@@ -63,7 +63,7 @@ struct mask_table {
 /// Rewrites `f` for the build mode. `verdicts` supplies overwrite facts for the unchanged `f`.
 /// Every mode removes each `check(overwrite: p)` that `verdicts` proves, and each other one stays.
 /// `release` removes the checks of the kinds `overflow` and `shift`.
-/// Both modes remove bounds and span checks with a proof. All failures stay.
+/// Both modes remove bounds, span and null checks with a proof. All failures stay.
 /// The pass then removes
 /// each pure assignment to a temporary that nothing uses, folds the store after a removed
 /// overwrite check, merges the continuation of each removed check into the block of the check,
@@ -118,6 +118,17 @@ fn remove_checks(fir.func mut* f, bool release, prover.proof* verdicts,
             || (t.kind == fir.term_kind.tk_check && fir.term_removable(t.check, release));
         if (remove) {
             u64 at = cast(b, u64);
+            if (fir.proved_guard(&t) && t.check == fir.check_kind.chk_null) {
+                // Bind the proof to the original comparison before pruning its flag.
+                fir.place mut p = fir.place{};
+                if (!fir.null_test(f, b, &p) || !fir.is_same_place(f, p, t.place)) {
+                    b += 1;
+                    continue;
+                }
+                u32 flag = t.cond.place.local;
+                done[at].proof = fir.guard_proof{p, 0, 0, flag, flag};
+                done[at].guarded = true;
+            }
             done[at].removed = true;
             if (fir.proved_guard(&t) && t.check == fir.check_kind.chk_bounds) {
                 done[at].guarded = fir.header_test(f, b, &done[at].proof);
@@ -642,7 +653,7 @@ fn absorb(fir.func mut* f, u32 k, u32 c) void {
     fir.block mut* from = fir.block_mut(f, c);
     // A continuation with a lower number can already contain merged checks.
     for (u64 mut j = 0; j < from->proofs.len; j += 1) {
-        fir.bound_proof mut proof = from->proofs.items[j];
+        fir.guard_proof mut proof = from->proofs.items[j];
         proof.position += cast(into->statements.len, u32);
         fir.push_proof(&into->proofs, proof);
     }

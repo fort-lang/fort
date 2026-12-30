@@ -865,7 +865,7 @@ came here.
     to aliases as well. See `stale_alias` in `test/fort/fir_verify_null_test.ft`.
   - The comparison reads its operands before the flag and reporting cast write
     their results. An escaped destination ends the new loose fact. Keep both
-    destinations in `fir.bound_proof` across a merge. See `escaped_tests` in
+    destinations in `fir.guard_proof` across a merge. See `escaped_tests` in
     `test/fort/fir_verify_null_test.ft`.
   - V17 indexes a fact by place and index local. Retain its number when the table
     grows. Keep one list per local for the base, projection indices and bounds
@@ -3021,7 +3021,7 @@ fn main() i32 {
 
 ### 9.4 The rows of `std/rt.ft`
 
-The module has 1160 lines. `grep -n 'libc\.[a-z_]*(' std/rt.ft`, less the comment lines, gives 16
+`grep -n 'libc\.[a-z_]*(' std/rt.ft`, less the comment lines, gives 16
 call lines of 12 functions of `std.libc`. 9 of them are `extern` functions of the C library. The
 other 3 are fort functions of `std.libc` that call C: `snprintf_float`, `errno` and `set_errno`.
 Each of the 12 has one row, but `errno` and `set_errno` share one row: 11 rows. Two more rows give

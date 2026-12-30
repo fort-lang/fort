@@ -1299,7 +1299,8 @@ fn proof_growth(lower_env.env mut* e) void {
     for (u32 mut i = 0; i < count; i += 1) {
         u32 n = fir.local_add(f, fir.local_at(f, 2)->ty, fir.local_kind.lk_temp, null, use.loc);
         fir.block_insert(f, 0, i, fir.stmt_assign(fir.place_local(n), value, use.loc, 0));
-        fir.bound_proof proof = fir.bound_proof{fir.place_local(1), n, i + 1, 3, 4};
+        fir.guard_proof proof =
+            fir.guard_proof{fir.place_local(1), cast(n, u64) + 1, i + 1, 3, 4};
         fir.push_proof(&fir.block_mut(f, 0)->proofs, proof);
     }
     fir_verify.violation mut v = fir_verify.violation{};
@@ -1351,6 +1352,43 @@ fn proved_index(lower_env.env mut* e, bool release) void {
     assert(v.block == 0 && v.position == 1);
 }
 
+// Only the checked place can supply the proof. A later write ends it in the merged block.
+fn proved_pointer(lower_env.env mut* e, bool release) void {
+    string[6] text = {
+        TWO_PTR, "let _3: bool;", "bb0: { _1 = addr mut(global main.total);",
+        "_3 = eq(copy _1, const null i32 mut*); check(copy _3, null, const false) -> bb1; }",
+        "bb1: { _0 = copy (*_1); return; }", "}",
+    };
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text[..]);
+    defer fir.module_drop_made(move(m));
+    fir.func mut* f = &m->funcs.items[0];
+    fir_verify.violation mut v = fir_verify.violation{};
+    e->rt.null_exempt = false;
+    assert(!fir_verify.find_violation(f, &e->rt, &v));
+    fir.block_mut(f, 0)->term.proved_safe = true;
+    fir.block_mut(f, 0)->term.place = fir.place_local(2);
+    pass_env.build_proved(f, release);
+    assert(fir.block_count(f) == 2);
+    fir.block_mut(f, 0)->term.place = fir.place_local(1);
+    pass_env.build_proved(f, release);
+    assert(fir.block_count(f) == 1 && fir.block_statement_count(f, 0) == 2);
+    assert(!fir_verify.find_violation(f, &e->rt, &v));
+    fir.func mut* own copy = fir.func_make();
+    *copy = fir.func_copy(f);
+    defer fir.func_drop_made(move(copy));
+    assert(!fir_verify.find_violation(copy, &e->rt, &v));
+    fir.operand zero = fir.operand_const(fir.const_zero(fir.local_at(f, 1)->ty));
+    fir.rvalue rv = fir.rvalue_use(copy, zero);
+    fir.statement use = *fir.block_statement(f, 0, 1);
+    fir.block_insert(copy, 0, 1, fir.stmt_assign(fir.place_local(1), rv, use.loc, 0));
+    assert(fir_verify.find_violation(copy, &e->rt, &v));
+    assert(v.rule == fir_verify.RULE_V17 && v.what == fir_verify.V17_DEREF);
+    assert(v.block == 0 && v.position == 2);
+    fir.block_mut(f, 0)->proofs.len = 0;
+    assert(fir_verify.find_violation(f, &e->rt, &v));
+    assert(v.rule == fir_verify.RULE_V17 && v.what == fir_verify.V17_DEREF);
+}
+
 fn main() i32 {
     lower_env.env mut* own e = lower_env.make();
     a_deref_needs_its_null_check(e);
@@ -1364,6 +1402,8 @@ fn main() i32 {
     range_checks(e);
     proved_index(e, false);
     proved_index(e, true);
+    proved_pointer(e, false);
+    proved_pointer(e, true);
     println("deref ok");
     a_call_of_a_value_needs_its_null_check(e);
     a_callee_behind_a_pointer_needs_both_checks(e);

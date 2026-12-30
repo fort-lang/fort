@@ -2025,20 +2025,18 @@ fn collect_null_facts(walk mut* w, null_facts mut* facts) bool {
     return true;
 }
 
-// Record the checked pair. The header can have nested projections, each of which
-// retains its own index dependencies.
-fn record_header(null_facts mut* facts, fir.bound_proof proof) u64 {
-    u64 index = cast(proof.index, u64) + 1;
-    u64 k = null_fact_of(facts, proof.header, index);
+// Both kinds of guard can test nested places. Keep their index dependencies.
+fn record_guard(null_facts mut* facts, fir.guard_proof proof) u64 {
+    u64 k = null_fact_of(facts, proof.tested, proof.index);
     if (k == facts->len) {
-        null_fact_push(facts, proof.header, index);
+        null_fact_push(facts, proof.tested, proof.index);
     }
     return k;
 }
 
 // The flag and reporting cast write after the comparison reads its operands.
-// Either write to an escaped local can change a loose header or index.
-fn keeps_header(null_facts* facts, u64 k, fir.bound_proof proof) bool {
+// Either write to an escaped local can change a loose place or index.
+fn keeps_header(null_facts* facts, u64 k, fir.guard_proof proof) bool {
     return !facts->items[k].loose
         || (!fir_flow.bits_get(facts->taken, proof.flag)
             && !fir_flow.bits_get(facts->taken, proof.report));
@@ -2051,9 +2049,9 @@ fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) vo
     for (u32 mut b = 0; b < fir.block_count(f); b += 1) {
         fir.block* bl = fir.block_at(f, b);
         for (u64 mut i = 0; i < bl->proofs.len; i += 1) {
-            record_header(facts, bl->proofs.items[i]);
+            record_guard(facts, bl->proofs.items[i]);
         }
-        fir.bound_proof mut proof = fir.bound_proof{};
+        fir.guard_proof mut proof = fir.guard_proof{};
         if (!fir.header_test(f, b, &proof)) {
             continue;
         }
@@ -2070,7 +2068,7 @@ fn collect_headers(null_facts mut* facts, fir.pred_table* pt, u64 mut@ entry) vo
             }
             target = yes.target;
         }
-        u64 k = record_header(facts, proof);
+        u64 k = record_guard(facts, proof);
         if (keeps_header(facts, k, proof)) {
             entry[cast(target, u64)] = k + 1;
         }
@@ -2334,8 +2332,8 @@ fn null_block(null_walk mut* nw, u32 b) void {
     while (true) {
         while (nw->facts->entry.len != 0 && j < bl->proofs.len
                && bl->proofs.items[j].position == i) {
-            fir.bound_proof proof = bl->proofs.items[j];
-            u64 k = null_fact_of(nw->facts, proof.header, cast(proof.index, u64) + 1);
+            fir.guard_proof proof = bl->proofs.items[j];
+            u64 k = null_fact_of(nw->facts, proof.tested, proof.index);
             if (keeps_header(nw->facts, k, proof)) {
                 fir_flow.bits_set(nw->at, cast(k, u32));
             }
