@@ -11,6 +11,7 @@ import std.strbuf;
 
 u64 INDICES = 64;
 u64 LENGTHS = 16;
+u32 LOWER_DIVISOR = 4;
 
 // A value can equal the current contents of a local plus a constant. For a span or
 // string local the contents here mean its length. A write invalidates the equality.
@@ -30,6 +31,7 @@ struct comparison {
 struct test {
     comparison first;
     comparison second;
+    bool conjunction;
     bool inverted;
     value original;
     u64 pointer;
@@ -137,6 +139,7 @@ struct state {
     bool reachable;
     bool reportable;
     bool sampling;
+    bool split_divisor;
     pointers selected;
     sample[INDICES + LENGTHS + 1] choices;
 }
@@ -769,6 +772,19 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
                 *guard = predicate(s, a);
                 return x;
             }
+            // A signed division tests (divisor == -1) & (dividend == MIN).
+            // Only the path proof can choose one equality to exclude.
+            if (s->sampling) {
+                test left = predicate(s, a);
+                test right = predicate(s, b);
+                if (!left.inverted && !right.inverted
+                    && left.first.op == fir.rvalue_kind.rv_eq
+                    && right.first.op == fir.rvalue_kind.rv_eq
+                    && left.second.op == fir.rvalue_kind.rv_use
+                    && right.second.op == fir.rvalue_kind.rv_use) {
+                    *guard = test{.first = left.first, .second = right.first, .conjunction = true};
+                }
+            }
         } else if (iv.is_point(x.span) && iv.is_point(y.span)) {
             return converted(point(x.span.lo.low & y.span.lo.low), target);
         }
@@ -1267,7 +1283,16 @@ fn choose(state mut* s, comparison c, bool yes) bool {
     return true;
 }
 
-fn accepts(state mut* s, fir.operand cond, bool yes) bool {
+// A strict order disproves equality. Keep a whole side of the interval
+// when the excluded value lies inside it, as -1 can for a divisor.
+fn unequal(state mut* s, comparison c, bool below) bool {
+    fir.rvalue_kind gt = fir.rvalue_kind.rv_gt;
+    fir.rvalue_kind lt = fir.rvalue_kind.rv_lt;
+    return choose(s, comparison{below ? lt : gt, c.left, c.right}, true)
+        || choose(s, comparison{below ? gt : lt, c.left, c.right}, true);
+}
+
+fn accepts(state mut* s, fir.operand cond, bool yes, u32 pass) bool {
     value flag = operand(s, cond);
     if (iv.is_point(flag.span)) {
         return (flag.span.lo.low != 0) == yes;
@@ -1281,6 +1306,26 @@ fn accepts(state mut* s, fir.operand cond, bool yes) bool {
         value original = guard.original.base == 0 ? flag : guard.original;
         return choose(s, comparison{fir.rvalue_kind.rv_eq, original, point(truth ? 1 : 0)}, true);
     }
+    if (guard.conjunction) {
+        if (truth) {
+            return false;
+        }
+        // For x / x the two equalities compare one value with distinct constants.
+        if (iv.is_equal(difference(s, guard.first.left, guard.second.left), iv.range{})
+            && iv.nonzero(difference(s, guard.first.right, guard.second.right))) {
+            return true;
+        }
+        // A failed choice changes no domain. Prefer a dividend above MIN first.
+        if (pass == 1) {
+            return unequal(s, guard.second, false) || unequal(s, guard.first, false);
+        }
+        // Keep the divisor ranges on either side of -1 on separate paths.
+        comparison d = guard.first;
+        if (iv.less(d.left.span.lo, d.right.span.lo) && iv.less(d.right.span.hi, d.left.span.hi)) {
+            s->split_divisor = true;
+        }
+        return unequal(s, d, pass == LOWER_DIVISOR) || unequal(s, guard.second, false);
+    }
     if (guard.second.op != fir.rvalue_kind.rv_use) {
         // To pass a span check both comparisons must be false on the same path.
         if (truth || !choose(s, guard.second, false)) {
@@ -1290,8 +1335,8 @@ fn accepts(state mut* s, fir.operand cond, bool yes) bool {
     return choose(s, guard.first, truth);
 }
 
-fn select_flag(state mut* s, fir.operand cond, bool yes) bool {
-    if (!accepts(s, cond, yes)) {
+fn select_flag(state mut* s, fir.operand cond, bool yes, u32 pass) bool {
+    if (!accepts(s, cond, yes, pass)) {
         return false;
     }
     u64 slot = s->locals[cast(source(s, cond), u64)].slot;
@@ -1301,12 +1346,12 @@ fn select_flag(state mut* s, fir.operand cond, bool yes) bool {
     return true;
 }
 
-fn feasible(state mut* s, fir.terminator* t, u32 edge, bool last) bool {
+fn feasible(state mut* s, fir.terminator* t, u32 edge, u32 pass) bool {
     if (t->kind == fir.term_kind.tk_check) {
         if (t->check == fir.check_kind.chk_overflow || t->check == fir.check_kind.chk_shift) {
             return true;
         }
-        return select_flag(s, t->cond, t->check == fir.check_kind.chk_user);
+        return select_flag(s, t->cond, t->check == fir.check_kind.chk_user, pass);
     }
     if (t->kind != fir.term_kind.tk_switch) {
         return true;
@@ -1314,7 +1359,7 @@ fn feasible(state mut* s, fir.terminator* t, u32 edge, bool last) bool {
     bool arm = edge < t->arms_len;
     if (t->arms_len == 1 && kind_of(fir.operand_type(s->f, t->cond)) == prim.prim_kind.prim_bool) {
         bool yes = arm == (fir.term_arm(s->f, t, 0).value.mag != 0);
-        return select_flag(s, t->cond, yes);
+        return select_flag(s, t->cond, yes, pass);
     }
     value x = supported(s, operand(s, t->cond));
     if (iv.is_empty(x.span)) {
@@ -1331,7 +1376,7 @@ fn feasible(state mut* s, fir.terminator* t, u32 edge, bool last) bool {
     for (u32 mut i = 0; !arm && i < t->arms_len; i++) {
         iv.number label = iv.constant(fir.term_arm(s->f, t, i).value);
         if (!iv.less(label, allowed.lo) && !iv.less(allowed.hi, label)) {
-            if (last) {
+            if (pass != 1) {
                 allowed.lo = iv.add(label, iv.unsigned(1));
             } else {
                 allowed.hi = iv.sub(label, iv.unsigned(1));
@@ -1445,7 +1490,7 @@ fn witness(state mut* s, sample mut@ paths, u32 pass) bool {
                 s->choices[i] = sample{domain, binding_of(s, id, x)};
             }
             s->selected = prior;
-            if (feasible(s, t, k, pass != 1) || strict_exit(s, b, t, k)) {
+            if (feasible(s, t, k, pass) || strict_exit(s, b, t, k)) {
                 if (pass == 2 && dest->witness == pass && new_arm(s, to, paths)) {
                     displaced = true;
                     continue;
@@ -1790,6 +1835,9 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
     if (witness(&s, paths, 2)) {
         // The last predecessor can reach another check on the original arm.
         witness(&s, paths, 3);
+    }
+    if (s.split_divisor) {
+        witness(&s, paths, LOWER_DIVISOR);
     }
     s.sampling = false;
     u64 mut errors = 0;
