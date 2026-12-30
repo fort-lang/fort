@@ -1,0 +1,233 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| values ok
+//| paths ok
+//| writes ok
+//| calls ok
+/// Inspect each null check before and after the build-mode pass.
+import fort.fir;
+import fort.fir.nullability;
+import fort.fir_lower;
+import fort.fir_verify;
+import lower_env;
+import pass_env;
+import std.strbuf;
+
+// Use D for a dereference and C for a call. Lower case keeps the check.
+fn guards(fir.func* f, strbuf.str_buf mut* text) void {
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.terminator* t = &fir.block_at(f, b)->term;
+        if (t->kind != fir.term_kind.tk_check || t->check != fir.check_kind.chk_null) {
+            assert(!t->proved_safe);
+            continue;
+        }
+        bool call = fir.operand_at(f, t->args_first).value.value.mag != 0;
+        if (call) {
+            strbuf.push(text, t->proved_safe ? 'C' : 'c');
+        } else {
+            strbuf.push(text, t->proved_safe ? 'D' : 'd');
+        }
+    }
+}
+
+fn run(lower_env.env mut* e, string want, u64 errors, pass_env.mode m) void {
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    fir_lower.report mut why = fir_lower.report{};
+    string name = e->in_str ? "from_cstr" : "probe";
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, name), f, &why));
+    fir_verify.verify(f, null);
+    // A second run must clear a stale proof, even in an unreachable block.
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.terminator mut* t = &fir.block_mut(f, b)->term;
+        if (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_null) {
+            t->proved_safe = true;
+        }
+    }
+    u64 got = nullability.prove(f, null, null);
+    compare(e, f, want, got, errors);
+    assert(nullability.prove(f, null, null) == errors);
+    pass_env.build(e, f, m);
+    after(f, want);
+}
+
+fn compare(lower_env.env mut* e, fir.func* f, string want, u64 got, u64 errors) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    guards(f, &text);
+    if (got != errors || strbuf.view(&text) != want) {
+        eprintln("got ", strbuf.view(&text), "/", got, " want ", want, "/", errors);
+        eprintln(lower_env.lower_checked(e, "probe"));
+    }
+    assert(got == errors && strbuf.view(&text) == want);
+}
+
+fn after(fir.func* f, string want) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    guards(f, &text);
+    remaining(want, strbuf.view(&text));
+}
+
+fn remaining(string want, string mut left) void {
+    for (char ch : want) {
+        if (ch == 'c' || ch == 'd') {
+            assert(left.len > 0 && left[0] == ch);
+            left = left[1..];
+        }
+    }
+    assert(left.len == 0);
+}
+
+fn checks(lower_env.env mut* e, string want, u64 errors) void {
+    run(e, want, errors, pass_env.CHECKED);
+    run(e, want, errors, pass_env.RELEASE);
+}
+
+fn check(lower_env.env mut* e, string body, string want, u64 errors) void {
+    string[9] lines = {
+        "struct box { i32* p; fn () i32 cb; }",
+        "struct link { box mut* b; }",
+        "fn target() i32 { return 3; }",
+        "fn none() i32* { return null; }",
+        "fn clear(i32* mut* q) void { *q = null; }",
+        "fn forget(i32* p) void {}",
+        "fn consume(i32 mut* own p, i32 x) i32 { del(p); return x; }",
+        "i32* mut GLOBAL = null; fn reset() void { GLOBAL = null; }",
+        body,
+    };
+    lower_env.check_lines(e, lines[..], true);
+    checks(e, want, errors);
+}
+
+fn values(lower_env.env mut* e) void {
+    check(e, "fn probe() i32 { i32* p = null; return *p; }", "d", 1);
+    check(e, "fn probe() void { i32 mut* p = null; *p = 3; }", "d", 1);
+    check(e, "fn probe() i32* { box* p = null; return p->p; }", "d", 1);
+    check(e, "fn probe() i32** { box* p = null; return &p->p; }", "d", 1);
+    check(e, "fn probe() i32 { i32* p = null; i32* q = p; return *q; }", "d", 1);
+    check(e, "fn probe() i32 { i32 mut* p = null; return *cast(p, i32*); }", "d", 1);
+    check(e, "fn probe(i32 x) i32 { i32* p = &x; i32* q = p; return *q; }", "D", 0);
+    check(e, "fn probe() i32 { i32 mut* own p = new(i32); defer del(p); return *p; }", "D", 0);
+    check(e, "fn probe() void { i32 mut* own p = null; del(p); del(p); }", "", 0);
+    check(e, "fn probe(i32* p) i32 { return *p + *p + *p; }", "dDD", 0);
+    check(e, "fn probe(i32* p, i32* q) i32 { return *p + *q; }", "dd", 0);
+    check(e, "fn probe(i32* p, i32* q) i32 { return p == q ? *p : 0; }", "d", 0);
+    check(e, "fn probe(i32** p) i32 { return **p + **p; }", "ddDD", 0);
+    check(e, "fn probe() i32 { box t = box{}; return *t.p; }", "d", 1);
+    check(e, "fn probe() i32 { box t = box{null, target}; return t.cb(); }", "C", 0);
+    check(e, "fn probe(i32 x) i32 { box b = box{&x, null}; return *b.p; }", "D", 0);
+    string[1] raw = {"fn from_cstr(char* p) string { return cast(p[0..0], string); }"};
+    lower_env.check_str_lines(e, raw[..]);
+    checks(e, "d", 0);
+    string[1] bad = {"fn from_cstr() string { char* p = null; return cast(p[0..0], string); }"};
+    lower_env.check_str_lines(e, bad[..]);
+    checks(e, "d", 1);
+}
+
+fn paths(lower_env.env mut* e) void {
+    check(e, "fn probe(i32* p) i32 { if (null == p) { return 0; } return *p; }", "D", 0);
+    check(e, "fn probe() i32 { i32* p = null; return *p + *p; }", "dd", 1);
+    check(e, "fn probe() i32 { i32* p = null; switch (2) { case 1: return *p; } return 0; }",
+          "d", 0);
+    check(e, "fn probe(i32* p) i32 { if (p != null) { return 0; } return *p; }", "d", 1);
+    check(e, "fn probe(i32* p) i32 { if (!(null == p)) { return *p; } return 0; }", "D", 0);
+    check(e, "fn probe(i32* p) i32 { assert(p != null); return *p; }", "D", 0);
+    check(e, "fn probe(i32* p) i32 { assert(p == null); return *p; }", "d", 1);
+    check(e, "fn probe(i32* p) i32 { i32 x = *p; if (p == null) { return *p; } return x; }",
+          "dd", 0);
+    check(e, "fn probe() i32 { i32* p = null; if (false) { return *p; } return 0; }", "d", 0);
+    check(e, "fn probe(i32* p) i32 { if (p == null && p != null) { return *p; } return 1; }",
+          "d", 0);
+    check(e, "fn probe(i32* p) i32 { if (p != null) { return *p; } return *p; }", "Dd", 1);
+    check(e, "fn probe(bool b, i32 x) i32 { i32* p = b ? &x : null; return *p; }", "d", 0);
+    check(e, "fn probe(bool b, i32 x) i32 { i32* p = b ? &x : &x; return *p; }", "D", 0);
+    check(e, "fn probe(bool b) i32 { i32* mut p = null; if (b) { p = null; } return *p; }",
+          "d", 1);
+    check(e, "fn probe(i32 x) void { i32* mut p = &x; while (true) { i32 y = *p; p = null; } }",
+          "d", 0);
+    check(e, "fn probe(i32* mut p) void { while (p != null) { i32 y = *p; p = none(); } }",
+          "D", 0);
+}
+
+fn writes(lower_env.env mut* e) void {
+    check(e, "fn probe(i32* mut p) i32 { i32 x = *p; p = null; return *p; }", "dd", 1);
+    check(e, "fn probe(i32* mut p) i32 { i32 x = *p; p = none(); return *p; }", "dd", 0);
+    check(e, "fn probe(i32* mut p) i32 { i32 x = *p; clear(&p); return *p; }", "dd", 0);
+    check(e, "fn probe(i32* mut p) i32 { i32 x = *p; i32* mut* q = &p; *q = null; return *p; }",
+          "dDd", 0);
+    check(e, "fn probe(i32* mut p) i32 { assert(p != null); i32* q = p; clear(&p); return *q; }",
+          "D", 0);
+    check(e, "fn probe(i32* p) i32 { i32 x = *p; forget(p); return *p; }", "dD", 0);
+    check(e, "fn probe() i32 { i32 x = *GLOBAL; forget(GLOBAL); return *GLOBAL; }", "dd", 0);
+    check(e, "fn probe(i32* mut p) i32 { bool b = p != null; clear(&p); return b ? *p : 0; }",
+          "d", 0);
+    check(e, "fn probe(box mut b) i32 { i32 x = *b.p; b.cb = null; return *b.p; }", "dD", 0);
+    check(e, "fn probe(box mut b) i32 { i32 x = *b.p; b = box{}; return *b.p; }", "dd", 1);
+    check(e, "fn probe(box mut b, box c) i32 { i32 x = *b.p; b = c; return *b.p; }", "dd", 0);
+    check(e, "fn probe(box mut* b) i32 { b->p = null; return *b->p; }", "dDd", 1);
+    check(e, "fn probe(i32 mut* own mut* q) i32 { del(*q); return **q; }", "dDd", 1);
+    check(e, "fn probe(i32 mut* own mut* q) i32 { return consume(move(*q), **q); }",
+          "dDd", 1);
+    check(e, "fn probe(link* q) i32 { q->b->p = null; return *q->b->p; }", "ddDdd", 0);
+    check(e, "fn probe(i32* mut* q) i32 { i32 x = **q; *q = none(); return **q; }",
+          "ddDDd", 0);
+}
+
+fn calls(lower_env.env mut* e) void {
+    check(e, "fn probe() i32 { fn () i32 f = null; return f(); }", "c", 1);
+    check(e, "fn probe() i32 { fn () i32 f = target; return f(); }", "C", 0);
+    check(e, "fn probe(fn () i32 f) i32 { return f() + f(); }", "cC", 0);
+    check(e, "fn probe(fn () i32 f) i32 { return f != null ? f() : 0; }", "C", 0);
+    check(e, "fn probe(fn () i32 f) i32 { return f == null ? f() : 0; }", "c", 1);
+    check(e, "fn probe(box* b) i32 { return b->cb() + b->cb(); }", "dcDc", 0);
+    check(e, "fn probe(box mut b) i32 { b.cb = null; return b.cb(); }", "c", 1);
+    check(e, "fn probe(fn () i32 f, bool b) i32 { fn () i32 g = b ? f : target; return g(); }",
+          "c", 0);
+    check(e, "fn probe(fn (i32* mut*) void f, i32 x) i32 { i32* mut p = &x; f(&p); return *p; }",
+          "cd", 0);
+}
+
+// An escaped flag can change the pointer that its comparison read.
+// The next check of (*_1) must stay. V17 needs that check for the return.
+fn escaped_flag(lower_env.env mut* e, pass_env.mode m) void {
+    string[1] prelude = {"fn probe(i32** p) i32 { return **p; }"};
+    string[11] text = {
+        "fn main.probe(_1 (p): i32**) -> i32 {",
+        "let _2: bool; let _3: bool; let _4 (saved): bool mut*; let _5: bool;",
+        "bb0: { live(_4); _4 = addr mut(_3); _2 = eq(copy _1, const null i32**);",
+        "check(copy _2, null, const false) -> bb1; }",
+        "bb1: { _3 = eq(copy (*_1), const null i32*);",
+        "check(copy _3, null, const false) -> bb2; }",
+        "bb2: { _5 = eq(copy (*_1), const null i32*);",
+        "check(copy _5, null, const false) -> bb3; }",
+        "bb3: { _0 = copy (*(*_1));",
+        "return; }",
+        "}",
+    };
+    fir.module mut* own unit = pass_env.parse_made(e, prelude[..], text[..]);
+    defer fir.module_drop_made(move(unit));
+    e->rt.null_exempt = false;
+    fir.func mut* f = &unit->funcs.items[0];
+    fir_verify.verify(f, null);
+    assert(nullability.prove(f, null, null) == 0);
+    pass_env.build(e, f, m);
+    after(f, "ddd");
+}
+
+fn main() i32 {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    values(e);
+    println("values ok");
+    paths(e);
+    println("paths ok");
+    writes(e);
+    escaped_flag(e, pass_env.CHECKED);
+    escaped_flag(e, pass_env.RELEASE);
+    println("writes ok");
+    calls(e);
+    println("calls ok");
+    return 0;
+}

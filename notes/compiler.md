@@ -843,6 +843,11 @@ came here.
     another pointer can give a false `use after move` event. Require a null
     constant as the second operand. See `checked_other_pointer` in
     `test/fort/fir/shadow_test.ft`. V17 runs after each rewriting pass.
+  - Match the proved place to the comparison before pruning its flag. Keep
+    `fir.guard_proof` at the original check after merging the continuation.
+    Index zero identifies a null proof. A bounds proof stores one plus the
+    index local. A later write ends either fact. See `proved_pointer` and
+    `proved_index` in `test/fort/fir_verify_null_test.ft`.
   - The translator can follow a local pointer copy across a null check when it proves a move
     source disjoint from an argument slot (`fir_llvm.distinct_indirect_source`). V11 gives the
     continuation one predecessor. Use `cont_of` to find it and count the test against
@@ -1636,6 +1641,12 @@ came here.
   in the candidate's predecessor table. A dynamic null test keeps both paths.
   A missing body, an unresolved call or a failed check stops this run before output
   (`test/fort/fir_analysis_test.ft`).
+  The candidate runs `fir.nullability.prove` on verified bodies (D10.5). Intersect
+  the sets of known zero and nonzero values on reachable edges. Wait for the
+  fixed point before reporting a null use or marking a check safe. A successful
+  guard proves its unchanged operand non-null. Use the V17 escape and index
+  dependencies to discard facts after a call, an alias write or an index change.
+  A saved private copy keeps its own fact. See `test/fort/fir/nullability_test.ft`.
   The candidate also runs `fir.bounds.prove` on each verified body before `runtime_holds`.
   Use the unsigned guard condition. Its signed diagnostic operands can change the order
   of two indices. A switch or a retained check can narrow the interval on its edge.
