@@ -283,7 +283,7 @@ fn resolve(walk* w, fir.place p) slots.target {
                 t = part;
                 continue;
             }
-            d = w->state[d.first].to;
+            d = w->state[slots.physical(l, d.first)].to;
             u64 size = slots.width(l, part);
             if (d.object == 0 || d.count < size) {
                 d = slots.target{};
@@ -419,7 +419,7 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
     for (u64 mut i = 0; i < values.len; i++) {
         slots.fact mut v = slots.input(slots.target{});
         if (src.object != 0 && i < src.count) {
-            v = w->state[src.first + i];
+            v = w->state[slots.physical(w->layout, src.first + i)];
             // Join only the corresponding field of each possible source element.
             for (u64 mut j = src.count + i; j < n; j += src.count) {
                 v = slots.join(v, w->state[slots.position(w->layout, src, j)]);
@@ -730,14 +730,17 @@ fn assign(walk mut* w, fir.statement* s) void {
         }
     }
     if (r.kind == fir.rvalue_kind.rv_cast && total != 0) {
-        if (r.ty->kind == types.type_kind.k_ptr && r.ty->is_mut
+        types.node* src = fir.operand_type(w->f, fir.rvalue_operand(w->f, r, 0));
+        // An owning cast must first discharge the obligations of the full source.
+        release_value(w, s, values[0]);
+        if (slots.has_view(src, r.ty)) {
+            values[0].to = slots.view(w->layout, values[0].to, src->elem, r.ty->elem);
+        } else if (r.ty->kind == types.type_kind.k_ptr && r.ty->is_mut
             && types.type_pointer_count(r.ty->elem) == 0) {
-            types.node* src = fir.operand_type(w->f, fir.rvalue_operand(w->f, r, 0));
             if (src->kind == types.type_kind.k_ptr && types.type_owner_count(src->elem) != 0) {
                 mark_target(w, src, values[0], slots.RAW);
             }
         }
-        release_value(w, s, values[0]);
     }
     // A destination can use the same view as the right operand.
     w->site.operand = place.NO_LOCAL;
@@ -832,6 +835,9 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
         d = resolve(w, edge.place);
     }
     bool refine = d.count == 1 && !d.weak;
+    if (refine) {
+        d.first = slots.physical(w->layout, d.first);
+    }
     bool empty = edge.target == to;
     if (refine && (w->state[d.first].flags & (empty ? slots.EMPTY : slots.OCCUPIED)) == 0) {
         return false;

@@ -2450,6 +2450,160 @@ fn regrown_views() void {
     accept(joined[..]);
 }
 
+// A cast can give an array element a field name without any index at the use.
+fn cast_owners() void {
+    string[7] mut pair = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "fn probe() void {",
+        "    i32 mut* own[2] mut arr = {};",
+        "    pair mut* q = cast(&arr, pair mut*);",
+        "    q->a = new(i32);",
+        "    del(arr[1]);",
+        "}",
+    };
+    reject(pair[..], owner.issue_kind.ik_exit, 7, 1);
+    pair[4] = "    q->b = new(i32);";
+    accept(pair[..]);
+    pair[5] = "    arr[1] = null; del(q->b);";
+    reject(pair[..], owner.issue_kind.ik_store, 6, 12);
+    pair[5] = "    arr[0] = null; del(q->b);";
+    accept(pair[..]);
+    pair[4] = "    arr[1] = new(i32);";
+    pair[5] = "    q->b = null; del(arr[1]);";
+    reject(pair[..], owner.issue_kind.ik_store, 6, 10);
+    pair[5] = "    q->a = null; del(arr[1]);";
+    accept(pair[..]);
+
+    string[8] mut reverse = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "struct array { i32 mut* own[2] items; }",
+        "fn probe() void {",
+        "    pair mut item = {};",
+        "    array mut* q = cast(&item, array mut*);",
+        "    q->items[1] = new(i32);",
+        "    del(item.a);",
+        "}",
+    };
+    reject(reverse[..], owner.issue_kind.ik_exit, 8, 1);
+    reverse[6] = "    del(item.b);";
+    accept(reverse[..]);
+    reverse[5] = "    item.a = new(i32);";
+    reverse[6] = "    del(q->items[1]);";
+    reject(reverse[..], owner.issue_kind.ik_exit, 8, 1);
+    reverse[6] = "    del(q->items[0]);";
+    accept(reverse[..]);
+
+    string[9] mut nested = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "struct row { u8 tag; pair p; }",
+        "struct cells { u8 tag; i32 mut* own[2] slots; }",
+        "fn probe() void {",
+        "    cells mut item = {};",
+        "    row mut* q = cast(&item, row mut*);",
+        "    q->p.b = new(i32);",
+        "    del(item.slots[1]);",
+        "}",
+    };
+    accept(nested[..]);
+    nested[6] = "    q->p.a = new(i32);";
+    reject(nested[..], owner.issue_kind.ik_exit, 9, 1);
+    nested[6] = "    del(q->p.b);";
+    nested[7] = "    i32 n = *item.slots[1];";
+    read_error(nested[..], 8, 14, prover.operation_kind.op_del, 7, 5);
+
+    // A constant row index also names both of its fields in the flat array.
+    string[8] mut rows = {
+        "struct pair { i32 mut* own a; i32 mut* own b; }",
+        "struct rows { pair[3] cells; }",
+        "fn probe() void {",
+        "    i32 mut* own[6] mut arr = {};",
+        "    rows mut* q = cast(&arr, rows mut*);",
+        "    q->cells[2].b = new(i32);",
+        "    del(arr[5]);",
+        "}",
+    };
+    accept(rows[..]);
+    rows[5] = "    q->cells[2].a = new(i32);";
+    reject(rows[..], owner.issue_kind.ik_exit, 8, 1);
+}
+
+// A view can end before the next named index or hide a pointer field at the start.
+// Neither case changes the byte address of the references that the view can read.
+fn cast_views() void {
+    string[8] mut first = {
+        "fn probe(i32 mut* own p, i32 mut* own q) i32 {",
+        "    i32*[2] mut arr = {};",
+        "    arr[1] = p;",
+        "    i32** ptr = cast(&arr, i32**);",
+        "    del(p);",
+        "    defer del(q);",
+        "    return *ptr == null ? 0 : **ptr;",
+        "}",
+    };
+    accept(first[..]);
+    first[2] = "    arr[1] = q; arr[0] = p;";
+    first[6] = "    return **ptr;";
+    stale(first[..], 7, 12, prover.operation_kind.op_del, 5, 5);
+
+    string[9] mut prefix = {
+        "fn probe(i32 mut* own p, i32 mut* own q, u64 i) i32 {",
+        "    i32*[3] mut arr = {};",
+        "    arr[2] = p;",
+        "    i32*[2]* ptr = cast(&arr, i32*[2]*);",
+        "    del(p);",
+        "    defer del(q);",
+        "    i32* v = (*ptr)[i];",
+        "    return 0;",
+        "}",
+    };
+    accept(prefix[..]);
+    prefix[2] = "    arr[2] = p; arr[1] = q;";
+    prefix[4] = "    del(q);";
+    prefix[5] = "    defer del(p);";
+    stale(prefix[..], 7, 20, prover.operation_kind.op_del, 5, 5);
+    prefix[6] = "    i32* v = (*ptr)[0];";
+    accept(prefix[..]);
+
+    string[9] mut hide = {
+        "struct last { u64 bits; i32* tail; }",
+        "fn probe(i32 mut* own p, i32 mut* own q) i32 {",
+        "    i32*[2] mut arr = {};",
+        "    arr[1] = p;",
+        "    last* ptr = cast(&arr, last*);",
+        "    del(p);",
+        "    defer del(q);",
+        "    return *ptr->tail;",
+        "}",
+    };
+    stale(hide[..], 8, 12, prover.operation_kind.op_del, 6, 5);
+    hide[3] = "    arr[1] = q;";
+    accept(hide[..]);
+    hide[3] = "    arr[0] = p; arr[1] = q;";
+    accept(hide[..]);
+    hide[7] = "    last copy = *ptr; return *copy.tail;";
+    accept(hide[..]);
+    hide[7] = "    last copy = *ptr; return 0;";
+    hide[5] = "    del(q);";
+    hide[6] = "    defer del(p);";
+    stale(hide[..], 8, 17, prover.operation_kind.op_del, 6, 5);
+}
+
+fn hidden_owner() void {
+    string[8] mut hide = {
+        "struct full { i32 mut* own a; i32 mut* own b; }",
+        "struct head { i32 mut* own a; }",
+        "fn probe() void {",
+        "    full mut* own p = new(full);",
+        "    p->b = new(i32);",
+        "    head* own h = cast(move(p), head* own);",
+        "    del(h);",
+        "}",
+    };
+    reject(hide[..], owner.issue_kind.ik_inner, 6, 19);
+    hide[4] = "    p->b = new(i32); del(p->b);";
+    accept(hide[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2485,6 +2639,9 @@ fn main() i32 {
     regrown_views();
     println("span views ok");
     scalar_prefix();
+    cast_owners();
+    cast_views();
+    hidden_owner();
     println("scalar prefix ok");
     callee_reads();
     println("callee reads ok");

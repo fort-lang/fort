@@ -1642,6 +1642,11 @@ came here.
   For `items[i].right`, an unknown index selects the right field of each possible element.
   Keep the stride of each array dimension when a later projection narrows the range.
   Join corresponding slots for reads and writes (`test/fort/fir/slots_test.ft`).
+  Match the reference places of a pointer cast by byte offset. A field can name an
+  array element even when the function has no index for it. A shorter array can
+  omit a named element before the summary slot. Use `slots.position` or
+  `slots.physical` to read a mapped slot. Check the full source of an owning cast
+  before narrowing the view (`test/fort/fir/owner_test.ft`).
   At a null test, keep the history on the null edge. Exclude vacated alternatives on the
   non-null edge of the same value. Use only the selected edge of a constant switch.
   A constant failed assertion contributes no successor. A dynamic assertion can succeed.

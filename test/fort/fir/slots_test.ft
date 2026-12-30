@@ -301,6 +301,94 @@ fn large_array() void {
     assert(r->issues[0].local == 1 && r->issues[0].at.line == 5);
 }
 
+// The prefix has no slot for index 999999. Its summary must skip that slot.
+// The size of the layout depends on the number of names in this function.
+fn owner_cast_prefix() void {
+    string[5] source = {
+        "fn probe(i32*[1000000] values) i32* {",
+        "    i32*[3]* ptr = cast(&values, i32*[3]*);",
+        "    i32* other = values[999999];",
+        "    return (*ptr)[0];",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* from = fir.local_at(f, 1)->ty;
+    types.node* to = fir.local_at(f, 2)->ty->elem;
+    assert(l->key_count == 2 && l->keys[0] == 0 && l->keys[1] == 999999);
+    slots.target src = l->locals[1];
+    assert(src.count == 3);
+    assert(slots.width(l, to) == 2);
+    slots.target d = slots.view(l, src, from, to);
+    assert(d.object == src.object && d.nonheap && !d.weak);
+    assert(d.count == 2 && slots.extent(l, d) == 2);
+    assert(l->mapped_len == 2);
+    assert(slots.position(l, d, 0) == src.first);
+    assert(slots.position(l, d, 1) == src.first + 2);
+    assert(slots.is_same(d, slots.view(l, src, from, to)));
+    assert(l->mapped_len == 2);
+    slots.target mut select = d;
+    slots.select_elements(l, &select, 1);
+    assert(select.weak && select.count == 1);
+    assert(slots.extent(l, select) == 2);
+    assert(slots.position(l, select, 0) == src.first);
+    assert(slots.position(l, select, 1) == src.first + 2);
+    slots.target short = slots.target{.object = src.object, .count = 1};
+    assert(slots.view(l, short, from, to).object == 0);
+}
+
+// A saved cast can select several rows. Keep their physical fields separate
+// when another projection selects one of the two visible fields.
+fn owner_cast_rows() void {
+    string[7] source = {
+        "struct row { i32* left; i32* middle; i32* right; }",
+        "struct edge { i32* first; u64 skip; i32* last; }",
+        "fn probe(row[12] rows, u64 i) i32* {",
+        "    edge* ptr = cast(&rows[i], edge*);",
+        "    i32* a = rows[1].middle; i32* b = rows[5].middle;",
+        "    return ptr->last;",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* from = fir.local_at(f, 1)->ty->elem;
+    types.node* to = fir.local_at(f, 3)->ty->elem;
+    assert(l->key_count == 2 && l->keys[0] == 1 && l->keys[1] == 5);
+    slots.target mut rows = l->locals[1];
+    assert(rows.count == 9);
+    slots.select_elements(l, &rows, 3);
+    slots.target d = slots.view(l, rows, from, to);
+    assert(d.object == rows.object && d.nonheap && d.weak);
+    assert(d.count == 2 && slots.extent(l, d) == 6);
+    assert(l->mapped_len == 6);
+    slots.target mut last = d;
+    last.first += 1;
+    last.count = 1;
+    assert(slots.extent(l, last) == 3);
+    for (u64 mut i = 0; i < 3; i++) {
+        u64 start = rows.first + 3 * i;
+        assert(slots.position(l, d, 2 * i) == start);
+        assert(slots.position(l, d, 2 * i + 1) == start + 2);
+        assert(slots.position(l, last, i) == start + 2);
+    }
+    u64 cap = l->mapped.len;
+    for (u64 mut i = 0; i < cap; i++) {
+        u64[2] pair = {i % 9, i % 9};
+        slots.intern(l, pair[..]);
+    }
+    assert(l->mapped.len > cap);
+    assert(slots.is_same(d, slots.view(l, rows, from, to)));
+    assert(slots.position(l, last, 2) == rows.first + 8);
+}
+
 fn literal() void {
     string[4] source = {
         "fn probe(i32 mut* own p) void {",
@@ -665,6 +753,8 @@ fn main() i32 {
     sparse();
     owner_dimensions();
     large_array();
+    owner_cast_prefix();
+    owner_cast_rows();
     literal();
     println("arrays ok");
     positions();
