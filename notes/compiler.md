@@ -1653,8 +1653,11 @@ came here.
   In `fir.owner.follow`, the set of addressable slots stays fixed during one search.
   Test an unknown target once per pointer type in that search. Follow known targets
   separately. A later call can reach new slots (`test/fort/fir/slots_test.ft`).
-  After a possible release of an unknown owner, check the values that the call can
-  change before the next release. A duplicate still requires a check of all slots.
+  Apply possible releases to the entry values before updating writable slots.
+  One unknown release reaches all loans and duplicates in those values. A duplicate
+  owner can also invalidate a separate owner. A call can write a view before it
+  releases an owner. Include that release in the new view, even in an empty slot
+  (`test/fort/fir/owner_test.ft`, `call_releases`).
   At an unknown destination, join the stored references into compatible pointees and
   local slots whose addresses the function took. An address of one field leaves its
   siblings separate. Keep that access to storage when the value changes.

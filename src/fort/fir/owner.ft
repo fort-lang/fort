@@ -351,14 +351,10 @@ fn check_empty(walk* w, slots.target d, fir.place p, issue_kind kind) void {
 // Invalidate the saved values. A refill installs a different value in its own slot.
 // An unknown owner can designate the target of any saved loan.
 fn invalidate(walk* w, slots.fact v) void {
-    invalidate_range(w, v, 0, w->state.len);
-}
-
-fn invalidate_range(walk* w, slots.fact v, u64 start, u64 end) void {
     if ((v.flags & slots.OCCUPIED) == 0) {
         return;
     }
-    for (u64 mut i = start; i < end; i++) {
+    for (u64 mut i = 0; i < w->state.len; i++) {
         slots.fact mut* other = &w->state[i];
         bool unknown = other->to.object == 0 || v.to.object == 0;
         bool loan = !w->layout->items[i].ty->is_own;
@@ -573,34 +569,40 @@ fn follow(walk* w) void {
     }
 }
 
-fn call_effects(walk* w, fir.rvalue r) void {
+// Check releases against the entry values. An unknown release reaches all loans
+// and duplicates. A duplicate owner can also invalidate a separate owner slot.
+fn call_effects(walk* w, fir.rvalue r, bool transferred) void {
     follow(w);
     bool only_release = w->calls != null && r.callee == fir.callee_kind.cl_fn
         && release.is_release_only(w->calls, r.callee_sym);
-    u64 mut last = w->state.len;
+    bool mut released = transferred;
+    bool mut unknown = false;
+    for (u64 mut i = 0; i < w->state.len; i++) {
+        slots.fact old = w->state[i];
+        if ((old.access & slots.WRITABLE) != 0 && (old.flags & slots.OCCUPIED) != 0
+            && w->layout->items[i].ty->is_own) {
+            released = true;
+            if (!unknown || (old.flags & slots.DUPLICATE) != 0) {
+                invalidate(w, old);
+                unknown = unknown || old.to.object == 0;
+            }
+        }
+    }
     for (u64 mut i = 0; i < w->state.len; i++) {
         if ((w->state[i].access & slots.WRITABLE) == 0) {
             continue;
         }
         slots.fact mut v = slots.input(slots.target{});
         if (w->layout->items[i].ty->is_own) {
-            slots.fact old = w->state[i];
-            // An unknown release reaches all loans and duplicates. Until the
-            // next such release, only slots in [last, i) can change value.
-            if (last < i && (old.flags & slots.DUPLICATE) == 0) {
-                invalidate_range(w, old, last, i);
-            } else {
-                invalidate(w, old);
-            }
-            if (old.to.object == 0 && (old.flags & slots.OCCUPIED) != 0) {
-                last = i;
-            }
             // A release-only function can clear an owner but cannot refill it.
             if (only_release) {
                 v = slots.zero();
             }
             v.flags |= slots.MOVED | slots.DELETED;
             v.vacated = w->site;
+        } else if (released) {
+            // The callee can write this view before any of the possible releases.
+            v.released = w->site;
         }
         slots.merge(&w->state[i], v);
     }
@@ -626,6 +628,7 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
     }
     if (r.kind == fir.rvalue_kind.rv_call) {
         at = 0;
+        bool mut transferred = false;
         w->site.operand = place.NO_LOCAL;
         for (u32 mut i = 0; i < r.ops_len; i++) {
             fir.operand o = fir.rvalue_operand(w->f, r, i);
@@ -634,13 +637,15 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
             for (u64 mut j = 0; j < n; j++) {
                 types.node* part = slots.member(w->layout, t, j);
                 if (part->is_own && o.kind == fir.operand_kind.ok_move) {
-                    invalidate(w, values[at + j]);
+                    slots.fact v = values[at + j];
+                    transferred = transferred || (v.flags & slots.OCCUPIED) != 0;
+                    invalidate(w, v);
                 }
                 expose(w, part, values[at + j]);
             }
             at += n;
         }
-        call_effects(w, r);
+        call_effects(w, r, transferred);
     }
 }
 

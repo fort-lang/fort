@@ -2304,6 +2304,74 @@ fn call_paths() void {
     read_error(previous[..], 9, 14, prover.operation_kind.op_call, 8, 5);
 }
 
+// A callee can save a loan in a writable slot before it releases the owner.
+// Neither the declaration order nor the argument order sets the order of those effects.
+fn call_releases() void {
+    string[12] mut through = {
+        "fn poison(i32 mut* own mut* px, i32* mut* pv) void {",
+        "    *pv = *px;",
+        "    del(*px);",
+        "}",
+        "fn probe() i32 {",
+        "    i32 mut* own mut x = new(i32);",
+        "    i32* mut v = null;",
+        "    poison(&x, &v);",
+        "    i32 n = *v;",
+        "    del(x);",
+        "    return n;",
+        "}",
+    };
+    stale(through[..], 9, 13, prover.operation_kind.op_call, 8, 5);
+    through[5] = "    i32* mut v = null;";
+    through[6] = "    i32 mut* own mut x = new(i32);";
+    stale(through[..], 9, 13, prover.operation_kind.op_call, 8, 5);
+    through[5] = "    i32 local = 0; i32* mut v = &local;";
+    stale(through[..], 9, 13, prover.operation_kind.op_call, 8, 5);
+    through[8] = "    v = &local; i32 n = *v;";
+    accept(through[..]);
+    through[8] = "    i32 n = v == null ? 0 : *v;";
+    through[6] = "    i32 mut* own mut x = null;";
+    accept(through[..]);
+
+    string[10] mut pass = {
+        "fn poison(i32 mut* own p, i32* mut* pv) void {",
+        "    *pv = p;",
+        "    del(p);",
+        "}",
+        "fn probe() i32 {",
+        "    i32* mut v = null;",
+        "    i32 mut* own p = new(i32);",
+        "    poison(move(p), &v);",
+        "    return *v;",
+        "}",
+    };
+    stale(pass[..], 9, 12, prover.operation_kind.op_call, 8, 5);
+    pass[0] = "fn poison(i32* mut* pv, i32 mut* own p) void {";
+    pass[7] = "    poison(&v, move(p));";
+    stale(pass[..], 9, 12, prover.operation_kind.op_call, 8, 5);
+    pass[6] = "    i32 mut* own p = null;";
+    pass[8] = "    return v == null ? 0 : *v;";
+    accept(pass[..]);
+
+    string[11] mut aggregate = {
+        "struct box { i32 mut* own p; i32 x; }",
+        "fn poison(box b, i32* mut* pv) void {",
+        "    *pv = b.p;",
+        "    del(b.p);",
+        "}",
+        "fn probe() i32 {",
+        "    box b = box{new(i32), 5};",
+        "    i32* mut v = null;",
+        "    poison(move(b), &v);",
+        "    return *v;",
+        "}",
+    };
+    stale(aggregate[..], 10, 12, prover.operation_kind.op_call, 9, 5);
+    aggregate[7] = "    i32 x = 1; i32* w = &x; i32* mut v = null;";
+    aggregate[9] = "    return *w;";
+    accept(aggregate[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2354,6 +2422,7 @@ fn main() i32 {
     external_calls();
     println("external calls ok");
     call_paths();
+    call_releases();
     println("call paths ok");
     return 0;
 }
