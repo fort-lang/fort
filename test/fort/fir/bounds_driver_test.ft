@@ -2,6 +2,7 @@
 //! flags: -I ../../src -I support
 //! stdout:
 //| diagnostics ok
+//| arithmetic ok
 //| guards ok
 //| runtime ok
 /// Compare the candidate's diagnostics and output across build modes.
@@ -53,6 +54,7 @@ fn invoke(string@ args, i32 expected, u64 errors) void {
         defer del(output);
         assert(output.len == 0);
         assert(!os.can_access("main.ll", 0));
+        assert(!os.can_access("a.out", 0));
     }
 }
 
@@ -392,6 +394,229 @@ fn pointer_paths() void {
     assert(driver.run(run[..]) == 0);
 }
 
+fn rejects_function(string source, string expected) void {
+    string[2] lines = {source, "fn main() i32 { return 0; }"};
+    program(lines[..]);
+    string own body = capture.text("main.ft");
+    defer del(body);
+    rejects(body, expected);
+}
+
+fn integer_errors() void {
+    rejects_function("fn f(i32 x, i32 d) i32 { if (d == 0) { return x / d; } return x; }",
+                     "main.ft:1:49: error: division by zero");
+    rejects_function("fn f(i32@ a, u64 x) i32 { u64 z = 0; u64 y = x / z; return a[a.len]; }",
+                     "main.ft:1:48: error: division by zero");
+    rejects_function("fn f(u16 x) u16 { u16 z = 0; return x % z; }",
+                     "main.ft:1:39: error: division by zero");
+    rejects_function(
+        "fn f(i64 d) i64 { if (d == -1) { return -9223372036854775808 / d; } return d; }",
+        "main.ft:1:62: error: division overflow");
+    rejects_function("fn f(i8 x) i8 { if (x == -128) { return x % -1; } return x; }",
+                     "main.ft:1:43: error: division overflow");
+    rejects_function("fn f(u64 n) i8 { if (n == 8) { return 1 << n; } return 0; }",
+                     "main.ft:1:41: error: shift count out of range");
+    rejects_function("fn f(i8 n) u64 { if (n == -1) { return 8 >> n; } return 0; }",
+                     "main.ft:1:42: error: shift count out of range");
+    rejects_function("fn f() u32 { u64 n = 18446744073709551615; return 1 << n; }",
+                     "main.ft:1:53: error: shift count out of range");
+    rejects_function("fn f(i32 x) i32 { if (x == 2147483647) { return x + 1; } return x; }",
+                     "main.ft:1:51: error: integer overflow");
+    rejects_function("fn f() i64 { i64 x = -9223372036854775808; return x - 1; }",
+                     "main.ft:1:53: error: integer overflow");
+    rejects_function("fn f() u8 { u8 x = 255; return x + 1; }",
+                     "main.ft:1:34: error: integer overflow");
+    rejects_function("fn f() u32 { u32 x = 0; return x - 1; }",
+                     "main.ft:1:34: error: integer overflow");
+    rejects_function("fn f() i8 { i8 x = -16; return x * 9; }",
+                     "main.ft:1:34: error: integer overflow");
+    rejects_function("fn f() u64 { u64 x = 4294967296; return x * x; }",
+                     "main.ft:1:43: error: integer overflow");
+    rejects_function("fn f() i64 { i64 x = -9223372036854775808; return -x; }",
+                     "main.ft:1:51: error: integer overflow");
+    rejects_function("fn f() u64 { u64 mut x = 18446744073709551615; x++; return x; }",
+                     "main.ft:1:49: error: integer overflow");
+    rejects_function("fn f() i16 { i16 mut x = -32768; x--; return x; }",
+                     "main.ft:1:35: error: integer overflow");
+    rejects_function("fn f() u16 { u16 mut x = 32768; x *= 2; return x; }",
+                     "main.ft:1:35: error: integer overflow");
+    rejects_function("fn f() i8 { i8 mut x = 127; x += 1; return x; }",
+                     "main.ft:1:31: error: integer overflow");
+    rejects_function("fn f() u8 { u8 mut x = 0; x -= 1; return x; }",
+                     "main.ft:1:29: error: integer overflow");
+
+    // An intermediate result can make a later check fail.
+    rejects_function("fn f() i32 { i32 x = 5; i32 d = x / 8; return x / d; }",
+                     "main.ft:1:49: error: division by zero");
+    rejects_function("fn f() i32 { i32 x = 8; i32 d = x % 4; return x / d; }",
+                     "main.ft:1:49: error: division by zero");
+    rejects_function("fn f() i32 { i32 x = 1; i32 y = x << 31; return -y; }",
+                     "main.ft:1:49: error: integer overflow");
+    rejects_function("fn f() i32 { i32 x = -3; i32 y = x >> 2; return x << y; }",
+                     "main.ft:1:51: error: shift count out of range");
+    rejects_function("fn f() i32 { i32 x = 1; i32 y = (~x & 3) | 1; return x / (y ^ 3); }",
+                     "main.ft:1:56: error: division by zero");
+    rejects_function("fn f() u8 { u8 x = 255; u8 z = x +% 1; return x / z; }",
+                     "main.ft:1:49: error: division by zero");
+
+    // A check that release removes must leave the second operation reachable.
+    rejects_function(
+        "fn f(i32 n) i32 { i32 x = 1 << n; if (n == 32) { return x >> n; } return x; }",
+        "main.ft:1:59: error: shift count out of range");
+    rejects_function("fn f(i8 n) i8 { i8 x = n + 1; if (n == 127) { return n + 1; } return x; }",
+                     "main.ft:1:56: error: integer overflow");
+
+    // A switch arm and a retained assertion can both establish a constant.
+    rejects_function("fn f(i8 n) i8 { switch (n) { case 0: return 1 / n; } return n; }",
+                     "main.ft:1:47: error: division by zero");
+    rejects_function("fn f(i32 n) i32 { assert(n == 0); return 1 / n; }",
+                     "main.ft:1:44: error: division by zero");
+}
+
+// Keep the valid neighbours in separate bodies. A call can end a path proof.
+string[95] INTEGERS = {
+    "fn limits() i32 {",
+    "    i32 a = 2147483646;",
+    "    i64 b = -9223372036854775807;",
+    "    u8 c = 254;",
+    "    u32 d = 1;",
+    "    i8 e = -16;",
+    "    u64 f = 4294967295;",
+    "    if (a + 1 != 2147483647 || b - 1 != -9223372036854775808) { return 1; }",
+    "    if (c + 1 != 255 || d - 1 != 0 || e * 8 != -128) { return 2; }",
+    "    if (f * f != 18446744065119617025 || -b != 9223372036854775807) { return 3; }",
+    "    return 0;",
+    "}",
+    "fn stores() i32 {",
+    "    u64 mut a = 18446744073709551614;",
+    "    i16 mut b = -32767;",
+    "    u16 mut c = 32767;",
+    "    i8 mut d = 126;",
+    "    u8 mut e = 1;",
+    "    a++;",
+    "    b--;",
+    "    c *= 2;",
+    "    d += 1;",
+    "    e -= 1;",
+    "    if (a != 18446744073709551615 || b != -32768) { return 4; }",
+    "    if (c != 65534 || d != 127 || e != 0) { return 5; }",
+    "    return 0;",
+    "}",
+    "fn division() i32 {",
+    "    i64 x = -9223372036854775807;",
+    "    i8 y = -127;",
+    "    i32 d = 1;",
+    "    u16 z = 1;",
+    "    if (x / -1 != 9223372036854775807 || y % -1 != 0) { return 6; }",
+    "    if (4 / d != 4 || 4 % z != 0) { return 7; }",
+    "    return 0;",
+    "}",
+    "fn counts() i32 {",
+    "    u64 a = 7;",
+    "    i8 b = 0;",
+    "    i8 x = 1 << a;",
+    "    u64 y = 8 >> b;",
+    "    if (x != -128 || y != 8) { return 8; }",
+    "    return 0;",
+    "}",
+    "fn wrapping() i32 {",
+    "    i8 a = 127;",
+    "    u8 b = 0;",
+    "    u64 c = 4294967296;",
+    "    if (a +% 1 != -128 || b -% 1 != 255 || c *% c != 0) { return 9; }",
+    "    return 0;",
+    "}",
+    "fn guarded(i32 x) i32 {",
+    "    if (x == 0) { return 0; }",
+    "    if (x == 0) { return 1 / x; }",
+    "    return 6 / x;",
+    "}",
+    "fn dead() i32 {",
+    "    i32 n = 32;",
+    "    i32 x = 2147483647;",
+    "    if (n != 32) { return (x + 1) << n; }",
+    "    return 0;",
+    "}",
+    "fn joined(bool choose) i32 {",
+    "    i32 d = choose ? 0 : 1;",
+    "    return 1 / d;",
+    "}",
+    // The first loop input has d == 0. The stable input also includes d == 1.
+    "fn stabilized(bool again) i32 {",
+    "    i32 mut d = 0;",
+    "    i32 mut i = 0;",
+    "    while (i < 2) {",
+    "        if (again) { return 1 / d; }",
+    "        d = 1;",
+    "        i++;",
+    "    }",
+    "    return d;",
+    "}",
+    "fn arithmetic(i32 x, i32 d) i32 {",
+    "    i32 q = x / d;",
+    "    i32 r = x % d;",
+    "    return q + r - x * d;",
+    "}",
+    "fn shifts(i32 x, i64 n) i32 {",
+    "    return (x << n) >> n;",
+    "}",
+    "fn range(i32 n) i32 {",
+    "    if (n >= 32) { return 1 << n; }",
+    "    if (n < 0) { return 1 >> n; }",
+    "    return n;",
+    "}",
+    "fn main() i32 {",
+    "    if (guarded(2) != 3 || dead() != 0 || joined(false) != 1) { return 10; }",
+    "    if (stabilized(false) != 1) { return 11; }",
+    "    if (arithmetic(7, 2) + shifts(5, 1) + range(5) != 0) { return 12; }",
+    "    return limits() + stores() + division() + counts() + wrapping();",
+    "}",
+};
+
+fn integer_ir(bool release) void {
+    string[6] args = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    invoke(args[..(release ? 6 : 5)], 0, 0);
+    string own text = capture.text("out.txt");
+    defer del(text);
+    i64 first = str.find(text, "define dso_local i32 @\"main.arithmetic\"");
+    i64 second = str.find(text, "define dso_local i32 @\"main.shifts\"");
+    i64 last = str.find(text, "define dso_local i32 @\"main.main\"");
+    assert(first >= 0 && first < second && second < last);
+    string arithmetic = text[first..second];
+    assert(count(arithmetic, "call void @\"std.rt.fail_div_zero\"(ptr") == 2);
+    assert(count(arithmetic, "call void @\"std.rt.fail_div_overflow\"(ptr") == 2);
+    assert(count(arithmetic, "and i1") == 2);
+    assert(count(arithmetic, "sdiv i32") == 1 && count(arithmetic, "srem i32") == 1);
+    assert(count(arithmetic, "call void @\"std.rt.fail_overflow\"(ptr") == (release ? 0 : 3));
+    assert(count(arithmetic, ".with.overflow.i32") == (release ? 0 : 3));
+    assert(count(arithmetic, "unreachable") == (release ? 4 : 7));
+    if (release) {
+        assert(count(arithmetic, " = add i32") == 1);
+        assert(count(arithmetic, " = sub i32") == 1);
+        assert(count(arithmetic, " = mul i32") == 1);
+    }
+    // Include counts in the ranges below zero and at or above the width.
+    string shifts = text[second..last];
+    assert(count(shifts, "call void @\"std.rt.fail_shift\"(i64") == (release ? 0 : 4));
+    assert(count(shifts, "icmp uge i64") == (release ? 0 : 4));
+    assert(count(shifts, "unreachable") == (release ? 0 : 4));
+    assert(count(shifts, "and i64") == (release ? 4 : 0));
+    assert(count(shifts, ", 31\n") == (release ? 4 : 0));
+    assert(count(shifts, "shl i32") == 2 && count(shifts, "ashr i32") == 2);
+    assert(count(text, " nsw ") + count(text, " nuw ") + count(text, " exact ") == 0);
+}
+
+fn integers() void {
+    integer_errors();
+    program(INTEGERS[..]);
+    string[3] check = {"fort", "--check", "main.ft"};
+    invoke(check[..], 0, 0);
+    integer_ir(false);
+    integer_ir(true);
+    string[3] run = {"fort", "--fir-run", "main.ft"};
+    assert(driver.run(run[..]) == 0);
+}
+
 fn missing() void {
     write("std/rt.ft", "fn empty() void {}\n");
     write("main.ft", "fn main() i32 { i32[2] a = {}; i32 i = 0; return a[i]; }");
@@ -417,6 +642,8 @@ fn main(string@ args) i32 {
     runtime();
     diagnostics();
     println("diagnostics ok");
+    integers();
+    println("arithmetic ok");
     guards();
     assertions();
     mixed_paths();

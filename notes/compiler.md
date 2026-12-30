@@ -1654,6 +1654,13 @@ came here.
   predecessor separately. It can reach a later check on the original arm.
   Keep the pointer choices of one path that reaches farthest in the block
   (`boolean_paths` and `pointer_choices` in `test/fort/fir/bounds_test.ft`).
+  In `fir.bounds`, use that path to prove reachability only. Test integer traps
+  on the stable input. Both division and remainder fail for a zero divisor
+  or the signed pair MIN and -1. Fold overflow flags at the operand width
+  with `consts.cv_typed_add`, `cv_typed_sub` and `cv_typed_mul`. Test the shift
+  count before truncation. A range of negative counts can have a constant
+  failure flag and still need the dynamic mode rules. Neither shift nor overflow
+  narrows the continuation (`integer_errors` in `test/fort/fir/bounds_driver_test.ft`).
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
@@ -2718,17 +2725,19 @@ fn main() i32 {
   `runtime error: division by zero`, exit 134, in both modes. State: guarded. Method: probed.
 - **E24. `sdiv` and `srem` of the minimum by -1.** Sites: as E23. Precondition: "Overflow also leads
   to undefined behavior". Guard: `chk_div_overflow` (`fir_lower.ft:2995`), which no build mode
-  removes. Evidence: `min % -1` for an `i32` and `-128 / -1` for an `i8` give `runtime error:
-  division overflow`, exit 134, in both modes. State: guarded. Method: probed.
+  removes. The candidate rejects the pair MIN and -1 at compile time when it proves
+  both operands. Use a dynamic divisor for the runtime test. For example, `neg_one()`
+  supplies it in `test/lang/run/errors/013_min_mod_neg1.ft`. The runtime reports
+  `division overflow` and aborts in both modes. State: guarded. Method: probed.
 - **E25. `shl`, `lshr`, `ashr` by a count below 0 or not below the width.** Sites:
   `fir_llvm.ft:828`, `fir_llvm.ft:831`, `fir_llvm.ft:833`. Precondition: for a count "equal to or
   larger than the number of bits in op1, this instruction returns a poison value". Guard: the
   checked mode keeps `chk_shift` (`fir_lower.ft:3017`). The release mode removes it and masks the
-  count with the width minus 1 (`write_mask`, `fir_passes.ft:146`; D11.1). Evidence: `one << 32` for
-  a `u32` gives `runtime error: shift count 32 out of range for u32`, exit 134, in the checked mode.
-  In the release mode `one << 32`, `one << 33` and `4096 >> 40` print `1 2 16`. A count of -1 gives
-  the error in the checked mode and `-2147483648` in the release mode. State: guarded. Method:
-  probed.
+  count with the width minus 1 (`write_mask`, `fir_passes.ft:146`; D11.1). Use a dynamic count
+  for these tests. For example, in `test/lang/run/modes/001_release_wraps.ft` the call
+  `thirty_three()` supplies 33 for `one << count` on a `u32`. The release build prints 2.
+  The candidate rejects a constant count of 33 for a `u32` in both modes.
+  State: guarded. Method: probed.
 - **E26. `add`, `sub`, `mul`: integer overflow.** Sites: `fir_llvm.ft:806`, `fir_llvm.ft:808`,
   `fir_llvm.ft:810`, and the `sub` of a span length (`fir_llvm.ft:1238`, `fir_llvm.ft:1251`).
   Precondition: none, because the emitter writes no `nsw` and no `nuw`: the result wraps. The
@@ -2738,9 +2747,10 @@ fn main() i32 {
   old elements and of the new storage (`fir_llvm.ft:1026`, `fir_llvm.ft:1027`). They take no check:
   `std.rt.regrow` ends the program before them when the count is below the length or the product of
   the count and the size does not fit, so neither product wraps. Evidence: a mutant that writes `add
-  nsw` turns the test `ir-flags` red. `max + 1` and `-min` for an `i32` give `runtime error: integer
-  overflow`, exit 134, in the checked mode and `-2147483648` in the release mode. State: no
-  undefined state. Method: mutation-measured.
+  nsw` turns the test `ir-flags` red. Use a dynamic maximum for the increment, as in
+  `test/lang/run/modes/001_release_wraps.ft` and `002_checked_traps.ft`. The checked build
+  reports `integer overflow`. The release build prints `-2147483648`. A constant maximum
+  causes a compile error in the candidate. State: no undefined state. Method: mutation-measured.
 - **E27. `exact`, `nneg`, `disjoint`, `inrange` and the fast-math flags.** Sites: 0. Each one makes
   a result poison for some operand. The test `ir-flags` holds 0 of `exact`, `nneg`, `disjoint`,
   `inrange`, `nnan`, `ninf`, `nsz`, `arcp`, `contract`, `afn`, `reassoc` and `fast`. State: no
