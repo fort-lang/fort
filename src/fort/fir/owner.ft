@@ -351,10 +351,14 @@ fn check_empty(walk* w, slots.target d, fir.place p, issue_kind kind) void {
 // Invalidate the saved values. A refill installs a different value in its own slot.
 // An unknown owner can designate the target of any saved loan.
 fn invalidate(walk* w, slots.fact v) void {
+    invalidate_range(w, v, 0, w->state.len);
+}
+
+fn invalidate_range(walk* w, slots.fact v, u64 start, u64 end) void {
     if ((v.flags & slots.OCCUPIED) == 0) {
         return;
     }
-    for (u64 mut i = 0; i < w->state.len; i++) {
+    for (u64 mut i = start; i < end; i++) {
         slots.fact mut* other = &w->state[i];
         bool unknown = other->to.object == 0 || v.to.object == 0;
         bool loan = !w->layout->items[i].ty->is_own;
@@ -415,8 +419,16 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
 
 // A callee can follow an immutable pointer to a slot that holds a mutable pointer.
 // Distinguish access to the slot from permission to replace its value.
+fn permissions(types.node* t) u8 {
+    return t->is_mut ? slots.SHARED | slots.WRITABLE : slots.SHARED;
+}
+
 fn expose(walk* w, types.node* t, slots.fact v) void {
-    mark_target(w, t, v, t->is_mut ? slots.WRITABLE : slots.SHARED);
+    mark_target(w, t, v, permissions(t));
+}
+
+fn has_range(slots.target d) bool {
+    return d.object != 0 && d.count != 0;
 }
 
 fn mark_target(walk* w, types.node* t, slots.fact v, u8 access) void {
@@ -428,14 +440,14 @@ fn mark_target(walk* w, types.node* t, slots.fact v, u8 access) void {
         return;
     }
     slots.target d = v.to;
-    bool unknown = d.object == 0 || d.count == 0;
+    bool unknown = !has_range(d);
     if (unknown && typed && types.type_pointer_count(t->elem) == 0) {
         return;
     }
     u64 n = unknown ? w->state.len : slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
         u64 i = unknown ? k : slots.position(w->layout, d, k);
-        if ((w->state[i].access & access) != 0) {
+        if ((w->state[i].access & access) == access) {
             continue;
         }
         if (unknown && !(typed ? has_alias(w, t->elem, i, t->is_mut) : is_exposed(w, i))) {
@@ -516,31 +528,73 @@ fn release_value(walk* w, fir.statement* s, slots.fact v) void {
     }
 }
 
+fn has_type(types.node*@ visited, types.node* t) bool {
+    for (u64 mut i = 0; i < visited.len; i++) {
+        if (visited[i] == t) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Without a summary, earlier escapes and input objects remain reachable even
 // on a call with no arguments. Follow each slot once before changing any value.
-fn call_effects(walk* w, fir.rvalue r) void {
+fn follow(walk* w) void {
     bool mut@ own seen = new(bool, w->state.len);
     defer del(seen);
+    types.node* mut@ own unknown = new(types.node*, w->state.len);
+    defer del(unknown);
+    u64 mut count = 0;
     bool mut changed = true;
     while (changed) {
         changed = false;
         for (u64 mut i = 0; i < w->state.len; i++) {
-            if (!seen[i] && (w->state[i].access & (slots.SHARED | slots.WRITABLE)) != 0) {
-                seen[i] = true;
-                expose(w, w->layout->items[i].ty, w->state[i]);
-                changed = true;
+            if (seen[i] || (w->state[i].access & slots.SHARED) == 0) {
+                continue;
             }
+            seen[i] = true;
+            slots.fact v = w->state[i];
+            if ((v.flags & slots.OCCUPIED) == 0) {
+                continue;
+            }
+            types.node* t = w->layout->items[i].ty;
+            // Addressability stays fixed during this search. Unknown targets
+            // of the same type reach the same slots, even in a cycle.
+            if (!has_range(v.to)) {
+                if (has_type(unknown[..count], t)) {
+                    continue;
+                }
+                unknown[count] = t;
+                count += 1;
+            }
+            expose(w, t, v);
+            changed = true;
         }
     }
+}
+
+fn call_effects(walk* w, fir.rvalue r) void {
+    follow(w);
     bool only_release = w->calls != null && r.callee == fir.callee_kind.cl_fn
         && release.is_release_only(w->calls, r.callee_sym);
+    u64 mut last = w->state.len;
     for (u64 mut i = 0; i < w->state.len; i++) {
         if ((w->state[i].access & slots.WRITABLE) == 0) {
             continue;
         }
         slots.fact mut v = slots.input(slots.target{});
         if (w->layout->items[i].ty->is_own) {
-            invalidate(w, w->state[i]);
+            slots.fact old = w->state[i];
+            // An unknown release reaches all loans and duplicates. Until the
+            // next such release, only slots in [last, i) can change value.
+            if (last < i && (old.flags & slots.DUPLICATE) == 0) {
+                invalidate_range(w, old, last, i);
+            } else {
+                invalidate(w, old);
+            }
+            if (old.to.object == 0 && (old.flags & slots.OCCUPIED) != 0) {
+                last = i;
+            }
             // A release-only function can clear an owner but cannot refill it.
             if (only_release) {
                 v = slots.zero();
@@ -706,7 +760,7 @@ fn initialize(slots.layout* l, slots.fact mut@ entry) void {
             for (u64 mut k = 0; k < info.pointee.count; k++) {
                 u64 at = info.pointee.first + k;
                 entry[at] = slots.input(slots.target{.object = l->locals.len + at + 1});
-                entry[at].access = info.ty->is_mut ? slots.WRITABLE : slots.SHARED;
+                entry[at].access = permissions(info.ty);
             }
         } else {
             entry[i] = slots.zero();

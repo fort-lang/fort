@@ -494,6 +494,121 @@ fn active_storage() void {
     }
 }
 
+// A search can share a result only for unknown targets of the same type.
+// A later call must see new addresses, even when it has the same arguments.
+fn call_access() void {
+    string[5] source = {
+        "fn probe(i32 mut* own mut* a, i32 mut* own mut* b, i32 mut* own* c,",
+        "         i32 mut* own x, i32 mut* own y) void {",
+        "    del(x);",
+        "    del(y);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    u64 a = l->locals[1].first;
+    u64 b = l->locals[2].first;
+    u64 c = l->locals[3].first;
+    u64 x = l->locals[4].first;
+    u64 y = l->locals[5].first;
+    u8 both = slots.SHARED | slots.WRITABLE;
+    assert(l->items[a].ty == l->items[b].ty);
+    assert(l->items[a].ty != l->items[c].ty);
+    state[a] = slots.input(l->locals[4]);
+    state[b] = slots.input(l->locals[5]);
+    state[a].access = slots.SHARED;
+    state[b].access = slots.SHARED;
+    owner.follow(&w);
+    assert(state[x].access == both && state[y].access == both);
+
+    // An empty pointer cannot hide a later nonzero pointer of the same type.
+    state[a] = slots.zero();
+    state[a].access = slots.SHARED;
+    state[b] = slots.input(slots.target{});
+    state[b].access = slots.SHARED;
+    state[x].access = slots.ADDRESSED;
+    state[y].access = 0;
+    owner.follow(&w);
+    assert(state[x].access == (slots.ADDRESSED | both));
+    assert(state[y].access == 0);
+
+    // First give read access only. Then add a writable path to the same slot.
+    state[b] = slots.zero();
+    state[c] = slots.input(slots.target{});
+    state[c].access = slots.SHARED;
+    state[y].access = slots.ADDRESSED;
+    owner.follow(&w);
+    assert(state[y].access == (slots.ADDRESSED | slots.SHARED));
+    state[a] = state[c];
+    state[b] = state[c];
+    owner.follow(&w);
+    assert(state[y].access == (slots.ADDRESSED | both));
+    assert(state[x].access == (slots.ADDRESSED | both));
+}
+
+// A slot can receive a new value between two possible releases at a call.
+fn call_releases() void {
+    string[6] source = {
+        "fn probe(i32* before, i32 mut* own x, i32* middle,",
+        "         i32 mut* own y, i32 mut* own saved) void {",
+        "    del(x);",
+        "    del(y);",
+        "    del(saved);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    slots.event at = slots.event{2, 4, 0, true};
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state, .site = at};
+    u64 before = l->locals[1].first;
+    u64 x = l->locals[2].first;
+    u64 middle = l->locals[3].first;
+    u64 y = l->locals[4].first;
+    u64 saved = l->locals[5].first;
+    assert(before < x && x < middle && middle < y && y < saved);
+    u8 both = slots.SHARED | slots.WRITABLE;
+    slots.fact mut unknown = slots.input(slots.target{});
+    unknown.access = both;
+    owner.initialize(l, state);
+    state[x] = unknown;
+    state[middle] = slots.zero();
+    state[middle].access = both;
+    state[y] = unknown;
+    owner.call_effects(&w, fir.rvalue{});
+    assert(slots.is_same_event(state[before].released, at));
+    assert(slots.is_same_event(state[middle].released, at));
+    assert(!state[saved].released.present);
+
+    // An empty first operand cannot invalidate the earlier view.
+    owner.initialize(l, state);
+    state[x] = slots.zero();
+    state[x].access = both;
+    state[y] = unknown;
+    owner.call_effects(&w, fir.rvalue{});
+    assert(slots.is_same_event(state[before].released, at));
+
+    // A duplicate can invalidate even the saved owner outside the changed range.
+    owner.initialize(l, state);
+    state[x] = unknown;
+    state[y] = unknown;
+    state[y].flags |= slots.DUPLICATE;
+    owner.call_effects(&w, fir.rvalue{});
+    assert(slots.is_same_event(state[saved].released, at));
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -508,6 +623,8 @@ fn main() i32 {
     span_layout();
     regrow_operand();
     active_storage();
+    call_access();
+    call_releases();
     println("layout ok");
     return 0;
 }
