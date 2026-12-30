@@ -416,6 +416,10 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
 // A callee can follow an immutable pointer to a slot that holds a mutable pointer.
 // Distinguish access to the slot from permission to replace its value.
 fn expose(walk* w, types.node* t, slots.fact v) void {
+    mark_target(w, t, v, t->is_mut ? slots.WRITABLE : slots.SHARED);
+}
+
+fn mark_target(walk* w, types.node* t, slots.fact v, u8 access) void {
     if ((v.flags & slots.OCCUPIED) == 0) {
         return;
     }
@@ -428,7 +432,6 @@ fn expose(walk* w, types.node* t, slots.fact v) void {
     if (unknown && typed && types.type_pointer_count(t->elem) == 0) {
         return;
     }
-    u8 access = t->is_mut ? slots.WRITABLE : slots.SHARED;
     u64 n = unknown ? w->state.len : slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
         u64 i = unknown ? k : slots.position(w->layout, d, k);
@@ -440,6 +443,13 @@ fn expose(walk* w, types.node* t, slots.fact v) void {
         }
         w->state[i].access |= access;
     }
+}
+
+// A raw word in written FIR can duplicate an allocation. No move proves exclusivity.
+fn raw_word() slots.fact {
+    slots.fact mut raw = slots.input(slots.target{});
+    raw.flags |= slots.DUPLICATE;
+    return raw;
 }
 
 fn store(walk* w, fir.place p, slots.fact@ values) void {
@@ -455,6 +465,14 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
         }
     }
     if (d.object == 0 && fir.place_indirect(w->f, p)) {
+        if (values.len == 0) {
+            // A mutable cast can hide owner slots before the addresses join.
+            for (u64 mut i = 0; i < w->state.len; i++) {
+                if ((w->state[i].access & slots.RAW) != 0 && w->layout->items[i].ty->is_own) {
+                    slots.merge(&w->state[i], raw_word());
+                }
+            }
+        }
         // No unique address survives the join. Each compatible slot can keep
         // its old value or receive the corresponding reference of the store.
         for (u64 mut k = 0; k < values.len; k++) {
@@ -475,11 +493,7 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
             slots.fact v = values[member];
             update(w, k, v, d.weak);
         } else if (w->layout->items[k].ty->is_own) {
-            // FIR can write a raw word through a cast of the address of an owner.
-            // The word can duplicate any allocation. No source move proves exclusivity.
-            slots.fact mut raw = slots.input(slots.target{});
-            raw.flags |= slots.DUPLICATE;
-            update(w, k, raw, d.weak);
+            update(w, k, raw_word(), d.weak);
         }
     }
 }
@@ -624,6 +638,13 @@ fn assign(walk mut* w, fir.statement* s) void {
         }
     }
     if (r.kind == fir.rvalue_kind.rv_cast && total != 0) {
+        if (r.ty->kind == types.type_kind.k_ptr && r.ty->is_mut
+            && types.type_pointer_count(r.ty->elem) == 0) {
+            types.node* src = fir.operand_type(w->f, fir.rvalue_operand(w->f, r, 0));
+            if (src->kind == types.type_kind.k_ptr && types.type_owner_count(src->elem) != 0) {
+                mark_target(w, src, values[0], slots.RAW);
+            }
+        }
         release_value(w, s, values[0]);
     }
     // A destination can use the same view as the right operand.
