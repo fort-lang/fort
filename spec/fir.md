@@ -483,7 +483,7 @@ header whose pointer is `null` is the zero value, whose length is 0, so its `bou
 `del` of `null` takes none, because it has no effect (D17.9). A `del` of a place that goes through
 a pointer takes the check of that pointer, as each evaluation of such a place does.
 
-The test and its check have one form. The last statement of the block is
+The lowering emits one form for the test and its check. The last statement of the block is
 `_f = eq(copy p, const null T)`, where `_f` is a temporary and `p` is the place of the pointer or
 of the function value, of type `T`. The terminator of the block is
 `check(copy _f, null, const false) -> bb` for a pointer and `check(copy _f, null, const true) -> bb`
@@ -1036,6 +1036,9 @@ that needs one, on each path from `bb0` (section 8, D10.5, D10.6).
   address an `addr` or a `slice` of a fixed array takes as escaped from entry (section 14).
   A call, an `alloc`, a `regrow` or a `del` ends each loose fact. A write to an escaped local
   or to a place that designates no fixed storage also ends each loose fact.
+  The comparison reads its operands before it writes the flag. Apply the write rule
+  to the new fact for the flag and for the optional reporting cast. Apply the same
+  rule on the true edge of a loop and at a retained proof.
 - **The values that are never null.** Two values need no fact. The first is a temporary whose
   address no statement takes and whose each assignment is `_n = addr(p)`: the address of a place
   is not null, and the evaluation of `p` took its own checks. The second is a callee `const fn
