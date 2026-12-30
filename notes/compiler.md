@@ -285,7 +285,10 @@ came here.
   supply a length. Compare the complete types when their inputs
   are available. Only an untyped null can take a pointer type
   from the other arm. Wait for each argument conversion before
-  using a partial call result.
+  using a partial call result. At 47fb877d5, a pending sibling
+  hid a difference between the element types. Compare the known
+  parts of the selected arrays without evaluating that sibling.
+  A call result cannot supply the type of an indexed callee to null.
   A reference has its own size. A size query can use a separate layout
   with only the size and alignment of the references (D3.8). Check the
   complete type when the outer declaration finishes. Only the full layout
@@ -298,15 +301,23 @@ came here.
   Link the written inputs once, including those in a cached group.
   Use the new links as a work list for nested dimensions and aliases.
   Include the first initializer, struct fields and enum members.
-  Read their names without evaluating the expressions.
+  Read their names without evaluating the expressions. A missing
+  name has no failure link. Mark the enclosing declaration as
+  failed and let its full check report the missing input.
   At 6c528af15, 8192 uses of one forward constant in a size query
   scanned its initializer 8192 times. Keep one pending declaration
   per constant during the scan. Check it again when that input resolves
   or fails. At db32ed065, an import qualifier delayed the check of
   `sizeof(other.S[0]*)`. An import is complete. Only a stored struct
   needs its layout. Check the operands of an arithmetic initializer
-  before using the size. See `forward_sizes` and `imported_sizes` in
-  `test/fort/check_dimension_test.ft`.
+  before using the size. At 47fb877d5, the first pending operand
+  hid a failure in the second one. Visit both. An enum reference
+  needs only the type identity. A member expression needs its value.
+  A chain of 512 pending constants required 131328 visits when
+  a size used all 512 names. Keep the pending input for each
+  intermediate declaration. When the enclosing value is available,
+  resolve the chain from its leaves before the full size check.
+  See `shared_operands` in `test/fort/check_dimension_test.ft`.
   Clear the temporary use lists on field types before the operand check.
   Keep the enclosing enum member on a temporary check. Only the full check can change the enum.
   Restore the values if the independent checks succeed. Apply failures to

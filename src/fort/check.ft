@@ -906,6 +906,9 @@ fn sized_drain(checker mut* ck) void {
             ck->declaration = c.decl;
             ck->query = c.query;
             ck->resolve_depth += 1;
+            // The enclosing value is now available. Resolve the chain
+            // from its leaves before the ordinary type check reads it.
+            pending_type(ck, c.use->a, false);
             types.node* t = sizeof_type(ck, c.use);
             ck->resolve_depth -= 1;
             ck->query = query;
@@ -1038,11 +1041,11 @@ fn module_declaration(modules.module* m, string name) scope.binding* {
     return null;
 }
 
-// The type a name in type position denotes: a struct or an enum, of this module
-// or, qualified, of an imported one. `stores_base` says whether the written type
-// puts a value of that name in its own storage, which decides whether the name
-// is a layout dependency.
-fn named_type(checker mut* ck, ast.node mut* n, bool stores_base) types.node* {
+// A field or variable can publish its type before layout. A
+// reference or inline signature needs only the nominal identity.
+enum base_need { identity, declaration, layout }
+
+fn named_type(checker mut* ck, ast.node mut* n, base_need demand) types.node* {
     scope.binding* b = lookup(ck, n->name);
     if (b == null) {
         if (!from_a_failed_import(ck, n->name)) {
@@ -1113,7 +1116,11 @@ fn named_type(checker mut* ck, ast.node mut* n, bool stores_base) types.node* {
     // program. collect_module
     // gave every struct its type before any field was read, so the name already
     // denotes the right type.
-    bool identity_only = s->kind == ast.sym_kind.s_struct && !stores_base && s->ty != null;
+    // A reference to an enum needs no member value. A member
+    // expression still cannot name its own enum, even in a type.
+    bool stores_base = demand == base_need.layout;
+    bool identity_only = !stores_base && s->ty != null && !enum_self(ck, s)
+        && (s->kind == ast.sym_kind.s_struct || demand == base_need.identity);
     if (!identity_only) {
         resolve_sym(ck, s);
     }
@@ -1207,7 +1214,7 @@ fn return_group_marked(checker mut* ck, ast.node mut* t) ast.node* {
 
 // The base type of a written type: a primitive, `string`, `void`,
 // `noreturn`, a qualified name or a function type.
-fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, bool stores_base) types.node* {
+fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, base_need demand) types.node* {
     types.node* mut t = types.type_error(&ck->types);
     switch (n->kind) {
     case ast.ast_kind.k_type_prim:
@@ -1229,7 +1236,7 @@ fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, bool stores_
             t = types.type_void(&ck->types);
         }
     case ast.ast_kind.k_type_name:
-        t = named_type(ck, n, stores_base);
+        t = named_type(ck, n, demand);
     case ast.ast_kind.k_type_fn:
         types.node*[MAX_MEMBERS] mut params = {};
         u64 count = ast.ast_len(n);
@@ -1243,7 +1250,8 @@ fn base_type(checker mut* ck, ast.node mut* n, bool allow_noreturn, bool stores_
             while (i < count) {
                 // a binding-level `mut` is not part of the type
                 ast.node mut* written = ast_child_mut(n, i);
-                written_type p = tracked_type(ck, written, type_pos.pos_binding, false);
+                written_type p =
+                    tracked_type(ck, written, type_pos.pos_binding, base_need.identity);
                 params[i] = p.ty;
                 ok = ok && !check_poisoned(p.ty);
                 if (void_parameter_refused(ck, written->loc, p.ty)) {
@@ -1364,14 +1372,14 @@ fn declared_pointer(ast.sym* s) bool {
 // Calls `check_type` with whether this type stores a base value. A function
 // type does not store its result or parameters. Their suffixes do not change
 // this answer.
-fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage) written_type {
+fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, base_need demand) written_type {
     bool wrapped = n->kind == ast.ast_kind.k_type;
     ast.node mut* mut base = n;
     if (wrapped) {
         base = n->a;
     }
     bool allow_noreturn = pos == type_pos.pos_return;
-    bool stores_base = in_storage && suffixes_store_base(n);
+    base_need required = suffixes_store_base(n) ? demand : base_need.identity;
     // A field can store an array of pointers. Its own dimensions
     // contribute to the layout. Dimensions inside the pointers do not.
     bool field_size = ck->query.field_size;
@@ -1392,7 +1400,7 @@ fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage
         marked = return_group_marked(ck, base);
         b = base->ty;
     } else if (has_group) {
-        grouped = check_type_at(ck, base, type_pos.pos_binding, stores_base);
+        grouped = check_type_at(ck, base, type_pos.pos_binding, required);
         b = grouped.ty;
         // A group of a bare `void` is a complete return type and nothing else, as
         // `void` needs its `*` inside the same group: `(void)*` is an error and
@@ -1402,7 +1410,7 @@ fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage
             b = types.type_error(&ck->types);
         }
     } else {
-        b = base_type(ck, base, allow_noreturn, stores_base);
+        b = base_type(ck, base, allow_noreturn, required);
     }
     // A `noreturn` return type takes no suffix (D8.5): `noreturn*` would be `void*`. A group of a
     // bare `void` takes none either (D3.11), and the innermost `mut` in the group, or else the
@@ -1532,7 +1540,7 @@ fn check_type_at(checker mut* ck, ast.node mut* n, type_pos pos, bool in_storage
 // type table delegates; the error type after a diagnostic.
 fn check_type(checker mut* ck, ast.node mut* n, type_pos pos) written_type {
     // The caller needs the layout of a type that describes storage.
-    return check_type_at(ck, n, pos, true);
+    return check_type_at(ck, n, pos, base_need.layout);
 }
 
 // ---- ownership -------------------------------------------------------------------
@@ -3328,10 +3336,10 @@ fn enclosing_type(checker mut* ck) u64 {
     return ck->pending.len;
 }
 
-fn tracked_type(checker mut* ck, ast.node mut* n, type_pos pos, bool storage) written_type {
+fn tracked_type(checker mut* ck, ast.node mut* n, type_pos pos, base_need demand) written_type {
     type_query outer = ck->query;
     ck->query = type_query{ck->declaration, n, enclosing_type(ck), pos == type_pos.pos_field, null};
-    written_type t = check_type_at(ck, n, pos, storage);
+    written_type t = check_type_at(ck, n, pos, demand);
     ck->query = outer;
     return t;
 }
@@ -3340,7 +3348,7 @@ fn tracked_type(checker mut* ck, ast.node mut* n, type_pos pos, bool storage) wr
 // During the full check the operator still checks the layout and size.
 fn query_written(checker mut* ck, ast.node mut* n, type_pos pos) types.node* {
     if (n->ty == null) {
-        tracked_type(ck, n, pos, false);
+        tracked_type(ck, n, pos, base_need.identity);
     }
     return n->ty;
 }
@@ -3629,13 +3637,13 @@ fn ready_arm(checker mut* ck, ast.node* mut n) bool {
     while (n->kind == ast.ast_kind.k_type && n->ty == null) {
         for (u64 mut i = 0; i < ast.ast_len(n); i++) {
             ast.node* suffix = ast.ast_child(n, i);
-            if (suffix->a != null && !resolved(suffix) && pending_type(ck, suffix->a)) {
+            if (suffix->a != null && !resolved(suffix) && pending_type(ck, suffix->a, true)) {
                 return false;
             }
         }
         n = n->a;
     }
-    return n->ty != null || n->kind != ast.ast_kind.k_type_fn || !pending_type(ck, n);
+    return n->ty != null || n->kind != ast.ast_kind.k_type_fn || !pending_type(ck, n, true);
 }
 
 // A marker outside a group still marks the same storage. Count
@@ -6328,57 +6336,121 @@ fn check_cast(checker mut* ck, ast.node mut* n, expr mut* out) void {
 struct size_inputs {
     strmap.str_map mut* names;
     node_list mut* waiting;
+    bool compare;
 }
 
-fn pending_type(checker mut* ck, ast.node* written) bool {
+fn pending_type(checker mut* ck, ast.node* written, bool compare) bool {
     strmap.str_map mut names = strmap.create();
     defer del(names.entries);
     node_list mut waiting = node_list{};
     defer del(waiting.items);
-    size_inputs scan = size_inputs{&names, &waiting};
+    size_inputs scan = size_inputs{&names, &waiting, compare};
     return pending_name(ck, written, &scan) != null;
 }
 
-// A conversion or arithmetic operation in an extent can fail before
-// the size is available. Resolve its constant operands from the leaves.
-// A plain alias alone does not require another value for its type.
-// Keep a cycle or a layout input pending for the normal declaration check.
-fn size_operands(checker mut* ck, ast.node* root) ast.node* {
-    strmap.str_map mut active = strmap.create();
-    defer del(active.entries);
-    node_list mut stack = node_list{};
-    defer del(stack.items);
-    return follow_operands(ck, root, &stack, &active);
-}
-
-fn follow_operands(checker mut* ck, ast.node* root, node_list mut* stack,
-                   strmap.str_map mut* active) ast.node* {
-    push_node(stack, root);
-    while (stack->len != 0) {
-        stack->len -= 1;
-        ast.node* d = stack->items[stack->len];
-        if (d == null) {
-            // The marker follows the declaration. Its operands are complete.
-            stack->len -= 1;
-            ast.node* parent = stack->items[stack->len];
-            if (parent != root) {
-                resolve_sym(ck, parent->sym);
-            }
-        } else if (!resolved(d) && !d->sym->error) {
-            if (resolving(d) || d->sym->kind != ast.sym_kind.s_const
-                || !strmap.put(active, d->name, 0)) {
-                return d;
-            }
-            push_node(stack, d);
-            push_node(stack, null);
-            pending_part(ck, d, null, true, stack);
+// The cached answer belongs to a single query. A declaration that
+// resolves or fails makes its former users eligible for another scan.
+fn waiting_input(size_inputs* scan, ast.node* d) ast.node* {
+    i64 mut index = 0;
+    if (strmap.get(scan->names, d->name, &index)) {
+        ast.node* input = scan->waiting->items[cast(index, u64)];
+        if (!resolved(input) && !input->sym->error) {
+            return input;
         }
     }
     return null;
 }
 
-// Visit all names in the written type. In a constant initializer,
-// stop at the first pending declaration. Do not follow its value.
+fn record_input(size_inputs* scan, ast.node* d, ast.node* input) void {
+    i64 mut index = 0;
+    if (strmap.get(scan->names, d->name, &index)) {
+        scan->waiting->items[cast(index, u64)] = input;
+    } else {
+        strmap.put(scan->names, d->name, cast(scan->waiting->len, i64));
+        push_node(scan->waiting, input);
+    }
+}
+
+// An input outside this walk takes precedence over a back edge.
+// Two back edges must wait for the earlier declaration on the stack.
+fn earlier_input(strmap.str_map* active, ast.node* a, ast.node* b) ast.node* {
+    if (a == null || b == null) {
+        return a == null ? b : a;
+    }
+    i64 mut left = 0;
+    i64 mut right = 0;
+    strmap.get(active, a->name, &left);
+    strmap.get(active, b->name, &right);
+    return left <= right ? a : b;
+}
+
+// Keep a separate blocker for each open declaration. A pending
+// operand must not hide an independent error in the next operand.
+fn size_operands(checker mut* ck, ast.node* root, size_inputs* scan) ast.node* {
+    strmap.str_map mut active = strmap.create();
+    defer del(active.entries);
+    node_list mut stack = node_list{};
+    defer del(stack.items);
+    return follow_operands(ck, root, scan, &stack, &active);
+}
+
+fn follow_operands(checker mut* ck, ast.node* root, size_inputs* scan, node_list mut* stack,
+                   strmap.str_map mut* active) ast.node* {
+    ast.node* mut blocked = null;
+    ast.node* current = ck->declaration;
+    push_node(stack, root);
+    while (stack->len != 0) {
+        stack->len -= 1;
+        ast.node* d = stack->items[stack->len];
+        if (d == null) {
+            // Close the declaration after its operands. A back edge
+            // within this walk goes to the ordinary cycle check.
+            stack->len -= 2;
+            ast.node* parent = stack->items[stack->len + 1];
+            strmap.remove(active, parent->name);
+            if (resolving(parent)) {
+                blocked = parent;
+            } else if (blocked == null || blocked == parent) {
+                if (parent->sym->kind == ast.sym_kind.s_struct) {
+                    // The size query supplies the separate field layout.
+                    strmap.put(active, parent->name, -1);
+                } else {
+                    resolve_sym(ck, parent->sym);
+                }
+                blocked = null;
+            }
+            if (blocked != null) {
+                record_input(scan, parent, blocked);
+            }
+            blocked = earlier_input(active, stack->items[stack->len], blocked);
+        } else if (!resolved(d) && !d->sym->error) {
+            i64 mut position = 0;
+            if (strmap.get(active, d->name, &position) && position < 0) {
+                continue;
+            }
+            if (d == current || (d != root && resolving(d)) || position > 0
+                || (d->sym->kind != ast.sym_kind.s_const && d->sym->nominal == null)) {
+                blocked = earlier_input(active, blocked, d);
+                continue;
+            }
+            ast.node* input = waiting_input(scan, d);
+            if (input != null && resolving(input)) {
+                blocked = input;
+                continue;
+            }
+            strmap.put(active, d->name, cast(stack->len + 1, i64));
+            push_node(stack, blocked);
+            push_node(stack, d);
+            push_node(stack, null);
+            blocked = null;
+            pending_part(ck, d, null, true, stack);
+        }
+    }
+    return blocked;
+}
+
+// Visit all names in the written type. Only the shallow test
+// of a plain alias stops at the first pending declaration.
 fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
     return pending_part(ck, n, scan, true, null);
 }
@@ -6392,40 +6464,60 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         ast.sym mut* s = sym_of_binding(ck, lookup(ck, n->name));
         if (s == null || s->node == null || s->error || resolved(s->node)
             || s->kind == ast.sym_kind.s_module || (scan != null && enum_self(ck, s))
-            || (!storage && s->kind == ast.sym_kind.s_struct)) {
+            || (!storage && n->kind == ast.ast_kind.k_type_name && s->nominal != null)) {
             return null;
         }
         if (operands != null) {
             push_node(operands, s->node);
             return null;
         }
-        if (scan == null || s->kind != ast.sym_kind.s_const || resolving(s->node)) {
+        if (scan == null || (s->kind != ast.sym_kind.s_const && s->kind != ast.sym_kind.s_enum)) {
             return s->node;
         }
-        i64 mut index = 0;
-        bool cached = strmap.get(scan->names, s->name, &index);
-        if (cached) {
-            ast.node* input = scan->waiting->items[cast(index, u64)];
-            if (!resolved(input) && !input->sym->error) {
-                return s->node;
-            }
+        ast.node* d = s->node;
+        ast.node* current = ck->declaration;
+        if (d == current || waiting_input(scan, d) != null) {
+            return d;
         }
-        ast.node* value = s->node->b;
+        ast.node* value = d->b;
         bool computed = value != null && (value->kind == ast.ast_kind.k_binary
             || value->kind == ast.ast_kind.k_unary || value->kind == ast.ast_kind.k_cast
             || value->kind == ast.ast_kind.k_ternary);
-        ast.node* input = computed ? size_operands(ck, s->node) : pending_name(ck, s->node, null);
+        // A comparison needs the complete type when the alias is
+        // independent. A reference size alone can wait for that value.
+        if (computed || s->kind == ast.sym_kind.s_enum
+            || (scan->compare && value != null && value->kind == ast.ast_kind.k_ident)) {
+            return size_operands(ck, d, scan) == null ? null : d;
+        }
+        if (resolving(d)) {
+            return d;
+        }
+        // A plain alias does not require the value of its target here.
+        ast.node* input = pending_name(ck, d, null);
         if (input == null) {
             resolve_sym(ck, s);
             return null;
         }
-        if (cached) {
-            scan->waiting->items[cast(index, u64)] = input;
-        } else {
-            strmap.put(scan->names, s->name, cast(scan->waiting->len, i64));
-            push_node(scan->waiting, input);
+        record_input(scan, d, input);
+        return d;
+    }
+    // A size inside an initializer needs only stored inputs. Let
+    // its own query check dimensions behind the first reference.
+    if (operands != null && (n->kind == ast.ast_kind.k_sizeof
+        || n->kind == ast.ast_kind.k_field_decl)) {
+        for (u64 mut depth = 0; true; depth++) {
+            ast.node* part = written_part(n->a, depth);
+            if (part->kind != ast.ast_kind.k_type_suffix) {
+                if (part->kind == ast.ast_kind.k_type_name) {
+                    pending_part(ck, part, null, true, operands);
+                }
+                return null;
+            }
+            if (part->a == null) {
+                return null;
+            }
+            pending_part(ck, part->a, null, true, operands);
         }
-        return s->node;
     }
     ast.node* mut pending = null;
     // A reference needs the identity of its target. Only a stored
@@ -6508,7 +6600,7 @@ fn struct_storage(checker mut* ck, ast.sym mut* s) types.node* {
 // depend on a withheld value. Keep any fixed dimensions outside it
 // and let the type table check the complete size for overflow.
 fn reference_storage(checker mut* ck, ast.node mut* written, u64 depth) types.node* {
-    if (depth == 0 && !ck->checking_lengths && !pending_type(ck, written)) {
+    if (depth == 0 && !ck->checking_lengths && !pending_type(ck, written, false)) {
         return null;
     }
     ast.node mut* part = written_part(written, depth);
@@ -7668,7 +7760,9 @@ fn resolve_needed(checker mut* ck, ast.sym mut* s, need request) void {
         return;
     }
     bool self_enum = enum_self(ck, s) && !s->error;
-    if (resolved(s->node) && !self_enum) {
+    // An earlier operand can fail this declaration while another
+    // operand still needs its value. That read adds no cycle error.
+    if ((resolved(s->node) && !self_enum) || (s->error && resolving(s->node))) {
         return;
     }
     if (s->ty != null && (request == need.declared_type
@@ -7744,7 +7838,7 @@ fn resolve_field_type(checker mut* ck, ast.sym mut* s, ast.node mut* f) types.no
         f->ann |= ANN_RESOLVING;
         ast.node mut* outer = ck->declaration;
         ck->declaration = f;
-        written_type ft = tracked_type(ck, f->a, type_pos.pos_field, false);
+        written_type ft = tracked_type(ck, f->a, type_pos.pos_field, base_need.declaration);
         ck->declaration = outer;
         f->ann &= ~ANN_RESOLVING;
         if (!f->sym->error) {
@@ -8206,7 +8300,7 @@ fn resolve_fn(checker mut* ck, ast.sym mut* s) void {
             break;
         }
         ck->declaration = p;
-        written_type pt = tracked_type(ck, p->a, type_pos.pos_binding, true);
+        written_type pt = tracked_type(ck, p->a, type_pos.pos_binding, base_need.layout);
         ast.sym mut* ps = check_sym_new(ck, ast.sym_kind.s_param, p->name, p, s);
         ps->ty = pt.ty;
         ps->mut0 = pt.mut0;
@@ -8284,7 +8378,7 @@ fn resolve_var_type(checker mut* ck, ast.sym mut* s) void {
     ast.node mut* decl = s->node;
     // Publish the declared type before layout. A field extent can use
     // a fixed length of this variable.
-    written_type t = tracked_type(ck, decl->a, type_pos.pos_binding, false);
+    written_type t = tracked_type(ck, decl->a, type_pos.pos_binding, base_need.declaration);
     if (s->error) {
         return;
     }

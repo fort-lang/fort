@@ -8,7 +8,6 @@ import fort.check;
 import fort.check_stmt;
 import check_env;
 import fort.consts;
-import std.str;
 import std.strbuf;
 import std.strmap;
 import fort.types;
@@ -1694,7 +1693,7 @@ fn size_inputs(check_env.env mut* e) void {
     defer del(names.entries);
     check.node_list mut waiting = check.node_list{};
     defer del(waiting.items);
-    check.size_inputs scan = check.size_inputs{&names, &waiting};
+    check.size_inputs scan = check.size_inputs{&names, &waiting, false};
     scan_inputs(e, &scan);
     e->ck.require_main = false;
     assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
@@ -2277,9 +2276,10 @@ fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64
     strbuf.str_buf mut expected = strbuf.create();
     defer del(expected.data);
     strbuf.append_u64(&expected, line);
-    strbuf.append(&expected, ":16: '?:' takes two operands of the same type");
+    strbuf.append(&expected, ":16: '?:' takes two operands of the same type, not u8[1][1]");
+    strbuf.append(&expected, " and u16[1][1]");
     if (ok || check_env.reports(e) != 1
-        || !str.starts_with(check_env.report_text(e, 0), strbuf.view(&expected))) {
+        || check_env.report_text(e, 0) != strbuf.view(&expected)) {
         show(e, source);
         assert(false);
     }
@@ -2291,7 +2291,335 @@ fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64
     return 1;
 }
 
+// An enum reference needs only the identity of the enum. A member
+// expression needs the value before a size can use the extent.
+fn enum_operands(check_env.env mut* e) void {
+    string zero = "an array length must be greater than 0";
+    string type_size = "u64 K=1/(sizeof(E[0]*)-8);";
+    string value_size = "u64 K=1/(sizeof(u8[cast(E.a,u64)]*)-8);";
+    string empty = "enum E{a=0,}";
+    string valid = "enum E{a=1,}";
+    string deferred = "enum E{a=cast(K,i32),}";
+    string alias = "enum E{a=J,}";
+    string later = "i32 J=0;";
+    orders(e, type_size, empty, READ, 0, zero, "");
+    orders(e, type_size, alias, later, 0, zero, "");
+    orders(e, type_size, deferred, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(E[0]@)-16);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof((E[0])*)-8);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof((E[0]*)[2])-16);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(fn(E[0]) void)-8);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(fn() E[0])-8);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(E[1]*)-8);", empty, READ, 0, DIVIDE, "");
+    orders(e, value_size, empty, READ, 0, zero, "");
+    orders(e, value_size, "enum E{a}", READ, 0, zero, "");
+    orders(e, value_size, alias, later, 0, zero, "");
+    orders(e, value_size, alias, "i32 J=L;i32 L=0;", 0, zero, "");
+    orders(e, value_size, "enum E{a=J-1}", "i32 J=1;", 0, zero, "");
+    orders(e, value_size, "enum E{a=cast(D.b,i32)}", "enum D{b=0}", 0, zero, "");
+    orders(e, value_size, valid, READ, 0, DIVIDE, "");
+    orders(e, value_size, alias, "i32 J=1;", 0, DIVIDE, "");
+    orders(e, value_size, "enum E{a=bad}", READ, 0, "unknown name 'bad'", "");
+    orders(e, "u64 K=1/(sizeof(u8[cast(E.a,u64)]@)-16);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof((u8[cast(E.a,u64)]*)[2])-16);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(fn(u8[cast(E.a,u64)]) void)-8);", empty, READ, 0, zero, "");
+    orders(e, "u64 K=sizeof(E*);", deferred, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(E@);", deferred, READ, 16, "", "");
+    orders(e, "u64 K=sizeof((E[1])*);", deferred, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(E[K]*);", deferred, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(fn(E) E);", deferred, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[cast(E.a,u64)]*);", deferred, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[cast(E.a,u64)]@);", deferred, READ, 16, "", "");
+    orders(e, "u64 K=cast(E.a,u64);", "enum E{a=sizeof(E*)}", READ, 0, CYCLE, "");
+    orders(e, "u64 K=cast(E.a,u64);", "enum E{a=sizeof((E[1])*)}", READ, 0, CYCLE, "");
+    orders(e, "u64 K=cast(E.a,u64);", "enum E{a=sizeof(fn(E) E)}", READ, 0, CYCLE, "");
+}
+
+// A size of a struct can supply a value to another size. Only
+// by-value fields contribute to the layout of their containing type.
+fn layout_operands(check_env.env mut* e) void {
+    string size = "u64 K=1/(sizeof(u8[N]*)-8);";
+    string value = "u64 K=sizeof(u8[N]*);";
+    string n = "u8 N=sizeof(S)+300;";
+    string record = "struct S{i32 x;}";
+    string padded = "struct S{u8 x;i32 y;}";
+    string ptr = "struct S{u8[K]* p;}";
+    string field = "struct S{u8[K] x;}";
+    string four = "constant 304 does not fit u8";
+    string eight = "constant 308 does not fit u8";
+    string sixteen = "constant 316 does not fit u8";
+    orders(e, size, n, record, 0, four, "");
+    orders(e, size, "u8 N=300+sizeof(S);", record, 0, four, "");
+    orders(e, size, n, padded, 0, eight, "");
+    orders(e, size, n, "struct S{R r;}struct R{i32 x;}", 0, four, "");
+    orders(e, size, n, "struct S{R[2] r;}struct R{i32 x;}", 0, eight, "");
+    orders(e, size, n, "struct S{R l;R r;}struct R{i32 x;}", 0, eight, "");
+    orders(e, size, n, "struct S{R r;}struct R{u8 x;i32 y;}", 0, eight, "");
+    orders(e, size, n, "struct S{E x;}enum E{a=1}", 0, four, "");
+    orders(e, size, n, "struct S{E[2] x;}enum E{a=1}", 0, eight, "");
+    orders(e, size, n, "struct S{u8[W] x;}u64 W=4;", 0, four, "");
+    orders(e, size, n, "struct S{u8[W] x;}u64 W=L;u64 L=4;", 0, four, "");
+    orders(e, size, n, "struct S{u8[W] x;}u64 W=L+1;u64 L=3;", 0, four, "");
+    orders(e, size, "u8 N=sizeof(S)+sizeof(S)+300;", record, 0, eight, "");
+    orders(e, size, "u8 N=sizeof(S[2])+300;", record, 0, eight, "");
+    orders(e, size, "u8 N=sizeof(S*)+300;", field, 0, eight, "");
+    orders(e, size, "u8 N=sizeof(S@)+300;", field, 0, sixteen, "");
+    orders(e, size, "u8 N=sizeof(fn(S) void)+300;", field, 0, eight, "");
+    orders(e, size, "u8 N=sizeof(S)+1;", record, 0, DIVIDE, "");
+    orders(e, size, "u8 N=sizeof(S)-4;", record, 0, "greater than 0", "");
+    orders(e, size, "u8 N=sizeof(S)+300;", "struct S{S* next;}", 0, eight, "");
+    orders(e, size, "u8 N=sizeof(E)+300;", "enum E{x}", 0, four, "");
+    orders(e, size, "u8 N=cast(E.x,u8)+300;", "enum E{x}", 0, "constant 300 does not fit u8", "");
+    orders(e, value, "u64 N=sizeof(S)+1;", field, 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+1;", ptr, 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+1;", "struct S{u8[K]@ p;}", 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+1;", "struct S{fn(u8[K]) void p;}", 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+1;", "struct S{R r;}struct R{u8[K] x;}", 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+K;", ptr, 8, "", "");
+    orders(e, value, "u64 N=K+sizeof(S);", ptr, 8, "", "");
+    orders(e, value, "u64 N=sizeof(S)+K;", "struct S{u8[N]* p;}", 8, "", "");
+    orders(e, value, "u64 N=K+sizeof(S);", "struct S{u8[N]* p;}", 8, "", "");
+    orders(e, value, "u64 N=sizeof(u8[N]*)+K;", READ, 8, "", "");
+    orders(e, value, "u64 N=K+sizeof(u8[N]*);", READ, 8, "", "");
+    orders(e, value, "u64 N=sizeof(u8[M]*)+K;", "u64 M=N;", 8, "", "");
+    orders(e, value, "u64 N=K+sizeof(u8[M]*);", "u64 M=N;", 8, "", "");
+}
+
+// A back edge in the local walk can denote a real value cycle.
+// An edge to K can leave a usable reference size.
+fn cycle_operands(check_env.env mut* e) void {
+    string size = "u64 K=1/(sizeof(u8[N]*)-8);";
+    string value = "u64 K=sizeof(u8[N]*);";
+    string span = "u64 K=1/(sizeof(u8[N]@)-16);";
+    string result = "u64 K=1/(sizeof(fn() u8[N])-8);";
+    string parameter = "u64 K=1/(sizeof(fn(u8[N]) void)-8);";
+    string self = "u64 N=N+1;";
+    string two = "u64 N=M+1;";
+    string end = "u64 M=N;";
+    string bad = "'N' is defined in terms of itself";
+    orders(e, size, self, READ, 0, bad, "");
+    orders(e, span, self, READ, 0, bad, "");
+    orders(e, result, self, READ, 0, bad, "");
+    orders(e, parameter, self, READ, 0, bad, "");
+    orders(e, size, "u64 N=1+N;", READ, 0, bad, "");
+    orders(e, size, "u64 N=N+N;", READ, 0, bad, "");
+    orders(e, size, "u64 N=cast(N,u64);", READ, 0, bad, "");
+    orders(e, size, "u64 N=true?N:1;", READ, 0, bad, "");
+    orders(e, size, "u64 N=~N;", READ, 0, bad, "");
+    orders(e, size, two, end, 0, CYCLE, "");
+    orders(e, size, two, "u64 M=N+1;", 0, CYCLE, "");
+    orders(e, size, two, "u64 M=L;u64 L=N;", 0, CYCLE, "");
+    orders(e, size, two, "u64 M=L+1;u64 L=M;", 0, CYCLE, "");
+    orders(e, size, "u64 N=K+M;", "u64 M=M+1;", 0, CYCLE, "");
+    orders(e, size, "u64 N=M+K;", "u64 M=M+1;", 0, CYCLE, "");
+    orders(e, value, "u64 N=K+M;", end, 0, CYCLE, "");
+    orders(e, value, "u64 N=M+K;", end, 0, CYCLE, "");
+    orders(e, value, "u64 N=K+M;", "u64 M=K+1;", 8, "", "");
+    orders(e, value, "u64 N=M+K;", "u64 M=K+1;", 8, "", "");
+    orders(e, value, two, "u64 M=K+1;", 8, "", "");
+    orders(e, value, two, "u64 M=L+1;u64 L=K;", 8, "", "");
+}
+
+// K remains on the resolution stack. The other operand can
+// still fail independently, on either side of the operator.
+fn independent_operands(check_env.env mut* e) void {
+    string size = "u64 K=1/(sizeof(u8[N]*)-8);";
+    string span = "u64 K=1/(sizeof(u8[N]@)-16);";
+    string result = "u64 K=1/(sizeof(fn() u8[N])-8);";
+    string parameter = "u64 K=1/(sizeof(fn(u8[N]) void)-8);";
+    string outer = "u64 K=1/(sizeof((u8[N]*)[2])-16);";
+    string left = "u64 N=K+M;";
+    string right = "u64 N=M+K;";
+    string bad = "u8 M=300;";
+    string good = "u64 M=1;";
+    string alias = "u64 M=L;u8 L=300;";
+    string deep = "u64 M=L+1;u64 L=P;u8 P=300;";
+    string fault = "constant 300 does not fit u8";
+    string second = "constant 301 does not fit u8";
+    orders(e, size, left, bad, 0, fault, "");
+    orders(e, size, right, bad, 0, fault, "");
+    orders(e, span, left, bad, 0, fault, "");
+    orders(e, span, right, bad, 0, fault, "");
+    orders(e, result, left, bad, 0, fault, "");
+    orders(e, result, right, bad, 0, fault, "");
+    orders(e, parameter, left, bad, 0, fault, "");
+    orders(e, parameter, right, bad, 0, fault, "");
+    orders(e, outer, left, bad, 0, fault, "");
+    orders(e, outer, right, bad, 0, fault, "");
+    orders(e, size, left, alias, 0, fault, "");
+    orders(e, size, right, alias, 0, fault, "");
+    orders(e, size, left, deep, 0, fault, "");
+    orders(e, size, right, deep, 0, fault, "");
+    orders(e, size, left, "u8 M=L+300;u8 L=1;", 0, fault, "");
+    orders(e, size, right, "u8 M=L+300;u8 L=1;", 0, fault, "");
+    orders(e, size, "u64 N=(K+M)+(M+K);", bad, 0, fault, "");
+    orders(e, size, "u64 N=(M+K)+(K+M);", bad, 0, fault, "");
+    orders(e, size, "u64 N=K+(M+L);", "u8 M=300;u8 L=301;", 0, fault, second);
+    orders(e, size, "u64 N=M+(K+L);", "u8 M=300;u8 L=301;", 0, fault, second);
+    orders(e, size, "u64 N=M+(L+K);", "u8 M=300;u8 L=301;", 0, fault, second);
+    orders(e, size, "u64 N=K+cast(M,u64);", bad, 0, fault, "");
+    orders(e, size, "u64 N=cast(M,u64)+K;", bad, 0, fault, "");
+    orders(e, size, "u64 N=true?K:M;", bad, 0, fault, "");
+    orders(e, size, "u64 N=false?M:K;", bad, 0, fault, "");
+    orders(e, size, "u64 N=K<<M;", bad, 0, fault, "");
+    orders(e, size, "u64 N=M>>K;", bad, 0, fault, "");
+    orders(e, size, left, good, 0, DIVIDE, "");
+    orders(e, size, right, good, 0, DIVIDE, "");
+    orders(e, span, left, good, 0, DIVIDE, "");
+    orders(e, result, right, good, 0, DIVIDE, "");
+    orders(e, "u64 K=sizeof(u8[N]*);", left, good, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[N]*);", right, good, 8, "", "");
+    orders(e, "u64 K=sizeof(u8[N]@);", left, good, 16, "", "");
+    orders(e, "u64 K=sizeof(u8[N]@);", right, good, 16, "", "");
+}
+
+// Read the complete chain, then only the shared tail. The query
+// caches all three blockers in the first pass. A change to K
+// invalidates each answer without clearing the map.
+fn shared_operands(check_env.env mut* e) void {
+    string source = "u64 K=sizeof(u8[U0+U1+U2]*);u64 U0=U1+1;u64 U1=U2+1;u64 U2=K+1;";
+    assert(check_env.open_module(e, source));
+    assert(check_env.reports(e) == 0);
+    constant(e, "K", 8);
+    constant(e, "U0", 11);
+    constant(e, "U1", 10);
+    constant(e, "U2", 9);
+    strmap.str_map mut names = strmap.create();
+    defer del(names.entries);
+    check.node_list mut waiting = check.node_list{};
+    defer del(waiting.items);
+    check.size_inputs scan = check.size_inputs{&names, &waiting, false};
+    scan_chain(e, &scan);
+    constant(e, "K", 8);
+    constant(e, "U0", 11);
+    constant(e, "U1", 10);
+    constant(e, "U2", 9);
+    e->ck.require_main = false;
+    assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
+    assert(check_env.reports(e) == 0);
+    constant(e, "K", 8);
+    constant(e, "U0", 11);
+    constant(e, "U1", 10);
+    constant(e, "U2", 9);
+    finished(e);
+}
+
+fn scan_chain(check_env.env mut* e, check.size_inputs* scan) void {
+    ast.node mut* k = check_env.sym_main(e, "K")->node;
+    ast.node mut* first = check_env.sym_main(e, "U0")->node;
+    ast.node mut* next = check_env.sym_main(e, "U1")->node;
+    ast.node mut* last = check_env.sym_main(e, "U2")->node;
+    assert(check.pending_name(&e->ck, k->b->a, scan) == null);
+    assert(scan->waiting->len == 0 && strmap.count(scan->names) == 0);
+    first->ann &= ~check.ANN_RESOLVED;
+    next->ann &= ~check.ANN_RESOLVED;
+    last->ann &= ~check.ANN_RESOLVED;
+    k->ann &= ~check.ANN_RESOLVED;
+    k->ann |= check.ANN_RESOLVING;
+    ast.node* blocker = k;
+    assert(check.size_operands(&e->ck, first, scan) == blocker);
+    assert(scan->waiting->len == 3);
+    assert(strmap.count(scan->names) == 3);
+    assert(check.waiting_input(scan, first) == blocker);
+    assert(check.waiting_input(scan, next) == blocker);
+    assert(check.waiting_input(scan, last) == blocker);
+    assert(check.size_operands(&e->ck, next, scan) == blocker);
+    assert(check.size_operands(&e->ck, last, scan) == blocker);
+    assert(scan->waiting->len == 3);
+    assert(strmap.count(scan->names) == 3);
+    assert(!check.resolved(first));
+    assert(!check.resolved(next));
+    assert(!check.resolved(last));
+    k->ann &= ~check.ANN_RESOLVING;
+    k->ann |= check.ANN_RESOLVED;
+    assert(check.waiting_input(scan, first) == null);
+    assert(check.waiting_input(scan, next) == null);
+    assert(check.waiting_input(scan, last) == null);
+    assert(check.pending_name(&e->ck, k->b->a, scan) == null);
+    assert(check.resolved(first));
+    assert(check.resolved(next));
+    assert(check.resolved(last));
+}
+
+// Two divisions can have the same message. Check the location
+// and the state of the failed names after the size check.
+fn operand_locations(check_env.env mut* e) void {
+    string[4] cases = {
+        "u64 K=1/(sizeof(u8[N]*)-8);\nu64 N=K+M;\nu64 M=1/0;",
+        "u64 K=1/(sizeof(u8[N]*)-8);\nu64 N=M+K;\nu64 M=1/0;",
+        "u64 K=1/(sizeof(u8[N]*)-8);\nu64 N=K+M;\nu64 M=1;",
+        "u64 K=1/(sizeof(u8[N]*)-8);\nu64 N=M+K;\nu64 M=1;",
+    };
+    for (u64 mut i = 0; i < cases.len; i++) {
+        assert(!check_env.check_decls(e, cases[i]));
+        assert(check_env.reports(e) == 1);
+        if (i < 2) {
+            assert(check_env.report_text(e, 0) == "3:8: constant division by zero");
+            invalid(e, "M");
+        } else {
+            assert(check_env.report_text(e, 0) == "1:8: constant division by zero");
+            constant(e, "M", 1);
+        }
+        invalid(e, "K");
+        invalid(e, "N");
+        finished(e);
+        check_env.reopen(e);
+    }
+    string both = "u64 N=M+(L+K);\nu64 K=1/(sizeof(u8[N]*)-8);\nu8 M=300;u8 L=301;";
+    assert(!check_env.check_decls(e, both));
+    assert(check_env.reports(e) == 2);
+    assert(check_env.report_text(e, 0) == "3:6: constant 300 does not fit u8");
+    assert(check_env.report_text(e, 1) == "3:15: constant 301 does not fit u8");
+    invalid(e, "M");
+    invalid(e, "L");
+    invalid(e, "K");
+    invalid(e, "N");
+    finished(e);
+}
+
+// Grow the work list and the map while the first name waits on
+// the last one. The reverse order also reuses intermediate answers.
+fn long_operands(check_env.env mut* e) void {
+    for (u64 mut direction = 0; direction < 2; direction++) {
+        strbuf.str_buf mut source = strbuf.create();
+        defer del(source.data);
+        strbuf.append(&source, "u64 K=sizeof(u8[");
+        for (u64 mut i = 0; i < 128; i++) {
+            if (i != 0) {
+                strbuf.append(&source, "+");
+            }
+            strbuf.append(&source, "U");
+            strbuf.append_u64(&source, direction == 0 ? i : 127 - i);
+        }
+        strbuf.append(&source, "]*);\n");
+        for (u64 mut i = 0; i < 127; i++) {
+            strbuf.append(&source, "u64 U");
+            strbuf.append_u64(&source, i);
+            strbuf.append(&source, "=U");
+            strbuf.append_u64(&source, i + 1);
+            strbuf.append(&source, "+1;\n");
+        }
+        strbuf.append(&source, "u64 U127=K+1;\n");
+        assert(check_env.check_decls(e, strbuf.view(&source)));
+        assert(check_env.reports(e) == 0);
+        constant(e, "K", 8);
+        constant(e, "U0", 136);
+        constant(e, "U63", 73);
+        constant(e, "U64", 72);
+        constant(e, "U127", 9);
+        finished(e);
+        check_env.reopen(e);
+    }
+}
+
 fn main() i32 {
+    check_env.run(enum_operands);
+    check_env.run(layout_operands);
+    check_env.run(cycle_operands);
+    check_env.run(independent_operands);
+    check_env.run(shared_operands);
+    check_env.run(operand_locations);
+    check_env.run(long_operands);
     check_env.run(null_calls);
     check_env.run(alias_arms);
     check_env.run(pending_elements);
