@@ -1,0 +1,37 @@
+//! run
+//! flags: -I ../../src -I support
+//! abort
+//! stderr: panic: fir.slots: missing reference field
+//! stdout:
+//| 1
+//| true
+/// Only the pointer field has a reference slot. Read the last slot and then the next one.
+import fort.fir;
+import fort.fir.slots;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.types;
+import lower_env;
+
+fn main() i32 {
+    string[2] source = {
+        "struct item { i32* p; i32 value; }",
+        "fn probe(item a) i32 { return a.value; }",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    lower_env.check_lines(e, source[..], true);
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "probe"), f, &why));
+    fir_verify.verify(f, &e->rt);
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* t = fir.local_at(f, 1)->ty;
+    u64 n = slots.width(l, t);
+    println(n);
+    println(slots.member(l, t, n - 1) == fir.struct_field_type(t, 0));
+    slots.member(l, t, n);
+    return 0;
+}
