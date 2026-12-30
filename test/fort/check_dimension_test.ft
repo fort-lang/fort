@@ -1670,6 +1670,7 @@ fn scan_inputs(check_env.env mut* e, check.size_inputs* scan) void {
     assert(check.pending_name(&e->ck, written, scan) == null);
     assert(scan->waiting->len == 0);
     m->ann &= ~check.ANN_RESOLVED;
+    m->ann |= check.ANN_RESOLVING;
     n->node->ann &= ~check.ANN_RESOLVED;
     ast.node* declaration = n->node;
     ast.node* dependency = m;
@@ -1815,6 +1816,9 @@ fn element_inputs(check_env.env mut* e) void {
     string expect = "the arm of '?:' expects u8[1]";
     string pointer = "'null' needs a pointer type";
     orders(e, left, a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?&A:&B)->len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((*(false?&A:&B)).len-1);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?&A:&B)->len-1);", a, "u8[1] B={};", 0, DIVIDE, "");
     orders(e, right, a, b, 0, mismatch, "");
     orders(e, left, a, "string[1] B={};", 0, mismatch, "");
     orders(e, left, a, "u8*[1] B={};", 0, mismatch, "");
@@ -1877,7 +1881,92 @@ fn arm_inputs(check_env.env mut* e) void {
            0, "index 2 out of range", "");
 }
 
+// An import has completed its checks. A qualified name must not
+// postpone a diagnostic about another part of the same written type.
+fn imported_size(check_env.env mut* e, string prefix, string query, string decl, string text) void {
+    for (u64 mut i = 0; i < 2; i++) {
+        check_env.add3(e, "other.ft", "struct S{i32 x;}", "u64 N=1;", "u8 M=1;");
+        check_env.add3(e, "main.ft", prefix, i == 0 ? query : decl, i == 0 ? decl : query);
+        e->want_main = false;
+        bool ok = check_env.check_entry(e, "main.ft");
+        assert(ok == (text == ""));
+        if (ok) {
+            assert(check_env.reports(e) == 0);
+            constant(e, "K", 8);
+        } else {
+            assert(check_env.reports(e) == 1);
+            assert(check_env.said(e, text));
+            invalid(e, "K");
+        }
+        finished(e);
+        check_env.reopen(e);
+    }
+}
+
+fn imported_sizes(check_env.env mut* e) void {
+    string prefix = "import other;";
+    string alias = "import other as t;";
+    string zero = "an array length must be greater than 0";
+    string fault = "constant 300 does not fit u8";
+    string query = "u64 K=1/(sizeof(u8[N]*)-8);";
+    imported_size(e, prefix, "u64 K=1/(sizeof(other.S[0]*)-8);", READ, zero);
+    imported_size(e, prefix, "u64 K=1/(sizeof(other.S[0]@)-16);", READ, zero);
+    imported_size(e, alias, "u64 K=1/(sizeof(t.S[0]*)-8);", READ, zero);
+    imported_size(e, "import other.S;", "u64 K=1/(sizeof(S[0]*)-8);", READ, zero);
+    imported_size(e, prefix, "u64 K=1/(sizeof(u8[other.N-other.N]*)-8);", READ, zero);
+    imported_size(e, prefix, "u64 K=1/(sizeof(fn(u8[other.N-1]) void)-8);", READ, zero);
+    imported_size(e, alias, "u64 K=1/(sizeof(u8[t.N-t.N]*)-8);", READ, zero);
+    imported_size(e, alias, "u64 K=1/(sizeof(t.S[t.N-1]*)-8);", READ, zero);
+    imported_size(e, prefix, query, "u8 N=other.M+300;", fault);
+    imported_size(e, alias, query, "u8 N=t.M+300;", fault);
+    imported_size(e, prefix, query, "u64 N=other.N-other.N;", zero);
+    imported_size(e, prefix, query, "u8 N=M+300;u8 M=other.M;", fault);
+    imported_size(e, prefix, query, "u8 N=M+300;u8 M=other.M+1;", fault);
+    imported_size(e, prefix, query, "u8 N=M+1;u8 M=other.M;", DIVIDE);
+    imported_size(e, prefix, "u64 K=sizeof(other.S[other.N]*);", READ, "");
+    imported_size(e, prefix, "u64 K=sizeof(other.S[K]*);", READ, "");
+    imported_size(e, prefix, "u64 K=sizeof(u8[N]*);", "u64 N=other.N+K;", "");
+    imported_size(e, alias, "u64 K=sizeof(t.S[t.N]*);", READ, "");
+}
+
+fn forward_sizes(check_env.env mut* e) void {
+    string s = "struct S{i32 x;}";
+    string zero = "an array length must be greater than 0";
+    string fault = "constant 300 does not fit u8";
+    string size = "u64 K=1/(sizeof(u8[N]*)-8);";
+    string n = "u8 N=M+300;";
+    string m = "u8 M=1;";
+    orders(e, "u64 K=1/(sizeof(S[0]*)-8);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(S[0]@)-16);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof((S[0])*)-8);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof((S[0]*)[2])-16);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(fn(S[0]*) u8)-8);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(fn(u8) S[0]*)-8);", s, READ, 0, zero, "");
+    orders(e, "u64 K=1/(sizeof(S[2]*)-8);", s, READ, 0, DIVIDE, "");
+    orders(e, "u64 K=sizeof(S[K]*);", s, READ, 8, "", "");
+    orders(e, "u64 K=sizeof((S[K]*)[2]);", s, READ, 16, "", "");
+    orders(e, "u64 K=sizeof(S[K]@);", s, READ, 16, "", "");
+    orders(e, "u64 K=sizeof(fn(S[K]*) u8);", s, READ, 8, "", "");
+    orders(e, "u64 K=sizeof(S*);", "struct S{u8[K] f;}", READ, 8, "", "");
+    orders(e, size, n, m, 0, fault, "");
+    orders(e, size, n, "u8 M=L;u8 L=1;", 0, fault, "");
+    orders(e, size, n, "u8 M=L+1;u8 L=1;", 0, fault, "");
+    orders(e, size, "u8 N=M+L+300;", "u8 M=1;u8 L=2;", 0, fault, "");
+    orders(e, size, "u8 N=(M+M)+(M+M)+300;", m, 0, fault, "");
+    orders(e, size, "u8 N=M+L+300;", "u8 M=P+1;u8 L=P+2;u8 P=1;", 0, fault, "");
+    orders(e, size, "u8 N=M+1;", m, 0, DIVIDE, "");
+    orders(e, size, "u8 N=M-M;", m, 0, zero, "");
+    orders(e, size, "u8 N=cast(M-M,u8);", m, 0, zero, "");
+    orders(e, size, "u8 N=M==1?0:1;", m, 0, zero, "");
+    orders(e, size, "i32 N=-M;", "i32 M=0;", 0, zero, "");
+    orders(e, "u64 K=sizeof(u8[N]*);", "u64 N=M+1;", "u64 M=K;", 8, "", "");
+    orders(e, "u64 K=sizeof(u8[N]@);", "u64 N=M+1;", "u64 M=K;", 16, "", "");
+    orders(e, "u64 K=sizeof(u8[N]*);", "u64 N=M+1;", "u64 M=N;", 0, CYCLE, "");
+}
+
 fn main() i32 {
+    check_env.run(imported_sizes);
+    check_env.run(forward_sizes);
     check_env.run(element_inputs);
     check_env.run(arm_inputs);
     check_env.run(member_inputs);

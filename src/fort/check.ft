@@ -3693,7 +3693,9 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         step.kind = selection.element;
     case ast.ast_kind.k_unary:
         if (op_of(n->op) == lexer.tok_kind.amp && q->kind == selection.pointee) {
-            return select_part(ck, n->a, q->next);
+            request mut object = *q->next;
+            object.compare = q->compare;
+            return select_part(ck, n->a, &object);
         }
         if (op_of(n->op) != lexer.tok_kind.star) {
             return answer{};
@@ -4075,6 +4077,7 @@ struct input_scan {
     ast.node mut* use;
     bool missing;
     bool linking; // read the written inputs without following another declaration
+    ast.sym mut* previous; // Repeated reads need only one link for a declaration failure.
 }
 
 fn available_inputs(checker mut* ck, ast.node mut* use) bool {
@@ -4175,7 +4178,10 @@ fn deferred_symbol(checker mut* ck, scope.binding* b, input_scan mut* scan,
         if (s != null && declared_pointer(s)) {
             inputs = INPUT_TYPE;
         }
-        record_dependency(ck, scan->use, s, scan->linking ? 0 : inputs);
+        if (!scan->linking || scan->previous != s) {
+            record_dependency(ck, scan->use, s, scan->linking ? 0 : inputs);
+            scan->previous = s;
+        }
     }
     // Read an unresolved signature or variable type without checking
     // its extents. The declaration checks them in its own scope.
@@ -6216,16 +6222,64 @@ fn pending_type(checker mut* ck, ast.node* written) bool {
     return pending_name(ck, written, &scan) != null;
 }
 
+// A conversion or arithmetic operation in an extent can fail before
+// the size is available. Resolve its constant operands from the leaves.
+// A plain alias alone does not require another value for its type.
+// Keep a cycle or a layout input pending for the normal declaration check.
+fn size_operands(checker mut* ck, ast.node* root) ast.node* {
+    strmap.str_map mut active = strmap.create();
+    defer del(active.entries);
+    node_list mut stack = node_list{};
+    defer del(stack.items);
+    return follow_operands(ck, root, &stack, &active);
+}
+
+fn follow_operands(checker mut* ck, ast.node* root, node_list mut* stack,
+                   strmap.str_map mut* active) ast.node* {
+    push_node(stack, root);
+    while (stack->len != 0) {
+        stack->len -= 1;
+        ast.node* d = stack->items[stack->len];
+        if (d == null) {
+            // The marker follows the declaration. Its operands are complete.
+            stack->len -= 1;
+            ast.node* parent = stack->items[stack->len];
+            if (parent != root) {
+                resolve_sym(ck, parent->sym);
+            }
+        } else if (!resolved(d) && !d->sym->error) {
+            if (resolving(d) || d->sym->kind != ast.sym_kind.s_const
+                || !strmap.put(active, d->name, 0)) {
+                return d;
+            }
+            push_node(stack, d);
+            push_node(stack, null);
+            pending_part(ck, d, null, true, stack);
+        }
+    }
+    return null;
+}
+
 // Visit all names in the written type. In a constant initializer,
 // stop at the first pending declaration. Do not follow its value.
 fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
+    return pending_part(ck, n, scan, true, null);
+}
+
+fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
+                node_list mut* operands) ast.node* {
     if (n == null) {
         return null;
     }
     if (n->kind == ast.ast_kind.k_ident || n->kind == ast.ast_kind.k_type_name) {
         ast.sym mut* s = sym_of_binding(ck, lookup(ck, n->name));
         if (s == null || s->node == null || s->error || resolved(s->node)
-            || (scan != null && enum_self(ck, s))) {
+            || s->kind == ast.sym_kind.s_module || (scan != null && enum_self(ck, s))
+            || (!storage && s->kind == ast.sym_kind.s_struct)) {
+            return null;
+        }
+        if (operands != null) {
+            push_node(operands, s->node);
             return null;
         }
         if (scan == null || s->kind != ast.sym_kind.s_const || resolving(s->node)) {
@@ -6239,7 +6293,11 @@ fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
                 return s->node;
             }
         }
-        ast.node* input = pending_name(ck, s->node, null);
+        ast.node* value = s->node->b;
+        bool computed = value != null && (value->kind == ast.ast_kind.k_binary
+            || value->kind == ast.ast_kind.k_unary || value->kind == ast.ast_kind.k_cast
+            || value->kind == ast.ast_kind.k_ternary);
+        ast.node* input = computed ? size_operands(ck, s->node) : pending_name(ck, s->node, null);
         if (input == null) {
             resolve_sym(ck, s);
             return null;
@@ -6253,10 +6311,17 @@ fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
         return s->node;
     }
     ast.node* mut pending = null;
+    // A reference needs the identity of its target. Only a stored
+    // struct needs its layout. Each array extent has its own inputs.
+    bool base = storage && suffixes_store_base(n);
     ast.node*[4] children = {n->a, n->b, n->c, n->d};
-    for (u64 mut i = 0; i < children.len + ast.ast_len(n); i++) {
+    u64 count = children.len + ast.ast_len(n);
+    for (u64 mut k = 0; k < count; k++) {
+        // Push the last operand first to resolve the first operand first.
+        u64 i = operands == null ? k : count - k - 1;
         ast.node* part = i < children.len ? children[i] : ast.ast_child(n, i - children.len);
-        ast.node* input = pending_name(ck, part, scan);
+        bool stored = n->kind != ast.ast_kind.k_type_fn && (i != 0 || base);
+        ast.node* input = pending_part(ck, part, scan, stored, operands);
         if (input != null) {
             if (scan == null) {
                 return input;
