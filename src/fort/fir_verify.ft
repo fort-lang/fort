@@ -2195,10 +2195,11 @@ fn null_operand(null_walk mut* nw, fir.operand o, u32 position) void {
     }
 }
 
-// The operand `o`, whose value the item uses as a pointer or calls: a constant that can be null
-// is the violation `what`, and a place needs its fact.
+// Check the place before the pointer or function value it supplies.
+// Neither a callee nor the pointer of a slice_ptr can be a move.
 fn null_value(null_walk mut* nw, fir.operand o, string what, u32 position) void {
     if (o.kind != fir.operand_kind.ok_const) {
+        null_operand(nw, o, position);
         null_need(nw, o.place, what, position, 0);
     } else if (constant_can_be_null(o.value.kind) && nw->tests && !nw->broken) {
         null_site site = null_site{.found = true, .block = nw->block, .position = position,
@@ -2229,7 +2230,6 @@ fn null_callee(null_walk mut* nw, fir.rvalue r, u32 position) void {
     switch (r.callee) {
     case fir.callee_kind.cl_value:
         null_value(nw, r.callee_op, V17_CALL, position);
-        null_operand(nw, r.callee_op, position);
     case fir.callee_kind.cl_fn, fir.callee_kind.cl_extern:
         return;
     }
@@ -2257,7 +2257,8 @@ fn null_rvalue(null_walk mut* nw, fir.rvalue r, u32 position) void {
         null_operands(nw, r, position);
     case fir.rvalue_kind.rv_slice_ptr:
         null_value(nw, fir.rvalue_operand(nw->facts->f, r, 0), V17_SLICE_PTR, position);
-        null_operands(nw, r, position);
+        null_operand(nw, fir.rvalue_operand(nw->facts->f, r, 1), position);
+        null_operand(nw, fir.rvalue_operand(nw->facts->f, r, 2), position);
     case fir.rvalue_kind.rv_alloc, fir.rvalue_kind.rv_regrow:
         null_operands(nw, r, position);
         end_loose(nw);

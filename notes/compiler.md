@@ -871,7 +871,9 @@ came here.
     A scan per assignment visited 32 million facts across both walks at 54927132d.
     See `nested_index` and `proof_growth` in `test/fort/fir_verify_null_test.ft`.
   - The lowering asks `fir_verify.null_sites_of` for the remaining uses with no fact.
-    `fir_lower.repair_null_checks` inserts the checks in one pass. Keep the flag local
+    `fir_lower.repair_null_checks` inserts the checks in one pass. A callee or
+    `slice_ptr` can load a value through a pointer. Check that pointer first.
+    See `nested_sites` in `test/fort/fir_verify_null_test.ft`. Keep the flag local
     on each dereference projection to recover the position of that access. A search by
     statement and place gave the last position for two reads of the same field.
   - V17 (`fir_verify.v17_null_checks`) decides each form in a `switch` with no `default` arm:
@@ -2502,7 +2504,7 @@ fn main() i32 {
   the null check (D10.5, D10.6). The lowering writes `_f = eq(copy p, const null T)` and `check(copy
   _f, null, const false)` before each place through a pointer. See `deref_place`
   (`fir_lower.ft:1779`) and its call to `null_check` (`fir_lower.ft:1794`).
-  Rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2419`) refuses each dereference
+  Rule V17 of the verifier (`v17_null_checks`, `fir_verify.ft:2420`) refuses each dereference
   that no check comes before on a path. No build mode removes the check (`term_removable`,
   `fir.ft:1874`). A failed check calls `std.rt.fail_null` (`std/rt.ft:874`), which writes `null
   dereference` and ends with `abort`. The rows `lower-deref` and `v17-store-place` of
@@ -2648,10 +2650,11 @@ fn main() i32 {
   fort program has one thread`, and it exits 1. State: guarded. Method: probed.
 - **E16. An indirect `call` through a null function pointer.** Sites: `gen_call_sig` with `pointer`
   set, `gen.ft:1471`. Precondition: the callee must be a function. Guard: the null check of the
-  callee (D3.10, D10.6). `checked_callee` (`fir_lower.ft:2336`) writes `check(copy _f, null, const
-  true)` right before each call through a value, and V17 refuses a call of a value that no check
-  comes before. A failed check writes `null call`. The row `lower-call` of
-  `tools/mutations/null_check.json` is caught. Evidence: `hook h = {}; println(h.f(1));` for a
+  callee (D3.10, D10.6). `checked_callee` (`fir_lower.ft:2331`) calls `null_check`
+  (`fir_lower.ft:2336`) to write `check(copy _f, null, const true)` before the call.
+  V17 refuses a call through an unchecked value. A failed check writes `null call`.
+  The tests catch the `lower-call` row of `tools/mutations/null_check.json`.
+  Evidence: `hook h = {}; println(h.f(1));` for a
   `struct hook { fn (i32) i32 f; }` gives `runtime error: null call` and exit 134 in the 3 modes on
   a darwin host. Before the null check it exited 133 at the default level and with `--release`, and
   139 with `-Xcc -O0`, on a darwin host; in the VM it exited 139 in both modes. State: guarded.
@@ -2839,8 +2842,9 @@ fn main() i32 {
 - **E41. The copy intrinsic: two places that overlap in part.** Sites: the copy intrinsic is the one
   intrinsic that copies an aggregate. It is `llvm.memmove`, and the emitter has 1 text of its name,
   `COPY_INTRINSIC` (`gen.ft:28`). 2 sites write that name: 1 call, in `gen_memmove` (`gen.ft:1150`),
-  and 1 declaration (`gen_data.ft:559`). `gen_memmove` has 1 caller, `copy_to` (`fir_llvm.ft:554`),
-  and `copy_to` has 4 callers (`fir_llvm.ft:676`, `fir_llvm.ft:692`, `fir_llvm.ft:1130` and
+  and 1 declaration (`gen_data.ft:559`). `gen_memmove` has 1 caller, `copy_to`
+  (`fir_llvm.ft:552`). It calls `gen_memmove` at `fir_llvm.ft:554`.
+  `copy_to` has 4 callers (`fir_llvm.ft:676`, `fir_llvm.ft:692`, `fir_llvm.ft:1130` and
   `fir_llvm.ft:1405`). `llvm.memcpy` has 0 sites:
   `grep -n 'llvm\.memcpy' src/fort/*.ft` gives 2 lines, and both are comment lines (`gen.ft:26`,
   `gen.ft:27`). Precondition: none for an overlap: `llvm.memmove` "allows the two memory locations
