@@ -401,7 +401,9 @@ fn a_callee_behind_a_pointer_needs_both_checks(lower_env.env mut* e) void {
     string c = fir_verify.V17_CALL;
     string d = fir_verify.V17_DEREF;
     string[1] t42 = {"bb0: { _0 = call copy (*_1).0(const i32 1); return; }"};
-    red(e, OPS, t42[..], c, 0, 0);
+    red(e, OPS, t42[..], d, 0, 0);
+    string[3] call = {OPS, t42[0], "}"};
+    nested_sites(e, call[..], true);
     string[3] t43 = {FLAG, CHECK_OPS, "bb1: { _0 = call copy (*_1).0(const i32 1); return; }"};
     red(e, OPS, t43[..], c, 1, 0);
     string[4] t44 = {
@@ -484,6 +486,38 @@ fn a_slice_ptr_needs_its_null_check(lower_env.env mut* e) void {
         "}",
     };
     red(e, BYTES, t53[..], s, 0, 0);
+    string header = "fn main.view(_1 (p): u8**, _2 (lo): u64*) -> u64 {";
+    string[3] nested = {
+        "let _3: u8@;",
+        "bb0: { _3 = slice_ptr(copy (*_1), copy (*_2), const u64 2);",
+        "_0 = copy _3.1; return; }",
+    };
+    red(e, header, nested[..], fir_verify.V17_DEREF, 0, 0);
+    string[5] slice = {header, nested[0], nested[1], nested[2], "}"};
+    nested_sites(e, slice[..], false);
+}
+
+// The repair must check the base before the value it loads. The lower bound
+// of the slice reads a third pointer after both checks.
+fn nested_sites(lower_env.env mut* e, string@ text, bool call) void {
+    fir.module mut* own m = pass_env.parse_made(e, PRELUDE[..], text);
+    defer fir.module_drop_made(move(m));
+    fir_verify.null_sites mut* own sites = new(fir_verify.null_sites);
+    defer {
+        del(sites->items);
+        del(sites);
+    }
+    assert(fir_verify.null_sites_of(fir.module_function_at(m, 0), sites));
+    assert(sites->len == (call ? 2 : 3));
+    fir.place outer = sites->items[0].place;
+    fir.place inner = sites->items[1].place;
+    assert(outer.local == 1 && outer.proj_len == 0);
+    assert(!sites->items[0].call);
+    assert(inner.local == 1 && inner.proj_len == (call ? 2 : 1));
+    assert(sites->items[1].call == call);
+    if (!call) {
+        assert(sites->items[2].place.local == 2 && sites->items[2].place.proj_len == 0);
+    }
 }
 
 // ---- where a fact ends --------------------------------------------------------------------------
