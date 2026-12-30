@@ -68,9 +68,8 @@ string[25] PRELUDE = {
     "}",
 };
 
-// The functions of the group null check. Each has the `check` of the kind `null` that the lowering
-// puts before a place through a pointer (spec/fir.md 8).
-string[204] NULL_CHECK = {
+// Check the event for the null test and for similar comparisons in hand-written FIR.
+string[224] NULL_CHECK = {
     "fn main.checked_moved() -> i32 {",
     "    let _1 (p): i32 mut* own;",
     "    let _2 (q): i32 mut* own;",
@@ -175,6 +174,26 @@ string[204] NULL_CHECK = {
     "    bb1: {",
     "        del(move _2) #7:1;",
     "        return #8:1;",
+    "    }",
+    "}",
+    "fn main.checked_other_pointer() -> i32 {",
+    "    let _1 (p): i32 mut* own;",
+    "    let _2 (q): i32 mut* own;",
+    "    let _3: bool;",
+    "    let _4: i32 mut*;",
+    "    bb0: {",
+    "        live(_1);",
+    "        live(_2);",
+    "        _1 = alloc<i32>(const u64 1) #2:1;",
+    "        _2 = move _1 #3:1;",
+    "        _4 = const null i32 mut* #4:1;",
+    "        _3 = eq(copy _1, copy _4) #5:1;",
+    "        check(copy _3, null, const false) -> bb1 #6:1;",
+    "    }",
+    "    bb1: {",
+    "        del(move _2) #7:1;",
+    "        _0 = const i32 0 #8:1;",
+    "        return #9:1;",
     "    }",
     "}",
     "fn main.checked_other_kind() -> i32 {",
@@ -4319,8 +4338,7 @@ fn after_move(run_env.env mut* e) void {
 // A `check` of the kind `null` that fails on a null that a vacated slot gave is a `use after move`,
 // and the run then ends as the runtime error does: the entry of the sandbox writes its line, and
 // the run aborts. The event comes from the tag of the operands of the test, so only a check that
-// follows its test makes it: the last statement of the block is the `eq` whose result the check
-// reads. A check that passes, a null from a constant and a check of another kind make no event.
+// follows its test makes it. The test compares a copy of the pointer with a null constant.
 fn null_check(run_env.env mut* e) void {
     run_env.check(e, PRELUDE[..]);
     fir.module mut* own m = run_env.parse_made(e, NULL_CHECK[..]);
@@ -4356,6 +4374,8 @@ fn null_check(run_env.env mut* e) void {
     run_env.expect(run_env.run_in(e, m, "main.checked_copy", none[..0]), later[..]);
     // the test of the vacated slot follows the test whose flag the check reads
     run_env.expect(run_env.run_in(e, m, "main.checked_first_test", none[..0]), later[..]);
+    // Another pointer can hold null. Its comparison does not identify a null test.
+    run_env.expect(run_env.run_in(e, m, "main.checked_other_pointer", none[..0]), later[..]);
     // a check of the kind `overflow` on the test of the vacated slot
     string[2] other = {
         "stderr \"4:1: overflow\\x0A\"",

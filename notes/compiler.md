@@ -838,9 +838,11 @@ came here.
   `grep -c 'null_check(lw' src/fort/fir_lower.ft`, which gives 3. A new form that goes through a
   pointer builds its place with `deref_place`, and then it has its check. The rules a change must
   keep:
-  - The test is the last statement of its block. The check reads its flag. Keep that form for
-    `fir.null_test` (V17 and **Fresh**) and `interpreter.follows_its_test` (the event
-    `use after move`). V17 runs after each rewriting pass.
+  - The test is the last statement of its block. The check reads its flag.
+    V17, **Fresh** and the interpreter use `fir.null_test`. A comparison with
+    another pointer can give a false `use after move` event. Require a null
+    constant as the second operand. See `checked_other_pointer` in
+    `test/fort/fir/shadow_test.ft`. V17 runs after each rewriting pass.
   - The translator can follow a local pointer copy across a null check when it proves a move
     source disjoint from an argument slot (`fir_llvm.distinct_indirect_source`). V11 gives the
     continuation one predecessor. Use `cont_of` to find it and count the test against
