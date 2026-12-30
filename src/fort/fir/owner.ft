@@ -55,6 +55,7 @@ struct walk {
     slots.fact mut@ state;
     result mut* out;
     slots.event site;
+    bool callee;
 }
 
 // The operation that invalidates a view can be a call. A move into that call also
@@ -128,10 +129,10 @@ fn stale_access(walk* w, ast.node* n, fir.place p) ast.node* {
         return stale_access(w, n->a, p);
     } else if (n->kind == ast.ast_kind.k_call) {
         u64 index = cast(w->site.operand, u64);
-        if (index < ast.ast_len(n)) {
-            e = ast.ast_child(n, index);
-        } else if (index == ast.ast_len(n)) {
+        if (w->callee) {
             e = n->a;
+        } else if (index < ast.ast_len(n)) {
+            e = ast.ast_child(n, index);
         }
     }
     while (e != null) {
@@ -530,10 +531,15 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
     u64 mut at = 0;
     for (u32 mut i = 0; i < r.ops_len; i++) {
         fir.operand o = fir.rvalue_operand(w->f, r, i);
-        u64 n = slots.width(w->layout, fir.operand_type(w->f, o));
+        types.node* t = fir.operand_type(w->f, o);
+        u64 n = slots.width(w->layout, t);
         bool exempt = null_test && fir.is_same_place(w->f, o.place, tested);
         w->site.operand = i;
+        // The null guard of a function value can stand at the call token.
+        w->callee = r.kind == fir.rvalue_kind.rv_eq && i == 0 && t->kind == types.type_kind.k_fn
+            && place.is_zero_constant(fir.rvalue_operand(w->f, r, 1));
         load(w, o, values[at..at + n], exempt, s->drain);
+        w->callee = false;
         at += n;
     }
     if (r.kind == fir.rvalue_kind.rv_call) {
@@ -566,9 +572,9 @@ fn assign(walk mut* w, fir.statement* s) void {
     slots.fact mut@ own values = new(slots.fact, total > n ? total : n);
     defer del(values);
     if (r.kind == fir.rvalue_kind.rv_call && r.callee == fir.callee_kind.cl_value) {
-        // Reserve the index after the last argument for the callee.
-        w->site.operand = r.ops_len;
+        w->callee = true;
         load(w, r.callee_op, values[..0], false, false);
+        w->callee = false;
     }
     operands(w, s, values);
     if (r.kind == fir.rvalue_kind.rv_alloc || r.kind == fir.rvalue_kind.rv_regrow) {
