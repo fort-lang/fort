@@ -1661,6 +1661,10 @@ came here.
   count before truncation. A range of negative counts can have a constant
   failure flag and still need the dynamic mode rules. Neither shift nor overflow
   narrows the continuation (`integer_errors` in `test/fort/fir/bounds_driver_test.ft`).
+  At a switch with an implicit enum failure, test the discriminant before
+  selecting the default edge. In the `mixed` example in `enums`, that edge
+  has only the invalid value 0. The switch can also receive a valid member.
+  Keep the failure block in both build modes for this dynamic input.
   `gen_fir.emit_checked` reads the retained bodies in declaration order and checks symbol identity.
   `fir_llvm.call_of` records each external function at first use, after the test for the
   Linux environment binding in the calling module. The counts of definitions and
@@ -2627,13 +2631,16 @@ fn main() i32 {
   that a load gives the low bit of the byte. The test `ir-flags` holds 0 `load i1` and 0 metadata
   attachments. Evidence: through `cast(&two, bool*)` the byte 2 reads `false` and the byte 3 reads
   `true`, in both modes: the low bit decides. State: no undefined state. Method: probed.
-- **E13. A `switch` on an enum value outside its set.** Sites: `switch`, `gen.ft:1208`.
-  Precondition: none in the reference: a value with no case goes to the default label. The risk is a
-  default label that holds `unreachable`. Guard: the default label of a `switch` with no `default`
-  is the block of `fail_enum` (`chk_enum`, `fir_lower.ft:1398`), which no build mode removes
-  (`fir.ft:1874`). Evidence: `cast(7, color)` and a `color*` cast of an `i32` that holds 7 both give
-  `runtime error: enum value 7 is not a member of color`, exit 134, in both modes. State: guarded.
-  Method: probed.
+- **E13. A `switch` on an enum value outside its set.** Sites: `fir_llvm.switch_to` and
+  `gen.gen_switch_begin`. A value with no case goes to the default label. The risk is a
+  default block that contains only `unreachable`. For an enum switch without a `default` clause,
+  `fir_lower.lower_switch` makes a failure block that calls `std.rt.fail_enum`.
+  Both modes keep the block (`fir.term_removable`). The candidate rejects a reachable
+  switch of this form when it proves a constant nonmember. See `cast(-2, level)`
+  in `enum_paths` in `test/fort/fir/bounds_test.ft`. For the runtime test, switch on
+  a parameter. The function `name` in `test/lang/run/errors/022_enum_switch_no_case.ft`
+  receives a zero value. The runtime reports `enum value 0 is not a member of level`
+  and aborts in both modes. State: guarded. Method: probed.
 - **E14. A `load` through a pointer to another type of the same size or smaller.** Sites: as E01.
   Precondition: none for an integer or a float, because the emitter writes no metadata, so no
   type-based rule exists; D10.7 says that there is no strict-aliasing rule. A pointer that a `load`

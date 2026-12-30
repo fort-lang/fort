@@ -7,6 +7,7 @@ import fort.fir_flow;
 import fort.fir.interval as iv;
 import fort.prim;
 import fort.types;
+import std.strbuf;
 
 u64 INDICES = 64;
 u64 LENGTHS = 16;
@@ -1484,10 +1485,51 @@ fn trap_message(fir.terminator* t) string {
     }
 }
 
+fn has_enum_failure(fir.func* f, fir.terminator* t) bool {
+    if (t->kind != fir.term_kind.tk_switch) {
+        return false;
+    }
+    fir.terminator* other = &fir.block_at(f, t->otherwise)->term;
+    return other->kind == fir.term_kind.tk_fail && other->check == fir.check_kind.chk_enum;
+}
+
+// Test the input before the switch. The default edge can leave only one
+// invalid value even when a valid member also reaches the switch.
+fn report_trap(state* s, fir.terminator* t, diag.sink mut* out) u64 {
+    if (has_enum_failure(s->f, t)) {
+        iv.range x = operand(s, t->cond).span;
+        if (!iv.is_point(x) || iv.is_empty(unmatched(s, t, x))) {
+            return 0;
+        }
+        if (out != null) {
+            string name = fir.operand_type(s->f, t->cond)->name;
+            strbuf.str_buf mut text = strbuf.create();
+            defer del(text.data);
+            strbuf.append(&text, "enum value ");
+            strbuf.append_i64(&text, cast(x.lo.low, i64));
+            strbuf.append(&text, " is not a member of ");
+            strbuf.append(&text, name);
+            report(out, t->loc, strbuf.view(&text));
+        }
+        return 1;
+    }
+    string message = trap_message(t);
+    if (message.len == 0 || !iv.is_equal(operand(s, t->cond).span, point(1).span)) {
+        return 0;
+    }
+    // The flag can be true for a range of dynamic shift counts.
+    if (t->check == fir.check_kind.chk_shift
+        && !iv.is_point(operand(s, fir.operand_at(s->f, t->args_first)).span)) {
+        return 0;
+    }
+    report(out, t->loc, message);
+    return 1;
+}
+
 fn needed(fir.func* f) bool {
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
         fir.terminator* t = &fir.block_at(f, b)->term;
-        if (is_guard(t) || trap_message(t).len != 0) {
+        if (is_guard(t) || trap_message(t).len != 0 || has_enum_failure(f, t)) {
             return true;
         }
         for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
@@ -1761,13 +1803,8 @@ fn prove_counted(fir.func mut* f, diag.sink mut* out, u64 mut* visits) u64 {
         }
         load(&s, b);
         errors += walk(&s, b, out);
-        string message = trap_message(t);
-        if (s.reportable && message.len != 0
-            && iv.is_equal(operand(&s, t->cond).span, point(1).span)
-            && (t->check != fir.check_kind.chk_shift
-                || iv.is_point(operand(&s, fir.operand_at(f, t->args_first)).span))) {
-            report(out, t->loc, message);
-            errors += 1;
+        if (s.reportable) {
+            errors += report_trap(&s, t, out);
         }
         if (is_guard(t)) {
             value flag = operand(&s, t->cond);

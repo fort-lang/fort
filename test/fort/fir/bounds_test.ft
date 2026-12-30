@@ -5283,6 +5283,35 @@ fn pointer_limits(lower_env.env mut* e) void {
     pointer_capacity(e, true, dynamic, "b", 0);
 }
 
+// Run each proof twice without a diagnostic sink. A failure still counts.
+// The call can stop execution. The indirect write can change the discriminant.
+fn enum_paths(lower_env.env mut* e) void {
+    string[17] lines = {
+        "enum level { low = -1, high = 1, }",
+        "fn invalid() i32 {",
+        "    switch (cast(-2, level)) { case level.low, level.high: return 1; }",
+        "}",
+        "fn stop() void { while (true) {} }",
+        "fn after_call() i32 {",
+        "    stop();",
+        "    level x = {};",
+        "    switch (x) { case level.low, level.high: return 1; }",
+        "}",
+        "fn indirect() i32 {",
+        "    level mut x = {};",
+        "    level mut* p = &x;",
+        "    *p = level.low;",
+        "    switch (x) { case level.low, level.high: return 1; }",
+        "}",
+        "fn valid() i32 { switch (level.low) { case level.low, level.high: return 1; } }",
+    };
+    lower_env.check_lines(e, lines[..], true);
+    check(e, "invalid", "", 1);
+    check(e, "after_call", "", 0);
+    check(e, "indirect", "", 0);
+    check(e, "valid", "", 0);
+}
+
 fn main() i32 {
     lower_env.env mut* own e = lower_env.make();
     defer lower_env.drop_made(move(e));
@@ -5297,6 +5326,7 @@ fn main() i32 {
     boolean_paths(e);
     pointer_paths(e);
     pointer_choices(e);
+    enum_paths(e);
     println("paths ok");
     spans(e);
     println("spans ok");
