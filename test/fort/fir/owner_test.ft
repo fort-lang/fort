@@ -14,6 +14,9 @@
 //| span views ok
 //| scalar prefix ok
 //| callee reads ok
+//| indirect views ok
+//| global aliases ok
+//| indirect owners ok
 /// Compare local ownership verdicts on the same verified source in three driver modes.
 
 import capture;
@@ -1900,6 +1903,178 @@ fn callee_reads() void {
     modes(code[..], observation{.unresolved = 1}, false);
 }
 
+// A pointer at a join can target either slot. A weak store must keep the
+// previous value and must also install the new value as a possibility.
+fn indirect_views() void {
+    string[9] mut view = {
+        "fn probe(bool c) i32 {",
+        "    i32 mut* own p = new(i32);",
+        "    i32* mut x = null;",
+        "    i32* mut y = null;",
+        "    i32* mut* a = c ? &x : &y;",
+        "    *a = p;",
+        "    del(p);",
+        "    return *x;",
+        "}",
+    };
+    stale(view[..], 8, 12, prover.operation_kind.op_del, 7, 5);
+    view[4] = "    i32* mut* a = c ? &y : &x;";
+    view[7] = "    return *y;";
+    stale(view[..], 8, 12, prover.operation_kind.op_del, 7, 5);
+    view[2] = "    i32* mut x = p;";
+    view[5] = "    *a = null;";
+    view[7] = "    return *x;";
+    stale(view[..], 8, 12, prover.operation_kind.op_del, 7, 5);
+    view[2] = "    i32* mut x = null;";
+    view[5] = "    *a = p;";
+    view[6] = "    defer del(p);";
+    accept(view[..]);
+    string[10] heap = {
+        "struct box { i32* v; }",
+        "fn probe(bool c, i32 mut* own p) i32 {",
+        "    box mut* own b = new(box);",
+        "    i32* mut y = null;",
+        "    i32* mut* a = c ? &b->v : &y;",
+        "    *a = p;",
+        "    del(p);",
+        "    defer del(b);",
+        "    return *b->v;",
+        "}",
+    };
+    stale(heap[..], 9, 12, prover.operation_kind.op_del, 7, 5);
+    string[10] fixed = {
+        "fn probe(bool c, i32 mut* own p) i32 {",
+        "    i32* mut x = null;",
+        "    i32* mut y = null;",
+        "    i32 value = 1;",
+        "    i32* z = &value;",
+        "    i32* mut* a = c ? &x : &y;",
+        "    *a = p;",
+        "    del(p);",
+        "    return *z;",
+        "}",
+    };
+    accept(fixed[..]);
+    string[8] indirect = {
+        "fn probe(bool c, i32 mut* own p) i32 {",
+        "    i32* mut x = p;",
+        "    i32 value = 1;",
+        "    i32* mut y = &value;",
+        "    i32* mut* a = c ? &x : &y;",
+        "    del(p);",
+        "    return **a;",
+        "}",
+    };
+    stale(indirect[..], 7, 12, prover.operation_kind.op_del, 6, 5);
+    string[10] mut whole = {
+        "struct pair { i32 tag; u8* first; i32*[2] next; }",
+        "fn probe(bool c, i32 mut* own p, u8 mut* own q) i32 {",
+        "    pair mut x = {};",
+        "    pair mut y = {};",
+        "    pair mut* a = c ? &x : &y;",
+        "    *a = pair{1, q, {p, p}};",
+        "    del(p);",
+        "    defer del(q);",
+        "    return *x.next[0];",
+        "}",
+    };
+    stale(whole[..], 9, 12, prover.operation_kind.op_del, 7, 5);
+    whole[8] = "    return cast(*x.first, i32);";
+    accept(whole[..]);
+    string[9] mut fields = {
+        "struct trio { string x; string y; string z; }",
+        "fn probe(bool c, string own p) char {",
+        "    trio mut a = trio{\"x\", \"y\", \"z\"};",
+        "    string mut* dest = c ? &a.x : &a.y;",
+        "    a.x = \"other\";",
+        "    *dest = p;",
+        "    del(p);",
+        "    return a.z[0];",
+        "}",
+    };
+    accept(fields[..]);
+    fields[7] = "    return a.x[0];";
+    stale(fields[..], 8, 15, prover.operation_kind.op_del, 7, 5);
+    fields[7] = "    return a.y[0];";
+    stale(fields[..], 8, 15, prover.operation_kind.op_del, 7, 5);
+}
+
+// A direct access to g differs from an indirect access through g.
+fn global_aliases() void {
+    string global = "i32 mut* own mut* mut g = null;";
+    string[9] moved = {
+        global,
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    g = &p;",
+        "    del(*g);",
+        "    g = null;",
+        "    i32 n = *p;",
+        "    del(p);",
+        "    return n;",
+        "}",
+    };
+    read_error(moved[..], 6, 14, prover.operation_kind.op_del, 4, 5);
+    string[8] read = {
+        global,
+        "fn probe(i32 mut* own mut p) i32 {",
+        "    g = &p;",
+        "    del(p);",
+        "    i32 n = **g;",
+        "    g = null;",
+        "    return n;",
+        "}",
+    };
+    read_error(read[..], 5, 14, prover.operation_kind.op_del, 4, 5);
+    string[9] write = {
+        "i32* mut* mut g = null;",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* mut x = null;",
+        "    g = &x;",
+        "    *g = p;",
+        "    g = null;",
+        "    del(p);",
+        "    return *x;",
+        "}",
+    };
+    stale(write[..], 8, 12, prover.operation_kind.op_del, 7, 5);
+    string[10] direct = {
+        "i32* mut g = null;",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32 value = 7;",
+        "    i32* mut x = &value;",
+        "    i32* mut* a = &x;",
+        "    g = p;",
+        "    g = null;",
+        "    del(p);",
+        "    return **a;",
+        "}",
+    };
+    accept(direct[..]);
+}
+
+// Failure of the store proof does not discharge the exit proof.
+fn indirect_owners() void {
+    string[7] mut source = {
+        "fn probe(bool c) void {",
+        "    i32 mut* own mut x = null;",
+        "    i32 mut* own mut y = null;",
+        "    i32 mut* own mut* a = c ? &x : &y;",
+        "    *a = new(i32);",
+        "    del(y);",
+        "}",
+    };
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_store,
+        .line = 5, .col = 8, .next = owner.issue_kind.ik_exit, .next_line = 7, .next_col = 1};
+    modes(source[..], want, false);
+    source[5] = "    del(x);";
+    modes(source[..], want, false);
+    source[4] = "    *a = null;";
+    reject(source[..], owner.issue_kind.ik_store, 5, 8);
+    source[4] = "    *a = new(i32);";
+    source[5] = "    del(x); del(y);";
+    reject(source[..], owner.issue_kind.ik_store, 5, 8);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -1937,5 +2112,11 @@ fn main() i32 {
     println("scalar prefix ok");
     callee_reads();
     println("callee reads ok");
+    indirect_views();
+    println("indirect views ok");
+    global_aliases();
+    println("global aliases ok");
+    indirect_owners();
+    println("indirect owners ok");
     return 0;
 }

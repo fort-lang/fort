@@ -201,22 +201,41 @@ fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 loca
     out->len += 1;
 }
 
-fn is_exposed(slots.layout* l, u64 i) bool {
-    slots.slot info = l->items[i];
-    return info.ty->is_own && l->places.locals[cast(info.local, u64)].memory;
+fn is_exposed(walk* w, u64 i) bool {
+    return i >= w->layout->fixed || (w->state[i].access & slots.ADDRESSED) != 0;
+}
+
+// A read-only path can drop reference qualifiers. A write must keep the slot type.
+fn has_alias(walk* w, types.node* t, u64 i, bool write) bool {
+    slots.layout* l = w->layout;
+    if (!is_exposed(w, i)) {
+        return false;
+    }
+    types.node* slot = l->items[i].ty;
+    u64 n = slots.width(l, t);
+    for (u64 mut k = 0; k < n; k++) {
+        types.node* part = slots.member(l, t, k);
+        if (write ? types.type_equal(part, slot) : types.type_assignable(part, slot)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting) void {
     // A scalar cast can hide reference slots. Only a raw write needs their range.
-    if (w->out == null || types.type_pointer_count(fir.place_type(w->f, p)) == 0) {
+    if (w->out == null) {
         return;
     }
-    bool indirect = src.object == 0 && p.base == fir.base_kind.bk_local
-        && types.type_owner_count(fir.place_type(w->f, p)) > 0;
-    u64 end = indirect ? w->layout->fixed : slots.extent(w->layout, src);
+    types.node* t = fir.place_type(w->f, p);
+    if (types.type_pointer_count(t) == 0) {
+        return;
+    }
+    bool indirect = src.object == 0 && fir.place_indirect(w->f, p);
+    u64 end = indirect ? w->state.len : slots.extent(w->layout, src);
     for (u64 mut k = 0; k < end; k++) {
         u64 i = indirect ? k : slots.position(w->layout, src, k);
-        if (indirect && !is_exposed(w->layout, i)) {
+        if (indirect && !has_alias(w, t, i, false)) {
             continue;
         }
         slots.fact v = w->state[i];
@@ -232,11 +251,11 @@ fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting
 // Resolve the address at the point where FIR reads it. A held address carries its
 // original object across a move of the owner and across later argument evaluation.
 fn resolve(walk* w, fir.place p) slots.target {
-    if (p.base != fir.base_kind.bk_local) {
-        return slots.target{};
-    }
     slots.layout mut* l = w->layout;
-    slots.target mut d = l->locals[cast(p.local, u64)];
+    slots.target mut d = slots.target{};
+    if (p.base == fir.base_kind.bk_local) {
+        d = l->locals[cast(p.local, u64)];
+    }
     types.node* mut t = fir.base_type(w->f, p);
     for (u32 mut i = 0; i < p.proj_len; i++) {
         fir.projection pj = fir.place_projection(w->f, p, i);
@@ -282,13 +301,19 @@ fn resolve(walk* w, fir.place p) slots.target {
     return d;
 }
 
+fn update(walk* w, u64 i, slots.fact v, bool weak) void {
+    slots.fact mut next = weak ? slots.join(w->state[i], v) : v;
+    next.access = w->state[i].access;
+    w->state[i] = next;
+}
+
 fn replace(walk* w, slots.target d, slots.fact v) void {
     u64 n = slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
         u64 i = slots.position(w->layout, d, k);
         // A whole move clears the views too. Only owner slots keep a move history.
         slots.fact next = v.vacated.present && !w->layout->items[i].ty->is_own ? slots.zero() : v;
-        w->state[i] = d.weak ? slots.join(w->state[i], next) : next;
+        update(w, i, next, d.weak);
     }
 }
 
@@ -356,26 +381,31 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
         // History belongs to the storage. The value carries the referent and its lifetime.
         v.flags = (v.flags & (slots.EMPTY | slots.OCCUPIED | slots.DUPLICATE)) | slots.READY;
         v.vacated = slots.event{};
+        v.access = 0;
         values[i] = v;
     }
     if (take) {
         u8 history = deleting ? slots.DELETED : slots.MOVED;
         slots.fact empty = slots.fact{.flags = slots.EMPTY | history, .vacated = w->site};
         replace(w, src, empty);
-        if (src.object == 0 && o.place.base == fir.base_kind.bk_local) {
-            affect_exposed(w, empty, false);
+        if (src.object == 0 && fir.place_indirect(w->f, o.place)) {
+            types.node* t = fir.place_type(w->f, o.place);
+            for (u64 mut i = 0; i < w->state.len; i++) {
+                if (has_alias(w, t, i, true)) {
+                    slots.merge(&w->state[i], w->layout->items[i].ty->is_own
+                                ? empty : slots.zero());
+                }
+            }
         }
     }
 }
 
 // An indirect update with no unique target can reach any address-taken local.
-fn affect_exposed(walk* w, slots.fact v, bool release) void {
+fn affect_exposed(walk* w, slots.fact v) void {
     slots.layout* l = w->layout;
     for (u64 mut i = 0; i < l->fixed; i++) {
-        if (is_exposed(l, i)) {
-            if (release) {
-                invalidate(w, w->state[i]);
-            }
+        if (is_exposed(w, i) && l->items[i].ty->is_own) {
+            invalidate(w, w->state[i]);
             slots.merge(&w->state[i], v);
         }
     }
@@ -383,8 +413,22 @@ fn affect_exposed(walk* w, slots.fact v, bool release) void {
 
 fn store(walk* w, fir.place p, slots.fact@ values) void {
     slots.target d = resolve(w, p);
-    if (types.type_owner_count(fir.place_type(w->f, p)) > 0) {
+    types.node* t = fir.place_type(w->f, p);
+    if (types.type_owner_count(t) > 0) {
         check_empty(w, d, p, issue_kind.ik_store);
+    }
+    if (d.object == 0 && fir.place_indirect(w->f, p)) {
+        // No unique address survives the join. Each compatible slot can keep
+        // its old value or receive the corresponding reference of the store.
+        for (u64 mut k = 0; k < values.len; k++) {
+            types.node* part = slots.member(w->layout, t, k);
+            for (u64 mut i = 0; i < w->state.len; i++) {
+                if (is_exposed(w, i) && types.type_equal(part, w->layout->items[i].ty)) {
+                    slots.merge(&w->state[i], values[k]);
+                }
+            }
+        }
+        return;
     }
     u64 n = slots.extent(w->layout, d);
     for (u64 mut i = 0; i < n; i++) {
@@ -392,13 +436,13 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
         u64 member = i % d.count;
         if (member < values.len) {
             slots.fact v = values[member];
-            w->state[k] = d.weak ? slots.join(w->state[k], v) : v;
+            update(w, k, v, d.weak);
         } else if (w->layout->items[k].ty->is_own) {
             // FIR can write a raw word through a cast of the address of an owner.
             // The word can duplicate any allocation. No source move proves exclusivity.
             slots.fact mut raw = slots.input(slots.target{});
             raw.flags |= slots.DUPLICATE;
-            w->state[k] = d.weak ? slots.join(w->state[k], raw) : raw;
+            update(w, k, raw, d.weak);
         }
     }
 }
@@ -436,7 +480,7 @@ fn call_effect(walk* w, slots.fact arg, bool take, types.node* t) void {
     bool writable = typed ? t->is_mut && types.type_owner_count(t->elem) > 0
         : aggregate || t->is_mut;
     if (d.object == 0 && writable && (arg.flags & slots.OCCUPIED) != 0) {
-        affect_exposed(w, v, true);
+        affect_exposed(w, v);
     }
     u64 n = slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
@@ -515,6 +559,11 @@ fn assign(walk mut* w, fir.statement* s) void {
         if (r.kind == fir.rvalue_kind.rv_slice && t->kind != types.type_kind.k_array) {
             load(w, fir.operand_copy(r.place), values[..1], false, false);
         } else {
+            // An address of one field does not expose the rest of its local.
+            u64 count = slots.extent(w->layout, d);
+            for (u64 mut i = 0; i < count; i++) {
+                w->state[slots.position(w->layout, d, i)].access |= slots.ADDRESSED;
+            }
             values[0] = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = d};
         }
     }

@@ -13,6 +13,9 @@ u8 MOVED = 8;
 u8 DELETED = 16;
 u8 DUPLICATE = 32;
 
+// Access to the slot persists across changes to its value.
+u8 ADDRESSED = 1;
+
 // A target names a range of `count` consecutive reference slots in each possible element.
 // Keep the object number even for a scalar. An unknown target has object number zero.
 struct target {
@@ -34,6 +37,7 @@ struct event {
 
 struct fact {
     u8 flags;
+    u8 access;
     target to;
     event vacated;
     event released;
@@ -75,6 +79,7 @@ fn first(event a, event b) event {
 fn join(fact a, fact b) fact {
     fact mut v = a;
     v.flags |= b.flags;
+    v.access |= b.access;
     if ((a.flags & OCCUPIED) == 0) {
         v.to = b.to;
     } else if ((b.flags & OCCUPIED) != 0 && !is_same(a.to, b.to)) {
@@ -87,7 +92,8 @@ fn join(fact a, fact b) fact {
 
 fn merge(fact mut* into, fact incoming) bool {
     fact v = join(*into, incoming);
-    bool changed = v.flags != into->flags || !is_same(v.to, into->to)
+    bool changed = v.flags != into->flags || v.access != into->access
+        || !is_same(v.to, into->to)
         || !is_same_event(v.vacated, into->vacated)
         || !is_same_event(v.released, into->released);
     *into = v;
@@ -279,6 +285,26 @@ fn before(layout* l, types.node* t, u32 field) u64 {
         n += width(l, fir.struct_field_type(t, i));
     }
     return n;
+}
+
+// The type of slot k in the same order as append. A valid k is below width(l, t).
+fn member(layout* l, types.node* t, u64 k) types.node* {
+    if (t->kind == types.type_kind.k_array) {
+        return member(l, t->elem, k % width(l, t->elem));
+    }
+    if (t->kind == types.type_kind.k_struct) {
+        u64 mut offset = k;
+        for (u32 mut i = 0; i < fir.struct_field_count(t); i++) {
+            types.node* field = fir.struct_field_type(t, i);
+            u64 n = width(l, field);
+            if (offset < n) {
+                return member(l, field, offset);
+            }
+            offset -= n;
+        }
+        panic("fir.slots: missing reference field");
+    }
+    return t;
 }
 
 fn append(layout mut* l, types.node* t, u32 local) void {
