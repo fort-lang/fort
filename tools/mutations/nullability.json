@@ -1,0 +1,218 @@
+{
+  "comment": [
+    "Build the nullability suite with the compiler of the debug preset.",
+    "Each row changes one condition of the proof or of the retention of a guard.",
+    "Run tools/mutate.py with this table. On Darwin, replace Linux with Darwin",
+    "in a copy of the table and use --runner 'bash -c'."
+  ],
+  "sources": [
+    "src/fort/fir/nullability.ft",
+    "src/fort/fir_passes.ft"
+  ],
+  "binary": "build/mutate-null/suite",
+  "build": "mkdir -p build/mutate-null && build/Linux/debug/fort -I src -I test/fort/support --std-dir build/Linux/debug/std --cc clang -o build/mutate-null/suite test/fort/fir/nullability_test.ft",
+  "stages": [
+    {
+      "name": "the candidate on verified FIR in both modes",
+      "command": "cd build/mutate-null && ./suite"
+    }
+  ],
+  "mutations": [
+    {
+      "decision": "address",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "case fir.rvalue_kind.rv_addr, fir.rvalue_kind.rv_alloc:",
+      "new": "case fir.rvalue_kind.rv_alloc:",
+      "what": "An address loses its proof."
+    },
+    {
+      "decision": "allocation",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "case fir.rvalue_kind.rv_addr, fir.rvalue_kind.rv_alloc:",
+      "new": "case fir.rvalue_kind.rv_addr:",
+      "what": "A successful allocation loses its proof."
+    },
+    {
+      "decision": "function",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "o.value.kind == fir.const_kind.ck_fn ? value.nonzero",
+      "new": "o.value.kind == fir.const_kind.ck_fn ? value.zero",
+      "what": "A fort function name gives a null target."
+    },
+    {
+      "decision": "constant",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (place.is_zero_constant(o)) {",
+      "new": "if (place.is_zero_constant(o) && false) {",
+      "what": "A null constant becomes unknown."
+    },
+    {
+      "decision": "copy",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "case fir.rvalue_kind.rv_use:\n        return operand(s, fir.rvalue_operand(f, r, 0));",
+      "new": "case fir.rvalue_kind.rv_use:\n        return value.unknown;",
+      "what": "A pointer assignment loses the source value."
+    },
+    {
+      "decision": "cast",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "is_pointer(r.ty) && is_pointer(fir.operand_type(f, x))",
+      "new": "is_pointer(r.ty) && !is_pointer(fir.operand_type(f, x))",
+      "what": "A pointer cast loses its proof."
+    },
+    {
+      "decision": "field",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "field.field < r.ops_len",
+      "new": "field.field > r.ops_len",
+      "what": "An aggregate loses its field values."
+    },
+    {
+      "decision": "zero",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (zero) {\n            set(s, k, value.zero);",
+      "new": "if (zero) {\n            set(s, k, value.nonzero);",
+      "what": "A zero field gives a non-null pointer."
+    },
+    {
+      "decision": "move",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "empty(s, arg.place);",
+      "new": "forget(s, arg.place);",
+      "what": "A move leaves the slot unknown."
+    },
+    {
+      "decision": "delete",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "empty(s, a->place);",
+      "new": "forget(s, a->place);",
+      "what": "A deletion leaves the slot unknown."
+    },
+    {
+      "decision": "alias",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (!fir.place_fixed(keys->f, p)) {\n        forget_loose(s);",
+      "new": "if (!fir.place_fixed(keys->f, p)) {\n        if (false) { forget_loose(s); }",
+      "what": "A store through a pointer preserves the old facts of aliases."
+    },
+    {
+      "decision": "call",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (r.kind == fir.rvalue_kind.rv_call || r.kind == fir.rvalue_kind.rv_alloc",
+      "new": "if (r.kind == fir.rvalue_kind.rv_alloc",
+      "what": "A call retains facts about escaped storage."
+    },
+    {
+      "decision": "write",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "forget(s, a->place);\n        if (k <",
+      "new": "if (false) { forget(s, a->place); }\n        if (k <",
+      "what": "A write retains old facts for the destination fields."
+    },
+    {
+      "decision": "invert",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "*inverse = !*inverse;",
+      "new": "*inverse = *inverse;",
+      "what": "A negation preserves the original branch sense."
+    },
+    {
+      "decision": "edge",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "*inverse != (r.kind == fir.rvalue_kind.rv_eq)",
+      "new": "*inverse == (r.kind == fir.rvalue_kind.rv_eq)",
+      "what": "A null comparison selects the opposite arm."
+    },
+    {
+      "decision": "assert",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "arm(s, t->target, t->cond, k, inverse, true);",
+      "new": "arm(s, t->target, t->cond, k, inverse, false);",
+      "what": "A user check continues on false."
+    },
+    {
+      "decision": "constant-edge",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (branch && t->cond.kind == fir.operand_kind.ok_const) {",
+      "new": "if (branch && t->cond.kind == fir.operand_kind.ok_const && false) {",
+      "what": "A constant switch can take an unselected edge."
+    },
+    {
+      "decision": "join-positive",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "v.nonzero &= old->nonzero;",
+      "new": "v.nonzero |= old->nonzero;",
+      "what": "One predecessor proves a pointer non-null."
+    },
+    {
+      "decision": "join-zero",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "v.zero &= old->zero;",
+      "new": "v.zero |= old->zero;",
+      "what": "One predecessor proves a pointer null."
+    },
+    {
+      "decision": "loop",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (changed) {\n        s->reached[at] = true;",
+      "new": "if (changed && first) {\n        s->reached[at] = true;",
+      "what": "A loop keeps the first block input."
+    },
+    {
+      "decision": "success",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "set(s, k, value.nonzero);\n            join(s, t->target);",
+      "new": "set(s, k, value.unknown);\n            join(s, t->target);",
+      "what": "A successful check proves nothing."
+    },
+    {
+      "decision": "failure",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (read(s, k) != value.zero) {",
+      "new": "if (read(s, k) != value.zero || true) {",
+      "what": "A failed guard reaches its continuation."
+    },
+    {
+      "decision": "maybe",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (v == value.nonzero) {\n            t->place",
+      "new": "if (v != value.zero) {\n            t->place",
+      "what": "An unknown pointer loses its check."
+    },
+    {
+      "decision": "proof",
+      "file": "src/fort/fir_passes.ft",
+      "old": "done[at].proof = fir.guard_proof{p, 0, 0, flag, flag};",
+      "new": "done[at].proof = fir.guard_proof{p, 1, 0, flag, flag};",
+      "what": "V17 receives a bounds fact in place of a null fact."
+    },
+    {
+      "decision": "escape",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (!s->keys->items[k].loose || !fir_flow.bits_get(s->keys->taken, flag)) {",
+      "new": "if (!s->keys->items[k].loose || !fir_flow.bits_get(s->keys->taken, flag) || true) {",
+      "what": "An escaped flag preserves a loose fact."
+    },
+    {
+      "decision": "nested",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "pj.kind == fir.proj_kind.pj_deref && (i != 0 || p.base",
+      "new": "pj.kind == fir.proj_kind.pj_deref && (i > p.proj_len || p.base",
+      "what": "A nested write cannot change its own access path."
+    },
+    {
+      "decision": "comparison",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "if (a.kind == fir.operand_kind.ok_copy && place.is_zero_constant(b)) {",
+      "new": "if (a.kind == fir.operand_kind.ok_copy) {",
+      "what": "A comparison against another pointer acts as a null test."
+    },
+    {
+      "decision": "stale",
+      "file": "src/fort/fir/nullability.ft",
+      "old": "        t->proved_safe = false;",
+      "new": "        t->proved_safe = true;",
+      "what": "A second proof keeps a stale result."
+    }
+  ]
+}
