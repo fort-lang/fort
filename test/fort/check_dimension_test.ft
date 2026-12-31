@@ -2243,10 +2243,38 @@ fn alias_arms(check_env.env mut* e) void {
         "u64 L=1;",
     };
     u64[5] mut order = {};
-    assert(permute_arms(e, parts[..], order[..], 0) == 120);
+    assert(permute_arms(e, parts[..], order[..], 0, "u8[1][1] and u16[1][1]", true) == 120);
+    string[5] expressions = {
+        "u64 K=1/((false?A:B).len-2);",
+        "u8[2][1+1][J] A={};",
+        "u8[2][3][J] B={};",
+        "u64 J=C.len;",
+        "u8[1] C={};",
+    };
+    string[5] pointers = {
+        "u64 K=1/((false?A:B)->len-2);",
+        "u8[2][J] mut* A=null;",
+        "u8[2][J]* B=null;",
+        "u64 J=C.len;",
+        "u8[1] C={};",
+    };
+    string[5] arrays = {
+        "u64 K=1/((false?A:B)[0].len-2);",
+        "u8[3][2][J] A={};",
+        "u8[4][2][J] B={};",
+        "u64 J=C.len;",
+        "u8[1] C={};",
+    };
+    string counts = "u8[2][2][1] and u8[2][3][1]";
+    string targets = "u8[2][1] mut* and u8[2][1]*";
+    string lengths = "u8[3][2][1] and u8[4][2][1]";
+    assert(permute_arms(e, expressions[..], order[..], 0, counts, false) == 120);
+    assert(permute_arms(e, pointers[..], order[..], 0, targets, false) == 120);
+    assert(permute_arms(e, arrays[..], order[..], 0, lengths, false) == 120);
 }
 
-fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64 {
+fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at,
+                string details, bool alias) u64 {
     if (at < parts.len) {
         u64 mut count = 0;
         for (u64 mut i = 0; i < parts.len; i++) {
@@ -2256,7 +2284,7 @@ fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64
             }
             if (!used) {
                 order[at] = i;
-                count += permute_arms(e, parts, order, at + 1);
+                count += permute_arms(e, parts, order, at + 1, details, alias);
             }
         }
         return count;
@@ -2276,15 +2304,17 @@ fn permute_arms(check_env.env mut* e, string@ parts, u64 mut@ order, u64 at) u64
     strbuf.str_buf mut expected = strbuf.create();
     defer del(expected.data);
     strbuf.append_u64(&expected, line);
-    strbuf.append(&expected, ":16: '?:' takes two operands of the same type, not u8[1][1]");
-    strbuf.append(&expected, " and u16[1][1]");
+    strbuf.append(&expected, ":16: '?:' takes two operands of the same type, not ");
+    strbuf.append(&expected, details);
     if (ok || check_env.reports(e) != 1
         || check_env.report_text(e, 0) != strbuf.view(&expected)) {
         show(e, source);
         assert(false);
     }
     invalid(e, "K");
-    constant(e, "L", 1);
+    if (alias) {
+        constant(e, "L", 1);
+    }
     constant(e, "J", 1);
     finished(e);
     check_env.reopen(e);
@@ -2766,7 +2796,286 @@ fn selected_storage(check_env.env mut* e) void {
     orders(e, call, fn_ptr, "struct S{u8[K] y;}", 0, DIVIDE, "");
 }
 
+// Compare the two complete types at the conditional. An index
+// in each arm removes a level. A later index does not remove it.
+fn outer_arms(check_env.env mut* e) void {
+    string index = "u64 K=1/((false?A:B)[0].len-2);";
+    string reverse = "u64 K=1/((true?B:A)[0].len-2);";
+    string each = "u64 K=1/((false?A[0]:B[0]).len-2);";
+    string a = "u8[3][2][K] A={};";
+    string b = "u8[4][2][K] B={};";
+    string same = "u8[3][2][K] B={};";
+    string span = "u8[2][K]@ B={};";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, index, a, b, 0, mismatch, "");
+    orders(e, reverse, a, b, 0, mismatch, "");
+    orders(e, each, a, b, 0, DIVIDE, "");
+    orders(e, index, a, same, 0, DIVIDE, "");
+    orders(e, index, a, span, 0, mismatch, "");
+    orders(e, reverse, a, span, 0, mismatch, "");
+    orders(e, index, "(u8[2][K])[3] A={};", b, 0, mismatch, "");
+    orders(e, index, "(u8[2][K])[3] A={};", same, 0, DIVIDE, "");
+    orders(e, index, "u8[K][2] A={};", "u8[K][3] B={};", 0, mismatch, "");
+    orders(e, index, "u8[K][2] A={};", "u8[K][2] B={};", 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A:B).len-2);", "u8[1][K] A={};",
+           "u8[2][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0][0].len-2);", "u8[1][2][2][K] A={};",
+           "u8[1][3][2][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0][0].len-2);", "u8[1][2][2][K] A={};",
+           "u8[2][2][2][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A[0]:B[0])[0].len-2);", "u8[1][2][2][K] A={};",
+           "u8[2][2][2][K] B={};", 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A[0]:B[0])[0].len-2);", "u8[1][2][2][K] A={};",
+           "u8[2][3][2][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((true?(false?A:B)[0]:A[0]).len-2);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?(false?A[0]:B[0]):A[0]).len-2);", a, b, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((true?(false?A:A):B)[0].len-2);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?A:(false?B:B))[0].len-2);", a, b, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?A[..]:B)[0].len-2);", a, same, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?A:B[..])[0].len-2);", a, same, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?A[..]:B)[0].len-2);", a, span, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((true?A[..]:B[..])[0].len-2);", a, b, 0, DIVIDE, "");
+    orders(e, "u64 K=(true?A:B)[0].len;", a, same, 2, "", "");
+    orders(e, "u64 K=(true?A[0]:B[0]).len;", a, b, 2, "", "");
+}
+
+// An address introduces a pointer level. A borrowed arm drops
+// the outer ownership marker and keeps the mutability of the target.
+fn reference_arms(check_env.env mut* e) void {
+    string arrow = "u64 K=1/((false?A:B)->len-2);";
+    string star = "u64 K=1/((*(true?B:A)).len-2);";
+    string ptr = "u8[2][K] mut* A=null;";
+    string view = "u8[2][K]* B=null;";
+    string object = "u8[2][K] A={};";
+    string other = "u8[2][K] B={};";
+    string writable = "u8[2][K] mut* B=null;";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, arrow, ptr, view, 0, mismatch, "");
+    orders(e, star, ptr, view, 0, mismatch, "");
+    orders(e, arrow, ptr, writable, 0, DIVIDE, "");
+    orders(e, arrow, "(u8[2][K]) mut* A=null;", view, 0, mismatch, "");
+    orders(e, arrow, "(u8[2][K]) mut* A=null;", writable, 0, DIVIDE, "");
+    orders(e, arrow, "(u8[2][K]*) A=null;", writable, 0, mismatch, "");
+    orders(e, arrow, "u8[2][K]* own A=null;", view, 0, DIVIDE, "");
+    orders(e, arrow, "u8[2][K] mut* own A=null;", view, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?&A:B)->len-2);", object, view, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?&A:B)->len-2);", object, writable, 0, mismatch, "");
+    orders(e, "u64 K=1/((true?B:&A)->len-2);", object, writable, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?&A:&B)->len-2);", object, other, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?&A:&B)->len-2);", "u8[2][K] mut A={};", other,
+           0, mismatch, "");
+    orders(e, "u64 K=1/((false?*A:*B).len-2);", ptr, view, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A:(true?null:B))->len-2);", ptr, view, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?(true?null:A):B)->len-2);", ptr, view, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0]->len-2);", "(u8[2][K]*)[1] A={};",
+           "(u8[2][K] mut*)[1] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0]->len-2);", "(u8[2][K]*)[1] A={};",
+           "(u8[2][K]* own)[1] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0].len-2);", "u8[2][K] mut@ A={};",
+           "u8[2][K]@ B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A[..]:B)[0].len-2);", "u8[1][2][K] A={};",
+           "u8[2][K] mut@ B={};", 0, mismatch, "");
+    orders(e, "u64 K=(true?A:B)->len;", ptr, writable, 2, "", "");
+    orders(e, "u64 K=(true?&A:B)->len;", object, view, 2, "", "");
+}
+
+fn nominal_arms(check_env.env mut* e) void {
+    string field = "u64 K=1/((false?A:B).x.len-2);";
+    string arrow = "u64 K=1/((false?A:B)->x.len-2);";
+    string s = "struct S{u8[2][K] x;}S A={};";
+    string t = "struct T{u8[2][K] x;}T B={};";
+    string p = "struct S{u8[2][K] x;}S* A=null;";
+    string q = "struct T{u8[2][K] x;}T* B=null;";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, field, s, t, 0, mismatch, "");
+    orders(e, field, s, "S B={};", 0, DIVIDE, "");
+    orders(e, arrow, p, q, 0, mismatch, "");
+    orders(e, arrow, p, "S* B=null;", 0, DIVIDE, "");
+    orders(e, arrow, p, "S mut* B=null;", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A.x:B.x).len-2);", s, t, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A->x:B->x).len-2);", p, q, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?*A:*B).x.len-2);", p, q, 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B).x[0].len-2);", "struct S{u8[1][2][K] x;}S A={};",
+           "struct T{u8[1][2][K] x;}T B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0].x.len-2);", "struct S{u8[2][K] x;}S[1] A={};",
+           "struct T{u8[2][K] x;}T[1] B={};", 0, mismatch, "");
+    orders(e, "u64 K=(false?A.x:B.x).len;", s, t, 2, "", "");
+    orders(e, "u64 K=(false?A->x:B->x).len;", p, q, 2, "", "");
+    orders(e, "u64 K=(false?A:B)->x.len;", p, "S* B=null;", 2, "", "");
+}
+
+// A parameter is part of the function type, even when both
+// results have the same selected length.
+fn signature_arms(check_env.env mut* e) void {
+    string call = "u64 K=1/((false?A:B)(0).len-2);";
+    string ptr = "u64 K=1/((false?A:B)(null).len-2);";
+    string a = "fn(u8) u8[2][K] A=null;";
+    string b = "fn(u32) u8[2][K] B=null;";
+    string same = "fn(u8) u8[2][K] B=null;";
+    string f = "fn A(u8 n) u8[2][K]{return u8[2][K]{};}";
+    string g = "fn B(u32 n) u8[2][K]{return u8[2][K]{};}";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, call, a, b, 0, mismatch, "");
+    orders(e, call, a, same, 0, DIVIDE, "");
+    orders(e, call, f, g, 0, mismatch, "");
+    orders(e, call, f, b, 0, mismatch, "");
+    orders(e, call, f, same, 0, DIVIDE, "");
+    orders(e, call, a, g, 0, mismatch, "");
+    orders(e, call, a, "fn() u8[2][K] B=null;", 0, mismatch, "");
+    orders(e, call, a, "fn(u8,u8) u8[2][K] B=null;", 0, mismatch, "");
+    orders(e, call, "fn(u8) u8[2] A=null;", "fn(u32) u8[2] B=null;", 0, mismatch, "");
+    orders(e, call, "fn A(u8 n) u8[2]{return u8[2]{};}",
+           "fn B(u32 n) u8[2]{return u8[2]{};}", 0, mismatch, "");
+    orders(e, ptr, "fn(u8[K]*) u8[2] A=null;", "fn(u16[K]*) u8[2] B=null;",
+           0, mismatch, "");
+    orders(e, ptr, "fn(u8[K]*) u8[2] A=null;", "fn(u8[K]*) u8[2] B=null;",
+           0, DIVIDE, "");
+    orders(e, ptr, "fn(u8[K] mut*) u8[2] A=null;", "fn(u8[K]*) u8[2] B=null;",
+           0, mismatch, "");
+    orders(e, ptr, "fn(u8[1+1]*) u8[2][K] A=null;", "fn(u8[3]*) u8[2][K] B=null;",
+           0, mismatch, "");
+    orders(e, ptr, "fn(u8[1+1]*) u8[2][K] A=null;", "fn(u8[2]*) u8[2][K] B=null;",
+           0, DIVIDE, "");
+    orders(e, ptr, "fn(fn(i8) u8[K]) u8[2] A=null;", "fn(fn(u8) u8[K]) u8[2] B=null;",
+           0, mismatch, "");
+    orders(e, "u64 K=1/((false?A(0):B(0)).len-2);", a, b, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A(0):B(0)).len-2);", f, g, 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A:B)[0](0).len-2);", "(fn(u8) u8[2][K])[1] A={};",
+           "(fn(u32) u8[2][K])[1] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A:B)[0](0).len-2);", "(fn(u8) u8[2][K])[1] A={};",
+           "(fn(u8) u8[2][K])[2] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A[0]:B[0])(0).len-2);", "(fn(u8) u8[2][K])[1] A={};",
+           "(fn(u8) u8[2][K])[2] B={};", 0, DIVIDE, "");
+    orders(e, "u64 K=1/((false?A:B)(0)->len-2);", "fn(u8) u8[2][K]* A=null;",
+           "fn(u32) u8[2][K]* B=null;", 0, mismatch, "");
+    orders(e, "u64 K=(false?A:B)(0).len;", a, same, 2, "", "");
+    orders(e, "u64 K=(false?A(0):B(0)).len;", a, b, 2, "", "");
+}
+
+// One extent still needs the count. The other can already give
+// a definite mismatch, or a failure that invalidates the count.
+fn expression_arms(check_env.env mut* e) void {
+    string l = "u64 K=1/((false?A:B).len-2);";
+    string r = "u64 K=1/((true?B:A).len-2);";
+    string a = "u8[2][1+1][K] A={};";
+    string b = "u8[2][3][K] B={};";
+    string same = "u8[2][2][K] B={};";
+    string mismatch = "'?:' takes two operands of the same type";
+    orders(e, l, a, b, 0, mismatch, "");
+    orders(e, r, a, b, 0, mismatch, "");
+    orders(e, l, a, same, 0, DIVIDE, "");
+    orders(e, r, a, same, 0, DIVIDE, "");
+    orders(e, l, a, "u8[2][1+2][K] B={};", 0, mismatch, "");
+    orders(e, l, a, "u8[2][1<<1][K] B={};", 0, DIVIDE, "");
+    orders(e, l, "u8[2][K][1+1] A={};", "u8[2][K][3] B={};", 0, mismatch, "");
+    orders(e, l, "u8[2][K][1+1] A={};", "u8[2][K][2] B={};", 0, DIVIDE, "");
+    orders(e, l, "u8[2][J+1][K] A={};u64 J=1;", b, 0, mismatch, "");
+    orders(e, l, "u8[2][J+1][K] A={};u64 J=1;", same, 0, DIVIDE, "");
+    orders(e, l, "u8[2][C.len][K] A={};u8[1+1] C={};", b, 0, mismatch, "");
+    orders(e, l, "u8[2][sizeof(u16)][K] A={};", b, 0, mismatch, "");
+    orders(e, l, "u8[2][sizeof(S)][K] A={};struct S{u8[2] x;}", b, 0, mismatch, "");
+    orders(e, l, "u8[2][sizeof(S)][K] A={};struct S{u8[2] x;}", same, 0, DIVIDE, "");
+    orders(e, l, "u8[2][true?2:3][K] A={};", b, 0, mismatch, "");
+    orders(e, l, "u8[2][cast(2,u64)][K] A={};", b, 0, mismatch, "");
+    orders(e, l, "u8[2][1-1][K] A={};", b, 0, "greater than 0", "");
+    orders(e, l, "u8[2][0][K] A={};", b, 0, "greater than 0", "");
+    orders(e, l, "u8[2][1/0][K] A={};", b, 0, DIVIDE, "");
+    orders(e, l, "u8[2][K+1][K] A={};", b, 0, DIVIDE, "");
+    orders(e, "u64 K=(true?A:B).len;", "u8[2][K+1][K] A={};", b, 2, "", "");
+    orders(e, "u64 K=1/((false?A:B)[0].len-2);", "u8[1+1][2][K] A={};",
+           "u8[3][2][K] B={};", 0, mismatch, "");
+    orders(e, "u64 K=1/((false?A[0]:B[0]).len-2);", "u8[1+1][2][K] A={};",
+           "u8[3][2][K] B={};", 0, DIVIDE, "");
+}
+
+// If the outer dimension needs K, the error cannot print a complete
+// type. If the index occurs inside the arm, the remaining type is exact.
+fn arm_locations(check_env.env mut* e) void {
+    string[4] expressions = {
+        "u64 K=1/((false?A:B)[0].len-1);",
+        "u64 K=1/((false?A[0]:B[0]).len-1);",
+        "u64 K=1/((false?A:B)[0].len-1);",
+        "u64 K=1/((false?A:B)[0].len-1);",
+    };
+    string[4] types_a = {
+        "u8[K][1] A={};", "u8[K][1] A={};", "u8[2][1] A={};", "u8[1+1][1] A={};",
+    };
+    string[4] types_b = {
+        "u16[K][1] B={};", "u16[K][1] B={};", "u16[2][1] B={};", "u8[3][1] B={};",
+    };
+    string[4] endings = {
+        "", ", not u8[1] and u16[1]", ", not u8[2][1] and u16[2][1]", ", not u8[2][1] and u8[3][1]",
+    };
+    for (u64 mut i = 0; i < expressions.len; i++) {
+        strbuf.str_buf mut source = strbuf.create();
+        defer del(source.data);
+        strbuf.append(&source, expressions[i]);
+        strbuf.append(&source, types_a[i]);
+        strbuf.append(&source, types_b[i]);
+        assert(!check_env.check_decls(e, strbuf.view(&source)));
+        assert(check_env.reports(e) == 1);
+        strbuf.str_buf mut expected = strbuf.create();
+        defer del(expected.data);
+        strbuf.append(&expected, "1:16: '?:' takes two operands of the same type");
+        strbuf.append(&expected, endings[i]);
+        assert(check_env.report_text(e, 0) == strbuf.view(&expected));
+        invalid(e, "K");
+        finished(e);
+        check_env.reopen(e);
+    }
+}
+
+// A size in an index is part of the deferred operand. It records
+// the later failure of X. It does not require an early layout.
+// An earlier division error remains. A later one is suppressed.
+fn index_layouts(check_env.env mut* e) void {
+    string[4] sizes = {
+        "sizeof(X)", "sizeof(X[1])", "sizeof((X)[2])", "sizeof(u8[sizeof(X)])",
+    };
+    string bad = "struct X{bad f;}\n";
+    string division = "u64 L=1/(K-1);\n";
+    for (u64 mut i = 0; i < sizes.len; i++) {
+        for (u64 mut position = 0; position < 3; position++) {
+            strbuf.str_buf mut text = strbuf.create();
+            defer del(text.data);
+            strbuf.append(&text, "u8[2][1] A={};\n");
+            if (position == 0) {
+                strbuf.append(&text, bad);
+            }
+            strbuf.append(&text, "u64 K=A[");
+            strbuf.append(&text, sizes[i]);
+            strbuf.append(&text, "].len;\n");
+            if (position == 1) {
+                strbuf.append(&text, bad);
+            }
+            strbuf.append(&text, division);
+            if (position == 2) {
+                strbuf.append(&text, bad);
+            }
+            assert(!check_env.check_decls(e, strbuf.view(&text)));
+            assert(check_env.said(e, "unknown type 'bad'"));
+            if (position == 2) {
+                assert(check_env.reports(e) == 2);
+                assert(check_env.report_text(e, 0) == "3:8: constant division by zero");
+            } else {
+                assert(check_env.reports(e) == 1);
+            }
+            invalid(e, "K");
+            invalid(e, "L");
+            finished(e);
+            check_env.reopen(e);
+        }
+    }
+}
+
 fn main() i32 {
+    check_env.run(index_layouts);
+    check_env.run(signature_arms);
+    check_env.run(expression_arms);
+    check_env.run(arm_locations);
+    check_env.run(outer_arms);
+    check_env.run(reference_arms);
+    check_env.run(nominal_arms);
     check_env.run(selected_storage);
     check_env.run(nested_sizes);
     check_env.run(shared_results);

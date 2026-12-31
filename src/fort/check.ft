@@ -968,10 +968,10 @@ fn stored_layout(checker mut* ck, types.node* t, ast.node mut* use) bool {
 
 // A function value stores no parameter or result. A call uses all
 // of them. Record each dependency even if another type already failed.
-fn call_storage(checker mut* ck, types.node* t) bool {
-    bool mut ok = stored_layout(ck, t->elem, null);
+fn call_storage(checker mut* ck, types.node* t, ast.node mut* use) bool {
+    bool mut ok = stored_layout(ck, t->elem, use);
     for (u64 mut i = 0; i < t->params.len; i++) {
-        ok = stored_layout(ck, t->params[i], null) && ok;
+        ok = stored_layout(ck, t->params[i], use) && ok;
     }
     return ok;
 }
@@ -3486,22 +3486,34 @@ enum selection {
     length, arity, parameter, result, element, pointee, field, call,
 }
 
+// Keep the type at the conditional. A later selection can discard
+// a pointer, an outer array, a struct or a complete signature.
+struct arm_type {
+    ast.node mut* decl;
+    ast.node mut* written;
+    u64 depth;
+    bool literal;
+    bool address;
+    bool slice;
+    bool writable;
+}
+
 struct request {
     selection kind;
     request* next;
     string name;
     u64 index;
     bool compare;
+    arm_type mut* arm;
 }
 
 struct answer {
     bool known;
+    bool dimension;
     bool untyped_null;
     bool disagreement;
     bool failed;
     bool ready;
-    ast.node mut* written;
-    u64 depth;
     u64 count;
     types.node* ty;
 }
@@ -3554,7 +3566,12 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
                   request* mut q, bool mut literal) answer {
     u64 mut depth = 0;
     bool mut ready = q->compare;
+    bool mut writable = !literal && (part_flags(written, 0) & ast.FLAG_MUT) != 0;
     while (true) {
+        if (q->arm != null) {
+            *q->arm = arm_type{.decl = decl, .written = written, .depth = depth,
+                               .literal = literal, .writable = writable};
+        }
         ast.node mut* part = written_part(written, depth);
         if (part == null) {
             return answer{};
@@ -3563,9 +3580,8 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             types.suffix_kind kind = cast(part->op, types.suffix_kind);
             if (q->kind == selection.length && kind == types.suffix_kind.s_array) {
                 answer mut bound = read_dimension(ck, decl, written, part, depth, literal);
+                bound.dimension = true;
                 bound.ready = ready && ready_arm(ck, written);
-                bound.written = written;
-                bound.depth = depth;
                 return bound;
             }
             if (kind == types.suffix_kind.s_ptr ? q->kind != selection.pointee
@@ -3573,7 +3589,10 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
                 return answer{};
             }
             depth += 1;
-        } else if (part->kind == ast.ast_kind.k_type_fn || part->kind == ast.ast_kind.k_fn_decl) {
+            if (kind != types.suffix_kind.s_array) {
+                writable = (part_flags(written, depth) & ast.FLAG_MUT) != 0;
+            }
+        } else if (signature_part(part)) {
             u64 arity = ast.ast_len(part);
             if (q->kind == selection.arity) {
                 return answer{.known = true, .count = arity};
@@ -3591,6 +3610,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             }
             ready = ready && ready_arm(ck, written);
             written = part->a;
+            writable = false;
             depth = 0;
         } else if (part->kind == ast.ast_kind.k_type_name && q->kind == selection.field) {
             types.node* nominal = deferred_type(ck, part, false, null).ty;
@@ -3643,7 +3663,7 @@ fn ready_arm(checker mut* ck, ast.node* mut n) bool {
         }
         n = n->a;
     }
-    return n->ty != null || n->kind != ast.ast_kind.k_type_fn || !pending_type(ck, n, true);
+    return n->ty != null || !signature_part(n) || !pending_type(ck, n, true);
 }
 
 // A marker outside a group still marks the same storage. Count
@@ -3665,14 +3685,56 @@ fn part_flags(ast.node* mut written, u64 mut depth) u32 {
     return flags;
 }
 
+fn signature_part(ast.node* n) bool {
+    return n->kind == ast.ast_kind.k_type_fn || n->kind == ast.ast_kind.k_fn_decl;
+}
+
+fn inner_arm(arm_type parent, ast.node mut* written) arm_type {
+    return arm_type{.decl = parent.decl, .written = written, .literal = parent.literal};
+}
+
+// An independent dimension can be an expression. Read it in the
+// scope of its declaration. Do not force a dimension that needs
+// the count under comparison.
+fn compared_count(checker mut* ck, arm_type arm, ast.node mut* suffix, u64 depth) u64 {
+    if (!resolved(suffix) && !resolving(suffix) && !ck->checking_lengths
+        && (suffix->a->kind != ast.ast_kind.k_int || suffix->a->ival == 0)
+        && !pending_type(ck, suffix->a, true)) {
+        read_dimension(ck, arm.decl, arm.written, suffix, depth, arm.literal);
+    }
+    return extent_count(suffix);
+}
+
 // A sibling dimension may need the count under comparison. Compare
-// the parts that cannot change, without evaluating that dimension.
-fn different_parts(checker mut* ck, ast.node mut* a, u64 mut i,
-                   ast.node mut* b, u64 mut j) bool {
+// the known parts. A conditional lends the outermost reference.
+fn different_parts(checker mut* ck, arm_type left, arm_type right, bool lend,
+                   bool mut* failed) bool {
+    ast.node mut* a = left.written;
+    ast.node mut* b = right.written;
+    u64 mut i = left.depth;
+    u64 mut j = right.depth;
     while (true) {
-        ast.node* x = written_part(a, i);
-        ast.node* y = written_part(b, j);
+        ast.node mut* x = written_part(a, i);
+        ast.node mut* y = written_part(b, j);
         if (x == y) {
+            return false;
+        }
+        if (signature_part(x) && signature_part(y)) {
+            if (ast.ast_len(x) != ast.ast_len(y)
+                || different_parts(ck, inner_arm(left, x->a), inner_arm(right, y->a),
+                                   false, failed)) {
+                return true;
+            }
+            for (u64 mut k = 0; k < ast.ast_len(x); k++) {
+                ast.node mut* l = ast_child_mut(x, k);
+                ast.node mut* r = ast_child_mut(y, k);
+                ast.node mut* lp = l->kind == ast.ast_kind.k_param ? l->a : l;
+                ast.node mut* rp = r->kind == ast.ast_kind.k_param ? r->a : r;
+                if (different_parts(ck, inner_arm(left, lp), inner_arm(right, rp),
+                                    false, failed)) {
+                    return true;
+                }
+            }
             return false;
         }
         if (x->kind != y->kind || x->op != y->op) {
@@ -3683,31 +3745,22 @@ fn different_parts(checker mut* ck, ast.node mut* a, u64 mut i,
             types.node* r = deferred_type(ck, y, false, null).ty;
             return !check_poisoned(l) && !check_poisoned(r) && !types.type_equal(l, r);
         }
-        if (x->kind == ast.ast_kind.k_type_fn) {
-            if (ast.ast_len(x) != ast.ast_len(y) || different_parts(ck, x->a, 0, y->a, 0)) {
-                return true;
-            }
-            for (u64 mut k = 0; k < ast.ast_len(x); k++) {
-                if (different_parts(ck, ast_child_mut(x, k), 0, ast_child_mut(y, k), 0)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (x->kind == ast.ast_kind.k_type_string) {
-            return ((part_flags(a, i) ^ part_flags(b, j)) & ast.FLAG_OWN) != 0;
-        }
+        bool differs = (!lend || i != left.depth)
+            && ((part_flags(a, i) ^ part_flags(b, j)) & ast.FLAG_OWN) != 0;
         if (x->kind != ast.ast_kind.k_type_suffix) {
-            return false;
+            return x->kind == ast.ast_kind.k_type_string && differs;
         }
         if (x->a == null) {
-            if (((part_flags(a, i) ^ part_flags(b, j)) & ast.FLAG_OWN) != 0
-                || ((part_flags(a, i + 1) ^ part_flags(b, j + 1)) & ast.FLAG_MUT) != 0) {
+            if (differs || ((part_flags(a, i + 1) ^ part_flags(b, j + 1)) & ast.FLAG_MUT) != 0) {
                 return true;
             }
         } else {
-            u64 l = extent_count(x);
-            u64 r = extent_count(y);
+            u64 l = compared_count(ck, left, x, i);
+            u64 r = compared_count(ck, right, y, j);
+            if ((resolved(x) && x->aux == 0) || (resolved(y) && y->aux == 0)) {
+                *failed = true;
+                return false;
+            }
             if (l != 0 && r != 0 && l != r) {
                 return true;
             }
@@ -3717,6 +3770,29 @@ fn different_parts(checker mut* ck, ast.node mut* a, u64 mut i,
     }
 }
 
+// An address or slice contributes one reference at the join.
+// Compare the elements after accounting for that reference.
+fn arm_element(arm_type mut* arm) bool {
+    if (arm->address || arm->slice) {
+        return true;
+    }
+    ast.node* part = written_part(arm->written, arm->depth);
+    if (part->kind != ast.ast_kind.k_type_suffix || part->a != null) {
+        return false;
+    }
+    arm->depth += 1;
+    arm->writable = (part_flags(arm->written, arm->depth) & ast.FLAG_MUT) != 0;
+    return true;
+}
+
+fn different_arms(checker mut* ck, arm_type mut a, arm_type mut b, bool mut* failed) bool {
+    if (a.address || b.address || a.slice || b.slice) {
+        return !arm_element(&a) || !arm_element(&b) || a.writable != b.writable
+            || different_parts(ck, a, b, false, failed);
+    }
+    return different_parts(ck, a, b, true, failed);
+}
+
 fn extent_count(ast.node* part) u64 {
     if (resolved(part)) {
         return part->ty == null ? part->aux : 0;
@@ -3724,8 +3800,8 @@ fn extent_count(ast.node* part) u64 {
     return part->a->kind == ast.ast_kind.k_int ? part->a->ival : 0;
 }
 
-// An index can remove the pending dimension. Print the remaining
-// array type when the base and the selected counts are complete.
+// Print only complete arm types. A later projection can remove
+// an unresolved dimension, but it cannot change the diagnostic.
 fn array_description(checker mut* ck, ast.node mut* written, u64 depth) types.node* {
     ast.node mut* part = written_part(written, depth);
     if (part->kind == ast.ast_kind.k_type_suffix && part->a != null) {
@@ -3742,12 +3818,23 @@ fn array_description(checker mut* ck, ast.node mut* written, u64 depth) types.no
     return null;
 }
 
+fn arm_description(checker mut* ck, arm_type a) types.node* {
+    return a.address || a.slice ? null : array_description(ck, a.written, a.depth);
+}
+
 fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
     if (n->kind == ast.ast_kind.k_ternary) {
         request mut arm = *q;
         arm.compare = !ck->checking_lengths;
+        arm_type mut a = arm_type{};
+        arm_type mut b = arm_type{};
+        arm.arm = &a;
         answer left = select_part(ck, n->b, &arm);
+        arm.arm = &b;
         answer right = select_part(ck, n->c, &arm);
+        if (q->arm != null) {
+            *q->arm = left.untyped_null ? b : a;
+        }
         if (left.failed || right.failed) {
             return answer{.failed = true};
         }
@@ -3769,18 +3856,32 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
             || (left.ty != null && !types.type_equal(left.ty, right.ty))) {
             return answer{};
         }
+        answer mut combined = left;
+        combined.ready = left.ready && right.ready;
+        // The full query compares complete arrays. After a projection
+        // it can see only a result, such as the return type of a call.
+        // A provisional arity or parameter query checks only one
+        // part of the signature. It cannot supply a length.
+        if (combined.dimension && (!combined.ready || q->kind != selection.length)
+            && a.written != null && b.written != null) {
+            bool mut failed = false;
+            bool mismatch = different_arms(ck, a, b, &failed);
+            if (failed) {
+                return answer{.failed = true};
+            }
+            if (mismatch) {
+                if (combined.ready) {
+                    return answer{.disagreement = true};
+                }
+                types.node* l = arm_description(ck, a);
+                types.node* r = arm_description(ck, b);
+                report_arms(ck, n, l, r);
+                return answer{.failed = true};
+            }
+        }
         if (left.count != right.count) {
             // Zero can be a failed extent. Its diagnostic already exists.
             return answer{.disagreement = left.count != 0 && right.count != 0};
-        }
-        answer mut combined = left;
-        combined.ready = left.ready && right.ready;
-        if (!combined.ready && left.written != null && right.written != null
-            && different_parts(ck, left.written, left.depth, right.written, right.depth)) {
-            types.node* a = array_description(ck, left.written, left.depth);
-            types.node* b = array_description(ck, right.written, right.depth);
-            report_arms(ck, n, a, b);
-            return answer{.failed = true};
         }
         return combined;
     }
@@ -3814,7 +3915,16 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (op_of(n->op) == lexer.tok_kind.amp && q->kind == selection.pointee) {
             request mut object = *q->next;
             object.compare = q->compare;
-            return select_part(ck, n->a, &object);
+            if (q->arm == null) {
+                return select_part(ck, n->a, &object);
+            }
+            object.arm = q->arm;
+            answer result = select_part(ck, n->a, &object);
+            if (q->next->arm != null) {
+                *q->next->arm = *q->arm;
+            }
+            q->arm->address = true;
+            return result;
         }
         if (op_of(n->op) != lexer.tok_kind.star) {
             return answer{};
@@ -3824,7 +3934,17 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (q->kind != selection.element) {
             return answer{};
         }
-        return select_part(ck, n->a, q);
+        answer result = select_part(ck, n->a, q);
+        if (q->arm != null && q->arm->written != null && !q->arm->slice) {
+            arm_type mut* a = q->arm;
+            ast.node* part = written_part(a->written, a->depth);
+            a->slice = true;
+            a->depth += 1;
+            if (part->a == null) {
+                a->writable = (part_flags(a->written, a->depth) & ast.FLAG_MUT) != 0;
+            }
+        }
+        return result;
     default:
         return answer{};
     }
@@ -4113,14 +4233,14 @@ fn add_level(projection mut* p, bool reference) void {
 
 // A cast can read through one reference. An inner reference still
 // ends the layout dependency. A function value stores no signature.
-fn projection_storage(checker mut* ck, projection p, bool casting) void {
+fn projection_storage(checker mut* ck, projection p, bool casting, ast.node mut* use) void {
     if (p.ty == null) {
         return;
     }
     if (casting && p.levels == 0) {
         cast_storage(ck, p.ty);
     } else if (p.reference == 0 || (casting && p.reference == p.levels)) {
-        stored_layout(ck, p.ty, null);
+        stored_layout(ck, p.ty, use);
     }
 }
 
@@ -4175,18 +4295,18 @@ fn parameter_type(ast.node* signature, u64 i) ast.node* {
     return p;
 }
 
-fn deferred_call(checker mut* ck, projection p) projection {
+fn deferred_call(checker mut* ck, projection p, ast.node mut* use) projection {
     if (p.signature != null) {
         for (u64 mut i = 0; i < ast.ast_len(p.signature); i++) {
             ast.node* a = parameter_type(p.signature, i);
-            projection_storage(ck, deferred_type(ck, a, false, null), false);
+            projection_storage(ck, deferred_type(ck, a, false, null), false, use);
         }
         projection result = deferred_type(ck, p.signature->a, false, null);
-        projection_storage(ck, result, false);
+        projection_storage(ck, result, false, use);
         return result;
     }
     if (p.ty != null && p.ty->kind == types.type_kind.k_fn) {
-        call_storage(ck, p.ty);
+        call_storage(ck, p.ty, use);
         return projection{.ty = p.ty->elem};
     }
     return projection{};
@@ -4278,8 +4398,12 @@ fn link_extents(checker mut* ck, ast.sym mut* s, u64 mut i) bool {
     // stores directly. Link its declaration with the other inputs.
     while (i < ck->pending.len) {
         ast.sym* input = ck->pending.items[i].source;
+        // An operator such as sizeof in an index records a layout
+        // for its later check. Only a call reads that layout here.
+        bool later = i < direct && ck->pending.items[i].inputs == INPUT_LAYOUT
+            && ck->pending.items[i].use == null;
         i += 1;
-        if (input == null || input->error || owning_module(input) != ck->module_sym) {
+        if (later || input == null || input->error || owning_module(input) != ck->module_sym) {
             continue;
         }
         ast.node mut* d = input->node;
@@ -4333,7 +4457,7 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
     }
     if (n->kind == ast.ast_kind.k_type || n->kind == ast.ast_kind.k_type_name) {
         projection t = deferred_type(ck, n, true, scan);
-        projection_storage(ck, t, false);
+        projection_storage(ck, t, false, null);
         return t;
     }
     if (n->kind == ast.ast_kind.k_ident) {
@@ -4356,8 +4480,8 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
         n->ann |= ANN_RESOLVED;
     }
     if (n->kind == ast.ast_kind.k_cast) {
-        projection_storage(ck, p, true);
-        projection_storage(ck, left, true);
+        projection_storage(ck, p, true, null);
+        projection_storage(ck, left, true, null);
         return left;
     }
     if (n->kind == ast.ast_kind.k_ternary) {
@@ -4376,7 +4500,7 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
         return p;
     }
     if (n->kind == ast.ast_kind.k_call && p.levels == 0) {
-        return deferred_call(ck, p);
+        return deferred_call(ck, p, scan == null ? null : scan->use);
     }
     bool arrow = n->kind == ast.ast_kind.k_arrow;
     if (arrow || n->kind == ast.ast_kind.k_index
@@ -6476,7 +6600,7 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
             push_node(operands, s->node);
             return null;
         }
-        if (scan == null || s->kind == ast.sym_kind.s_struct) {
+        if (scan == null || (s->kind == ast.sym_kind.s_struct && !scan->compare)) {
             return s->node;
         }
         ast.node* d = s->node;
@@ -7179,7 +7303,7 @@ fn check_call(checker mut* ck, ast.node mut* n, expr mut* out) void {
     if (ck->provisional != null && known && named != null) {
         signature = declared_signature(named->node, 0);
     }
-    bool mut valid = known && call_storage(ck, f.ty)
+    bool mut valid = known && call_storage(ck, f.ty, null)
         && (signature == null || !check_poisoned(signature->a->ty));
     u64 inputs = ck->failed_inputs;
     ast.node* outer_ptr = ck->ptr_ok;

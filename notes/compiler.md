@@ -289,6 +289,11 @@ came here.
   hid a difference between the element types. Compare the known
   parts of the selected arrays without evaluating that sibling.
   A call result cannot supply the type of an indexed callee to null.
+  At 90b29dc50, a later index hid a different outer length.
+  Keep the type at the conditional before a projection. Include
+  independent expressions in the other dimensions. Print the
+  complete types there or omit both when a dimension is pending.
+  See `arm_locations` in `test/fort/check_dimension_test.ft`.
   A reference has its own size. A size query can use a separate layout
   with only the size and alignment of the references (D3.8). Check the
   complete type when the outer declaration finishes. Only the full layout
