@@ -1,4 +1,4 @@
-/// Prove the value of a pointer or a function at its FIR null check (D10.5).
+/// Prove the value of a pointer or a function at its FIR null check.
 import fort.diag;
 import fort.fir;
 import fort.fir_flow;
@@ -35,7 +35,7 @@ fn is_pointer(types.node* t) bool {
 }
 
 // Intern the values that an operand reads. The lowering also reads each guarded
-// place in the comparison. V17 supplies the index dependencies and the escape set.
+// place in the comparison. The verifier supplies index dependencies and the escape set.
 fn track(fir_verify.null_facts mut* keys, fir.operand o) void {
     if (o.kind == fir.operand_kind.ok_const) {
         return;
@@ -415,13 +415,61 @@ fn follow(state* s, u32 b) void {
     }
 }
 
-// Prefer the D17.21 diagnostic and its note for the same vacated local.
-// The read can be in the continuation of the null check.
-fn reported(prover.proof* prior, u32 b, u32 target, fir.place p) bool {
+// The lowering gives each dereference its own flag. Several checks can precede
+// a single item. The flag identifies which check belongs to the reported read.
+fn guarded_path(fir.func* f, fir.place path, u32 depth, u32 flag) bool {
+    if (path.proj_len <= depth) {
+        return false;
+    }
+    fir.projection step = fir.place_projection(f, path, depth);
+    return step.kind == fir.proj_kind.pj_deref && step.check == flag;
+}
+
+fn guarded_read(fir.func* f, fir.terminator* check, prover.use* u) bool {
+    u32 flag = check->cond.place.local;
+    u32 depth = u->read.proj_len;
+    fir.operand mut op = fir.operand{};
+    if (u->index == fir.block_statement_count(f, u->block)) {
+        fir.terminator* t = &fir.block_at(f, u->block)->term;
+        for (u32 mut i = 0; fir_verify.term_operand(f, t, i, &op); i++) {
+            if (op.kind != fir.operand_kind.ok_const && guarded_path(f, op.place, depth, flag)) {
+                return true;
+            }
+        }
+        return t->kind == fir.term_kind.tk_check_overwrite
+            && guarded_path(f, t->place, depth, flag);
+    }
+    fir.statement* s = fir.block_statement(f, u->block, u->index);
+    if (s->kind == fir.stmt_kind.st_assign) {
+        fir.rvalue r = s->value;
+        if (guarded_path(f, s->place, depth, flag)
+            || ((r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice)
+                && guarded_path(f, r.place, depth, flag))) {
+            return true;
+        }
+        // A raw slice reads its pointer immediately after the check, without a dereference.
+        if (r.kind == fir.rvalue_kind.rv_slice_ptr && u->block == check->target && u->index == 0) {
+            fir.operand ptr = fir.rvalue_operand(f, r, 0);
+            if (ptr.kind == fir.operand_kind.ok_copy && fir.is_same_place(f, ptr.place, u->read)) {
+                return true;
+            }
+        }
+    }
+    for (u32 mut i = 0; fir.stmt_reads(f, s, i, &op); i++) {
+        if (op.kind != fir.operand_kind.ok_const && guarded_path(f, op.place, depth, flag)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Prefer the owner diagnostic and its note only for this read of this place.
+fn reported(fir.func* f, prover.proof* prior, fir.terminator* check, fir.place p) bool {
     if (prior != null && prior->use_unproved != 0 && p.base == fir.base_kind.bk_local) {
         for (u64 mut i = 0; i < prior->uses.len; i++) {
             prover.use* u = &prior->uses[i];
-            if (!u->proved && u->local == p.local && (u->block == b || u->block == target)) {
+            if (!u->proved && u->local == p.local && fir.is_same_place(f, u->read, p)
+                && guarded_read(f, check, u)) {
                 return true;
             }
         }
@@ -455,7 +503,7 @@ fn solve(state* s, fir.func mut* f, diag.sink mut* out, prover.proof* prior) u64
             t->place = s->keys->items[k].place;
             t->proved_safe = true;
         } else if (v == value.zero) {
-            if (reported(prior, b, t->target, s->keys->items[k].place)) {
+            if (reported(f, prior, t, s->keys->items[k].place)) {
                 continue;
             }
             if (out != null) {

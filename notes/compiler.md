@@ -1646,7 +1646,10 @@ came here.
   fixed point before reporting a null use or marking a check safe. A successful
   guard proves its unchanged operand non-null. Use the V17 escape and index
   dependencies to discard facts after a call, an alias write or an index change.
-  A saved private copy keeps its own fact. See `test/fort/fir/nullability_test.ft`.
+  A saved private copy keeps its own fact. The owner diagnostic replaces a
+  null error only for the same read. Match the place and the dereference flag
+  in the reported item. A raw slice reads the pointer in the first item after
+  its check. See `owner_reads` in `test/fort/fir/nullability_test.ft`.
   The candidate also runs `fir.bounds.prove` on each verified body before `runtime_holds`.
   Use the unsigned guard condition. Its signed diagnostic operands can change the order
   of two indices. A switch or a retained check can narrow the interval on its edge.

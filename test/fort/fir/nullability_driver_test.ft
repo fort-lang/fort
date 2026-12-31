@@ -104,7 +104,44 @@ fn rejects(string body, string expected, u64 unresolved) void {
     invoke(build[..], true, 1, 1, unresolved);
 }
 
+// The default driver reports the owner error and its note. The candidate adds
+// a null diagnostic only when a separate read dereferences the null value.
+fn vacated(string body, bool separate) void {
+    string[4] source = {
+        "fn main() i32 {",
+        "    i32 mut* own p = null;",
+        body,
+        "}",
+    };
+    write("main.ft", source[..]);
+    string[3] check = {"fort", "--check", "main.ft"};
+    invoke(check[..], false, 1, 0, 0);
+    string own original = capture.text("err.txt");
+    defer del(original);
+    assert(count(original, "error: use after move or del: 'p'") == 1);
+    assert(count(original, "note: 'p' is deleted here") == 1);
+    string[3] stages = {"--check", "--fir", "-S"};
+    for (string stage : stages) {
+        string[4] args = {"fort", stage, "main.ft", "--release"};
+        for (u64 mut n = 3; n <= args.len; n++) {
+            invoke(args[..n], true, 1, separate ? 2 : 1, 0);
+            string own message = capture.text("err.txt");
+            defer del(message);
+            assert(count(message, original) == 1);
+            assert(count(message, "error: ") == (separate ? 2 : 1));
+            if (separate) {
+                assert(str.find(message, "main.ft:3:13: error: null dereference") == 0);
+            } else {
+                assert(message == original);
+            }
+        }
+    }
+}
+
 fn diagnostics() void {
+    vacated("    del(p); return *p;", false);
+    vacated("    del(p); return *p | *p;", false);
+    vacated("    i32 x = *p; del(p); i32* v = p; return x;", true);
     rejects("fn main() i32 { i32* p = null; return *p; }",
             "main.ft:1:39: error: null dereference", 0);
     rejects("fn main() i32 { i32 mut* p = null; *p = 3; return 0; }",

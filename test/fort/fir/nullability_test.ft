@@ -10,6 +10,7 @@ import fort.fir;
 import fort.fir.nullability;
 import fort.fir_lower;
 import fort.fir_verify;
+import fort.owner.prover;
 import lower_env;
 import pass_env;
 import std.strbuf;
@@ -189,6 +190,61 @@ fn calls(lower_env.env mut* e) void {
           "cd", 0);
 }
 
+// The owner proof names one item and the first vacated read of the local in it.
+// Removing the prior proof must always expose the definite null error.
+fn owner_case(lower_env.env mut* e, string body, u64 expected) void {
+    string[3] lines = {
+        "struct pair { i32 mut* own a; i32* b; }",
+        "fn take(i32 x, i32* p) i32 { return x; }",
+        body,
+    };
+    lower_env.check_lines(e, lines[..], true);
+    owner_result(e, body, expected);
+}
+
+fn owner_result(lower_env.env mut* e, string body, u64 expected) void {
+    fir.func mut* own f = fir.func_make();
+    defer fir.func_drop_made(move(f));
+    fir_lower.report mut why = fir_lower.report{};
+    string name = e->in_str ? "from_cstr" : "probe";
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, name), f, &why));
+    fir_verify.verify(f, null);
+    prover.proof mut* own prior = prover.prove_made(f);
+    defer prover.drop_made(move(prior));
+    assert(prior->use_unproved == 1);
+    assert(nullability.prove(f, null, null) == 1);
+    u64 got = nullability.prove(f, null, prior);
+    if (got != expected) {
+        eprintln(body, " got ", got, " want ", expected);
+    }
+    assert(got == expected);
+}
+
+fn owner_reads(lower_env.env mut* e) void {
+    owner_case(e,
+        "fn probe(pair mut x) i32 { del(x.a); x.b = null; i32* v = x.a; return *x.b; }", 1);
+    owner_case(e,
+        "fn probe(pair mut x) i32 { del(x.a); x.b = null; return take(*x.b, x.a); }", 1);
+    owner_case(e,
+        "fn probe(pair mut x) i32 { del(x.a); i32* v = x.a; x = pair{}; return *x.a; }", 1);
+    owner_case(e, "fn probe(i32 mut* own p) i32 { del(p); return *p; }", 0);
+    owner_case(e,
+        "fn probe() i32 { i32 mut* own p = null; i32 x = *p; del(p); i32* v = p; return x; }", 1);
+    owner_case(e,
+        "fn probe() i32 { i32 mut* own p = null; i32 x = *p; del(p); return *p; }", 1);
+    owner_case(e, "fn probe(pair x) i32 { del(x.a); return *x.a; }", 0);
+    owner_case(e, "fn probe(i32 mut* own p) i32 { del(p); return *p | *p; }", 0);
+    owner_case(e, "fn probe(i32 mut* own p) i32 { del(p); *p = 1; return 0; }", 0);
+    owner_case(e, "fn probe(i32 mut* own p) i32 { del(p); i32* q = &*p; return 0; }", 0);
+    owner_case(e,
+        "fn probe(bool mut* own p) i32 { del(p); if (*p) { return 2; } return 1; }", 0);
+    string[1] raw = {
+        "fn from_cstr(char mut* own p) string { del(p); return cast(p[0..0], string); }",
+    };
+    lower_env.check_str_lines(e, raw[..]);
+    owner_result(e, raw[0], 0);
+}
+
 // An escaped flag can change the pointer that its comparison read.
 // The next check of (*_1) must stay. V17 needs that check for the return.
 fn escaped_flag(lower_env.env mut* e, pass_env.mode m) void {
@@ -224,6 +280,7 @@ fn main() i32 {
     paths(e);
     println("paths ok");
     writes(e);
+    owner_reads(e);
     escaped_flag(e, pass_env.CHECKED);
     escaped_flag(e, pass_env.RELEASE);
     println("writes ok");
