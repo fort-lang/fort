@@ -764,17 +764,10 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
             if (iv.is_equal(x.span, iv.range{}) || iv.is_equal(y.span, iv.range{})) {
                 return point(0);
             }
-            if (iv.is_point(x.span)) {
-                *guard = predicate(s, b);
-                return y;
-            }
-            if (iv.is_point(y.span)) {
-                *guard = predicate(s, a);
-                return x;
-            }
             // A signed division tests (divisor == -1) & (dividend == MIN).
-            // Only the path proof can choose one equality to exclude.
-            if (s->sampling) {
+            // Even with a known MIN, the path proof needs both sides of -1.
+            // A false input already returned zero. Two true inputs must still trap.
+            if (s->sampling && (!iv.is_point(x.span) || !iv.is_point(y.span))) {
                 test left = predicate(s, a);
                 test right = predicate(s, b);
                 if (!left.inverted && !right.inverted
@@ -783,7 +776,16 @@ fn evaluate(state* s, fir.rvalue r, prim.prim_kind target, test mut* guard) valu
                     && left.second.op == fir.rvalue_kind.rv_use
                     && right.second.op == fir.rvalue_kind.rv_use) {
                     *guard = test{.first = left.first, .second = right.first, .conjunction = true};
+                    return unknown(target);
                 }
+            }
+            if (iv.is_point(x.span)) {
+                *guard = predicate(s, b);
+                return y;
+            }
+            if (iv.is_point(y.span)) {
+                *guard = predicate(s, a);
+                return x;
             }
         } else if (iv.is_point(x.span) && iv.is_point(y.span)) {
             return converted(point(x.span.lo.low & y.span.lo.low), target);
