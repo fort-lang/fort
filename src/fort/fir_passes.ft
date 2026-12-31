@@ -113,24 +113,18 @@ fn remove_checks(fir.func mut* f, bool release, prover.proof* verdicts,
     while (b < fir.block_count(f)) {
         fir.terminator t = fir.block_at(f, b)->term;
         bool overwrite = t.kind == fir.term_kind.tk_check_overwrite;
+        bool proved = fir.proved_guard(f, b);
         bool remove = overwrite ? prover.is_proved(verdicts, b) :
-            fir.proved_guard(&t)
-            || (t.kind == fir.term_kind.tk_check && fir.term_removable(t.check, release));
+            proved || (t.kind == fir.term_kind.tk_check && fir.term_removable(t.check, release));
         if (remove) {
             u64 at = cast(b, u64);
-            if (fir.proved_guard(&t) && t.check == fir.check_kind.chk_null) {
-                // Bind the proof to the original comparison before pruning its flag.
-                fir.place mut p = fir.place{};
-                if (!fir.null_test(f, b, &p) || !fir.is_same_place(f, p, t.place)) {
-                    b += 1;
-                    continue;
-                }
+            if (proved && t.check == fir.check_kind.chk_null) {
                 u32 flag = t.cond.place.local;
-                done[at].proof = fir.guard_proof{p, 0, 0, flag, flag};
+                done[at].proof = fir.guard_proof{t.place, 0, 0, flag, flag};
                 done[at].guarded = true;
             }
             done[at].removed = true;
-            if (fir.proved_guard(&t) && t.check == fir.check_kind.chk_bounds) {
+            if (proved && t.check == fir.check_kind.chk_bounds) {
                 done[at].guarded = fir.header_test(f, b, &done[at].proof);
             }
             if (overwrite) {

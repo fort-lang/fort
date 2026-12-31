@@ -1888,11 +1888,18 @@ fn term_removable(check_kind kind, bool release) bool {
     }
 }
 
-// A proof removes only a guard. A failure always needs its runtime entry.
-fn proved_guard(terminator* t) bool {
-    return t->kind == term_kind.tk_check && t->proved_safe
-        && (t->check == check_kind.chk_bounds || t->check == check_kind.chk_span
-            || t->check == check_kind.chk_null);
+// The runtime check and the rewrite must agree before the rewrite prunes the flag.
+// A null proof applies only to the place that the comparison tested.
+fn proved_guard(func* f, u32 b) bool {
+    terminator* t = &block_at(f, b)->term;
+    if (t->kind != term_kind.tk_check || !t->proved_safe) {
+        return false;
+    }
+    if (t->check == check_kind.chk_null) {
+        place mut p = place{};
+        return null_test(f, b, &p) && is_same_place(f, p, t->place);
+    }
+    return t->check == check_kind.chk_bounds || t->check == check_kind.chk_span;
 }
 
 /// The name of the `std.rt` function that a failure of `kind` calls. It is empty for `overwrite`,
