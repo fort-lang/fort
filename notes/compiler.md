@@ -1669,8 +1669,10 @@ came here.
   At an unknown destination, join the stored references into compatible pointees and
   local slots whose addresses the function took. An address of one field leaves its
   siblings separate. Keep that access to storage when the value changes.
-  A heap release cannot end static or local storage. Keep the object of a span when an
-  index selects a field of its summary element (`test/fort/fir/owner_test.ft`).
+  A heap release cannot end static or local storage. The address of a global field
+  and a slice of a fixed global array retain static storage. A pointer or span in
+  that storage can still refer to the heap. Keep the object of a span when an index
+  selects a field of its summary element (`test/fort/fir/owner_test.ft`).
   The lowering sets `statement.drain` on the initial move of an lvalue and on the final
   release of `del(s, d)`. Preserve both marks through block copies and merges.
   The final release alone has the same operands as `del(s)`. The candidate needs the mark

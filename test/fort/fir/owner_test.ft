@@ -2606,6 +2606,95 @@ fn hidden_owner() void {
     accept(hide[..]);
 }
 
+// A global has static storage. A pointer or span in that storage can name the heap.
+fn global_storage() void {
+    string[6] mut address = {
+        "i32 G = 7;",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32* a = &G;",
+        "    del(p);",
+        "    return *a;",
+        "}",
+    };
+    accept(address[..]);
+    address[2] = "    i32* a = &G; i32* b = &*a;";
+    address[4] = "    return *b;";
+    accept(address[..]);
+    address[1] = "fn probe(i32 mut* own p, bool c) i32 {";
+    address[2] = "    i32 x = 0; i32* a = c ? &G : &x;";
+    address[4] = "    return *a;";
+    accept(address[..]);
+    address[2] = "    i32* b = p; i32* a = c ? &G : b;";
+    stale(address[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+    address[2] = "    i32* b = p; i32* a = c ? b : &G;";
+    stale(address[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+
+    string[6] mut array = {
+        "i32[3] G = {1, 2, 3};",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32@ a = G[..];",
+        "    del(p);",
+        "    return a[0];",
+        "}",
+    };
+    accept(array[..]);
+    array[1] = "fn probe(i32 mut* own p, u64 i) i32 {";
+    array[2] = "    i32* a = &G[i];";
+    array[4] = "    return *a;";
+    accept(array[..]);
+    array[2] = "    i32@ s = G[..]; i32* a = &s[i];";
+    accept(array[..]);
+
+    string[8] mut field = {
+        "struct item { i32[2] values; }",
+        "item mut g = {};",
+        "fn free(i32 mut* own p) void { del(p); }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    i32@ a = g.values[..];",
+        "    free(move(p));",
+        "    return a[0];",
+        "}",
+    };
+    accept(field[..]);
+    field[3] = "fn probe(i32 mut@ own mut p) i32 {";
+    field[4] = "    i32* a = &g.values[1];";
+    field[5] = "    p = regrow(move(p), 3); del(p);";
+    field[6] = "    return *a;";
+    accept(field[..]);
+
+    string[8] mut heap = {
+        "struct item { i32 n; }",
+        "item* mut g = null;",
+        "fn probe(item mut* own p) i32 {",
+        "    g = p;",
+        "    i32* a = &g->n;",
+        "    g = null; del(p);",
+        "    return *a;",
+        "}",
+    };
+    stale(heap[..], 7, 12, prover.operation_kind.op_del, 6, 15);
+    heap[4] = "    item* a = g;";
+    heap[6] = "    return a->n;";
+    stale(heap[..], 7, 13, prover.operation_kind.op_del, 6, 15);
+    heap[4] = "    item** a = &g;";
+    heap[6] = "    return *a == null ? 0 : 1;";
+    accept(heap[..]);
+
+    string[7] mut span = {
+        "i32@ mut g = {};",
+        "fn probe(i32 mut@ own data) i32 {",
+        "    g = data;",
+        "    i32* a = &g[0];",
+        "    del(data); i32@ zero = {}; g = zero;",
+        "    return *a;",
+        "}",
+    };
+    stale(span[..], 6, 12, prover.operation_kind.op_del, 5, 5);
+    span[3] = "    i32@ a = g[..];";
+    span[5] = "    return a[0];";
+    stale(span[..], 6, 13, prover.operation_kind.op_del, 5, 5);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2636,6 +2725,7 @@ fn main() i32 {
     array_paths();
     println("array fields ok");
     static_views();
+    global_storage();
     println("static views ok");
     span_views();
     regrown_views();
