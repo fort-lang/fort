@@ -304,6 +304,9 @@ came here.
   Read their names without evaluating the expressions. A missing
   name has no failure link. Mark the enclosing declaration as
   failed and let its full check report the missing input.
+  At 90b29dc50, `P->len` could read a failed stored struct. Include
+  the final arrow in the operand walk. Link the extents of each
+  stored type that a dereference, field or call makes available.
   At 6c528af15, 8192 uses of one forward constant in a size query
   scanned its initializer 8192 times. Keep one pending declaration
   per constant during the scan. Check it again when that input resolves

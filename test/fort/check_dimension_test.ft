@@ -2709,7 +2709,65 @@ fn shared_results(check_env.env mut* e) void {
     }
 }
 
+// The variable stores a pointer or a function. The selection
+// first uses the stored struct. Its other fields can fail too.
+fn selected_storage(check_env.env mut* e) void {
+    string field = "u64 K=1/(P->x.len-2);";
+    string arrow = "u64 K=1/(P->len-2);";
+    string deref = "u64 K=1/((*P).len-2);";
+    string call = "u64 K=1/(F().len-2);";
+    string ptr = "S[2]* P=null;";
+    string record = "S* P=null;";
+    string bad = "struct S{u8[bad] y;}";
+    string sibling = "struct S{u8[2] x;u8[bad] y;}";
+    string missing = "unknown name 'bad'";
+    string unknown = "unknown type 'bad'";
+    string fn_ptr = "fn() S[2] F=null;";
+    string fn_result = "fn F() S[2]{return S[2]{};}";
+    orders(e, arrow, ptr, bad, 0, missing, "");
+    orders(e, deref, ptr, bad, 0, missing, "");
+    orders(e, call, fn_ptr, bad, 0, missing, "");
+    orders(e, call, fn_result, bad, 0, missing, "");
+    orders(e, field, record, sibling, 0, missing, "");
+    orders(e, field, record, "struct S{u8[bad] y;u8[2] x;}", 0, missing, "");
+    orders(e, field, record, "struct S{u8[2] x;bad* y;}", 0, unknown, "");
+    orders(e, field, record, "struct S{u8[2] x;T y;}struct T{u8[bad] z;}", 0, missing, "");
+    orders(e, field, record, "struct S{u8[2] x;T[3] y;}struct T{u8[bad] z;}", 0, missing, "");
+    orders(e, field, record, "struct S{u8[2] x;T* y;}struct T{u8[bad] z;}", 0, missing, DIVIDE);
+    orders(e, arrow, ptr, "struct S{S* next;u8[bad] y;}", 0, missing, "");
+    orders(e, arrow, ptr, "struct S{u8[bad]* y;}", 0, missing, "");
+    orders(e, arrow, ptr, "struct S{bad* y;}", 0, unknown, "");
+    orders(e, arrow, ptr, "struct S{u8[M] y;}u64 M=bad;", 0, missing, "");
+    orders(e, arrow, ptr, "enum S{y=bad}", 0, missing, "");
+    orders(e, arrow, "S*[2]* P=null;", bad, 0, missing, DIVIDE);
+    orders(e, arrow, "S[2]@* P=null;", bad, 0, "constant expression", missing);
+    orders(e, call, "fn() S*[2] F=null;", bad, 0, missing, DIVIDE);
+    orders(e, "u64 K=1/(F(null).len-2);", "fn(S*) u8[2] F=null;", bad, 0, missing, DIVIDE);
+    orders(e, "u64 K=1/(F(*P).len-2);", "fn(S) u8[2] F=null;S* P=null;", bad, 0, missing, "");
+    orders(e, "u64 K=1/(F()->len-2);", "fn() S[2]* F=null;", bad, 0, missing, "");
+    orders(e, "u64 K=1/(P->f().len-2);", "struct T{fn() S[2] f;} T* P=null;", bad,
+           0, missing, "");
+    orders(e, "u64 K=1/(P->a->len-2);", "struct T{S[2]* a;} T* P=null;", bad,
+           0, missing, "");
+    orders(e, "u64 K=1/(P[0].len-2);", "S[2]@ P={};", bad, 0, missing,
+           "index 0 out of range for length 0");
+    orders(e, "u64 K=1/(P[0]->len-2);", "(S[2]*)[1] P={};", bad, 0, missing, "");
+    orders(e, "u64 K=1/((*P)[0].len-2);", "S[1][2]* P=null;", bad, 0, missing, "");
+    orders(e, "u64 K=1/((*P).x.len-2);", record, sibling, 0, missing, "");
+    orders(e, "u64 K=1/((true?P:null)->len-2);", ptr, bad, 0, missing, "");
+    orders(e, "u64 K=1/((false?null:P)->len-2);", ptr, bad, 0, missing, "");
+    orders(e, "u64 K=1/((true?F:F)().len-2);", fn_ptr, bad, 0, missing, "");
+    orders(e, "u64 K=P->len;", ptr, "struct S{u8[K] y;}", 2, "", "");
+    orders(e, "u64 K=(*P).len;", ptr, "struct S{u8[K] y;}", 2, "", "");
+    orders(e, "u64 K=F().len;", fn_ptr, "struct S{u8[K] y;}", 2, "", "");
+    orders(e, "u64 K=P->x.len;", record, "struct S{u8[2] x;u8[K] y;}", 2, "", "");
+    orders(e, "u64 K=P->x.len;", record, "struct S{S* next;u8[2] x;}", 2, "", "");
+    orders(e, arrow, ptr, "struct S{u8[K] y;}", 0, DIVIDE, "");
+    orders(e, call, fn_ptr, "struct S{u8[K] y;}", 0, DIVIDE, "");
+}
+
 fn main() i32 {
+    check_env.run(selected_storage);
     check_env.run(nested_sizes);
     check_env.run(shared_results);
     check_env.run(enum_operands);

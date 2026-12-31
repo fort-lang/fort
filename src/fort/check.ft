@@ -4204,8 +4204,12 @@ struct input_scan {
 fn available_inputs(checker mut* ck, ast.node mut* use) bool {
     input_scan mut scan = input_scan{.use = use};
     i64 before = ck->pending.failed;
-    deferred_names(ck, use->a, &scan);
-    return !scan.missing && ck->pending.failed == before;
+    u64 first = ck->pending.len;
+    // An arrow reads the array behind the pointer. Include the
+    // dereference when collecting the stored types of the operand.
+    deferred_names(ck, use->kind == ast.ast_kind.k_arrow ? use : use->a, &scan);
+    bool ok = !scan.missing && ck->pending.failed == before;
+    return link_extents(ck, null, first) && ok;
 }
 
 // A separate dimension can supply the requested count or size. Link
@@ -4261,13 +4265,17 @@ fn link_written(checker mut* ck, ast.sym mut* s) void {
 // A dimension can read a second forward declaration. Use the new
 // links as a work list. Follow the names in each type and initializer
 // once. Do not resolve the declarations or evaluate the expressions.
-fn link_extents(checker mut* ck, ast.sym mut* s) void {
+fn link_extents(checker mut* ck, ast.sym mut* s, u64 mut i) bool {
     ast.node mut* outer = ck->declaration;
     type_query query = ck->query;
     ck->query = type_query{};
     i64 before = ck->pending.failed;
-    u64 mut i = ck->pending.len;
-    link_written(ck, s);
+    u64 direct = ck->pending.len;
+    if (s != null) {
+        link_written(ck, s);
+    }
+    // A call or a dereference can expose storage that no variable
+    // stores directly. Link its declaration with the other inputs.
     while (i < ck->pending.len) {
         ast.sym* input = ck->pending.items[i].source;
         i += 1;
@@ -4275,7 +4283,7 @@ fn link_extents(checker mut* ck, ast.sym mut* s) void {
             continue;
         }
         ast.node mut* d = input->node;
-        if (d != null && !resolving(d)) {
+        if (d != null && (i <= direct || !resolving(d))) {
             link_written(ck, d->sym);
         }
     }
@@ -4283,16 +4291,15 @@ fn link_extents(checker mut* ck, ast.sym mut* s) void {
     ck->declaration = outer;
     if (ck->pending.failed != before) {
         propagate_length_errors(ck);
+        return false;
     }
+    return true;
 }
 
 fn deferred_symbol(checker mut* ck, scope.binding* b, input_scan mut* scan,
                    bool builtin) projection {
     ast.sym mut* s = sym_of_binding(ck, b);
     if (scan != null) {
-        if (!scan->linking && s != null && owning_module(s) == ck->module_sym) {
-            link_extents(ck, s);
-        }
         if (s == null && !builtin) {
             scan->missing = true;
         }
@@ -4402,10 +4409,6 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
     ast.node mut* field = record == null ? null : struct_field(record, n->name);
     if (field == null) {
         return projection{};
-    }
-    if (scan != null && !scan->linking && owning_module(record) == ck->module_sym) {
-        declare_field(ck, nominal_sym_mut(ck, p.ty), field);
-        link_extents(ck, field->sym);
     }
     record_dependency(ck, field->a, record, INPUT_FIELD);
     projection result = deferred_type(ck, field->a, false, scan);
@@ -4801,7 +4804,7 @@ fn check_pending(checker mut* ck) void {
         operands = true;
         ck->declaration = item.decl;
         ck->query = item.query;
-        deferred_names(ck, n->a, null);
+        deferred_names(ck, n->kind == ast.ast_kind.k_arrow ? item.use : n->a, null);
     }
     ck->declaration = null;
     ck->query = type_query{};
@@ -6590,7 +6593,7 @@ fn struct_storage(checker mut* ck, ast.sym mut* s) types.node* {
         if (t == null && !resolving(f)) {
             t = resolve_field_type(ck, s, f);
         } else if (t != null) {
-            link_extents(ck, f->sym);
+            link_extents(ck, f->sym, ck->pending.len);
             if (s->error) {
                 return s->ty;
             }
