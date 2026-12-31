@@ -2695,6 +2695,188 @@ fn global_storage() void {
     stale(span[..], 6, 13, prover.operation_kind.op_del, 5, 5);
 }
 
+// An indirect store can be the first evidence of a slot in this function.
+// A call result or a second pointer can reach storage with no known object.
+fn indirect_storage() void {
+    string[10] mut pointer = {
+        "struct box { i32* view; }",
+        "fn make() box mut* own { return new(box); }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own b = make();",
+        "    b->view = p;",
+        "    del(p);",
+        "    i32 n = *b->view;",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    stale(pointer[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    pointer[5] = "    defer del(p);";
+    accept(pointer[..]);
+    pointer[4] = "    *b = box{.view = p};";
+    pointer[5] = "    del(p);";
+    stale(pointer[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    pointer[4] = "    b->view = p; i32* a = b->view;";
+    pointer[6] = "    i32 n = *a;";
+    stale(pointer[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    pointer[4] = "    b->view = p;";
+    pointer[5] = "    del(p); i32** a = &b->view;";
+    pointer[6] = "    i32 n = **a;";
+    stale(pointer[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+
+    string[11] mut span = {
+        "struct box { i32* view; }",
+        "fn make() box mut@ own { return new(box, 1); }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut@ own mut s = make();",
+        "    s[0].view = p;",
+        "    del(p);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].view;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(span[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+    span[6] = "    s = regrow(move(s), 1);";
+    stale(span[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+    span[6] = "    s = move(s);";
+    stale(span[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+    span[5] = "    defer del(p);";
+    accept(span[..]);
+    span[6] = "    s = regrow(move(s), 2);";
+    span[4] = "    i32 x = 3; s[0].view = &x;";
+    span[5] = "    del(p);";
+    accept(span[..]);
+    span[0] = "struct box { i32 x; i32* view; }";
+    span[4] = "    s[0].view = &s[0].x;";
+    span[5] = "    defer del(p);";
+    stale(span[..], 8, 13, prover.operation_kind.op_move, 7, 9);
+    span[5] = "    del(p);";
+    span[0] = "struct box { i32* view; i32* other; }";
+    span[4] = "    i32 x = 3; s[0].view = &x; s[0].other = p;";
+    accept(span[..]);
+    span[7] = "    i32 n = *s[0].other;";
+    stale(span[..], 8, 13, prover.operation_kind.op_del, 6, 5);
+
+    string[6] mut nested = {
+        "struct box { i32* view; }",
+        "fn probe(box mut** pp, i32 mut* own p) i32 {",
+        "    (*pp)->view = p;",
+        "    del(p);",
+        "    return *(*pp)->view;",
+        "}",
+    };
+    stale(nested[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+    nested[1] = "fn probe(box mut** pp, box mut** qq, i32 mut* own p) i32 {";
+    nested[2] = "    i32 x = 3; (*pp)->view = p; (*qq)->view = &x;";
+    stale(nested[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+    nested[3] = "    defer del(p);";
+    accept(nested[..]);
+    nested[0] = "struct box { i32* view; i32* other; }";
+    nested[1] = "fn probe(box mut** pp, i32 mut* own p) i32 {";
+    nested[2] = "    i32 x = 3; (*pp)->view = &x; (*pp)->other = p;";
+    nested[3] = "    del(p);";
+    accept(nested[..]);
+    nested[4] = "    return *(*pp)->other;";
+    stale(nested[..], 5, 12, prover.operation_kind.op_del, 4, 5);
+}
+
+// The same reference type can occur in more than one field of an object.
+fn indirect_fields() void {
+    string[12] mut pair = {
+        "struct box { i32* left; i32* right; }",
+        "fn make() box mut* own { return new(box); }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own b = make();",
+        "    box mut* own other = new(box);",
+        "    i32 x = 1;",
+        "    *b = box{p, &x};",
+        "    del(p);",
+        "    i32 n = *b->right;",
+        "    del(b); del(other);",
+        "    return n;",
+        "}",
+    };
+    accept(pair[..]);
+    pair[8] = "    i32 n = *b->left;";
+    stale(pair[..], 9, 13, prover.operation_kind.op_del, 8, 5);
+    // The copy reads both fields. Only the left field carries the release
+    // into the saved value. No further release occurs before the second use.
+    pair[7] = "    del(p); box saved = *b;";
+    pair[8] = "    i32 n = *saved.left;";
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_stale,
+        .line = 8, .col = 25, .op = prover.operation_kind.op_del, .origin_line = 8,
+        .origin_col = 5, .next = owner.issue_kind.ik_stale, .next_line = 9, .next_col = 13,
+        .next_op = prover.operation_kind.op_del, .next_origin_line = 8, .next_origin_col = 5};
+    modes(pair[..], want, false);
+    pair[8] = "    i32 n = *saved.right;";
+    stale(pair[..], 8, 25, prover.operation_kind.op_del, 8, 5);
+
+    pair[7] = "    del(p);";
+    pair[8] = "    i32 n = *b->left;";
+    pair[6] = "    i32* mut* a = &b->left; *a = p;";
+    stale(pair[..], 9, 13, prover.operation_kind.op_del, 8, 5);
+    pair[8] = "    i32 n = *b->right;";
+    pair[0] = "struct box { i32* left; i32* right; } i32 G = 1;";
+    pair[1] = "fn make() box mut* own { box mut* own b = new(box); b->right = &G; return b; }";
+    accept(pair[..]);
+    pair[6] = "    b->left = p; b->right = &x;";
+    pair[7] = "    del(p); i32** a = &b->right;";
+    pair[8] = "    i32 n = **a;";
+    accept(pair[..]);
+    pair[7] = "    del(p); i32** a = &b->left;";
+    stale(pair[..], 9, 13, prover.operation_kind.op_del, 8, 5);
+
+    string[10] mut paths = {
+        "struct box { i32*[3] views; }",
+        "fn make() box mut* own { return new(box); }",
+        "fn probe(i32 mut* own p, u64 i) i32 {",
+        "    box mut* own b = make();",
+        "    i32 x = 1; b->views[1] = p; b->views[2] = &x;",
+        "    del(p);",
+        "    i32 n = *b->views[2];",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    accept(paths[..]);
+    paths[6] = "    i32 n = *b->views[1];";
+    stale(paths[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    paths[6] = "    i32 n = *b->views[i];";
+    stale(paths[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    paths[4] = "    if (i != 0) { b->views[1] = p; }";
+    paths[6] = "    i32 n = *b->views[1];";
+    stale(paths[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    paths[4] = "    if (i == 0) { } else { b->views[1] = p; }";
+    stale(paths[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    paths[4] = "    while (i > 0) { b->views[i % 3] = p; i--; }";
+    paths[2] = "fn probe(i32 mut* own p, u64 mut i) i32 {";
+    stale(paths[..], 7, 13, prover.operation_kind.op_del, 6, 5);
+    paths[5] = "    defer del(p);";
+    accept(paths[..]);
+
+    string[10] mut header = {
+        "struct box { i32@ view; i32@ other; }",
+        "fn make() box mut@ own { return new(box, 1); }",
+        "fn probe(i32 mut@ own p) i32 {",
+        "    box mut@ own s = make();",
+        "    i32[2] x = {4, 3}; s[0].view = p; s[0].other = x[..];",
+        "    del(p);",
+        "    i32 n = s[0].view.ptr != null ? 1 : 0;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(header[..], 7, 27, prover.operation_kind.op_del, 6, 5);
+    header[6] = "    i32 n = s[0].other.ptr != null ? 1 : 0;";
+    accept(header[..]);
+    header[6] = "    i32 n = s[0].view[0];";
+    stale(header[..], 7, 22, prover.operation_kind.op_del, 6, 5);
+    header[6] = "    i32 n = s[0].other[0];";
+    accept(header[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2738,6 +2920,8 @@ fn main() i32 {
     callee_reads();
     println("callee reads ok");
     indirect_views();
+    indirect_storage();
+    indirect_fields();
     println("indirect views ok");
     global_aliases();
     println("global aliases ok");

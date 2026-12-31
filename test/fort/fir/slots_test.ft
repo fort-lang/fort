@@ -745,6 +745,78 @@ fn call_releases() void {
     assert(slots.is_same_event(state[saved].released, at));
 }
 
+// Repeated stores reserve one summary for the last dereference. Project
+// through a sparse array without expanding its million element values.
+fn indirect_layout() void {
+    string[7] source = {
+        "struct pair { i32* a; i32* b; }",
+        "struct box { pair[1000000] rows; }",
+        "fn probe(box mut** pp, i32* p, u64 i) void {",
+        "    (*pp)->rows[1].a = p;",
+        "    (*pp)->rows[999999].b = p;",
+        "    (*pp)->rows[i].b = p;",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* root = fir.local_at(f, 1)->ty->elem->elem;
+    slots.target d = slots.summary(l, root);
+    assert(l->known >= l->fixed && l->len == l->known + 6);
+    assert(d.object == 0 && d.first == l->known && d.weak);
+    assert(d.count == 6 && d.axis == 0);
+    assert(slots.is_same(d, slots.summary(l, root)));
+    assert(slots.summary(l, fir.local_at(f, 1)->ty->elem).count == 0);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u64 mut k = 0; k < d.count; k++) {
+        assert(l->items[d.first + k].root == root);
+        assert(l->items[d.first + k].offset == k);
+        assert(!owner.is_exposed(&w, d.first + k));
+    }
+    slots.fact[1] mut value = {state[l->locals[2].first]};
+    u32 mut stores = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind != fir.stmt_kind.st_assign || !fir.place_indirect(f, s->place)) {
+                continue;
+            }
+            stores++;
+            owner.store(&w, s->place, value[..]);
+            slots.target dst = owner.resolve(&w, s->place);
+            assert(dst.object == 0 && dst.count == 1 && dst.weak);
+            assert(slots.is_same(dst, owner.resolve(&w, s->place)));
+            if (dst.axis != 0) {
+                assert(slots.extent(l, dst) == 3);
+                for (u64 mut k = 0; k < 3; k++) {
+                    assert(slots.position(l, dst, k) == d.first + 2 * k + 1);
+                }
+            }
+        }
+    }
+    assert(stores == 3 && l->axis_count == 1);
+    assert(l->len == l->known + 6);
+    slots.event at = slots.event{1, 2, 0, true};
+    w.site = at;
+    owner.invalidate(&w, value[0]);
+    for (u64 mut k = 0; k < d.count; k++) {
+        bool written = k == 0 || k % 2 == 1;
+        assert(owner.is_exposed(&w, d.first + k) == written);
+        slots.fact v = owner.indirect_value(&w, d, l->items[d.first + k].ty, k, 0);
+        assert(v.to.object == 0);
+        assert(v.released.present == written);
+        if (written) {
+            assert(slots.is_same_event(v.released, at));
+        }
+    }
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -759,6 +831,7 @@ fn main() i32 {
     println("arrays ok");
     positions();
     span_layout();
+    indirect_layout();
     regrow_operand();
     regrow_facts();
     active_storage();

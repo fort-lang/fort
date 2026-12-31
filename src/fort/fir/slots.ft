@@ -109,6 +109,8 @@ struct slot {
     types.node* ty;
     u32 local;
     target pointee;
+    types.node* root; // Type of the enclosing local, pointee or summary.
+    u64 offset; // Slot number within that object.
 }
 
 // Each dynamic index repeats the selected part of its element at a fixed stride.
@@ -126,6 +128,7 @@ struct layout {
     slot mut@ own items;
     u64 len;
     u64 fixed;
+    u64 known; // End of the locals and their pointees.
     u64 mut@ own keys;
     u64 key_count;
     axis mut@ own axes;
@@ -417,6 +420,17 @@ fn append(layout mut* l, types.node* t, u32 local) void {
     }
 }
 
+// The same projection selects corresponding slots in different objects
+// of the same type. Keep the offset even for repeated field types.
+fn append_object(layout mut* l, types.node* t, u32 local) void {
+    u64 first = l->len;
+    append(l, t, local);
+    for (u64 mut i = first; i < l->len; i++) {
+        l->items[i].root = t;
+        l->items[i].offset = i - first;
+    }
+}
+
 // Map one sparse reference in the view to the source slot at the same byte.
 // The offset is relative to src. A field can hide earlier pointer places.
 // An unaligned group of unnamed elements cannot prove a unique slot.
@@ -559,6 +573,41 @@ fn view(layout mut* l, target d, types.node* src, types.node* dst) target {
     return out;
 }
 
+// Keep a summary of each object type that an indirect store can change.
+// The summary has no object number. It cannot prove that an address is unique.
+fn summary(layout* l, types.node* t) target {
+    if (types.type_pointer_count(t) != 0) {
+        for (u64 mut i = l->known; i < l->len; i++) {
+            if (types.type_equal(l->items[i].root, t)) {
+                return target{.first = i, .count = width(l, t), .weak = true};
+            }
+        }
+    }
+    return target{};
+}
+
+// The last pointer or span selects the object. Keep all fields and fixed indices
+// after that step, so a store into one field does not also change its siblings.
+fn reserve_summary(layout mut* l, fir.func* f, fir.place p) void {
+    if (p.proj_len == 0) {
+        return;
+    }
+    types.node* mut t = fir.base_type(f, p);
+    types.node* mut root = null;
+    for (u32 mut i = 0; i < p.proj_len; i++) {
+        fir.projection pj = fir.place_projection(f, p, i);
+        types.node* part = fir.apply_projection(f, t, pj);
+        if (pj.kind == fir.proj_kind.pj_deref
+            || (pj.kind == fir.proj_kind.pj_index && t->kind != types.type_kind.k_array)) {
+            root = part;
+        }
+        t = part;
+    }
+    if (root != null && types.type_pointer_count(t) != 0 && summary(l, root).count == 0) {
+        append_object(l, root, 0);
+    }
+}
+
 fn make(fir.func* f) layout mut* own {
     layout mut* own l = new(layout);
     u64 n = f->locals.len;
@@ -572,7 +621,7 @@ fn make(fir.func* f) layout mut* own {
     collect_keys(l);
     for (u64 mut i = 0; i < n; i++) {
         u64 start = l->len;
-        append(l, f->locals.items[i].ty, cast(i, u32));
+        append_object(l, f->locals.items[i].ty, cast(i, u32));
         l->locals[i] = target{i + 1, start, l->len - start, false, true, 0};
     }
     l->fixed = l->len;
@@ -581,9 +630,23 @@ fn make(fir.func* f) layout mut* own {
         u64 start = l->len;
         // A span has one summary element. An index always selects it weakly.
         if (t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span) {
-            append(l, t->elem, 0);
+            append_object(l, t->elem, 0);
         }
         l->items[i].pointee = target{n + i + 1, start, l->len - start, false, false, 0};
+    }
+    l->known = l->len;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind == fir.stmt_kind.st_assign) {
+                reserve_summary(l, f, s->place);
+                // A later store can use the saved address of a field.
+                fir.rvalue r = s->value;
+                if (r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice) {
+                    reserve_summary(l, f, r.place);
+                }
+            }
+        }
     }
     return l;
 }

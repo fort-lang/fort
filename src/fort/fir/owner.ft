@@ -204,8 +204,8 @@ fn record_for(walk* w, issue_kind kind, fir.place p, slots.event cause, u32 loca
 }
 
 fn is_exposed(walk* w, u64 i) bool {
-    // The layout reserves space for possible pointees. Only an input or an
-    // allocation gives those slots storage.
+    // Inputs and allocations activate pointees. An indirect store can also
+    // activate a summary slot when the target has no known object.
     return i >= w->layout->fixed ? w->state[i].flags != 0
         : (w->state[i].access & slots.ADDRESSED) != 0;
 }
@@ -235,6 +235,45 @@ fn has_alias(walk* w, types.node* t, u64 i, bool write) bool {
     return is_exposed(w, i) && has_member(t, w->layout->items[i].ty, write);
 }
 
+// A pointer to a field or a cast can give one slot two enclosing types.
+// Within the same type, compare offsets. The field number d.count selects
+// the whole range. A span and its .ptr projection share one slot.
+fn has_overlap(walk* w, slots.target d, types.node* t, u64 field, u64 i, bool write) bool {
+    if (d.count == 0) {
+        return has_alias(w, t, i, write);
+    }
+    if (!is_exposed(w, i)) {
+        return false;
+    }
+    slots.layout* l = w->layout;
+    slots.slot first = l->items[d.first];
+    slots.slot other = l->items[i];
+    if (!types.type_equal(first.root, other.root)) {
+        return has_member(d.count == 1 ? first.ty : t, other.ty, write);
+    }
+    u64 n = slots.extent(l, d);
+    for (u64 mut k = 0; k < n; k += d.count) {
+        u64 at = l->items[slots.position(l, d, k)].offset;
+        if (other.offset >= at && other.offset - at < d.count
+            && (field == d.count || other.offset - at == field)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// An indirect load can also see a value from outside this function.
+// Keep the unknown origin and join the lifetime of each compatible store.
+fn indirect_value(walk* w, slots.target d, types.node* t, u64 field, u64 start) slots.fact {
+    slots.fact mut v = slots.input(slots.target{});
+    for (u64 mut i = start; i < w->layout->len; i++) {
+        if (has_overlap(w, d, t, field, i, false)) {
+            slots.merge(&v, w->state[i]);
+        }
+    }
+    return v;
+}
+
 fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting) void {
     // A scalar cast can hide reference slots. Only a raw write needs their range.
     if (w->out == null) {
@@ -248,7 +287,7 @@ fn read(walk* w, slots.target src, fir.place p, bool observe_zero, bool deleting
     u64 end = indirect ? w->state.len : slots.extent(w->layout, src);
     for (u64 mut k = 0; k < end; k++) {
         u64 i = indirect ? k : slots.position(w->layout, src, k);
-        if (indirect && !has_alias(w, t, i, false)) {
+        if (indirect && !has_overlap(w, src, t, src.count, i, false)) {
             continue;
         }
         slots.fact v = w->state[i];
@@ -281,20 +320,22 @@ fn resolve(walk* w, fir.place p) slots.target {
             base.proj_len = i;
             read(w, d, base, false, false);
             if (d.count != 1 || d.weak) {
-                d = slots.target{};
+                d = slots.summary(l, part);
                 t = part;
                 continue;
             }
             d = w->state[slots.physical(l, d.first)].to;
             u64 size = slots.width(l, part);
-            if (d.object == 0 || d.count < size) {
-                d = slots.target{.nonheap = d.nonheap};
+            if (d.count < size) {
+                bool nonheap = d.nonheap;
+                d = slots.summary(l, part);
+                d.nonheap = nonheap;
             } else if (pj.kind == fir.proj_kind.pj_index) {
                 slots.select_elements(l, &d, size);
             } else if (size != 0) {
                 d.count = size;
             }
-        } else if (d.object == 0) {
+        } else if (d.object == 0 && d.count == 0) {
             t = part;
             continue;
         } else if (pj.kind == fir.proj_kind.pj_index) {
@@ -392,7 +433,9 @@ fn transfer_elements(walk* w, slots.fact old, types.node* t, slots.target to) vo
             } else {
                 // A join can lose the unique source. Match the same field of
                 // each possible element, including the input spans.
-                v = slots.input(slots.target{});
+                slots.target srcs = slots.summary(w->layout, t);
+                types.node* part = w->layout->items[to.first + i].ty;
+                v = indirect_value(w, srcs, part, i, w->layout->known);
                 for (u64 mut k = 0; k < w->layout->fixed; k++) {
                     slots.slot src = w->layout->items[k];
                     if (src.pointee.count == to.count && types.type_equal(src.ty->elem, t)) {
@@ -426,6 +469,9 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
             for (u64 mut j = src.count + i; j < n; j += src.count) {
                 v = slots.join(v, w->state[slots.position(w->layout, src, j)]);
             }
+        } else if (src.object == 0 && fir.place_indirect(w->f, o.place)) {
+            types.node* t = fir.place_type(w->f, o.place);
+            v = indirect_value(w, src, slots.member(w->layout, t, i), i, 0);
         }
         values[i] = transferred_value(v);
     }
@@ -435,8 +481,8 @@ fn load(walk* w, fir.operand o, slots.fact mut@ values, bool observe_zero, bool 
         replace(w, src, empty);
         if (src.object == 0 && fir.place_indirect(w->f, o.place)) {
             types.node* t = fir.place_type(w->f, o.place);
-            for (u64 mut i = 0; i < w->state.len; i++) {
-                if (has_alias(w, t, i, true)) {
+            for (u64 mut i = 0; i < w->layout->known; i++) {
+                if (has_overlap(w, src, t, src.count, i, true)) {
                     slots.merge(&w->state[i], w->layout->items[i].ty->is_own
                                 ? empty : slots.zero());
                 }
@@ -517,13 +563,14 @@ fn store(walk* w, fir.place p, slots.fact@ values) void {
         // its old value or receive the corresponding reference of the store.
         for (u64 mut k = 0; k < values.len; k++) {
             types.node* part = slots.member(w->layout, t, k);
-            for (u64 mut i = 0; i < w->state.len; i++) {
-                if (is_exposed(w, i) && types.type_equal(part, w->layout->items[i].ty)) {
+            for (u64 mut i = 0; i < w->layout->known; i++) {
+                if (has_overlap(w, d, part, k, i, true)) {
                     slots.merge(&w->state[i], values[k]);
                 }
             }
         }
-        return;
+        // Update the summary as well. The store can reach storage outside
+        // this function even when no input or allocation matches.
     }
     u64 n = slots.extent(w->layout, d);
     for (u64 mut i = 0; i < n; i++) {

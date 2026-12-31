@@ -1667,8 +1667,12 @@ came here.
   releases an owner. Include that release in the new view, even in an empty slot
   (`test/fort/fir/owner_test.ft`, `call_releases`).
   At an unknown destination, join the stored references into compatible pointees and
-  local slots whose addresses the function took. An address of one field leaves its
-  siblings separate. Keep that access to storage when the value changes.
+  local slots whose addresses the function took. A call result or a second dereference
+  can reach storage outside those slots. Keep one weak summary per target type in
+  `fir.slots`. Use the fields and fixed indices after the last dereference or span index.
+  Match their offsets within the same type on a read, a store and `regrow`
+  (`test/fort/fir/owner_test.ft`, `indirect_fields`). A saved field address keeps
+  its selection when the value changes. A summary cannot prove a unique address.
   A heap release cannot end static or local storage. The address of a global field
   and a slice of a fixed global array retain static storage. A pointer or span in
   that storage can still refer to the heap. Keep the object of a span when an index
