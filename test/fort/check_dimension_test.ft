@@ -2612,7 +2612,106 @@ fn long_operands(check_env.env mut* e) void {
     }
 }
 
+// A nested size or length still needs the conversion of N. The
+// body is outside the signature, even if it reads the size.
+fn nested_sizes(check_env.env mut* e) void {
+    string size = "u64 K=1/(sizeof(u8[N]*)-8);";
+    string span = "u64 K=1/(sizeof(u8[N]@)-16);";
+    string signature = "u64 K=1/(sizeof(fn() u8[N])-8);";
+    string value = "u64 K=sizeof(u8[N]*);";
+    string record = "struct S{u8[300] x;}";
+    string a = "u8[300] A={};";
+    string p = "u8[300]* P=null;";
+    string f = "fn f() u8[1]{return u8[1]{};}";
+    string ptr = "fn f() u8[1]*{return null;}";
+    string global = "u8[1] mut A={};fn set() void{A[0]=1;}";
+    string address = "u8[1] mut* P=&A;u64 K=1/(sizeof(u8[N]*)-8);";
+    string zero = "an array length must be greater than 0";
+    string large = "constant 300 does not fit u8";
+    orders(e, size, "u8 N=sizeof(S);", record, 0, large, "");
+    orders(e, span, "u8 N=sizeof(S);", record, 0, large, "");
+    orders(e, signature, "u8 N=sizeof(S);", record, 0, large, "");
+    orders(e, size, "u8 N=sizeof(S[2]);", record, 0, "constant 600 does not fit u8", "");
+    orders(e, size, "u8 N=sizeof(S);", "struct S{u8[255] x;}", 0, DIVIDE, "");
+    orders(e, size, "u8 N=A.len;", a, 0, large, "");
+    orders(e, span, "u8 N=A.len;", a, 0, large, "");
+    orders(e, signature, "u8 N=A.len;", a, 0, large, "");
+    orders(e, size, "u8 N=P->len;", p, 0, large, "");
+    orders(e, size, "u8 N=(*P).len;", p, 0, large, "");
+    orders(e, size, "u8 N=P->x.len;", "S* P=null;struct S{u8[300] x;}", 0, large, "");
+    orders(e, size, "u8 N=A[0].len;", "u8[1][300] A={};", 0, large, "");
+    orders(e, size, "u8 N=A.len;", "u8[255] A={};", 0, DIVIDE, "");
+    orders(e, size, "u8 N=f().len;", "fn f() u8[300]{return u8[300]{};}", 0, large, "");
+    orders(e, size, "u64 N=f().len-1;", f, 0, zero, "");
+    orders(e, size, "u64 N=f()->len-1;", ptr, 0, zero, "");
+    orders(e, span, "u64 N=f().len-1;", f, 0, zero, "");
+    orders(e, signature, "u64 N=f().len-1;", f, 0, zero, "");
+    orders(e, size, "u64 N=f().len-1;", "fn f() u8[1]{return u8[1]{cast(K,u8)};}",
+           0, zero, "");
+    orders(e, size, "u64 N=f(1).len-1;", "fn f(u8 n) u8[1]{return u8[1]{n};}",
+           0, zero, "");
+    orders(e, "u64 K=1/(sizeof(u8[f().len-1]*)-8);", f, READ, 0, zero, "");
+    module_orders(e, "import extern;", size, "u64 N=f()->len-1;",
+                  "extern fn f() u8[1]*;", 0, zero, "");
+    orders(e, size, "u64 N=A.len-1;", global, 0, zero, "");
+    orders(e, address, "u64 N=A.len-1;", global, 0, zero, "");
+    orders(e, address, "u64 N=A.len;", global, 0, DIVIDE, "");
+    orders(e, size, "u64 N=f().len;", f, 0, DIVIDE, "");
+    orders(e, value, "u64 N=f().len;", "fn f() u8[K]{return u8[K]{};}", 8, "", "");
+    orders(e, value, "u64 N=f().len;", "fn f() u8[1][K]{return u8[1][K]{};}", 8, "", "");
+    orders(e, value, "u64 N=f(null).len;", "fn f(u8[K]* p) u8[1]{return u8[1]{};}",
+           8, "", "");
+    orders(e, value, "u64 N=sizeof(S);", "struct S{u8[K]* p;}", 8, "", "");
+    orders(e, value, "u64 N=A.len;", "u8[K] A={};", 8, "", "");
+    orders(e, value, "u64 N=P->len;", "u8[K]* P=null;", 8, "", "");
+    orders(e, "u64 K=B.len;", "u8[sizeof(S)] B={};", "struct S{u8[K]* p;}", 8, "", "");
+    orders(e, "u64 K=B.len+1;", "u8[sizeof(S)] B={};", "struct S{u8[K]* p;}", 9, "", "");
+}
+
+// Each level reads the next one twice. A forward function needs
+// its signature. Taking the address of A makes it a global before
+// its initializer is checked. Both inputs can resolve in this walk.
+fn shared_results(check_env.env mut* e) void {
+    string[4] prefix = {"", "u8[1] mut* P=&A;", "", "import extern;"};
+    string[4] leaf = {"f().len", "A.len", "K", "f()->len"};
+    string[4] end = {
+        "fn f() u8[1]{return u8[1]{};}", "u8[1] mut A={};", "", "extern fn f() u8[1]*;",
+    };
+    for (u64 mut i = 0; i < leaf.len; i++) {
+        strbuf.str_buf mut text = strbuf.create();
+        defer del(text.data);
+        strbuf.append(&text, prefix[i]);
+        strbuf.append(&text, "u64 K=sizeof(u8[U0]*);");
+        for (u64 mut j = 0; j < 10; j++) {
+            strbuf.append(&text, "u64 U");
+            strbuf.append_u64(&text, j);
+            strbuf.append(&text, "=U");
+            strbuf.append_u64(&text, j + 1);
+            strbuf.append(&text, "+U");
+            strbuf.append_u64(&text, j + 1);
+            strbuf.append(&text, ";");
+        }
+        strbuf.append(&text, "u64 U10=");
+        strbuf.append(&text, leaf[i]);
+        strbuf.append(&text, "+1;");
+        strbuf.append(&text, end[i]);
+        string source = strbuf.view(&text);
+        assert(check_env.check_decls(e, source));
+        assert(check_env.reports(e) == 0);
+        i64 n = i == 2 ? 9 : 2;
+        constant(e, "K", 8);
+        constant(e, "U0", n * 1024);
+        constant(e, "U5", n * 32);
+        constant(e, "U9", n * 2);
+        constant(e, "U10", n);
+        finished(e);
+        check_env.reopen(e);
+    }
+}
+
 fn main() i32 {
+    check_env.run(nested_sizes);
+    check_env.run(shared_results);
     check_env.run(enum_operands);
     check_env.run(layout_operands);
     check_env.run(cycle_operands);

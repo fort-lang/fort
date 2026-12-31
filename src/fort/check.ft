@@ -6423,19 +6423,21 @@ fn follow_operands(checker mut* ck, ast.node* root, size_inputs* scan, node_list
                 record_input(scan, parent, blocked);
             }
             blocked = earlier_input(active, stack->items[stack->len], blocked);
-        } else if (!resolved(d) && !d->sym->error) {
+        } else if (d == current || (!resolved(d) && !d->sym->error)) {
             i64 mut position = 0;
             if (strmap.get(active, d->name, &position) && position < 0) {
                 continue;
             }
-            if (d == current || (d != root && resolving(d)) || position > 0
-                || (d->sym->kind != ast.sym_kind.s_const && d->sym->nominal == null)) {
+            if (d == current || (d != root && resolving(d)) || position > 0) {
                 blocked = earlier_input(active, blocked, d);
                 continue;
             }
             ast.node* input = waiting_input(scan, d);
-            if (input != null && resolving(input)) {
-                blocked = input;
+            // A back edge can still be open on the explicit stack.
+            // A plain alias from a shallow scan needs its first walk.
+            if (input != null && (input == current || resolving(input)
+                || (strmap.get(active, input->name, &position) && position > 0))) {
+                blocked = earlier_input(active, blocked, input);
                 continue;
             }
             strmap.put(active, d->name, cast(stack->len + 1, i64));
@@ -6471,7 +6473,7 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
             push_node(operands, s->node);
             return null;
         }
-        if (scan == null || (s->kind != ast.sym_kind.s_const && s->kind != ast.sym_kind.s_enum)) {
+        if (scan == null || s->kind == ast.sym_kind.s_struct) {
             return s->node;
         }
         ast.node* d = s->node;
@@ -6480,13 +6482,11 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
             return d;
         }
         ast.node* value = d->b;
-        bool computed = value != null && (value->kind == ast.ast_kind.k_binary
-            || value->kind == ast.ast_kind.k_unary || value->kind == ast.ast_kind.k_cast
-            || value->kind == ast.ast_kind.k_ternary);
-        // A comparison needs the complete type when the alias is
-        // independent. A reference size alone can wait for that value.
-        if (computed || s->kind == ast.sym_kind.s_enum
-            || (scan->compare && value != null && value->kind == ast.ast_kind.k_ident)) {
+        // Follow computations, including a nested size or length.
+        // Only a plain alias can wait for an unrelated value. A
+        // comparison needs the complete type even through an alias.
+        if (d->kind != ast.ast_kind.k_var_decl || (value != null
+            && (scan->compare || value->kind != ast.ast_kind.k_ident))) {
             return size_operands(ck, d, scan) == null ? null : d;
         }
         if (resolving(d)) {
@@ -6500,6 +6500,13 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         }
         record_input(scan, d, input);
         return d;
+    }
+    // An early length may already be checking this dimension.
+    // Its size query must finish before we can resolve the type.
+    if (operands != null && n->kind == ast.ast_kind.k_type_suffix && resolving(n)
+        && ck->declaration != null) {
+        push_node(operands, ck->declaration);
+        return null;
     }
     // A size inside an initializer needs only stored inputs. Let
     // its own query check dimensions behind the first reference.
@@ -6528,6 +6535,11 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
     for (u64 mut k = 0; k < count; k++) {
         // Push the last operand first to resolve the first operand first.
         u64 i = operands == null ? k : count - k - 1;
+        // A declaration uses only the signature. A name in the
+        // body cannot supply an input to a size or length.
+        if (i == 1 && n->kind == ast.ast_kind.k_fn_decl) {
+            continue;
+        }
         ast.node* part = i < children.len ? children[i] : ast.ast_child(n, i - children.len);
         bool stored = n->kind != ast.ast_kind.k_type_fn && (i != 0 || base);
         ast.node* input = pending_part(ck, part, scan, stored, operands);

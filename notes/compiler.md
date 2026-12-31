@@ -317,7 +317,11 @@ came here.
   a size used all 512 names. Keep the pending input for each
   intermediate declaration. When the enclosing value is available,
   resolve the chain from its leaves before the full size check.
-  See `shared_operands` in `test/fort/check_dimension_test.ft`.
+  At 90b29dc50, a chain of 10 additions that each read the next
+  constant twice gave 4094 visits for a forward function. Check
+  nested sizes, lengths and signatures. Skip the body. A global
+  can have a type before its initializer after an address use.
+  See `shared_results` in `test/fort/check_dimension_test.ft`.
   Clear the temporary use lists on field types before the operand check.
   Keep the enclosing enum member on a temporary check. Only the full check can change the enum.
   Restore the values if the independent checks succeed. Apply failures to
