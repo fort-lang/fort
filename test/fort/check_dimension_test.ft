@@ -3387,7 +3387,130 @@ fn repeat_enum(check_env.env mut* e) void {
     }
 }
 
+// A conditional result and a fixed element of a temporary are both
+// rvalues. No later dereference can validate an address taken here.
+fn address_arms(check_env.env mut* e) void {
+    string a = "u8[2][K] mut A={};";
+    string b = "u8[2][K] mut B={};";
+    string f = "fn f() u8[2][K]{return u8[2][K]{};}";
+    string s = "struct S{u8[2][K] x;}";
+    string value = "struct S{u8[2][K] x;} S mut B={};";
+    string bad = "'&' requires an lvalue";
+    string literal = "u64 K=(true?&A:&u8[2][K]{})->len;";
+    string call = "u64 K=(true?&A:&f())->len;";
+    string choice = "u64 K=(true?&A:&(false?B:B))->len;";
+    string index = "u64 K=(true?&A:&(false?B:B)[0])->len;";
+    string field = "u64 K=(true?&A:&(false?B:B).x)->len;";
+    orders(e, literal, a, READ, 0, bad, "");
+    orders(e, literal, "u8[2][K] A={};", READ, 0, bad, "");
+    orders(e, "u64 K=(true?&u8[2][K]{}:&A)->len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&u8[3][K]{})->len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&u8[2][2]{})->len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&u8[1][2][K]{}[0])->len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&S{}.x)->len;", a, s, 0, bad, "");
+    orders(e, "u64 K=(true?&S{}.x:&A)->len;", a, s, 0, bad, "");
+    orders(e, call, a, f, 0, bad, "");
+    orders(e, "u64 K=(*(true?&f():&A)).len;", a, f, 0, bad, "");
+    orders(e, "u64 K=(*(false?&A:&f())).len;", a, f, 0, bad, "");
+    orders(e, choice, a, b, 0, bad, "");
+    orders(e, choice, a, "u8[2][K] B={};", 0, bad, "");
+    orders(e, field, a, value, 0, bad, "");
+    orders(e, index, a, "u8[1][2][K] mut B={};", 0, bad, "");
+    orders(e, "u64 K=1/((true?&A:&u8[2][K]{})->len-2);", a, READ, 0, bad, "");
+    orders(e, "u64 K=1/((true?&A:&f())->len-2);", a, f, 0, bad, "");
+    orders(e, "u64 K=1/((true?&A:&(false?B:B))->len-2);", a, b, 0, bad, "");
+    orders(e, "u64 K=(true?&f():&f())->len;", f, READ, 0, bad, bad);
+    string name = "'&' on a function: a function name is already a value";
+    orders(e, "u64 K=(*(true?&f:&f))().len;", f, READ, 0, name, name);
+}
+
+// Only a slice of a fixed array needs an lvalue. Keep the error
+// at the brackets even through a second slice or a field access.
+fn slice_arms(check_env.env mut* e) void {
+    string a = "u8[1][2][K] mut A={};";
+    string b = "u8[1][2][K] mut B={};";
+    string f = "fn f() u8[1][2][K]{return u8[1][2][K]{};}";
+    string literal = "u64 K=(true?A[..]:u8[1][2][K]{}[..])[0].len;";
+    string bad = "a span of a fixed array needs an lvalue";
+    string call = "u64 K=(true?A[..]:f()[..])[0].len;";
+    string choice = "u64 K=(true?A[..]:(false?B:B)[..])[0].len;";
+    string field = "u64 K=(true?A[..]:S{}.x[..])[0].len;";
+    string index = "u64 K=(true?A[..]:u8[3][1][2][K]{}[0][..])[0].len;";
+    string repeated = "u64 K=(true?A[..]:u8[1][2][K]{}[..][..])[0].len;";
+    orders(e, literal, a, READ, 0, bad, "");
+    orders(e, literal, "u8[1][2][K] A={};", READ, 0, bad, "");
+    orders(e, "u64 K=(false?u8[1][2][K]{}[..]:A[..])[0].len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?A[..]:u8[1][2][2]{}[..])[0].len;", a, READ, 0, bad, "");
+    orders(e, call, a, f, 0, bad, "");
+    orders(e, "u64 K=(true?f()[..]:A[..])[0].len;", a, f, 0, bad, "");
+    orders(e, "u64 K=(true?f()[0..1]:A[..])[0].len;", a, f, 0, bad, "");
+    orders(e, choice, a, b, 0, bad, "");
+    orders(e, choice, a, "u8[1][2][K] B={};", 0, bad, "");
+    orders(e, field, a, "struct S{u8[1][2][K] x;}", 0, bad, "");
+    orders(e, index, a, READ, 0, bad, "");
+    orders(e, repeated, a, READ, 0, bad, "");
+    orders(e, "u64 K=1/((true?A[..]:u8[1][2][K]{}[..])[0].len-2);", a, READ, 0, bad, "");
+    orders(e, "u64 K=1/((true?A[..]:f()[..])[0].len-2);", a, f, 0, bad, "");
+    orders(e, "u64 K=1/((true?A[..]:(false?B:B)[..])[0].len-2);", a, b, 0, bad, "");
+}
+
+// A dereference gives an lvalue even if a call or a conditional
+// supplies the pointer. An index into a span gives an lvalue too.
+fn lvalue_arms(check_env.env mut* e) void {
+    string a = "u8[2][K] mut A={};";
+    string b = "u8[1][2][K] mut B={};";
+    string s = "struct S{u8[2][K] x;} S mut* P=null;";
+    string f = "fn f() u8[2][K] mut*{return null;}";
+    string span = "fn f() u8[2][K] mut@{u8[2][K] mut@ x={};return x;}";
+    string view = "fn f() u8[2][K]@{u8[2][K]@ x={};return x;}";
+    string pointer = "u8[2][K] mut* P=null;";
+    string mismatch = "'?:' takes two operands of the same type";
+    string call = "u64 K=(true?&A:&f()[0])->len;";
+    string field = "u64 K=(true?&A:&(true?P:P)->x)->len;";
+    string element = "u64 K=(true?&A:&(true?P:P)[0])->len;";
+    string slice = "u64 K=(true?B[..]:f()[..])[0].len;";
+    string value = "u8[2][K] mut@ P={};";
+    orders(e, "u64 K=(true?&A:&*f())->len;", a, f, 2, "", "");
+    orders(e, "u64 K=(true?&A:&*(false?P:P))->len;", a, pointer, 2, "", "");
+    orders(e, "u64 K=(true?&A:&P->x)->len;", a, s, 2, "", "");
+    orders(e, "u64 K=(true?&A:&B[0])->len;", a, b, 2, "", "");
+    orders(e, "u64 K=(true?&A:&B[0].x)->len;", a,
+           "struct S{u8[2][K] x;} S[1] mut B={};", 2, "", "");
+    orders(e, "u64 K=(true?&A:&B[0])->len;", a, "u8[1][2][K] B={};", 0, mismatch, "");
+    orders(e, field, a, s, 2, "", "");
+    orders(e, element, a, value, 2, "", "");
+    orders(e, call, a, span, 2, "", "");
+    orders(e, call, a, view, 0, mismatch, "");
+    orders(e, slice, b, span, 2, "", "");
+    orders(e, slice, b, view, 0, mismatch, "");
+    orders(e, "u64 K=(true?B[..]:(*P)[..])[0].len;", b,
+           "u8[1][2][K] mut* P=null;", 2, "", "");
+    orders(e, "u64 K=(true?B[..]:A[0][..])[0].len;", b,
+           "u8[2][1][2][K] mut A={};", 2, "", "");
+}
+
+// Reject the address before using its count in arithmetic. Keep
+// independent errors in the arguments, indices and other declarations.
+fn place_errors(check_env.env mut* e) void {
+    string a = "u8[2][K] mut A={};";
+    string f = "fn f(i32 x) u8[2][K]{return u8[2][K]{};}";
+    string bad = "'&' requires an lvalue";
+    string index = "u64 K=(true?&A:&u8[1][2][K]{}[1/0])->len;";
+    string literal = "u64 K=(true?&A:&u8[2][K]{{1/0}})->len;";
+    string call = "u64 K=(true?&A:&f(1/0))->len;";
+    string other = "u64 K=(true?&A:&f(0))->len;u64 L=1/0;";
+    orders(e, index, a, READ, 0, bad, DIVIDE);
+    orders(e, literal, a, READ, 0, bad, DIVIDE);
+    orders(e, call, a, f, 0, bad, DIVIDE);
+    orders(e, other, a, f, 0, bad, DIVIDE);
+    orders(e, "u64 K=1/((true?&A:&f(1/0))->len-2);", a, f, 0, bad, DIVIDE);
+}
+
 fn main() i32 {
+    check_env.run(address_arms);
+    check_env.run(slice_arms);
+    check_env.run(lvalue_arms);
+    check_env.run(place_errors);
     check_env.run(repeat_guarded);
     check_env.run(repeat_enum);
     check_env.run(guarded_fields);

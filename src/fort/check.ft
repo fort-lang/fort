@@ -3495,7 +3495,9 @@ struct arm_type {
     bool literal;
     bool address;
     bool slice;
+    bool lvalue;
     bool writable;
+    ast.node mut* invalid_place;
 }
 
 struct request {
@@ -3504,6 +3506,7 @@ struct request {
     string name;
     u64 index;
     bool compare;
+    bool temporary; // the selection applies to a conditional result
     arm_type mut* arm;
 }
 
@@ -3566,12 +3569,16 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
                   request* mut q, bool mut literal) answer {
     u64 mut depth = 0;
     bool mut ready = q->compare;
+    bool mut lvalue = !literal && decl->kind == ast.ast_kind.k_var_decl;
     bool mut writable = !literal && (part_flags(written, 0) & ast.FLAG_MUT) != 0;
     while (true) {
         if (q->arm != null) {
             *q->arm = arm_type{.decl = decl, .written = written, .depth = depth,
-                               .literal = literal, .writable = writable};
+                               .literal = literal, .lvalue = lvalue, .writable = writable};
         }
+        // A field and a fixed array element keep the storage of the
+        // base. A conditional or call result has no storage of its own.
+        lvalue = lvalue && !q->temporary;
         ast.node mut* part = written_part(written, depth);
         if (part == null) {
             return answer{};
@@ -3590,6 +3597,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             }
             depth += 1;
             if (kind != types.suffix_kind.s_array) {
+                lvalue = true;
                 writable = (part_flags(written, depth) & ast.FLAG_MUT) != 0;
             }
         } else if (signature_part(part)) {
@@ -3610,6 +3618,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             }
             ready = ready && ready_arm(ck, decl, written);
             written = part->a;
+            lvalue = false;
             writable = false;
             depth = 0;
         } else if (part->kind == ast.ast_kind.k_type_name && q->kind == selection.field) {
@@ -3838,10 +3847,33 @@ fn arm_description(checker mut* ck, arm_type a) types.node* {
     return a.address || a.slice ? null : array_description(ck, a.written, a.depth);
 }
 
+fn report_place(checker mut* ck, ast.node mut* n, bool function) void {
+    // The full operand check can revisit a failed address or slice.
+    if (ck->checking_lengths && n->ty != null && check_poisoned(n->ty)) {
+        return;
+    }
+    if (function) {
+        check_error(ck, n->loc, "'&' on a function: a function name is already a value");
+    } else {
+        check_error(ck, n->loc, n->kind == ast.ast_kind.k_span
+            ? "a span of a fixed array needs an lvalue" : "'&' requires an lvalue");
+    }
+    n->ty = types.type_error(&ck->types);
+}
+
+fn report_arm_place(checker mut* ck, arm_type arm) void {
+    ast.node mut* n = arm.invalid_place;
+    if (n != null) {
+        report_place(ck, n, arm.written->kind == ast.ast_kind.k_fn_decl
+                     && (n->a->kind == ast.ast_kind.k_ident || qualifier(ck, n->a) != null));
+    }
+}
+
 fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
     if (n->kind == ast.ast_kind.k_ternary) {
         request mut arm = *q;
         arm.compare = !ck->checking_lengths;
+        arm.temporary = true;
         arm_type mut a = arm_type{};
         arm_type mut b = arm_type{};
         arm.arm = &a;
@@ -3850,12 +3882,24 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         answer right = select_part(ck, n->c, &arm);
         if (q->arm != null) {
             *q->arm = left.untyped_null ? b : a;
+            q->arm->lvalue = false;
         }
         if (left.failed || right.failed) {
             return answer{.failed = true};
         }
         if ((left.known && left.dimension && left.count == 0)
             || (right.known && right.dimension && right.count == 0)) {
+            return answer{.known = true, .dimension = true};
+        }
+        // An invalid address or slice has no mutability to compare.
+        // Leave complete operands to the ordinary expression check.
+        if (arm.compare && (a.invalid_place != null || b.invalid_place != null)) {
+            if ((left.ready || left.untyped_null) && (right.ready || right.untyped_null)) {
+                return answer{.disagreement = true};
+            }
+            report_arm_place(ck, a);
+            report_arm_place(ck, b);
+            // Keep the deferred check for independent operand errors.
             return answer{.known = true, .dimension = true};
         }
         if (left.untyped_null || right.untyped_null) {
@@ -3947,7 +3991,11 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
             if (q->next->arm != null) {
                 *q->next->arm = *q->arm;
             }
+            if (result.dimension && result.known && q->arm->written != null && !q->arm->lvalue) {
+                q->arm->invalid_place = n;
+            }
             q->arm->address = true;
+            q->arm->lvalue = false;
             return result;
         }
         if (op_of(n->op) != lexer.tok_kind.star) {
@@ -3962,7 +4010,11 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (q->arm != null && q->arm->written != null && !q->arm->slice) {
             arm_type mut* a = q->arm;
             ast.node* part = written_part(a->written, a->depth);
+            if (result.dimension && result.known && part->a != null && !a->lvalue) {
+                a->invalid_place = n;
+            }
             a->slice = true;
+            a->lvalue = false;
             a->depth += 1;
             if (part->a == null) {
                 a->writable = (part_flags(a->written, a->depth) & ast.FLAG_MUT) != 0;
@@ -5279,13 +5331,10 @@ fn check_unary(checker mut* ck, ast.node mut* n, expr mut* out) void {
         // the operand node names the function: the result of the call `f()` names `f`, and
         // `&f()` takes no function
         ast.sym* named = n->a->sym;
-        if (named != null
-            && (named->kind == ast.sym_kind.s_fn || named->kind == ast.sym_kind.s_extern_fn)) {
-            check_error(ck, n->loc, "'&' on a function: a function name is already a value");
-            return;
-        }
-        if (!a.lvalue) {
-            check_error(ck, n->loc, "'&' requires an lvalue");
+        bool function = named != null
+            && (named->kind == ast.sym_kind.s_fn || named->kind == ast.sym_kind.s_extern_fn);
+        if (function || !a.lvalue) {
+            report_place(ck, n, function);
             return;
         }
         if (a.is_mut) {
@@ -5643,7 +5692,7 @@ fn check_span_expr(checker mut* ck, ast.node mut* n, expr mut* out) void {
         return;
     }
     if (a.ty->kind == types.type_kind.k_array && !a.lvalue) {
-        check_error(ck, n->loc, "a span of a fixed array needs an lvalue");
+        report_place(ck, n, false);
         return;
     }
     bool mut is_mut = a.ty->is_mut;
