@@ -324,8 +324,9 @@ came here.
   the final arrow in the operand walk. Link the extents of each
   stored type that a dereference, field or call makes available.
   At 6ff87fa53, a cast could use an invalid forward struct. Link
-  both types of a cast through one reference. Leave the layouts
-  inside an index or span bound for the later operand check.
+  both types of a cast through one reference. Include both arms
+  of a conditional source. Leave the layouts inside an index or
+  span bound for the later operand check.
   At 6c528af15, 8192 uses of one forward constant in a size query
   scanned its initializer 8192 times. Keep one pending declaration
   per constant during the scan. Check it again when that input resolves

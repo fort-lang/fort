@@ -4526,8 +4526,20 @@ fn deferred_symbol(checker mut* ck, scope.binding* b, input_scan mut* scan,
     return projection{.ty = s == null ? null : s->ty};
 }
 
-// Collect layouts before checking any operand. Even when a conditional
-// supplies only one projection, both arms require their stored types.
+// A cast reads through one reference in its source. Keep that
+// requirement on both arms until the full check compares their types.
+fn deferred_cast_source(checker mut* ck, ast.node mut* n, input_scan mut* scan,
+                        ast.node mut* use) void {
+    if (n->kind == ast.ast_kind.k_ternary) {
+        deferred_names(ck, n->a, scan);
+        deferred_cast_source(ck, n->b, scan, use);
+        deferred_cast_source(ck, n->c, scan, use);
+    } else {
+        projection_storage(ck, deferred_names(ck, n, scan), true, use);
+    }
+}
+
+// Collect layouts before checking any operand.
 fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projection {
     if (n == null) {
         return projection{};
@@ -4545,8 +4557,15 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
     if (m != null) {
         return deferred_symbol(ck, module_declaration(m, n->name), scan, false);
     }
-    projection mut p = deferred_names(ck, n->a, scan);
     bool bound = scan != null && scan->bound;
+    ast.node mut* use = scan == null || bound ? null : scan->use;
+    if (n->kind == ast.ast_kind.k_cast) {
+        deferred_cast_source(ck, n->a, scan, use);
+        projection target = deferred_names(ck, n->b, scan);
+        projection_storage(ck, target, true, use);
+        return target;
+    }
+    projection mut p = deferred_names(ck, n->a, scan);
     if (scan != null && (n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)) {
         scan->bound = true;
     }
@@ -4562,12 +4581,6 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
     // an owner before the deferred checks. The extent can still fail.
     if (scan == null && n->kind == ast.ast_kind.k_new && !check_poisoned(n->a->ty)) {
         n->ann |= ANN_RESOLVED;
-    }
-    ast.node mut* use = scan == null || bound ? null : scan->use;
-    if (n->kind == ast.ast_kind.k_cast) {
-        projection_storage(ck, p, true, use);
-        projection_storage(ck, left, true, use);
-        return left;
     }
     if (n->kind == ast.ast_kind.k_ternary) {
         return left.ty == null && left.signature == null ? right : left;

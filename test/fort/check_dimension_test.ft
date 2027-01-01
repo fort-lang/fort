@@ -3110,6 +3110,38 @@ fn cast_storage(check_env.env mut* e) void {
     orders(e, call, fn_ptr, "struct S{u8[bad] y;}u64 L=1/0;", 0, missing, DIVIDE);
 }
 
+// Each arm can supply the cast source. A failed layout withholds
+// the count even when the other arm has a different pointer type.
+fn cast_sources(check_env.env mut* e) void {
+    string pointers = "S* P=null;u8[2]* Q=null;";
+    string calls = "fn f() S*{return null;}fn g() u8[2]*{return null;}";
+    string bad = "struct S{u8[bad] y;}";
+    string valid = "struct S{u8[2] y;}";
+    string missing = "unknown name 'bad'";
+    string mismatch = "'?:' takes two operands of the same type";
+    string nil = "'null' is not a cast operand";
+    string first = "u64 K=1/(cast((true?P:Q),u8[2]*)->len-2);";
+    string last = "u64 K=1/(cast((true?Q:P),u8[2]*)->len-2);";
+    string left = "u64 K=1/(cast((true?(false?Q:P):Q),u8[2]*)->len-2);";
+    string right = "u64 K=1/(cast((true?Q:(false?Q:P)),u8[2]*)->len-2);";
+    string call = "u64 K=1/(cast((true?g():f()),u8[2]*)->len-2);";
+    string other = "u64 K=1/(cast((true?f():g()),u8[2]*)->len-2);";
+    string same = "u64 K=1/(cast((true?f():f()),u8[2]*)->len-2);";
+    string nullable = "u64 K=1/(cast((true?P:null),u8[2]*)->len-2);";
+    orders(e, first, pointers, bad, 0, missing, mismatch);
+    orders(e, last, pointers, bad, 0, missing, mismatch);
+    orders(e, left, pointers, bad, 0, missing, mismatch);
+    orders(e, right, pointers, bad, 0, missing, mismatch);
+    orders(e, call, calls, bad, 0, missing, mismatch);
+    orders(e, other, calls, bad, 0, missing, mismatch);
+    orders(e, same, calls, bad, 0, missing, "");
+    orders(e, same, calls, valid, 0, DIVIDE, "");
+    orders(e, nullable, pointers, bad, 0, missing, nil);
+    orders(e, nullable, pointers, valid, 0, DIVIDE, nil);
+    orders(e, "u64 K=cast((true?f():f()),u8[2]*)->len;", calls, valid, 2, "", "");
+    orders(e, "u64 K=cast((false?null:f()),u8[2]*)->len;", calls, valid, 2, "", "");
+}
+
 // K determines a field type. A separate size gives K before the
 // field type is complete. Each check must leave the real layout,
 // including the types behind the references, on S.
@@ -3529,6 +3561,7 @@ fn place_errors(check_env.env mut* e) void {
 }
 
 fn main() i32 {
+    check_env.run(cast_sources);
     check_env.run(field_sizes);
     check_env.run(address_arms);
     check_env.run(slice_arms);
