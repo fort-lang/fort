@@ -3142,6 +3142,75 @@ fn cast_sources(check_env.env mut* e) void {
     orders(e, "u64 K=cast((false?null:f()),u8[2]*)->len;", calls, valid, 2, "", "");
 }
 
+// The first pointer has a valid target. The second has a failed
+// extent. A selection between the conditional and the cast cannot
+// hide that failure, even if the pointer types also disagree.
+fn projected_cast(check_env.env mut* e, string source, string declarations) void {
+    strbuf.str_buf mut text = strbuf.create();
+    defer del(text.data);
+    strbuf.append(&text, "u64 K=1/(cast(");
+    strbuf.append(&text, source);
+    strbuf.append(&text, ",u8[2]*)->len-2);struct T{u8[2] x;}");
+    orders(e, strbuf.view(&text), declarations, "struct S{u8[bad] y;}", 0,
+           "unknown name 'bad'", "'?:' takes two operands of the same type");
+}
+
+fn projected_casts(check_env.env mut* e) void {
+    string arrays = "T*[1] Q={};S*[1] P={};";
+    string pointers = "T** Q=null;S** P=null;";
+    string calls = "fn Q() T*{return null;}fn P() S*{return null;}";
+    string values = "fn() T* Q=null;fn() S* P=null;";
+    string slots = "(fn() T*)[1] Q={};(fn() S*)[1] P={};";
+    string result = "fn() T*[1] Q=null;fn() S*[1] P=null;";
+    string fields = "struct U{T* x;}struct V{S* x;}U Q={};V P={};";
+    string arrow = "struct U{T* x;}struct V{S* x;}U* Q=null;V* P=null;";
+    string nested = "struct U{T*[1] x;}struct V{S*[1] x;}U[1] Q={};V[1] P={};";
+    projected_cast(e, "(true?Q:P)[0]", arrays);
+    projected_cast(e, "(false?P:Q)[0]", arrays);
+    projected_cast(e, "(true?Q:P)[..][0]", arrays);
+    projected_cast(e, "(true?Q[..]:P[..])[0]", arrays);
+    projected_cast(e, "(true?Q:(false?Q:P))[0]", arrays);
+    projected_cast(e, "cast((true?Q:P)[0],u8[2]*)", arrays);
+    projected_cast(e, "*(true?Q:P)", pointers);
+    projected_cast(e, "*(true?P:Q)", pointers);
+    projected_cast(e, "(*(true?Q:P))[0]", "T*[1]* Q=null;S*[1]* P=null;");
+    projected_cast(e, "*(true?Q:P)[0]", "T**[1] Q={};S**[1] P={};");
+    projected_cast(e, "(true?Q:P)()", calls);
+    projected_cast(e, "(true?P:Q)()", calls);
+    projected_cast(e, "(true?Q:P)()", values);
+    projected_cast(e, "(true?Q:P)[0]()", slots);
+    projected_cast(e, "(true?Q:P)()[0]", result);
+    projected_cast(e, "(true?Q:P).x", fields);
+    projected_cast(e, "(true?Q:P)->x", arrow);
+    projected_cast(e, "(true?Q:P)[0].x[0]", nested);
+}
+
+// Only the storage through the first reference belongs to a cast.
+// Independent failures at an index or argument still need one error.
+fn cast_inputs(check_env.env mut* e) void {
+    string size = "u64 K=1/(cast((true?Q:P)[0],u8[2]*)->len-2);";
+    string value = "u64 K=cast((true?Q:P)[0],u8[2]*)->len;";
+    string index = "u64 K=1/(cast((true?Q:P)[1/0],u8[2]*)->len-2);";
+    string call = "u64 K=1/(cast((true?Q:P)(1/0),u8[2]*)->len-2);";
+    string arrays = "S*[1] Q={};S*[1] P={};";
+    string functions = "fn(i32) S* Q=null;fn(i32) S* P=null;";
+    string pointers = "S**[1] Q={};S**[1] P={};";
+    string unrelated = "struct T{u8[2] x;}T*[1] Q={};T*[1] P={};";
+    string bad = "struct S{u8[bad] y;}";
+    string valid = "struct S{u8[2] y;}";
+    string missing = "unknown name 'bad'";
+    orders(e, size, arrays, bad, 0, missing, "");
+    orders(e, size, arrays, valid, 0, DIVIDE, "");
+    orders(e, size, pointers, bad, 0, missing, DIVIDE);
+    orders(e, size, unrelated, bad, 0, missing, DIVIDE);
+    orders(e, value, arrays, valid, 2, "", "");
+    orders(e, value, arrays, bad, 0, missing, "");
+    orders(e, index, arrays, bad, 0, missing, DIVIDE);
+    orders(e, index, arrays, valid, 0, DIVIDE, DIVIDE);
+    orders(e, call, functions, bad, 0, missing, DIVIDE);
+    orders(e, call, functions, valid, 0, DIVIDE, DIVIDE);
+}
+
 // K determines a field type. A separate size gives K before the
 // field type is complete. Each check must leave the real layout,
 // including the types behind the references, on S.
@@ -3561,6 +3630,8 @@ fn place_errors(check_env.env mut* e) void {
 }
 
 fn main() i32 {
+    check_env.run(projected_casts);
+    check_env.run(cast_inputs);
     check_env.run(cast_sources);
     check_env.run(field_sizes);
     check_env.run(address_arms);

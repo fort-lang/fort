@@ -4526,64 +4526,81 @@ fn deferred_symbol(checker mut* ck, scope.binding* b, input_scan mut* scan,
     return projection{.ty = s == null ? null : s->ty};
 }
 
-// A cast reads through one reference in its source. Keep that
-// requirement on both arms until the full check compares their types.
-fn deferred_cast_source(checker mut* ck, ast.node mut* n, input_scan mut* scan,
-                        ast.node mut* use) void {
+// Pass the remaining operations to both arms of a conditional.
+// A projection can expose different stored types before the full
+// check compares the arms. Visit each index and argument only once.
+struct projection_step {
+    ast.node mut* op;
+    projection_step* next;
+}
+
+fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) void {
+    deferred_path(ck, n, scan, null);
+}
+
+fn deferred_path(checker mut* ck, ast.node mut* n, input_scan mut* scan,
+                 projection_step* mut path) void {
+    if (n == null) {
+        return;
+    }
     if (n->kind == ast.ast_kind.k_ternary) {
         deferred_names(ck, n->a, scan);
-        deferred_cast_source(ck, n->b, scan, use);
-        deferred_cast_source(ck, n->c, scan, use);
+        deferred_path(ck, n->b, scan, path);
+        deferred_path(ck, n->c, scan, path);
+        return;
+    }
+    bool bound = scan != null && scan->bound;
+    modules.module* m = qualifier(ck, n);
+    projection mut p = projection{};
+    if (n->kind == ast.ast_kind.k_type || n->kind == ast.ast_kind.k_type_name) {
+        p = deferred_type(ck, n, true, scan);
+        projection_storage(ck, p, false, null);
+    } else if (n->kind == ast.ast_kind.k_ident) {
+        scope.binding* b = lookup(ck, n->name);
+        p = deferred_symbol(ck, b, scan, b == null && check_builtin(ck, n->name) != null);
+    } else if (m != null) {
+        p = deferred_symbol(ck, module_declaration(m, n->name), scan, false);
     } else {
-        projection_storage(ck, deferred_names(ck, n, scan), true, use);
+        projection_step step = projection_step{n, path};
+        if (n->kind == ast.ast_kind.k_cast) {
+            // Both types supply storage. Only the target supplies
+            // the type for the operation after the cast.
+            projection_step source = projection_step{n, null};
+            deferred_path(ck, n->a, scan, &source);
+            deferred_path(ck, n->b, scan, &step);
+            return;
+        }
+        deferred_path(ck, n->a, scan, &step);
+        if (scan != null && (n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)) {
+            scan->bound = true;
+        }
+        deferred_names(ck, n->b, scan);
+        deferred_names(ck, n->c, scan);
+        if (scan != null) {
+            scan->bound = bound;
+        }
+        for (u64 mut i = 0; i < ast.ast_len(n); i++) {
+            deferred_names(ck, ast_child_mut(n, i), scan);
+        }
+        // Only an allocation whose type survived declaration checks has
+        // an owner before the deferred checks. The extent can still fail.
+        if (scan == null && n->kind == ast.ast_kind.k_new && !check_poisoned(n->a->ty)) {
+            n->ann |= ANN_RESOLVED;
+        }
+        return;
+    }
+    while (path != null && (p.ty != null || p.signature != null)) {
+        p = projected_type(ck, p, path->op, scan);
+        path = path->next;
     }
 }
 
-// Collect layouts before checking any operand.
-fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projection {
-    if (n == null) {
-        return projection{};
-    }
-    if (n->kind == ast.ast_kind.k_type || n->kind == ast.ast_kind.k_type_name) {
-        projection t = deferred_type(ck, n, true, scan);
-        projection_storage(ck, t, false, null);
-        return t;
-    }
-    if (n->kind == ast.ast_kind.k_ident) {
-        scope.binding* b = lookup(ck, n->name);
-        return deferred_symbol(ck, b, scan, b == null && check_builtin(ck, n->name) != null);
-    }
-    modules.module* m = qualifier(ck, n);
-    if (m != null) {
-        return deferred_symbol(ck, module_declaration(m, n->name), scan, false);
-    }
-    bool bound = scan != null && scan->bound;
-    ast.node mut* use = scan == null || bound ? null : scan->use;
+fn projected_type(checker mut* ck, projection mut p, ast.node mut* n,
+                  input_scan mut* scan) projection {
+    ast.node mut* use = scan == null || scan->bound ? null : scan->use;
     if (n->kind == ast.ast_kind.k_cast) {
-        deferred_cast_source(ck, n->a, scan, use);
-        projection target = deferred_names(ck, n->b, scan);
-        projection_storage(ck, target, true, use);
-        return target;
-    }
-    projection mut p = deferred_names(ck, n->a, scan);
-    if (scan != null && (n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)) {
-        scan->bound = true;
-    }
-    projection left = deferred_names(ck, n->b, scan);
-    projection right = deferred_names(ck, n->c, scan);
-    if (scan != null) {
-        scan->bound = bound;
-    }
-    for (u64 mut i = 0; i < ast.ast_len(n); i++) {
-        deferred_names(ck, ast_child_mut(n, i), scan);
-    }
-    // Only an allocation whose type survived declaration checks has
-    // an owner before the deferred checks. The extent can still fail.
-    if (scan == null && n->kind == ast.ast_kind.k_new && !check_poisoned(n->a->ty)) {
-        n->ann |= ANN_RESOLVED;
-    }
-    if (n->kind == ast.ast_kind.k_ternary) {
-        return left.ty == null && left.signature == null ? right : left;
+        projection_storage(ck, p, true, use);
+        return p;
     }
     if (p.signature == null && check_poisoned(p.ty)) {
         return projection{};
