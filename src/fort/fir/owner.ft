@@ -48,10 +48,85 @@ struct candidate {
     u64 errors;
 }
 
+// A leaf can rule out outside aliases and heap loans in its results.
+// Any other call must allow both. A loan of an allocation made and freed
+// inside the callee needs a witness even when no owner entered the call.
+struct sources {
+    bool outside; // A later call can have another path to the target.
+    bool loans; // An output view can refer to a heap allocation.
+    bool released; // A release can affect a loan of storage absent on entry.
+}
+
+fn sources_of(fir.func* f) sources {
+    sources mut v = sources{};
+    bool mut allocated = false;
+    bool mut deleted = false;
+    bool mut backward = false;
+    bool mut global = false;
+    bool mut inputs = false;
+    bool mut writes = false;
+    for (u32 mut i = 1; i < fir.local_count(f); i++) {
+        fir.local* item = fir.local_at(f, i);
+        if (item->kind == fir.local_kind.lk_param && types.type_pointer_count(item->ty) != 0) {
+            inputs = true;
+        }
+    }
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            global = global || s->place.base == fir.base_kind.bk_global;
+            if (s->kind == fir.stmt_kind.st_del) {
+                deleted = true;
+                v.released = v.released || allocated;
+            }
+            if (s->kind != fir.stmt_kind.st_assign) {
+                continue;
+            }
+            writes = writes || fir.place_indirect(f, s->place);
+            fir.rvalue r = s->value;
+            if (r.kind == fir.rvalue_kind.rv_call) {
+                return sources{true, true, true};
+            }
+            for (u32 mut j = 0; j < r.ops_len; j++) {
+                fir.operand o = fir.rvalue_operand(f, r, j);
+                global = global || o.place.base == fir.base_kind.bk_global;
+                // A copy can borrow an owner. A comparison produces only a scalar.
+                if ((r.kind == fir.rvalue_kind.rv_use || r.kind == fir.rvalue_kind.rv_aggregate)
+                    && o.kind == fir.operand_kind.ok_copy
+                    && types.type_owner_count(fir.operand_type(f, o)) != 0) {
+                    v.loans = true;
+                }
+            }
+            if (r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice) {
+                global = global || (r.place.base == fir.base_kind.bk_global
+                    && types.type_pointer_count(fir.base_type(f, r.place)) != 0);
+                v.loans = v.loans || fir.place_indirect(f, r.place);
+            }
+            v.loans = v.loans || r.kind == fir.rvalue_kind.rv_slice
+                || r.kind == fir.rvalue_kind.rv_slice_ptr
+                || (r.kind == fir.rvalue_kind.rv_cast && types.type_pointer_count(r.ty) != 0);
+            allocated = allocated || r.kind == fir.rvalue_kind.rv_alloc;
+            v.released = v.released || r.kind == fir.rvalue_kind.rv_regrow;
+        }
+        u32 mut target = 0;
+        for (u32 mut i = 0; fir.term_targets(f, &fir.block_at(f, b)->term, i, &target); i++) {
+            backward = backward || target <= b;
+        }
+    }
+    // With forward edges only, a deletion before the first allocation
+    // can affect only inputs or globals. The caller checks the inputs.
+    v.released = v.released || (deleted && (global || (backward && allocated)));
+    // Reading an argument does not save a writable alias for a later call.
+    v.outside = global || (inputs && writes);
+    v.loans = v.loans || global || inputs;
+    return v;
+}
+
 struct walk {
     fir.func* f;
     slots.layout mut* layout;
     release.table* calls;
+    sources@ origins;
     slots.fact mut@ state;
     result mut* out;
     slots.event site;
@@ -691,12 +766,40 @@ fn follow(walk* w) void {
     }
 }
 
+// Add each new target range once, after checking entry releases.
+// The queue holds at most one item per summary slot, including on a cycle.
+struct outputs {
+    bool mut@ seen;
+    u64 mut@ queue;
+    u64 count;
+    sources from;
+}
+
+fn output(walk* w, outputs mut* out, types.node* t) slots.fact {
+    if (t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span) {
+        slots.target d = slots.summary(w->layout, t->elem);
+        if (d.count != 0 && !out->seen[d.first - w->layout->known]) {
+            out->seen[d.first - w->layout->known] = true;
+            for (u64 mut k = 0; k < d.count; k++) {
+                out->queue[out->count] = d.first + k;
+                out->count += 1;
+            }
+        }
+    }
+    slots.fact mut v = slots.input(slots.target{.nonheap = !t->is_own && !out->from.loans});
+    if (!t->is_own && out->from.released && out->from.loans) {
+        v.released = w->site;
+    }
+    return v;
+}
+
 // Check releases against the entry values. An unknown release reaches all loans
 // and duplicates. A duplicate owner can also invalidate a separate owner slot.
-fn call_effects(walk* w, fir.rvalue r, bool transferred) void {
+fn call_effects(walk* w, fir.rvalue r, bool transferred, slots.fact mut@ values) void {
     follow(w);
-    bool only_release = w->calls != null && r.callee == fir.callee_kind.cl_fn
-        && release.is_release_only(w->calls, r.callee_sym);
+    u64 callee = w->calls != null && r.callee == fir.callee_kind.cl_fn
+        ? release.find(w->calls, r.callee_sym) : release.NONE;
+    bool only_release = callee != release.NONE && !w->calls->entries.items[callee].broken;
     bool mut released = transferred;
     bool mut unknown = false;
     for (u64 mut i = 0; i < w->state.len; i++) {
@@ -710,21 +813,41 @@ fn call_effects(walk* w, fir.rvalue r, bool transferred) void {
             }
         }
     }
+    u64 size = w->layout->len - w->layout->known;
+    bool mut@ own seen = new(bool, size);
+    defer del(seen);
+    u64 mut@ own queue = new(u64, size);
+    defer del(queue);
+    sources from = callee == release.NONE ? sources{true, true, true} : w->origins[callee];
+    outputs mut out = outputs{.seen = seen, .queue = queue, .from = from};
+    // A new loan can precede a release of either an input or a new allocation.
+    out.from.released = released || from.released;
     for (u64 mut i = 0; i < w->state.len; i++) {
         if ((w->state[i].access & slots.WRITABLE) == 0) {
             continue;
         }
-        slots.fact mut v = slots.input(slots.target{});
-        if (w->layout->items[i].ty->is_own) {
-            // A release-only function can clear an owner but cannot refill it.
-            if (only_release) {
-                v = slots.zero();
-            }
+        types.node* t = w->layout->items[i].ty;
+        // A release-only function can clear an owner but cannot refill it.
+        slots.fact mut v = t->is_own && only_release ? slots.zero() : output(w, &out, t);
+        if (t->is_own) {
             v.flags |= slots.MOVED | slots.DELETED;
             v.vacated = w->site;
-        } else if (released) {
-            // The callee can write this view before any of the possible releases.
-            v.released = w->site;
+        }
+        slots.merge(&w->state[i], v);
+    }
+    if (r.kind == fir.rvalue_kind.rv_call) {
+        types.node* t = fir.rvalue_type(w->f, r);
+        u64 n = slots.width(w->layout, t);
+        for (u64 mut i = 0; i < n; i++) {
+            values[i] = output(w, &out, slots.member(w->layout, t, i));
+        }
+    }
+    for (u64 mut k = 0; k < out.count; k++) {
+        u64 i = out.queue[k];
+        slots.fact mut v = output(w, &out, w->layout->items[i].ty);
+        // A callee can save a writable alias before it returns a read-only view.
+        if (from.outside) {
+            v.access = slots.SHARED | slots.WRITABLE;
         }
         slots.merge(&w->state[i], v);
     }
@@ -771,7 +894,7 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
             }
             at += n;
         }
-        call_effects(w, r, transferred);
+        call_effects(w, r, transferred, values);
     }
 }
 
@@ -808,7 +931,7 @@ fn assign(walk mut* w, fir.statement* s) void {
             }
         }
         values[0] = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = to};
-    } else if (r.kind == fir.rvalue_kind.rv_call || n > total) {
+    } else if (r.kind != fir.rvalue_kind.rv_call && n > total) {
         for (u64 mut i = 0; i < n; i++) {
             values[i] = slots.input(slots.target{});
         }
@@ -962,7 +1085,8 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
 }
 
 fn check_locals(fir.func* f, result mut* out) void {
-    check_body(f, null, out);
+    sources@ none = {};
+    check_body(f, null, none, out);
 }
 
 // The block count fits u32. The slot count includes fields and array elements.
@@ -974,7 +1098,7 @@ fn input_count(u64 blocks, u64 width) u64 {
     return blocks * width;
 }
 
-fn check_body(fir.func* f, release.table* calls, result mut* out) void {
+fn check_body(fir.func* f, release.table* calls, sources@ origins, result mut* out) void {
     slots.layout mut* own l = slots.make(f);
     defer slots.drop_made(move(l));
     u64 n = f->blocks.len;
@@ -987,7 +1111,7 @@ fn check_body(fir.func* f, release.table* calls, result mut* out) void {
     reached[0] = true;
     slots.fact mut@ own state = new(slots.fact, size);
     defer del(state);
-    walk mut w = walk{.f = f, .layout = l, .calls = calls, .state = state};
+    walk mut w = walk{.f = f, .layout = l, .calls = calls, .origins = origins, .state = state};
     fir_flow.work_list mut* own wl = new(fir_flow.work_list);
     defer fir_flow.work_list_drop_made(move(wl));
     wl->ring = new(u32, n);
@@ -1027,8 +1151,8 @@ fn check_body(fir.func* f, release.table* calls, result mut* out) void {
     }
 }
 
-fn visit(candidate mut* c, release.table* calls, u64 index, fir.func* f,
-         prover.proof* production) void {
+fn visit(candidate mut* c, release.table* calls, sources@ origins, u64 index,
+         fir.func* f, prover.proof* production) void {
     result mut out = result{};
     defer del(out.issues);
     release.entry body = calls->entries.items[index];
@@ -1041,7 +1165,7 @@ fn visit(candidate mut* c, release.table* calls, u64 index, fir.func* f,
             }
         }
     }
-    check_body(f, calls, &out);
+    check_body(f, calls, origins, &out);
     c->visited += 1;
     c->unresolved += out.unresolved;
     c->errors += out.len;

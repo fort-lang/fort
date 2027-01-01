@@ -39,6 +39,9 @@ struct site {
     owner.issue_kind kind;
     u32 line;
     u32 col;
+    prover.operation_kind op;
+    u32 origin_line;
+    u32 origin_col;
 }
 
 struct observation {
@@ -99,8 +102,8 @@ fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
             seen.next_origin_line = v.origin.line;
             seen.next_origin_col = v.origin.col;
         } else if (seen.errors - 2 < seen.extra.len) {
-            assert(v.operation == prover.operation_kind.op_none);
-            seen.extra[seen.errors - 2] = site{v.kind, v.at.line, v.at.col};
+            seen.extra[seen.errors - 2] = site{v.kind, v.at.line, v.at.col,
+                v.operation, v.origin.line, v.origin.col};
         }
         seen.errors += 1;
     }
@@ -154,7 +157,8 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
         site got = seen.extra[i - 2];
         site expected = want.extra[i - 2];
         matches = matches && got.kind == expected.kind && got.line == expected.line
-            && got.col == expected.col;
+            && got.col == expected.col && got.op == expected.op
+            && got.origin_line == expected.origin_line && got.origin_col == expected.origin_col;
     }
     bool reject = want.unresolved > 0 || want.errors > 0 || broken_drop || seen.production > 0;
     if (!matches || status != (reject ? 1 : 0)) {
@@ -3027,6 +3031,300 @@ fn indirect_releases() void {
     accept(nested[..]);
 }
 
+// The caller need not make a local store before reading a returned field.
+fn returned_fields() void {
+    string[13] mut pointer = {
+        "struct box { i32* view; }",
+        "fn wrap(i32* p) box mut* own {",
+        "    box mut* own b = new(box);",
+        "    b->view = p;",
+        "    return b;",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own b = wrap(p);",
+        "    del(p);",
+        "    i32 n = *b->view;",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    stale(pointer[..], 10, 13, prover.operation_kind.op_del, 9, 5);
+    pointer[8] = "    defer del(p);";
+    accept(pointer[..]);
+    pointer[1] = "fn wrap(i32 mut* own p) box mut* own {";
+    pointer[3] = "    b->view = p; del(p);";
+    pointer[7] = "    box mut* own b = wrap(move(p));";
+    pointer[8] = "";
+    stale(pointer[..], 10, 13, prover.operation_kind.op_call, 8, 22);
+
+    // Neither the allocation nor the deletion needs an argument.
+    pointer[1] = "fn wrap() box mut* own {";
+    pointer[3] = "    i32 mut* own p = new(i32); b->view = p; del(p);";
+    pointer[6] = "fn probe() i32 {";
+    pointer[7] = "    box mut* own b = wrap();";
+    stale(pointer[..], 10, 13, prover.operation_kind.op_call, 8, 22);
+
+    string[14] mut aggregate = {
+        "struct box { i32* view; }",
+        "struct pair { i32 x; box mut* own b; }",
+        "fn wrap(i32* p) pair {",
+        "    box mut* own b = new(box);",
+        "    b->view = p;",
+        "    return pair{7, move(b)};",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    pair result = wrap(p);",
+        "    del(p);",
+        "    i32 n = *result.b->view;",
+        "    del(result.b);",
+        "    return n;",
+        "}",
+    };
+    stale(aggregate[..], 11, 13, prover.operation_kind.op_del, 10, 5);
+    aggregate[9] = "    defer del(p);";
+    accept(aggregate[..]);
+    aggregate[1] = "struct pair { i32* x; box mut* own b; }";
+    aggregate[5] = "    return pair{null, move(b)};";
+    aggregate[9] = "    del(p);";
+    stale(aggregate[..], 11, 13, prover.operation_kind.op_del, 10, 5);
+
+    string[17] mut nested = {
+        "struct box { i32* view; }",
+        "struct item { box mut* own b; }",
+        "fn wrap(i32* p) item mut* own {",
+        "    item mut* own result = new(item);",
+        "    box mut* own b = new(box);",
+        "    b->view = p;",
+        "    result->b = move(b);",
+        "    return result;",
+        "}",
+        "fn finish(item mut* own a) void { del(a->b); del(a); }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    item mut* own result = wrap(p);",
+        "    del(p);",
+        "    i32 n = *result->b->view;",
+        "    finish(move(result));",
+        "    return n;",
+        "}",
+    };
+    stale(nested[..], 14, 13, prover.operation_kind.op_del, 13, 5);
+    nested[12] = "    defer del(p);";
+    accept(nested[..]);
+    nested[2] = "fn wrap(i32 mut* own p) item mut* own {";
+    nested[5] = "    b->view = p; del(p);";
+    nested[11] = "    item mut* own result = wrap(move(p));";
+    nested[12] = "";
+    stale(nested[..], 14, 13, prover.operation_kind.op_call, 12, 28);
+}
+
+fn returned_spans() void {
+    string[13] mut span = {
+        "struct box { i32* view; }",
+        "fn wrap(i32* p) box mut@ own {",
+        "    box mut@ own b = new(box, 1);",
+        "    b[0].view = p;",
+        "    return b;",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut@ own b = wrap(p);",
+        "    del(p);",
+        "    i32 n = *b[0].view;",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    stale(span[..], 10, 13, prover.operation_kind.op_del, 9, 5);
+    span[8] = "    defer del(p);";
+    accept(span[..]);
+    span[7] = "    box mut@ own mut b = wrap(p);";
+    span[8] = "    del(p); b = regrow(move(b), 2);";
+    stale(span[..], 10, 13, prover.operation_kind.op_del, 9, 5);
+    span[8] = "    del(p); b = regrow(move(b), 1);";
+    stale(span[..], 10, 13, prover.operation_kind.op_del, 9, 5);
+    span[1] = "fn wrap(i32 mut* own p) box mut@ own {";
+    span[3] = "    b[0].view = p; del(p);";
+    span[7] = "    box mut@ own mut b = wrap(move(p));";
+    span[8] = "    b = regrow(move(b), 2);";
+    stale(span[..], 10, 13, prover.operation_kind.op_call, 8, 26);
+
+    // The result can contain a loan of its own storage even with no argument.
+    span[0] = "struct box { i32 x; i32* view; }";
+    span[1] = "fn wrap() box mut@ own {";
+    span[3] = "    b[0].view = &b[0].x;";
+    span[6] = "fn probe() i32 {";
+    span[7] = "    box mut@ own mut b = wrap();";
+    stale(span[..], 10, 13, prover.operation_kind.op_move, 9, 9);
+    span[7] = "    box mut@ own b = wrap();";
+    span[8] = "";
+    accept(span[..]);
+}
+
+// The call itself can end the loan in its result. Check the release in
+// the callee and the call site in the caller. Both places hold the loan directly.
+fn returned_loans() void {
+    string[7] mut direct = {
+        "fn wrap(i32 mut* own p) i32* {",
+        "    defer del(p);",
+        "    return p;",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    return *wrap(move(p));",
+        "}",
+    };
+    observation mut want = observation{.errors = 2, .kind = owner.issue_kind.ik_stale,
+        .line = 3, .col = 5, .op = prover.operation_kind.op_del, .origin_line = 2,
+        .origin_col = 11, .next = owner.issue_kind.ik_stale, .next_line = 6, .next_col = 12,
+        .next_op = prover.operation_kind.op_call, .next_origin_line = 6, .next_origin_col = 13};
+    modes(direct[..], want, false);
+    direct[0] = "fn wrap(i32* p) i32* {";
+    direct[1] = "";
+    direct[5] = "    defer del(p); return *wrap(p);";
+    accept(direct[..]);
+
+    string[10] mut field = {
+        "struct box { i32* view; }",
+        "fn wrap(i32 mut* own p) box {",
+        "    box result = box{p};",
+        "    defer del(p);",
+        "    return result;",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box result = wrap(move(p));",
+        "    return *result.view;",
+        "}",
+    };
+    want = observation{.errors = 3, .kind = owner.issue_kind.ik_stale,
+        .line = 5, .col = 5, .op = prover.operation_kind.op_del, .origin_line = 4,
+        .origin_col = 11, .next = owner.issue_kind.ik_stale, .next_line = 5, .next_col = 5,
+        .next_op = prover.operation_kind.op_del, .next_origin_line = 4, .next_origin_col = 11};
+    want.extra[0] = site{owner.issue_kind.ik_stale, 9, 12, prover.operation_kind.op_call, 8, 18};
+    modes(field[..], want, false);
+    field[1] = "fn wrap(i32* p) box {";
+    field[3] = "";
+    field[7] = "    box result = wrap(p); del(p);";
+    stale(field[..], 9, 12, prover.operation_kind.op_del, 8, 27);
+    field[7] = "    box result = wrap(p); defer del(p);";
+    accept(field[..]);
+}
+
+// The field was absent at entry. The guard after the call removes the
+// owner's vacated history but cannot remove the lifetime of the field.
+fn output_fields() void {
+    string[19] mut out = {
+        "struct box { i32* view; }",
+        "fn wrap(box mut* own mut* out, i32* p) void {",
+        "    if (*out != null) { return; }",
+        "    box mut* own b = new(box);",
+        "    b->view = p;",
+        "    *out = move(b);",
+        "}",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own mut b = null;",
+        "    wrap(&b, p);",
+        "    if (b != null) {",
+        "        del(p);",
+        "        i32 n = *b->view;",
+        "        del(b);",
+        "        return n;",
+        "    }",
+        "    del(p);",
+        "    return 0;",
+        "}",
+    };
+    stale(out[..], 13, 17, prover.operation_kind.op_del, 12, 9);
+    out[2] = "    del(*out);";
+    stale(out[..], 13, 17, prover.operation_kind.op_del, 12, 9);
+    out[11] = "        defer del(p);";
+    accept(out[..]);
+    out[11] = "        del(p);";
+    out[2] = "";
+    observation want = observation{.errors = 2, .kind = owner.issue_kind.ik_store,
+        .line = 6, .col = 10, .next = owner.issue_kind.ik_stale, .next_line = 13,
+        .next_col = 17, .next_op = prover.operation_kind.op_del, .next_origin_line = 12,
+        .next_origin_col = 9};
+    modes(out[..], want, false);
+    out[1] = "fn wrap(box mut* own mut* out, i32 mut* own p) void {";
+    out[2] = "    if (*out != null) { del(p); return; }";
+    out[4] = "    b->view = p; del(p);";
+    out[9] = "    wrap(&b, move(p));";
+    out[11] = "";
+    out[16] = "";
+    stale(out[..], 13, 17, prover.operation_kind.op_call, 10, 5);
+
+    // The address of the output field and the address of its enclosing
+    // object give two different ways to introduce the same target.
+    out[0] = "struct box { i32* view; } struct item { box mut* own b; }";
+    out[1] = "fn wrap(box mut* own mut* out, i32* p) void {";
+    out[2] = "    if (*out != null) { return; }";
+    out[4] = "    b->view = p;";
+    out[8] = "    item mut holder = {};";
+    out[9] = "    wrap(&holder.b, p);";
+    out[10] = "    if (holder.b != null) {";
+    out[11] = "        del(p);";
+    out[12] = "        i32 n = *holder.b->view;";
+    out[13] = "        del(holder.b);";
+    out[16] = "    del(p);";
+    stale(out[..], 13, 17, prover.operation_kind.op_del, 12, 9);
+    out[1] = "fn wrap(item mut* out, i32* p) void {";
+    out[2] = "    if (out->b != null) { return; }";
+    out[5] = "    out->b = move(b);";
+    out[9] = "    wrap(&holder, p);";
+    stale(out[..], 13, 17, prover.operation_kind.op_del, 12, 9);
+    out[11] = "        defer del(p);";
+    accept(out[..]);
+}
+
+// The callee can save a separate alias before it returns a result.
+// A further call can use this path without an argument from the caller.
+fn saved_results() void {
+    string[19] mut saved = {
+        "struct box { i32 mut* own child; }",
+        "box mut* mut g = null;",
+        "fn make() box mut* own {",
+        "    box mut* own b = new(box);",
+        "    b->child = new(i32);",
+        "    g = b;",
+        "    return b;",
+        "}",
+        "fn drop_saved() void { del(g->child); }",
+        "fn finish(box mut* own b) void { del(b->child); del(b); }",
+        "fn probe() i32 {",
+        "    box mut* own b = make();",
+        "    i32* v = b->child;",
+        "    drop_saved();",
+        "    i32 n = *v;",
+        "    g = null;",
+        "    finish(move(b));",
+        "    return n;",
+        "}",
+    };
+    stale(saved[..], 15, 13, prover.operation_kind.op_call, 14, 5);
+    saved[13] = "";
+    accept(saved[..]);
+    saved[2] = "fn make() box* own {";
+    saved[10] = "fn probe() box* own {";
+    saved[11] = "    box* own b = make();";
+    saved[13] = "    drop_saved();";
+    saved[16] = "    return b;";
+    saved[17] = "";
+    stale(saved[..], 15, 13, prover.operation_kind.op_call, 14, 5);
+
+    // An argument borrowed for reading does not let the callee save
+    // a mutable pointer in the absence of a global or an indirect store.
+    string[9] read = {
+        "struct box { i32 mut* own child; }",
+        "fn loan(box* b) box* { return b; }",
+        "fn inspect(box* b) i32 { return *b->child; }",
+        "fn probe(box* b) i32 {",
+        "    box* a = loan(b);",
+        "    i32* v = a->child;",
+        "    i32 other = inspect(a);",
+        "    return *v + other;",
+        "}",
+    };
+    accept(read[..]);
+}
+
 // The first allocation stays in keep. The second allocation starts empty.
 // Until the analysis separates these objects, neither can clear a shared field.
 fn repeated_owners() void {
@@ -3055,8 +3353,8 @@ fn repeated_owners() void {
     observation mut want = observation{.errors = 4, .kind = owner.issue_kind.ik_inner,
         .line = 7, .col = 13, .next = owner.issue_kind.ik_inner, .next_line = 8,
         .next_col = 13};
-    want.extra[0] = site{owner.issue_kind.ik_store, 11, 18};
-    want.extra[1] = site{owner.issue_kind.ik_inner, 16, 9};
+    want.extra[0] = site{.kind = owner.issue_kind.ik_store, .line = 11, .col = 18};
+    want.extra[1] = site{.kind = owner.issue_kind.ik_inner, .line = 16, .col = 9};
     modes(source[..], want, false);
     source[6] = "            del(b->child); del(keep);";
     want.col = 28;
@@ -3192,6 +3490,11 @@ fn main() i32 {
     indirect_fields();
     indirect_calls();
     indirect_releases();
+    returned_fields();
+    returned_spans();
+    returned_loans();
+    output_fields();
+    saved_results();
     repeated_owners();
     repeated_views();
     println("indirect views ok");

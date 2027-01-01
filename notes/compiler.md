@@ -1676,6 +1676,15 @@ came here.
   owner can also invalidate a separate owner. A call can write a view before it
   releases an owner. Include that release in the new view, even in an empty slot
   (`test/fort/fir/owner_test.ft`, `call_releases`).
+  The first path to a field can be a call result or a write to an empty output.
+  After checking entry releases, follow these new references through the reserved
+  summaries. Queue each range once. A loan in the result or its fields can end
+  inside the call. A later call can use an alias that the callee kept, even for
+  a read-only result (`test/fort/fir/owner_test.ft`, `returned_fields`, `saved_results`).
+  Only the candidate checks the verified body for sources of these effects.
+  A leaf with no global access and no writes through its inputs cannot keep
+  an outside alias. A return of empty or static fields alone adds no heap loan.
+  Treat a further call as a possible source of all three effects (`fir.owner.sources_of`).
   At an unknown destination, join the stored references into compatible pointees and
   local slots whose addresses the function took. A call result or a second dereference
   can reach storage outside those slots. Keep one weak summary per target type in

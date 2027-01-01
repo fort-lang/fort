@@ -9,6 +9,7 @@
 
 import fort.fir;
 import fort.fir.owner;
+import fort.fir.release;
 import fort.fir.slots;
 import fort.fir_lower;
 import fort.fir_verify;
@@ -723,7 +724,7 @@ fn call_releases() void {
     state[middle] = slots.zero();
     state[middle].access = both;
     state[y] = unknown;
-    owner.call_effects(&w, fir.rvalue{}, false);
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
     assert(slots.is_same_event(state[before].released, at));
     assert(slots.is_same_event(state[middle].released, at));
     assert(!state[saved].released.present);
@@ -733,7 +734,7 @@ fn call_releases() void {
     state[x] = slots.zero();
     state[x].access = both;
     state[y] = unknown;
-    owner.call_effects(&w, fir.rvalue{}, false);
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
     assert(slots.is_same_event(state[before].released, at));
 
     // A duplicate can invalidate even the saved owner outside the changed range.
@@ -741,7 +742,7 @@ fn call_releases() void {
     state[x] = unknown;
     state[y] = unknown;
     state[y].flags |= slots.DUPLICATE;
-    owner.call_effects(&w, fir.rvalue{}, false);
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
     assert(slots.is_same_event(state[saved].released, at));
 }
 
@@ -877,14 +878,154 @@ fn call_graph() void {
     assert(!state[saved].released.present);
     slots.event at = slots.event{1, 2, 0, true};
     w.site = at;
-    owner.call_effects(&w, fir.rvalue{}, false);
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
     assert(slots.is_same_event(state[saved].released, at));
     assert(slots.is_same_event(state[child.first].vacated, at));
     w.site = slots.event{1, 3, 0, true};
-    owner.call_effects(&w, fir.rvalue{}, false);
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
     assert(slots.is_same_event(state[saved].released, at));
     assert(slots.is_same_event(state[child.first].vacated, at));
     assert(l->len == l->known + 4);
+}
+
+// The result has two paths to a cycle. Only one range of each reachable
+// type becomes active. A later call sees the owner inside the cycle.
+fn returned_graph() void {
+    string[8] source = {
+        "struct box { i32 mut* own child; i32* view; }",
+        "struct link { link* next; box* item; }",
+        "struct pair { link* first; link* second; }",
+        "struct spare { i32* other; }",
+        "link mut g = {};",
+        "fn make() pair { return pair{&g, &g}; }",
+        "fn probe(i32* saved, spare* unused) pair { return make(); }",
+        "fn main() i32 { return 0; }",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    fir.func mut* own make = fir.func_make();
+    defer fir.func_drop_made(move(make));
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "make"), make, &why));
+    fir_verify.verify(make, &e->rt);
+    release.table mut* own calls = release.make();
+    defer release.drop_made(move(calls));
+    release.scan(calls, make);
+    release.solve(calls);
+    owner.sources[1] origins = {owner.sources_of(make)};
+    assert(origins[0].outside && origins[0].loans && !origins[0].released);
+
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* link_type = fir.struct_field_type(fir.local_at(f, 0)->ty, 0)->elem;
+    types.node* box = fir.struct_field_type(link_type, 1)->elem;
+    slots.target links = slots.summary(l, link_type);
+    slots.target fields = slots.summary(l, box);
+    slots.target unused = slots.summary(l, fir.local_at(f, 2)->ty->elem);
+    assert(links.count == 2 && fields.count == 2 && unused.count == 1);
+    assert(l->len == l->known + 5);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    slots.event at = slots.event{1, 1, 0, true};
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .calls = calls, .origins = origins[..],
+        .state = state, .site = at};
+    fir.rvalue r = fir.rvalue{.kind = fir.rvalue_kind.rv_call, .callee = fir.callee_kind.cl_fn,
+        .callee_sym = make->sym};
+    slots.fact[2] mut results = {};
+    u64 saved = l->locals[1].first;
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    owner.call_effects(&w, r, false, results[..]);
+    slots.fact input = slots.input(slots.target{});
+    same(results[0], input);
+    same(results[1], input);
+    slots.fact mut shared = input;
+    shared.access = slots.SHARED | slots.WRITABLE;
+    same(state[links.first], shared);
+    same(state[links.first + 1], shared);
+    same(state[fields.first], shared);
+    same(state[fields.first + 1], shared);
+    same(state[unused.first], slots.fact{});
+    assert(!state[saved].released.present);
+
+    w.site = slots.event{2, 3, 0, true};
+    owner.call_effects(&w, r, false, results[..]);
+    assert(slots.is_same_event(state[saved].released, w.site));
+    assert(slots.is_same_event(state[fields.first].vacated, w.site));
+    assert(!state[fields.first].released.present);
+    assert(slots.is_same_event(state[fields.first + 1].released, w.site));
+    assert(slots.is_same_event(results[0].released, w.site));
+    assert(slots.is_same_event(results[1].released, w.site));
+    assert(!owner.is_exposed(&w, unused.first));
+
+    // A loan can end at this call without a writable owner at entry.
+    for (u64 mut i = l->known; i < l->len; i++) {
+        state[i] = slots.fact{};
+    }
+    owner.initialize(l, state);
+    w.site = at;
+    owner.call_effects(&w, r, true, results[..]);
+    assert(slots.is_same_event(results[0].released, at));
+    assert(slots.is_same_event(state[links.first].released, at));
+    assert(slots.is_same_event(state[links.first + 1].released, at));
+    assert(slots.is_same_event(state[fields.first + 1].released, at));
+    same(state[fields.first], shared);
+    w.site = slots.event{2, 3, 0, true};
+    owner.call_effects(&w, r, false, results[..]);
+    assert(slots.is_same_event(state[fields.first + 1].released, at));
+    assert(slots.is_same_event(state[fields.first].vacated, w.site));
+    assert(l->len == l->known + 5);
+}
+
+fn check_sources(string@ source, bool outside, bool loans, bool released) void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source);
+    defer fir.func_drop_made(move(f));
+    owner.sources found = owner.sources_of(f);
+    assert(found.outside == outside);
+    assert(found.loans == loans);
+    assert(found.released == released);
+}
+
+fn result_sources() void {
+    string[5] mut source = {
+        "struct box { i32 x; i32* view; } i32 G = 1;",
+        "fn probe() box mut* own {",
+        "    box mut* own b = new(box);",
+        "    return b;",
+        "}",
+    };
+    check_sources(source[..], false, false, false);
+    source[2] = "    box mut* own b = new(box); b->view = &G;";
+    check_sources(source[..], false, false, false);
+    source[2] = "    box mut* own b = new(box); b->view = &b->x;";
+    check_sources(source[..], false, true, false);
+    source[2] = "    box mut* own b = new(box); i32 mut* own p = new(i32); b->view = p; del(p);";
+    check_sources(source[..], false, true, true);
+    source[0] = "struct box { i32* view; } box* mut saved = null;";
+    source[2] = "    box mut* own b = new(box); saved = b;";
+    check_sources(source[..], true, true, false);
+    source[0] = "struct box { i32* view; } fn make() box mut* own { return new(box); }";
+    source[2] = "    box mut* own b = make();";
+    check_sources(source[..], true, true, true);
+
+    // The deletion precedes the allocation in block order. On the back
+    // edge the deletion can release the object from a previous iteration.
+    string[7] loop = {
+        "fn probe(i32 mut* own mut* out, i32 n) void {",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        del(*out);",
+        "        *out = new(i32);",
+        "    }",
+        "    return;",
+        "}",
+    };
+    check_sources(loop[..], true, true, true);
 }
 
 // Only the release of one known object permits a strong initialization
@@ -975,6 +1116,8 @@ fn main() i32 {
     reuse();
     call_access();
     call_graph();
+    returned_graph();
+    result_sources();
     call_releases();
     println("layout ok");
     return 0;
