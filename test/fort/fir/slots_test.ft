@@ -1,0 +1,1124 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| joins ok
+//| targets ok
+//| arrays ok
+//| layout ok
+/// Check the local slot lattice and the mapping from FIR projections to its entries.
+
+import fort.fir;
+import fort.fir.owner;
+import fort.fir.release;
+import fort.fir.slots;
+import fort.fir_lower;
+import fort.fir_verify;
+import fort.types;
+import lower_env;
+
+fn same(slots.fact a, slots.fact b) void {
+    assert(a.flags == b.flags);
+    assert(a.access == b.access);
+    assert(slots.is_same(a.to, b.to));
+    assert(slots.is_same_event(a.vacated, b.vacated));
+    assert(slots.is_same_event(a.released, b.released));
+}
+
+fn laws(slots.fact@ values) void {
+    for (u64 mut i = 0; i < values.len; i++) {
+        slots.fact a = values[i];
+        same(slots.join(a, a), a);
+        same(slots.join(a, slots.fact{}), a);
+        same(slots.join(slots.fact{}, a), a);
+        for (u64 mut j = 0; j < values.len; j++) {
+            slots.fact b = values[j];
+            slots.fact v = slots.join(a, b);
+            same(v, slots.join(b, a));
+            same(v, slots.join(a, v));
+            same(v, slots.join(v, b));
+            slots.fact mut copy = a;
+            bool changed = slots.merge(&copy, b);
+            same(copy, v);
+            assert(!slots.merge(&copy, b));
+            if (!changed) {
+                same(a, v);
+            }
+            for (u64 mut k = 0; k < values.len; k++) {
+                slots.fact c = values[k];
+                same(slots.join(v, c), slots.join(a, slots.join(b, c)));
+            }
+        }
+    }
+}
+
+fn joins() void {
+    slots.target a = slots.target{1, 3, 1, false, false, 0};
+    slots.target b = slots.target{2, 4, 1, false, false, 0};
+    slots.event move_at = slots.event{1, 2, 0, true};
+    slots.event del_at = slots.event{1, 3, 0, true};
+    slots.event call_at = slots.event{2, 0, 1, true};
+    slots.fact moved = slots.fact{.flags = slots.EMPTY | slots.MOVED, .vacated = move_at};
+    slots.fact deleted = slots.fact{.flags = slots.EMPTY | slots.DELETED, .vacated = del_at};
+    slots.fact ready = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = a};
+    slots.fact dead = slots.fact{.flags = ready.flags, .to = a, .released = del_at};
+    slots.fact other = slots.fact{.flags = ready.flags, .to = b};
+    slots.fact possible = slots.fact{.flags = slots.EMPTY | slots.OCCUPIED | slots.READY,
+        .to = b, .released = call_at};
+    slots.fact alternatives = slots.join(moved, deleted);
+    slots.fact vacated = slots.join(alternatives, ready);
+    slots.fact unknown = slots.input(slots.target{});
+    slots.fact maybe_dead = slots.join(possible, ready);
+    slots.fact mut addressed = ready;
+    addressed.access = slots.ADDRESSED;
+    slots.fact[16] samples = {
+        addressed,
+        slots.fact{},
+        slots.zero(),
+        moved,
+        deleted,
+        ready,
+        dead,
+        other,
+        slots.input(a),
+        slots.input(b),
+        possible,
+        alternatives,
+        vacated,
+        unknown,
+        maybe_dead,
+        slots.join(ready, dead),
+    };
+    laws(samples[..]);
+
+    // Each history survives a join even when neither input holds an allocation.
+    assert(alternatives.flags == (slots.EMPTY | slots.MOVED | slots.DELETED));
+    assert(alternatives.to.object == 0);
+    assert(slots.is_same_event(alternatives.vacated, move_at));
+    assert(!alternatives.released.present);
+    assert(vacated.flags == (slots.EMPTY | slots.OCCUPIED | slots.READY
+                            | slots.MOVED | slots.DELETED));
+    assert(slots.is_same(vacated.to, a));
+    assert(slots.is_same_event(vacated.vacated, move_at));
+    assert(!vacated.released.present);
+
+    // A third possibility can remove address precision without losing a release.
+    assert(maybe_dead.to.object == 0);
+    assert(slots.is_same_event(maybe_dead.released, call_at));
+    assert(!maybe_dead.vacated.present);
+    slots.fact all = slots.join(vacated, maybe_dead);
+    assert(all.flags == vacated.flags);
+    assert(slots.is_same_event(all.released, call_at));
+    assert(slots.is_same_event(all.vacated, move_at));
+    assert(all.to.object == 0);
+}
+
+fn targets() void {
+    slots.target address = slots.target{4, 3, 1, false, false, 0};
+    slots.target sibling = slots.target{4, 4, 1, false, false, 0};
+    slots.target whole = slots.target{4, 3, 2, false, false, 0};
+    slots.target weak = slots.target{4, 3, 1, true, false, 0};
+    slots.target other = slots.target{5, 3, 1, false, false, 0};
+    slots.target unknown = slots.target{};
+    slots.target[6] all = {address, sibling, whole, weak, other, unknown};
+    for (u64 mut i = 0; i < all.len; i++) {
+        slots.fact mut a = slots.input(all[i]);
+        slots.fact zero = slots.zero();
+        assert(!slots.merge(&a, zero));
+        assert(slots.is_same(a.to, all[i]));
+        for (u64 mut j = 0; j < all.len; j++) {
+            slots.fact b = slots.input(all[j]);
+            assert(slots.is_same(a.to, b.to) == (i == j));
+            slots.fact both = slots.join(a, b);
+            if (i == j) {
+                assert(slots.is_same(both.to, all[i]));
+            } else {
+                assert(slots.is_same(both.to, unknown));
+            }
+        }
+    }
+    // A choice of two frame addresses still names live local storage.
+    slots.fact x = slots.input(slots.target{1, 2, 1, false, true, 0});
+    slots.fact y = slots.input(slots.target{2, 5, 1, false, true, 0});
+    slots.fact either = slots.join(x, y);
+    assert(either.to.nonheap && either.to.object == 0);
+    assert(!slots.join(x, slots.input(other)).to.nonheap);
+    assert(!slots.join(slots.input(unknown), either).to.nonheap);
+    slots.fact[6] choices = {x, y, either, slots.zero(), slots.input(unknown), slots.input(other)};
+    laws(choices[..]);
+    // The operand number distinguishes two moves in the same statement.
+    slots.event one = slots.event{2, 0, 0, true};
+    slots.event two = slots.event{2, 0, 1, true};
+    assert(!slots.is_same_event(one, two));
+    assert(slots.is_same_event(slots.first(one, two), one));
+    assert(slots.is_same_event(slots.first(two, one), one));
+    assert(!slots.is_same_event(one, slots.event{}));
+    assert(slots.is_same_event(slots.first(slots.event{}, two), two));
+    assert(slots.is_same_event(slots.first(one, slots.event{}), one));
+    assert(!slots.first(slots.event{}, slots.event{}).present);
+}
+
+// The sparse index table must distinguish the first and last element without allocating
+// one entry per element. Repeated observations of one constant share the same rank.
+fn sparse() void {
+    slots.layout mut* own l = new(slots.layout);
+    defer slots.drop_made(move(l));
+    l->keys = new(u64, 5);
+    slots.add_key(l, 4294967296);
+    slots.add_key(l, 9);
+    slots.add_key(l, 7);
+    slots.add_key(l, 0);
+    slots.add_key(l, 9);
+    slots.add_key(l, 5);
+    slots.add_key(l, 7);
+    slots.add_key(l, 0);
+    slots.add_key(l, 4294967296);
+    assert(l->key_count == 5);
+    assert(l->keys[0] == 0);
+    assert(l->keys[1] == 5);
+    assert(l->keys[2] == 7);
+    assert(l->keys[3] == 9);
+    assert(l->keys[4] == 4294967296);
+    assert(slots.rank(l, 0) == 0);
+    assert(slots.rank(l, 1) == 1);
+    assert(slots.rank(l, 5) == 1);
+    assert(slots.rank(l, 6) == 2);
+    assert(slots.rank(l, 7) == 2);
+    assert(slots.rank(l, 9) == 3);
+    assert(slots.rank(l, 4294967296) == 4);
+    assert(slots.rank(l, 4294967297) == 5);
+    assert(slots.rank(l, 18446744073709551615) == 5);
+}
+
+// Three rows each have a header, two pairs and a trailer. Keep the gap between rows.
+fn owner_dimensions() void {
+    slots.layout mut* own l = new(slots.layout);
+    defer slots.drop_made(move(l));
+    slots.target rows = slots.target{1, 7, 18, false, true, 0};
+    slots.target mut d = rows;
+    slots.select_elements(l, &d, 6);
+    assert(d.weak && d.count == 6);
+    assert(slots.extent(l, d) == 18);
+    assert(slots.ranges(l, d) == 3);
+    d.first += 1;
+    d.count = 4;
+    slots.target pairs = d;
+    slots.select_elements(l, &d, 2);
+    assert(slots.ranges(l, d) == 6);
+    assert(slots.extent(l, d) == 12);
+    u64[12] positions = {8, 9, 10, 11, 14, 15, 16, 17, 20, 21, 22, 23};
+    for (u64 mut i = 0; i < positions.len; i++) {
+        assert(slots.position(l, d, i) == positions[i]);
+    }
+    d.first += 1;
+    d.count = 1;
+    assert(slots.extent(l, d) == 6);
+    for (u64 mut i = 0; i < 6; i++) {
+        assert(slots.position(l, d, i) == positions[i * 2 + 1]);
+    }
+    // The same first field reached with a constant inner index has fewer alternatives.
+    slots.target mut first = pairs;
+    first.first += 1;
+    first.count = 1;
+    assert(!slots.is_same(first, d));
+    assert(slots.join(slots.input(first), slots.input(d)).to.object == 0);
+    assert(slots.extent(l, first) == 3);
+    assert(slots.position(l, first, 2) == 21);
+    // Adding other dimensions must leave a saved selection usable.
+    u64 capacity = l->axes.len;
+    for (u64 mut i = 2; i < capacity + 2; i++) {
+        slots.target mut a = slots.target{1, 0, i, false, true, 0};
+        slots.select_elements(l, &a, 1);
+        assert(slots.extent(l, a) == i);
+        assert(slots.position(l, a, i - 1) == i - 1);
+    }
+    assert(l->axes.len > capacity);
+    u64 count = l->axis_count;
+    slots.target mut again = pairs;
+    slots.select_elements(l, &again, 2);
+    again.first += 1;
+    again.count = 1;
+    assert(l->axis_count == count);
+    assert(slots.is_same(again, d));
+    assert(slots.position(l, d, 5) == 23);
+    // An array with no named index has only one summary element.
+    slots.target mut single = slots.target{1, 3, 2, false, true, 0};
+    slots.select_elements(l, &single, 2);
+    assert(single.weak && single.count == 2 && single.axis == 0);
+    assert(slots.extent(l, single) == 2);
+    assert(slots.position(l, single, 1) == 4);
+    slots.target mut scalar = slots.target{1, 5, 0, false, true, 0};
+    slots.select_elements(l, &scalar, 0);
+    assert(slots.extent(l, scalar) == 0);
+    slots.target mut incomplete = slots.target{1, 1, 3, false, true, 0};
+    slots.select_elements(l, &incomplete, 2);
+    assert(slots.is_same(incomplete, slots.target{}));
+    assert(l->axis_count == count);
+}
+
+fn lower(lower_env.env mut* e, string@ source) fir.func mut* own {
+    lower_env.check_lines(e, source, true);
+    fir.func mut* own f = fir.func_make();
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "probe"), f, &why));
+    fir_verify.verify(f, &e->rt);
+    return f;
+}
+
+fn large_array() void {
+    string[5] source = {
+        "fn probe(i32 mut* own[1000000] values) void {",
+        "    del(values[999999]);",
+        "    del(values[2]);",
+        "    del(values[2]);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    assert(l->key_count == 2);
+    assert(l->keys[0] == 2 && l->keys[1] == 999999);
+    assert(l->fixed == 3);
+    assert(l->locals[1].count == 3);
+    assert(slots.elements(l, fir.local_at(f, 1)->ty) == 3);
+    assert(slots.width(l, fir.local_at(f, 1)->ty) == 3);
+    assert(l->items[0].ty->is_own);
+    assert(l->items[1].ty->is_own);
+    assert(l->items[2].ty->is_own);
+    assert(l->items[0].local == 1);
+    assert(l->items[1].local == 1);
+    assert(l->items[2].local == 1);
+    // The omitted elements still carry the exit obligation.
+    owner.result mut* own r = new(owner.result);
+    defer {
+        del(r->issues);
+        del(r);
+    }
+    owner.check_locals(f, r);
+    assert(r->len == 1);
+    assert(r->issues[0].kind == owner.issue_kind.ik_exit);
+    assert(r->issues[0].local == 1 && r->issues[0].at.line == 5);
+}
+
+// The prefix has no slot for index 999999. Its summary must skip that slot.
+// The size of the layout depends on the number of names in this function.
+fn owner_cast_prefix() void {
+    string[5] source = {
+        "fn probe(i32*[1000000] values) i32* {",
+        "    i32*[3]* ptr = cast(&values, i32*[3]*);",
+        "    i32* other = values[999999];",
+        "    return (*ptr)[0];",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* from = fir.local_at(f, 1)->ty;
+    types.node* to = fir.local_at(f, 2)->ty->elem;
+    assert(l->key_count == 2 && l->keys[0] == 0 && l->keys[1] == 999999);
+    slots.target src = l->locals[1];
+    assert(src.count == 3);
+    assert(slots.width(l, to) == 2);
+    slots.target d = slots.view(l, src, from, to);
+    assert(d.object == src.object && d.nonheap && !d.weak);
+    assert(d.count == 2 && slots.extent(l, d) == 2);
+    assert(l->mapped_len == 2);
+    assert(slots.position(l, d, 0) == src.first);
+    assert(slots.position(l, d, 1) == src.first + 2);
+    assert(slots.is_same(d, slots.view(l, src, from, to)));
+    assert(l->mapped_len == 2);
+    slots.target mut select = d;
+    slots.select_elements(l, &select, 1);
+    assert(select.weak && select.count == 1);
+    assert(slots.extent(l, select) == 2);
+    assert(slots.position(l, select, 0) == src.first);
+    assert(slots.position(l, select, 1) == src.first + 2);
+    slots.target short = slots.target{.object = src.object, .count = 1};
+    assert(slots.view(l, short, from, to).object == 0);
+}
+
+// A saved cast can select several rows. Keep their physical fields separate
+// when another projection selects one of the two visible fields.
+fn owner_cast_rows() void {
+    string[7] source = {
+        "struct row { i32* left; i32* middle; i32* right; }",
+        "struct edge { i32* first; u64 skip; i32* last; }",
+        "fn probe(row[12] rows, u64 i) i32* {",
+        "    edge* ptr = cast(&rows[i], edge*);",
+        "    i32* a = rows[1].middle; i32* b = rows[5].middle;",
+        "    return ptr->last;",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* from = fir.local_at(f, 1)->ty->elem;
+    types.node* to = fir.local_at(f, 3)->ty->elem;
+    assert(l->key_count == 2 && l->keys[0] == 1 && l->keys[1] == 5);
+    slots.target mut rows = l->locals[1];
+    assert(rows.count == 9);
+    slots.select_elements(l, &rows, 3);
+    slots.target d = slots.view(l, rows, from, to);
+    assert(d.object == rows.object && d.nonheap && d.weak);
+    assert(d.count == 2 && slots.extent(l, d) == 6);
+    assert(l->mapped_len == 6);
+    slots.target mut last = d;
+    last.first += 1;
+    last.count = 1;
+    assert(slots.extent(l, last) == 3);
+    for (u64 mut i = 0; i < 3; i++) {
+        u64 start = rows.first + 3 * i;
+        assert(slots.position(l, d, 2 * i) == start);
+        assert(slots.position(l, d, 2 * i + 1) == start + 2);
+        assert(slots.position(l, last, i) == start + 2);
+    }
+    u64 cap = l->mapped.len;
+    for (u64 mut i = 0; i < cap; i++) {
+        u64[2] pair = {i % 9, i % 9};
+        slots.intern(l, pair[..]);
+    }
+    assert(l->mapped.len > cap);
+    assert(slots.is_same(d, slots.view(l, rows, from, to)));
+    assert(slots.position(l, last, 2) == rows.first + 8);
+}
+
+fn literal() void {
+    string[4] source = {
+        "fn probe(i32 mut* own p) void {",
+        "    i32 mut* own[4] a = {null, move(p), null, null};",
+        "    del(a[1]);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    assert(l->key_count == 4);
+    assert(l->locals[2].count == 4);
+    assert(slots.elements(l, fir.local_at(f, 2)->ty) == 4);
+    for (u64 mut i = 0; i < 4; i++) {
+        assert(l->keys[i] == i);
+        assert(slots.rank(l, i) == i);
+    }
+    owner.result mut* own r = new(owner.result);
+    defer {
+        del(r->issues);
+        del(r);
+    }
+    owner.check_locals(f, r);
+    assert(r->len == 0);
+}
+
+fn positions() void {
+    string[9] source = {
+        "struct pair { i32 mut* own data; i32* v; }",
+        "struct row { u32 tag; pair left; i32 n; pair right; }",
+        "fn probe(row a, row mut* b, i32 mut* own c) void {",
+        "    del(a.left.data);",
+        "    del(a.right.data);",
+        "    del(b->left.data);",
+        "    del(b->right.data);",
+        "    del(c);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* t = fir.local_at(f, 1)->ty;
+    assert(slots.before(l, t, 0) == 0);
+    assert(slots.before(l, t, 1) == 0);
+    assert(slots.before(l, t, 2) == 2);
+    assert(slots.before(l, t, 3) == 2);
+    assert(slots.before(l, t, 4) == 4);
+    assert(slots.width(l, t) == 4);
+    assert(l->locals[1].first == 0 && l->locals[1].count == 4);
+    assert(l->locals[2].first == 4 && l->locals[2].count == 1);
+    assert(l->locals[3].first == 5 && l->locals[3].count == 1);
+    assert(l->fixed == 6);
+    assert(l->items[4].pointee.first == 6 && l->items[4].pointee.count == 4);
+    assert(l->len == 10);
+    for (u64 mut i = 0; i < 4; i++) {
+        assert(l->items[i].local == 1);
+        assert(l->items[i + 6].local == 0);
+        assert(l->items[i + 6].ty == l->items[i].ty);
+        assert(l->items[i].ty->is_own == (i % 2 == 0));
+    }
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    for (u64 mut i = 0; i < state.len; i++) {
+        assert(state[i].flags == (slots.EMPTY | slots.OCCUPIED | slots.READY));
+        assert(!state[i].vacated.present && !state[i].released.present);
+        assert(state[i].to.object > l->locals.len);
+        for (u64 mut j = 0; j < i; j++) {
+            assert(state[i].to.object != state[j].to.object);
+        }
+    }
+}
+
+fn span_layout() void {
+    string[5] source = {
+        "struct item { i32 x; i32* loan; i32 mut* own child; }",
+        "fn probe(item mut@ items, i32* p) void {",
+        "    items[7].loan = p;",
+        "    del(items[0].child);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    slots.target span = state[l->locals[1].first].to;
+    assert(span.weak && span.count == 2 && span.axis == 0);
+    assert(span.object != 0 && span.first >= l->fixed);
+    assert(!l->items[span.first].ty->is_own);
+    assert(l->items[span.first + 1].ty->is_own);
+    assert(state[span.first].to.object != span.object);
+    assert(state[span.first + 1].to.object != span.object);
+    assert(state[span.first + 1].to.object != state[span.first].to.object);
+    assert(!state[l->locals[2].first].to.weak);
+}
+
+// The lowering gives the count and the storage the same source location.
+// Inspect the operand number on the saved view before the report selects a token.
+fn regrow_operand() void {
+    string[4] source = {
+        "fn probe(i32 mut@ own mut s, i32* view, u64 count) void {",
+        "    s = regrow(move(s), count);",
+        "    del(s);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    u64 view = l->locals[2].first;
+    state[view] = state[l->locals[1].first];
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind != fir.stmt_kind.st_assign || s->value.kind != fir.rvalue_kind.rv_regrow) {
+                continue;
+            }
+            assert(s->value.ops_len == 2);
+            fir.operand old = fir.rvalue_operand(f, s->value, 0);
+            assert(old.kind == fir.operand_kind.ok_move);
+            state[l->locals[cast(old.place.local, u64)].first] = state[view];
+            w.site = slots.event{.block = b, .index = i, .present = true};
+            owner.assign(&w, s);
+            assert(slots.is_same_event(state[view].released, slots.event{b, i, 0, true}));
+            return;
+        }
+    }
+    panic("missing regrow");
+}
+
+// A possible duplicate remains a possible duplicate after regrow. No storage
+// history or permissions move into the new span with the reference value.
+fn regrow_facts() void {
+    string[6] source = {
+        "struct box { i32 mut* own child; i32* view; }",
+        "fn drop(box b) void { del(b.child); }",
+        "fn probe(box mut@ own mut s, box mut@ own t) void {",
+        "    s = regrow(move(s), 2);",
+        "    del(s, drop); del(t, drop);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.fact old = state[l->locals[1].first];
+    slots.target dest = state[l->locals[2].first].to;
+    assert(old.to.count == 2 && dest.count == 2 && old.to.first != dest.first);
+    slots.fact mut child = owner.raw_word();
+    child.access = slots.RAW;
+    child.flags |= slots.MOVED;
+    child.vacated = slots.event{1, 2, 0, true};
+    child.released = slots.event{3, 4, 0, true};
+    state[old.to.first] = child;
+    slots.fact live = slots.fact{.flags = slots.OCCUPIED, .to = l->locals[1]};
+    state[old.to.first + 1] = live;
+    state[dest.first] = slots.zero();
+    state[dest.first + 1] = slots.zero();
+    types.node* elem = fir.local_at(f, 1)->ty->elem;
+    owner.transfer_elements(&w, old, elem, dest);
+    slots.fact mut expect = owner.raw_word();
+    expect.released = child.released;
+    same(state[dest.first], expect);
+    same(state[dest.first + 1], slots.input(l->locals[1]));
+    owner.transfer_elements(&w, slots.input(slots.target{}), elem, dest);
+    same(state[dest.first], expect);
+    same(state[dest.first + 1], slots.input(slots.target{}));
+    owner.transfer_elements(&w, slots.zero(), elem, dest);
+    same(state[dest.first], slots.zero());
+    same(state[dest.first + 1], slots.zero());
+}
+
+// A copied pointer does not create a second object in its reserved range.
+// Verify the active slots before and after a fresh allocation.
+fn active_storage() void {
+    string[7] source = {
+        "struct cell { i32* view; i32 mut* own[3] items; }",
+        "fn probe(cell mut* a) void {",
+        "    cell mut* b = a;",
+        "    cell mut* own c = new(cell);",
+        "    c->view = b->view;",
+        "    del(c);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.target input = l->items[l->locals[1].first].pointee;
+    slots.target copy = l->items[l->locals[2].first].pointee;
+    slots.target fresh = l->items[l->locals[3].first].pointee;
+    assert(input.count == 2 && copy.count == 2 && fresh.count == 2);
+    types.node* cell = fir.local_at(f, 1)->ty->elem;
+    for (u64 mut i = 0; i < input.count; i++) {
+        assert(owner.has_alias(&w, cell, input.first + i, true));
+        assert(!owner.has_alias(&w, cell, copy.first + i, true));
+        assert(!owner.has_alias(&w, cell, fresh.first + i, true));
+    }
+    types.node* view = l->items[input.first].ty;
+    types.node* child = l->items[input.first + 1].ty;
+    assert(owner.has_member(cell, view, true));
+    assert(owner.has_member(cell, child, true));
+    assert(!owner.has_member(view, child, true));
+    assert(owner.has_member(view, child, false));
+    assert(!owner.has_member(cell, fir.local_at(f, 1)->ty, true));
+    owner.replace(&w, fresh, slots.zero());
+    for (u64 mut i = 0; i < fresh.count; i++) {
+        assert(owner.has_alias(&w, cell, fresh.first + i, true));
+        assert(!owner.is_exposed(&w, copy.first + i));
+    }
+}
+
+// A search can share a result only for unknown targets of the same type.
+// A later call must see new addresses, even when it has the same arguments.
+fn call_access() void {
+    string[5] source = {
+        "fn probe(i32 mut* own mut* a, i32 mut* own mut* b, i32 mut* own* c,",
+        "         i32 mut* own x, i32 mut* own y) void {",
+        "    del(x);",
+        "    del(y);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    u64 a = l->locals[1].first;
+    u64 b = l->locals[2].first;
+    u64 c = l->locals[3].first;
+    u64 x = l->locals[4].first;
+    u64 y = l->locals[5].first;
+    u8 both = slots.SHARED | slots.WRITABLE;
+    assert(l->items[a].ty == l->items[b].ty);
+    assert(l->items[a].ty != l->items[c].ty);
+    state[a] = slots.input(l->locals[4]);
+    state[b] = slots.input(l->locals[5]);
+    state[a].access = slots.SHARED;
+    state[b].access = slots.SHARED;
+    owner.follow(&w);
+    assert(state[x].access == both && state[y].access == both);
+
+    // An empty pointer cannot hide a later nonzero pointer of the same type.
+    state[a] = slots.zero();
+    state[a].access = slots.SHARED;
+    state[b] = slots.input(slots.target{});
+    state[b].access = slots.SHARED;
+    state[x].access = slots.ADDRESSED;
+    state[y].access = 0;
+    owner.follow(&w);
+    assert(state[x].access == (slots.ADDRESSED | both));
+    assert(state[y].access == 0);
+
+    // First give read access only. Then add a writable path to the same slot.
+    state[b] = slots.zero();
+    state[c] = slots.input(slots.target{});
+    state[c].access = slots.SHARED;
+    state[y].access = slots.ADDRESSED;
+    owner.follow(&w);
+    assert(state[y].access == (slots.ADDRESSED | slots.SHARED));
+    state[a] = state[c];
+    state[b] = state[c];
+    owner.follow(&w);
+    assert(state[y].access == (slots.ADDRESSED | both));
+    assert(state[x].access == (slots.ADDRESSED | both));
+}
+
+// A slot can receive a new value between two possible releases at a call.
+fn call_releases() void {
+    string[6] source = {
+        "fn probe(i32* before, i32 mut* own x, i32* middle,",
+        "         i32 mut* own y, i32 mut* own saved) void {",
+        "    del(x);",
+        "    del(y);",
+        "    del(saved);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    slots.event at = slots.event{2, 4, 0, true};
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state, .site = at};
+    u64 before = l->locals[1].first;
+    u64 x = l->locals[2].first;
+    u64 middle = l->locals[3].first;
+    u64 y = l->locals[4].first;
+    u64 saved = l->locals[5].first;
+    assert(before < x && x < middle && middle < y && y < saved);
+    u8 both = slots.SHARED | slots.WRITABLE;
+    slots.fact mut unknown = slots.input(slots.target{});
+    unknown.access = both;
+    owner.initialize(l, state);
+    state[x] = unknown;
+    state[middle] = slots.zero();
+    state[middle].access = both;
+    state[y] = unknown;
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
+    assert(slots.is_same_event(state[before].released, at));
+    assert(slots.is_same_event(state[middle].released, at));
+    assert(!state[saved].released.present);
+
+    // An empty first operand cannot invalidate the earlier view.
+    owner.initialize(l, state);
+    state[x] = slots.zero();
+    state[x].access = both;
+    state[y] = unknown;
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
+    assert(slots.is_same_event(state[before].released, at));
+
+    // A duplicate can invalidate even the saved owner outside the changed range.
+    owner.initialize(l, state);
+    state[x] = unknown;
+    state[y] = unknown;
+    state[y].flags |= slots.DUPLICATE;
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
+    assert(slots.is_same_event(state[saved].released, at));
+}
+
+// Repeated stores reserve one summary for the last dereference. Project
+// through a sparse array without expanding its million element values.
+fn indirect_layout() void {
+    string[7] source = {
+        "struct pair { i32* a; i32* b; }",
+        "struct box { pair[1000000] rows; }",
+        "fn probe(box mut** pp, i32* p, u64 i) void {",
+        "    (*pp)->rows[1].a = p;",
+        "    (*pp)->rows[999999].b = p;",
+        "    (*pp)->rows[i].b = p;",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* root = fir.local_at(f, 1)->ty->elem->elem;
+    slots.target d = slots.summary(l, root);
+    assert(l->known >= l->fixed && l->len == l->known + 6);
+    assert(d.object == 0 && d.first == l->known && d.weak);
+    assert(d.count == 6 && d.axis == 0);
+    assert(slots.is_same(d, slots.summary(l, root)));
+    assert(slots.summary(l, fir.local_at(f, 1)->ty->elem).count == 0);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u64 mut k = 0; k < d.count; k++) {
+        assert(l->items[d.first + k].root == root);
+        assert(l->items[d.first + k].offset == k);
+        assert(!owner.is_exposed(&w, d.first + k));
+    }
+    slots.fact[1] mut value = {state[l->locals[2].first]};
+    u32 mut stores = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* s = fir.block_statement(f, b, i);
+            if (s->kind != fir.stmt_kind.st_assign || !fir.place_indirect(f, s->place)) {
+                continue;
+            }
+            stores++;
+            owner.store(&w, s->place, value[..]);
+            slots.target dst = owner.resolve(&w, s->place);
+            assert(dst.object == 0 && dst.count == 1 && dst.weak);
+            assert(slots.is_same(dst, owner.resolve(&w, s->place)));
+            if (dst.axis != 0) {
+                assert(slots.extent(l, dst) == 3);
+                for (u64 mut k = 0; k < 3; k++) {
+                    assert(slots.position(l, dst, k) == d.first + 2 * k + 1);
+                }
+            }
+        }
+    }
+    assert(stores == 3 && l->axis_count == 1);
+    assert(l->len == l->known + 6);
+    slots.event at = slots.event{1, 2, 0, true};
+    w.site = at;
+    owner.invalidate(&w, value[0]);
+    for (u64 mut k = 0; k < d.count; k++) {
+        bool written = k == 0 || k % 2 == 1;
+        assert(owner.is_exposed(&w, d.first + k) == written);
+        slots.fact v = owner.indirect_value(&w, d, l->items[d.first + k].ty, k, 0);
+        assert(v.to.object == 0);
+        assert(v.released.present == written);
+        if (written) {
+            assert(slots.is_same_event(v.released, at));
+        }
+    }
+}
+
+// The caller does not project the link fields. A call can still follow the
+// cycle and release a child. The two calls share one range of each type.
+fn call_graph() void {
+    string[7] source = {
+        "struct box { i32 mut* own child; }",
+        "struct link { link mut* next; box mut* item; }",
+        "fn clear(link mut** p) void { del((*p)->next->item->child); }",
+        "fn probe(link mut** pp, i32* saved) void {",
+        "    clear(pp);",
+        "    clear(pp);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* ptr = fir.local_at(f, 1)->ty->elem;
+    types.node* link_type = ptr->elem;
+    types.node* box = fir.struct_field_type(link_type, 1)->elem;
+    slots.target outer = slots.summary(l, ptr);
+    slots.target links = slots.summary(l, link_type);
+    slots.target child = slots.summary(l, box);
+    assert(l->len == l->known + 4);
+    assert(outer.count == 1 && links.count == 2 && child.count == 1);
+    assert(outer.weak && links.weak && child.weak);
+    assert(outer.object == 0 && links.object == 0 && child.object == 0);
+    assert(l->items[links.first].ty == ptr);
+    assert(l->items[links.first + 1].ty->elem == box);
+    assert(l->items[child.first].ty->is_own);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    slots.fact input = state[l->locals[1].first];
+    assert(input.to.count == 1);
+    slots.fact first = state[input.to.first];
+    state[input.to.first] = slots.zero();
+    state[input.to.first].access = slots.SHARED;
+    owner.follow(&w);
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    state[input.to.first] = first;
+    owner.follow(&w);
+    assert(!owner.is_exposed(&w, outer.first));
+    u8 both = slots.SHARED | slots.WRITABLE;
+    slots.fact mut expected = slots.input(slots.target{});
+    expected.access = both;
+    same(state[links.first], expected);
+    same(state[links.first + 1], expected);
+    same(state[child.first], expected);
+    u64 saved = l->locals[2].first;
+    assert(!state[saved].released.present);
+    slots.event at = slots.event{1, 2, 0, true};
+    w.site = at;
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
+    assert(slots.is_same_event(state[saved].released, at));
+    assert(slots.is_same_event(state[child.first].vacated, at));
+    w.site = slots.event{1, 3, 0, true};
+    owner.call_effects(&w, fir.rvalue{}, false, state[..0]);
+    assert(slots.is_same_event(state[saved].released, at));
+    assert(slots.is_same_event(state[child.first].vacated, at));
+    assert(l->len == l->known + 4);
+}
+
+// The result has two paths to a cycle. Only one range of each reachable
+// type becomes active. A later call sees the owner inside the cycle.
+fn returned_graph() void {
+    string[8] source = {
+        "struct box { i32 mut* own child; i32* view; }",
+        "struct link { link* next; box* item; }",
+        "struct pair { link* first; link* second; }",
+        "struct spare { i32* other; }",
+        "link mut g = {};",
+        "fn make() pair { return pair{&g, &g}; }",
+        "fn probe(i32* saved, spare* unused) pair { return make(); }",
+        "fn main() i32 { return 0; }",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    fir.func mut* own make = fir.func_make();
+    defer fir.func_drop_made(move(make));
+    fir_lower.report mut why = fir_lower.report{};
+    assert(fir_lower.lower_function(&e->c.ck, lower_env.decl(e, "make"), make, &why));
+    fir_verify.verify(make, &e->rt);
+    release.table mut* own calls = release.make();
+    defer release.drop_made(move(calls));
+    release.scan(calls, make);
+    release.solve(calls);
+    owner.sources[1] origins = {owner.sources_of(make)};
+    assert(origins[0].outside && origins[0].loans && !origins[0].released);
+
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* link_type = fir.struct_field_type(fir.local_at(f, 0)->ty, 0)->elem;
+    types.node* box = fir.struct_field_type(link_type, 1)->elem;
+    slots.target links = slots.summary(l, link_type);
+    slots.target fields = slots.summary(l, box);
+    slots.target unused = slots.summary(l, fir.local_at(f, 2)->ty->elem);
+    assert(links.count == 2 && fields.count == 2 && unused.count == 1);
+    assert(l->len == l->known + 5);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    slots.event at = slots.event{1, 1, 0, true};
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .calls = calls, .origins = origins[..],
+        .state = state, .site = at};
+    fir.rvalue r = fir.rvalue{.kind = fir.rvalue_kind.rv_call, .callee = fir.callee_kind.cl_fn,
+        .callee_sym = make->sym};
+    slots.fact[2] mut results = {};
+    u64 saved = l->locals[1].first;
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    owner.call_effects(&w, r, false, results[..]);
+    slots.fact input = slots.input(slots.target{});
+    same(results[0], input);
+    same(results[1], input);
+    slots.fact mut shared = input;
+    shared.access = slots.SHARED | slots.WRITABLE;
+    same(state[links.first], shared);
+    same(state[links.first + 1], shared);
+    same(state[fields.first], shared);
+    same(state[fields.first + 1], shared);
+    same(state[unused.first], slots.fact{});
+    assert(!state[saved].released.present);
+
+    w.site = slots.event{2, 3, 0, true};
+    owner.call_effects(&w, r, false, results[..]);
+    assert(slots.is_same_event(state[saved].released, w.site));
+    assert(slots.is_same_event(state[fields.first].vacated, w.site));
+    assert(!state[fields.first].released.present);
+    assert(slots.is_same_event(state[fields.first + 1].released, w.site));
+    assert(slots.is_same_event(results[0].released, w.site));
+    assert(slots.is_same_event(results[1].released, w.site));
+    assert(!owner.is_exposed(&w, unused.first));
+
+    // A loan can end at this call without a writable owner at entry.
+    for (u64 mut i = l->known; i < l->len; i++) {
+        state[i] = slots.fact{};
+    }
+    owner.initialize(l, state);
+    w.site = at;
+    owner.call_effects(&w, r, true, results[..]);
+    assert(slots.is_same_event(results[0].released, at));
+    assert(slots.is_same_event(state[links.first].released, at));
+    assert(slots.is_same_event(state[links.first + 1].released, at));
+    assert(slots.is_same_event(state[fields.first + 1].released, at));
+    same(state[fields.first], shared);
+    w.site = slots.event{2, 3, 0, true};
+    owner.call_effects(&w, r, false, results[..]);
+    assert(slots.is_same_event(state[fields.first + 1].released, at));
+    assert(slots.is_same_event(state[fields.first].vacated, w.site));
+    assert(l->len == l->known + 5);
+}
+
+fn check_sources(string@ source, bool outside, bool loans, bool released) void {
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source);
+    defer fir.func_drop_made(move(f));
+    owner.sources found = owner.sources_of(f);
+    assert(found.outside == outside);
+    assert(found.loans == loans);
+    assert(found.released == released);
+}
+
+fn result_sources() void {
+    string[5] mut source = {
+        "struct box { i32 x; i32* view; } i32 G = 1;",
+        "fn probe() box mut* own {",
+        "    box mut* own b = new(box);",
+        "    return b;",
+        "}",
+    };
+    check_sources(source[..], false, false, false);
+    source[2] = "    box mut* own b = new(box); b->view = &G;";
+    check_sources(source[..], false, false, false);
+    source[2] = "    box mut* own b = new(box); b->view = &b->x;";
+    check_sources(source[..], false, true, false);
+    source[2] = "    box mut* own b = new(box); i32 mut* own p = new(i32); b->view = p; del(p);";
+    check_sources(source[..], false, true, true);
+    source[0] = "struct box { i32* view; } box* mut saved = null;";
+    source[2] = "    box mut* own b = new(box); saved = b;";
+    check_sources(source[..], true, true, false);
+    source[0] = "struct box { i32* view; } fn make() box mut* own { return new(box); }";
+    source[2] = "    box mut* own b = make();";
+    check_sources(source[..], true, true, true);
+
+    // The deletion precedes the allocation in block order. On the back
+    // edge the deletion can release the object from a previous iteration.
+    string[7] loop = {
+        "fn probe(i32 mut* own mut* out, i32 n) void {",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        del(*out);",
+        "        *out = new(i32);",
+        "    }",
+        "    return;",
+        "}",
+    };
+    check_sources(loop[..], true, true, true);
+}
+
+// Only the release of one known object permits a strong initialization
+// on the next visit. Copies of a field address can predate the second visit.
+fn reuse() void {
+    string[2] source = {
+        "struct box { i32* view; i32 mut* own child; }",
+        "fn probe(box mut* b) void { }",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.target d = l->items[l->locals[1].first].pointee;
+    assert(d.count == 2 && !d.weak);
+    u64 view = d.first;
+    u64 child = view + 1;
+    slots.target mut saved = d;
+    saved.first = child;
+    saved.count = 1;
+    owner.allocate(&w, slots.target{.first = l->len});
+    assert(state[view].access == 0);
+    owner.allocate(&w, d);
+    owner.replace(&w, d, slots.zero());
+    assert(state[view].access == slots.LIVE && state[child].access == 0);
+    slots.fact held = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = d};
+    slots.fact mut other = held;
+    other.flags |= slots.DUPLICATE;
+    owner.retire(&w, other);
+    owner.retire(&w, slots.input(d));
+    other = held;
+    other.to.weak = true;
+    owner.retire(&w, other);
+    other = held;
+    other.released = slots.event{2, 1, 0, true};
+    owner.retire(&w, other);
+    assert(state[view].access == slots.LIVE);
+    owner.retire(&w, held);
+    assert(state[view].access == 0);
+
+    owner.allocate(&w, d);
+    owner.update(&w, view, other, false);
+    owner.update(&w, child, held, false);
+    assert(state[view].access == slots.LIVE);
+    assert(state[view].released.present);
+    assert(state[child].flags == held.flags);
+
+    owner.allocate(&w, d);
+    owner.replace(&w, d, slots.zero());
+    assert(state[view].access == (slots.LIVE | slots.MULTIPLE));
+    assert(state[child].access == slots.MULTIPLE);
+    assert(slots.is_same_event(state[view].released, other.released));
+    assert(state[child].flags == (slots.EMPTY | slots.OCCUPIED | slots.READY));
+    owner.replace(&w, saved, slots.zero());
+    assert((state[child].flags & slots.OCCUPIED) != 0);
+    owner.retire(&w, held);
+    owner.allocate(&w, d);
+    owner.transfer_elements(&w, slots.zero(), fir.local_at(f, 1)->ty->elem, d);
+    assert(slots.is_same_event(state[view].released, other.released));
+    assert((state[child].flags & slots.OCCUPIED) != 0);
+    assert(state[view].access == (slots.LIVE | slots.MULTIPLE));
+    assert(state[child].access == slots.MULTIPLE);
+}
+
+fn main() i32 {
+    joins();
+    println("joins ok");
+    targets();
+    println("targets ok");
+    sparse();
+    owner_dimensions();
+    large_array();
+    owner_cast_prefix();
+    owner_cast_rows();
+    literal();
+    println("arrays ok");
+    positions();
+    span_layout();
+    indirect_layout();
+    regrow_operand();
+    regrow_facts();
+    active_storage();
+    reuse();
+    call_access();
+    call_graph();
+    returned_graph();
+    result_sources();
+    call_releases();
+    println("layout ok");
+    return 0;
+}

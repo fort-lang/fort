@@ -1630,10 +1630,76 @@ came here.
   The second verification rejects any remaining overwrite check (`fir_verify.V7_OVERWRITE`).
   Only an internal caller of `driver.run_with` can request a comparison against
   `fir.owner`. The comparison uses the original blocks. It visits the indexed definitions
-  after `release.solve` has resolved forward calls. The staged rule tracks a possible move
-  or deletion of a named local owner or parameter. A whole store ends that state.
-  For a constant switch, `fir.owner.keep_selected` keeps only the edge that V9 selects
-  in the candidate's predecessor table. A dynamic null test keeps both paths.
+  after `release.solve` has resolved forward calls.
+  The candidate joins the possible occupancy and history of each fixed owner slot separately
+  (`src/fort/fir/slots.ft`). A move transfers the target. A deletion invalidates saved loans
+  of that target. An address of the slot still reads its current value. A store tests the
+  destination after the operand effects and resets only the slots that it writes.
+  A whole move clears ordinary view fields to zero. Keep move history only on owner slots.
+  For `regrow`, end the old storage before copying the element facts. A view of an old
+  element can occur in the elements themselves. Keep the release witness when moving
+  it and join the zero elements of the extension (`test/fort/fir/owner_test.ft`).
+  A loop can reach an allocation or growth site with a previous object still live.
+  Record that possibility on its first reference slot. When the site must represent
+  multiple objects, mark each field. Join later writes with the previous values,
+  including writes through saved addresses. A null test of one field cannot refine
+  the other objects. Only a definite release of a singleton permits reuse
+  (`test/fort/fir/slots_test.ft`, `reuse`).
+  For `items[i].right`, an unknown index selects the right field of each possible element.
+  Keep the stride of each array dimension when a later projection narrows the range.
+  Join corresponding slots for reads and writes (`test/fort/fir/slots_test.ft`).
+  Match the reference places of a pointer cast by byte offset. A field can name an
+  array element even when the function has no index for it. A shorter array can
+  omit a named element before the summary slot. Use `slots.position` or
+  `slots.physical` to read a mapped slot. Check the full source of an owning cast
+  before narrowing the view (`test/fort/fir/owner_test.ft`).
+  At a null test, keep the history on the null edge. Exclude vacated alternatives on the
+  non-null edge of the same value. Use only the selected edge of a constant switch.
+  A constant failed assertion contributes no successor. A dynamic assertion can succeed.
+  Join block inputs with the work list of `fir_flow`. Collect issues only on the final walk
+  (`test/fort/fir/owner_test.ft`). A guard and its operation can read the same view.
+  Match the place to the access in its source operand before comparing issue locations.
+  In `q->x + q->x`, the two arrows need separate issues after a release.
+  A missing call summary cannot prove that a transferred allocation survives or that a
+  callee empties a slot. Follow the arguments, input pointees and earlier escapes before
+  changing the slots. A read-only slot can still contain a pointer to writable storage.
+  A release-only function can clear an owner through memory but cannot refill it (D17.9).
+  Use the access of the parameter when it borrows a mutable argument for reading.
+  A call through a returned pointer can reach a field before its first local store.
+  Reserve one weak summary per reachable target type. Follow the fields of each new
+  summary until no type remains. At a call, include the possible entry value of each
+  shared summary slot before following its pointer. Visit each slot once. Only a target
+  without a field selection can share that search by type (`test/fort/fir/slots_test.ft`,
+  `call_graph`). A later call can reach new slots.
+  Apply possible releases to the entry values before updating writable slots.
+  One unknown release reaches all loans and duplicates in those values. A duplicate
+  owner can also invalidate a separate owner. A call can write a view before it
+  releases an owner. Include that release in the new view, even in an empty slot
+  (`test/fort/fir/owner_test.ft`, `call_releases`).
+  The first path to a field can be a call result or a write to an empty output.
+  After checking entry releases, follow these new references through the reserved
+  summaries. Queue each range once. A loan in the result or its fields can end
+  inside the call. A later call can use an alias that the callee kept, even for
+  a read-only result (`test/fort/fir/owner_test.ft`, `returned_fields`, `saved_results`).
+  Only the candidate checks the verified body for sources of these effects.
+  A leaf with no global access and no writes through its inputs cannot keep
+  an outside alias. A return of empty or static fields alone adds no heap loan.
+  Treat a further call as a possible source of all three effects (`fir.owner.sources_of`).
+  At an unknown destination, join the stored references into compatible pointees and
+  local slots whose addresses the function took. A call result or a second dereference
+  can reach storage outside those slots. Keep one weak summary per target type in
+  `fir.slots`. Use the fields and fixed indices after the last dereference or span index.
+  Match their offsets within the same type on a read, a store and `regrow`
+  (`test/fort/fir/owner_test.ft`, `indirect_fields`). A saved field address keeps
+  its selection when the value changes. A summary cannot prove a unique address.
+  A heap release cannot end static or local storage. The address of a global field
+  and a slice of a fixed global array retain static storage. A pointer or span in
+  that storage can still refer to the heap. Keep the object of a span when an index
+  selects a field of its summary element (`test/fort/fir/owner_test.ft`).
+  The lowering sets `statement.drain` on the initial move of an lvalue and on the final
+  release of `del(s, d)`. Preserve both marks through block copies and merges.
+  The final release alone has the same operands as `del(s)`. The candidate needs the mark
+  to distinguish these operations (`test/fort/fir_lower_own_test.ft`).
   A missing body, an unresolved call or a failed check stops this run before output
   (`test/fort/fir_analysis_test.ft`).
   The candidate also runs `fir.bounds.prove` on each verified body before `runtime_holds`.
