@@ -35,6 +35,12 @@ import std.str;
 import std.strbuf;
 import std.sys;
 
+struct site {
+    owner.issue_kind kind;
+    u32 line;
+    u32 col;
+}
+
 struct observation {
     u64 bodies;
     u64 unresolved;
@@ -52,6 +58,7 @@ struct observation {
     prover.operation_kind next_op;
     u32 next_origin_line;
     u32 next_origin_col;
+    site[2] extra;
 }
 
 observation mut seen = observation{};
@@ -91,6 +98,9 @@ fn inspect(fir.func* f, owner.result* r, prover.proof* old) void {
             seen.next_op = v.operation;
             seen.next_origin_line = v.origin.line;
             seen.next_origin_col = v.origin.col;
+        } else if (seen.errors - 2 < seen.extra.len) {
+            assert(v.operation == prover.operation_kind.op_none);
+            seen.extra[seen.errors - 2] = site{v.kind, v.at.line, v.at.col};
         }
         seen.errors += 1;
     }
@@ -134,11 +144,17 @@ fn try_mode(string@ args, observation want, bool broken_drop) void {
             && seen.col == want.col && seen.op == want.op
             && seen.origin_line == want.origin_line && seen.origin_col == want.origin_col;
     }
-    if (want.errors == 2) {
+    if (want.errors >= 2) {
         matches = matches && seen.next == want.next && seen.next_line == want.next_line
             && seen.next_col == want.next_col && seen.next_op == want.next_op
             && seen.next_origin_line == want.next_origin_line
             && seen.next_origin_col == want.next_origin_col;
+    }
+    for (u64 mut i = 2; i < want.errors; i++) {
+        site got = seen.extra[i - 2];
+        site expected = want.extra[i - 2];
+        matches = matches && got.kind == expected.kind && got.line == expected.line
+            && got.col == expected.col;
     }
     bool reject = want.unresolved > 0 || want.errors > 0 || broken_drop || seen.production > 0;
     if (!matches || status != (reject ? 1 : 0)) {
@@ -3011,6 +3027,124 @@ fn indirect_releases() void {
     accept(nested[..]);
 }
 
+// The first allocation stays in keep. The second allocation starts empty.
+// Until the analysis separates these objects, neither can clear a shared field.
+fn repeated_owners() void {
+    string[18] mut source = {
+        "struct box { i32 mut* own child; }",
+        "fn probe(i32 n) void {",
+        "    box mut* own mut keep = null;",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        box mut* own b = new(box);",
+        "        if (keep != null) {",
+        "            del(keep);",
+        "            del(b);",
+        "            return;",
+        "        }",
+        "        b->child = new(i32);",
+        "        keep = move(b);",
+        "    }",
+        "    if (keep != null) {",
+        "        del(keep->child);",
+        "        del(keep);",
+        "    }",
+        "}",
+    };
+    // The first error identifies the leak. The other three sites also
+    // need a proof that one object's field is empty.
+    observation mut want = observation{.errors = 4, .kind = owner.issue_kind.ik_inner,
+        .line = 7, .col = 13, .next = owner.issue_kind.ik_inner, .next_line = 8,
+        .next_col = 13};
+    want.extra[0] = site{owner.issue_kind.ik_store, 11, 18};
+    want.extra[1] = site{owner.issue_kind.ik_inner, 16, 9};
+    modes(source[..], want, false);
+    source[6] = "            del(b->child); del(keep);";
+    want.col = 28;
+    modes(source[..], want, false);
+
+    string[9] cleanup = {
+        "struct box { i32 mut* own child; }",
+        "fn probe(i32 n) void {",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        box mut* own b = new(box);",
+        "        b->child = new(i32);",
+        "        del(b->child);",
+        "        del(b);",
+        "    }",
+        "}",
+    };
+    accept(cleanup[..]);
+}
+
+fn repeated_views() void {
+    string[19] mut source = {
+        "struct box { i32* view; }",
+        "fn probe(i32 mut* own p, i32 n) i32 {",
+        "    box mut* own mut keep = null;",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        box mut* own b = new(box);",
+        "        if (keep != null) {",
+        "            del(p);",
+        "            i32 x = *keep->view;",
+        "            del(keep);",
+        "            del(b);",
+        "            return x;",
+        "        }",
+        "        b->view = p;",
+        "        keep = move(b);",
+        "    }",
+        "    del(keep);",
+        "    del(p);",
+        "    return 0;",
+        "}",
+    };
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 13);
+    source[6] = "            b->view = null; del(p);";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 29);
+    source[6] = "            i32* mut* a = &b->view; *a = null; del(p);";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 48);
+    source[6] = "            if (b->view == null) { del(p); }";
+    source[10] = "            del(p); return x;";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 36);
+    source[6] = "            defer del(p);";
+    source[10] = "            return x;";
+    accept(source[..]);
+
+    // A span of length zero can own storage. Test the pointer to isolate
+    // the loan of the old element from the store of the new header.
+    source[2] = "    box mut@ own mut keep = {};";
+    source[4] = "        box mut@ own b = regrow(new(box, 1), 2);";
+    source[5] = "        if (keep.ptr != null) {";
+    source[6] = "            del(p);";
+    source[7] = "            i32 x = *keep[0].view;";
+    source[12] = "        b[0].view = p;";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 13);
+    source[4] = "        box mut@ own b = regrow(new(box, 1), 1);";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 13);
+    source[6] = "            b[0].view = null; del(p);";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 31);
+    source[4] = "        box mut@ own b = new(box, 1);";
+    stale(source[..], 8, 21, prover.operation_kind.op_del, 7, 31);
+
+    string[14] cleanup = {
+        "struct box { i32* view; }",
+        "fn probe(i32 n) i32 {",
+        "    i32 mut result = 0;",
+        "    for (i32 mut i = 0; i < n; i += 1) {",
+        "        i32 mut* own p = new(i32);",
+        "        box mut@ own mut s = new(box, 1);",
+        "        s[0].view = p;",
+        "        s = regrow(move(s), 2);",
+        "        result += *s[0].view;",
+        "        del(p);",
+        "        del(s);",
+        "    }",
+        "    return result;",
+        "}",
+    };
+    accept(cleanup[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -3058,6 +3192,8 @@ fn main() i32 {
     indirect_fields();
     indirect_calls();
     indirect_releases();
+    repeated_owners();
+    repeated_views();
     println("indirect views ok");
     global_aliases();
     println("global aliases ok");

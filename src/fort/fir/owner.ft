@@ -358,7 +358,8 @@ fn resolve(walk* w, fir.place p) slots.target {
 }
 
 fn update(walk* w, u64 i, slots.fact v, bool weak) void {
-    slots.fact mut next = weak ? slots.join(w->state[i], v) : v;
+    bool merge = weak || (w->state[i].access & slots.MULTIPLE) != 0;
+    slots.fact mut next = merge ? slots.join(w->state[i], v) : v;
     next.access = w->state[i].access;
     w->state[i] = next;
 }
@@ -417,6 +418,31 @@ fn invalidate(walk* w, slots.fact v) void {
 fn transferred_value(slots.fact v) slots.fact {
     return slots.fact{.flags = (v.flags & (slots.EMPTY | slots.OCCUPIED | slots.DUPLICATE))
                       | slots.READY, .to = v.to, .released = v.released};
+}
+
+// A saved address of an earlier allocation can still identify a field
+// through its old target. Mark the storage itself before the first update.
+fn allocate(walk* w, slots.target d) void {
+    if (d.count == 0) {
+        return;
+    }
+    if ((w->state[d.first].access & slots.LIVE) != 0) {
+        for (u64 mut i = 0; i < d.count; i++) {
+            w->state[d.first + i].access |= slots.MULTIPLE;
+        }
+    }
+    w->state[d.first].access |= slots.LIVE;
+}
+
+// Only a definite release of a single allocation permits reuse of the site.
+fn retire(walk* w, slots.fact v) void {
+    if (has_range(v.to) && !v.to.weak && !v.released.present
+        && (v.flags & (slots.EMPTY | slots.OCCUPIED | slots.DUPLICATE)) == slots.OCCUPIED) {
+        u64 first = slots.physical(w->layout, v.to.first);
+        if ((w->state[first].access & slots.MULTIPLE) == 0) {
+            w->state[first].access &= ~slots.LIVE;
+        }
+    }
 }
 
 // The old storage has ended. Its elements now include any loans of that storage
@@ -611,6 +637,7 @@ fn release_value(walk* w, fir.statement* s, slots.fact v) void {
             record(w, issue_kind.ik_span, s->place, slots.event{});
         }
         invalidate(w, v);
+        retire(w, v);
     }
 }
 
@@ -767,11 +794,13 @@ fn assign(walk mut* w, fir.statement* s) void {
         if (r.kind == fir.rvalue_kind.rv_regrow) {
             w->site.operand = 0;
             invalidate(w, values[0]);
+            retire(w, values[0]);
         }
         slots.target d = resolve(w, s->place);
         slots.target mut to = slots.target{};
         if (!d.weak && d.count == 1 && d.first < w->layout->fixed) {
             to = w->layout->items[d.first].pointee;
+            allocate(w, to);
             if (r.kind == fir.rvalue_kind.rv_alloc) {
                 replace(w, to, slots.zero());
             } else {
@@ -903,9 +932,10 @@ fn join_edge(walk* w, u32 b, u32 to, slots.fact mut@ into, bool reached) bool {
         && has_only_flags(&w->layout->places, b, edge.index + 1)) {
         d = resolve(w, edge.place);
     }
-    bool refine = d.count == 1 && !d.weak;
+    bool mut refine = d.count == 1 && !d.weak;
     if (refine) {
         d.first = slots.physical(w->layout, d.first);
+        refine = (w->state[d.first].access & slots.MULTIPLE) == 0;
     }
     bool empty = edge.target == to;
     if (refine && (w->state[d.first].flags & (empty ? slots.EMPTY : slots.OCCUPIED)) == 0) {

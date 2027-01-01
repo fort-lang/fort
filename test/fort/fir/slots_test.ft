@@ -887,6 +887,73 @@ fn call_graph() void {
     assert(l->len == l->known + 4);
 }
 
+// Only the release of one known object permits a strong initialization
+// on the next visit. Copies of a field address can predate the second visit.
+fn reuse() void {
+    string[2] source = {
+        "struct box { i32* view; i32 mut* own child; }",
+        "fn probe(box mut* b) void { }",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    slots.target d = l->items[l->locals[1].first].pointee;
+    assert(d.count == 2 && !d.weak);
+    u64 view = d.first;
+    u64 child = view + 1;
+    slots.target mut saved = d;
+    saved.first = child;
+    saved.count = 1;
+    owner.allocate(&w, slots.target{.first = l->len});
+    assert(state[view].access == 0);
+    owner.allocate(&w, d);
+    owner.replace(&w, d, slots.zero());
+    assert(state[view].access == slots.LIVE && state[child].access == 0);
+    slots.fact held = slots.fact{.flags = slots.OCCUPIED | slots.READY, .to = d};
+    slots.fact mut other = held;
+    other.flags |= slots.DUPLICATE;
+    owner.retire(&w, other);
+    owner.retire(&w, slots.input(d));
+    other = held;
+    other.to.weak = true;
+    owner.retire(&w, other);
+    other = held;
+    other.released = slots.event{2, 1, 0, true};
+    owner.retire(&w, other);
+    assert(state[view].access == slots.LIVE);
+    owner.retire(&w, held);
+    assert(state[view].access == 0);
+
+    owner.allocate(&w, d);
+    owner.update(&w, view, other, false);
+    owner.update(&w, child, held, false);
+    assert(state[view].access == slots.LIVE);
+    assert(state[view].released.present);
+    assert(state[child].flags == held.flags);
+
+    owner.allocate(&w, d);
+    owner.replace(&w, d, slots.zero());
+    assert(state[view].access == (slots.LIVE | slots.MULTIPLE));
+    assert(state[child].access == slots.MULTIPLE);
+    assert(slots.is_same_event(state[view].released, other.released));
+    assert(state[child].flags == (slots.EMPTY | slots.OCCUPIED | slots.READY));
+    owner.replace(&w, saved, slots.zero());
+    assert((state[child].flags & slots.OCCUPIED) != 0);
+    owner.retire(&w, held);
+    owner.allocate(&w, d);
+    owner.transfer_elements(&w, slots.zero(), fir.local_at(f, 1)->ty->elem, d);
+    assert(slots.is_same_event(state[view].released, other.released));
+    assert((state[child].flags & slots.OCCUPIED) != 0);
+    assert(state[view].access == (slots.LIVE | slots.MULTIPLE));
+    assert(state[child].access == slots.MULTIPLE);
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -905,6 +972,7 @@ fn main() i32 {
     regrow_operand();
     regrow_facts();
     active_storage();
+    reuse();
     call_access();
     call_graph();
     call_releases();

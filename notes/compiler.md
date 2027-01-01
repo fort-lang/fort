@@ -1639,6 +1639,12 @@ came here.
   For `regrow`, end the old storage before copying the element facts. A view of an old
   element can occur in the elements themselves. Keep the release witness when moving
   it and join the zero elements of the extension (`test/fort/fir/owner_test.ft`).
+  A loop can reach an allocation or growth site with a previous object still live.
+  Record that possibility on its first reference slot. When the site must represent
+  multiple objects, mark each field. Join later writes with the previous values,
+  including writes through saved addresses. A null test of one field cannot refine
+  the other objects. Only a definite release of a singleton permits reuse
+  (`test/fort/fir/slots_test.ft`, `reuse`).
   For `items[i].right`, an unknown index selects the right field of each possible element.
   Keep the stride of each array dimension when a later projection narrows the range.
   Join corresponding slots for reads and writes (`test/fort/fir/slots_test.ft`).
