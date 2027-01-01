@@ -977,14 +977,14 @@ fn call_storage(checker mut* ck, types.node* t, ast.node mut* use) bool {
 }
 
 // The cast compares storage on both sides, through one reference.
-fn cast_storage(checker mut* ck, types.node* t) bool {
+fn cast_storage(checker mut* ck, types.node* t, ast.node mut* use) bool {
     if (check_poisoned(t)) {
         return false;
     }
     if (t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span) {
-        return stored_layout(ck, t->elem, null);
+        return stored_layout(ck, t->elem, use);
     }
-    return stored_layout(ck, t, null);
+    return stored_layout(ck, t, use);
 }
 
 // Lays out the struct behind `t` when needed. This makes its size and
@@ -4238,7 +4238,7 @@ fn projection_storage(checker mut* ck, projection p, bool casting, ast.node mut*
         return;
     }
     if (casting && p.levels == 0) {
-        cast_storage(ck, p.ty);
+        cast_storage(ck, p.ty, use);
     } else if (p.reference == 0 || (casting && p.reference == p.levels)) {
         stored_layout(ck, p.ty, use);
     }
@@ -4318,6 +4318,7 @@ struct input_scan {
     ast.node mut* use;
     bool missing;
     bool linking; // read the written inputs without following another declaration
+    bool bound; // an index or span bound does not supply the projected type
     ast.sym mut* previous; // Repeated reads need only one link for a declaration failure.
 }
 
@@ -4399,7 +4400,7 @@ fn link_extents(checker mut* ck, ast.sym mut* s, u64 mut i) bool {
     while (i < ck->pending.len) {
         ast.sym* input = ck->pending.items[i].source;
         // An operator such as sizeof in an index records a layout
-        // for its later check. Only a call reads that layout here.
+        // for its later check. A call or cast can read it here.
         bool later = i < direct && ck->pending.items[i].inputs == INPUT_LAYOUT
             && ck->pending.items[i].use == null;
         i += 1;
@@ -4469,8 +4470,15 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
         return deferred_symbol(ck, module_declaration(m, n->name), scan, false);
     }
     projection mut p = deferred_names(ck, n->a, scan);
+    bool bound = scan != null && scan->bound;
+    if (scan != null && (n->kind == ast.ast_kind.k_index || n->kind == ast.ast_kind.k_span)) {
+        scan->bound = true;
+    }
     projection left = deferred_names(ck, n->b, scan);
     projection right = deferred_names(ck, n->c, scan);
+    if (scan != null) {
+        scan->bound = bound;
+    }
     for (u64 mut i = 0; i < ast.ast_len(n); i++) {
         deferred_names(ck, ast_child_mut(n, i), scan);
     }
@@ -4479,9 +4487,10 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
     if (scan == null && n->kind == ast.ast_kind.k_new && !check_poisoned(n->a->ty)) {
         n->ann |= ANN_RESOLVED;
     }
+    ast.node mut* use = scan == null || bound ? null : scan->use;
     if (n->kind == ast.ast_kind.k_cast) {
-        projection_storage(ck, p, true, null);
-        projection_storage(ck, left, true, null);
+        projection_storage(ck, p, true, use);
+        projection_storage(ck, left, true, use);
         return left;
     }
     if (n->kind == ast.ast_kind.k_ternary) {
@@ -4500,7 +4509,7 @@ fn deferred_names(checker mut* ck, ast.node mut* n, input_scan mut* scan) projec
         return p;
     }
     if (n->kind == ast.ast_kind.k_call && p.levels == 0) {
-        return deferred_call(ck, p, scan == null ? null : scan->use);
+        return deferred_call(ck, p, use);
     }
     bool arrow = n->kind == ast.ast_kind.k_arrow;
     if (arrow || n->kind == ast.ast_kind.k_index
@@ -6358,7 +6367,7 @@ fn check_cast(checker mut* ck, ast.node mut* n, expr mut* out) void {
     // a `cast` is not a context
     value_of(ck, n->a, &a);
     written_type target = operand_type(ck, n->b, type_pos.pos_cast);
-    if (!cast_storage(ck, a.ty) || !cast_storage(ck, target.ty)) {
+    if (!cast_storage(ck, a.ty, null) || !cast_storage(ck, target.ty, null)) {
         out->partial = a.partial && !check_poisoned(target.ty);
         return;
     }

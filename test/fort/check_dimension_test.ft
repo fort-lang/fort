@@ -3025,16 +3025,17 @@ fn arm_locations(check_env.env mut* e) void {
     }
 }
 
-// A size in an index is part of the deferred operand. It records
+// A size or cast in an index is part of the deferred operand. It records
 // the later failure of X. It does not require an early layout.
 // An earlier division error remains. A later one is suppressed.
 fn index_layouts(check_env.env mut* e) void {
-    string[4] sizes = {
+    string[5] indices = {
         "sizeof(X)", "sizeof(X[1])", "sizeof((X)[2])", "sizeof(u8[sizeof(X)])",
+        "*cast(p(),u8*)",
     };
     string bad = "struct X{bad f;}\n";
     string division = "u64 L=1/(K-1);\n";
-    for (u64 mut i = 0; i < sizes.len; i++) {
+    for (u64 mut i = 0; i < indices.len; i++) {
         for (u64 mut position = 0; position < 3; position++) {
             strbuf.str_buf mut text = strbuf.create();
             defer del(text.data);
@@ -3043,7 +3044,7 @@ fn index_layouts(check_env.env mut* e) void {
                 strbuf.append(&text, bad);
             }
             strbuf.append(&text, "u64 K=A[");
-            strbuf.append(&text, sizes[i]);
+            strbuf.append(&text, indices[i]);
             strbuf.append(&text, "].len;\n");
             if (position == 1) {
                 strbuf.append(&text, bad);
@@ -3052,6 +3053,7 @@ fn index_layouts(check_env.env mut* e) void {
             if (position == 2) {
                 strbuf.append(&text, bad);
             }
+            strbuf.append(&text, "fn p() X* {return null;}");
             assert(!check_env.check_decls(e, strbuf.view(&text)));
             assert(check_env.said(e, "unknown type 'bad'"));
             if (position == 2) {
@@ -3068,7 +3070,48 @@ fn index_layouts(check_env.env mut* e) void {
     }
 }
 
+// A cast reads storage through one reference. Keep the null error
+// separate from the error in S. A call can supply a nonconstant pointer.
+fn cast_storage(check_env.env mut* e) void {
+    string size = "u64 K=1/(cast(P,u8[2]*)->len-2);";
+    string call = "u64 K=1/(cast(f(),u8[2]*)->len-2);";
+    string value = "u64 K=cast(f(),u8[2]*)->len;";
+    string bad = "struct S{u8[bad] y;}";
+    string valid = "struct S{u8[2] y;}";
+    string missing = "unknown name 'bad'";
+    string nil = "'null' is not a cast operand";
+    string ptr = "S* P=null;";
+    string fn_ptr = "fn f() S* {return null;}";
+    string indirect = "fn() S* f=null;";
+    string address = "S* P=&Z;S Z={};";
+    orders(e, size, ptr, bad, 0, missing, nil);
+    orders(e, size, "(S*) P=null;", bad, 0, missing, nil);
+    orders(e, size, "S[2]* P=null;", bad, 0, missing, nil);
+    orders(e, size, "S* P=Q;S* Q=null;", bad, 0, missing, nil);
+    orders(e, size, ptr, "struct S{T t;}struct T{u8[bad] b;}", 0, missing, nil);
+    orders(e, size, ptr, valid, 0, DIVIDE, nil);
+    orders(e, size, address, bad, 0, missing, "");
+    orders(e, size, address, valid, 0, DIVIDE, "");
+    orders(e, call, fn_ptr, bad, 0, missing, "");
+    orders(e, call, indirect, bad, 0, missing, "");
+    orders(e, call, fn_ptr, valid, 0, DIVIDE, "");
+    orders(e, call, indirect, valid, 0, DIVIDE, "");
+    orders(e, value, fn_ptr, valid, 2, "", "");
+    orders(e, value, indirect, valid, 2, "", "");
+    orders(e, "u64 K=1/(cast(&P,u8[2]*)->len-2);", ptr, bad, 0, missing, DIVIDE);
+    orders(e, "u64 K=1/(cast(V[0],u8[2]*)->len-2);", "S*[2] V={};", bad, 0, missing, "");
+    orders(e, "u64 K=1/(cast(*P,u8[2]*)->len-2);", "S** P=null;", bad, 0, missing, "");
+    orders(e, "u64 K=1/(cast(T.x,u8[2]*)->len-2);", "struct Z{S* x;} Z T={};",
+           bad, 0, missing, "");
+    orders(e, "u64 K=1/(cast(f(),S[2]*)->len-2);", "fn f() u8[4]* {return null;}",
+           bad, 0, missing, "");
+    orders(e, "u64 K=1/(cast(P[0],u8[2]*)->len-2);", "S*@ P={};", bad, 0, missing,
+           "index 0 out of range for length 0");
+    orders(e, call, fn_ptr, "struct S{u8[bad] y;}u64 L=1/0;", 0, missing, DIVIDE);
+}
+
 fn main() i32 {
+    check_env.run(cast_storage);
     check_env.run(index_layouts);
     check_env.run(signature_arms);
     check_env.run(expression_arms);
