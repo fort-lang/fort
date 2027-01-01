@@ -3252,6 +3252,28 @@ fn guarded_errors(check_env.env mut* e) void {
     orders(e, size, call, two, 0, conversion, DIVIDE);
 }
 
+// A size in a field extent can reach the same struct again.
+// Keep the ordinary cycle error. A reference can break the cycle.
+fn field_sizes(check_env.env mut* e) void {
+    string size = "u64 K=sizeof(u8[N]*);";
+    string count = "u64 N=sizeof(S);";
+    string direct = "u64 N=sizeof(S);struct S{u8[sizeof(S)] x;}";
+    string array = "u64 N=sizeof(S);struct S{u8[sizeof(S[2])] x;}";
+    string indirect = "u64 N=sizeof(S);struct S{u8[sizeof(T)] x;}struct T{u8[sizeof(S)] y;}";
+    string field = "u64 N=sizeof(S);struct S{T t;}struct T{u8[sizeof(S)] y;}";
+    string cycle = "the field type depends on itself";
+    orders(e, size, direct, READ, 0, cycle, "");
+    orders(e, size, array, READ, 0, cycle, "");
+    orders(e, size, indirect, READ, 0, cycle, "");
+    orders(e, size, field, READ, 0, cycle, "");
+    orders(e, size, count, "struct S{u8[sizeof(S*)] x;}", 8, "", "");
+    orders(e, size, count, "struct S{u8[sizeof(T)] x;}struct T{u8[sizeof(S)]* y;}", 8, "", "");
+    orders(e, size, count, "struct S{u8[sizeof(T)] x;}struct T{u8[K]* y;}", 8, "", "");
+    orders(e, size, count, "struct S{u8[sizeof(T)] x;}struct T{u8[K] y;}", 8, "", "");
+    orders(e, size, count, "struct S{u8[sizeof(T)+sizeof(T)] x;}struct T{u8[K]* y;}",
+           8, "", "");
+}
+
 // The enum reads a count. The other dimensions can use the member
 // because their declarations are outside the member expression.
 fn enum_dimensions(check_env.env mut* e) void {
@@ -3507,6 +3529,7 @@ fn place_errors(check_env.env mut* e) void {
 }
 
 fn main() i32 {
+    check_env.run(field_sizes);
     check_env.run(address_arms);
     check_env.run(slice_arms);
     check_env.run(lvalue_arms);

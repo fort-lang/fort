@@ -294,10 +294,21 @@ came here.
   independent expressions in the other dimensions. Print the
   complete types there or omit both when a dimension is pending.
   See `arm_locations` in `test/fort/check_dimension_test.ft`.
+  At 6ff87fa53, a conditional in an enum member forced another
+  declaration to read the member. Keep the declaration of each
+  compared dimension. Apply D3.9 to the member expression itself.
+  Check for an lvalue before comparing the mutability of addresses
+  or fixed array spans. A field or fixed element keeps the storage
+  of its base. A conditional or call result has no storage.
   A reference has its own size. A size query can use a separate layout
   with only the size and alignment of the references (D3.8). Check the
   complete type when the outer declaration finishes. Only the full layout
   gives field types, offsets and ownership. See `test/fort/check_dimension_test.ft`.
+  At 6ff87fa53, a variable or parameter that stored a struct by
+  value could force a pending extent behind a pointer. Wait for
+  the complete field types before resolving that declaration.
+  Keep a separate list of stored fields for a nested size. A field
+  extent can ask for the same size again. See `field_sizes`.
   An initializer alone cannot change the declared type. An element that
   fails its conversion invalidates the initializer even if it is constant.
   Each parameter and field has its own type. A by-value field contributes
@@ -312,6 +323,9 @@ came here.
   At 90b29dc50, `P->len` could read a failed stored struct. Include
   the final arrow in the operand walk. Link the extents of each
   stored type that a dereference, field or call makes available.
+  At 6ff87fa53, a cast could use an invalid forward struct. Link
+  both types of a cast through one reference. Leave the layouts
+  inside an index or span bound for the later operand check.
   At 6c528af15, 8192 uses of one forward constant in a size query
   scanned its initializer 8192 times. Keep one pending declaration
   per constant during the scan. Check it again when that input resolves

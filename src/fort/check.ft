@@ -6654,7 +6654,7 @@ fn follow_operands(checker mut* ck, ast.node* root, size_inputs* scan, node_list
             push_node(stack, d);
             push_node(stack, null);
             blocked = null;
-            pending_part(ck, d, null, true, stack);
+            pending_part(ck, d, null, true, stack, null);
         }
     }
     return blocked;
@@ -6663,7 +6663,7 @@ fn follow_operands(checker mut* ck, ast.node* root, size_inputs* scan, node_list
 // Visit all names in the written type. Only the shallow test
 // of a plain alias stops at the first pending declaration.
 fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
-    return pending_part(ck, n, scan, true, null);
+    return pending_part(ck, n, scan, true, null, null);
 }
 
 // A nested sizeof can use struct_storage. Follow only the stored
@@ -6686,7 +6686,7 @@ fn follow_layout(checker mut* ck, ast.node* size, node_list mut* operands,
         u64 mut depth = 0;
         ast.node* mut part = written_part(field, depth);
         while (part->kind == ast.ast_kind.k_type_suffix && part->a != null) {
-            pending_part(ck, part, null, true, operands);
+            pending_part(ck, part, null, true, operands, fields);
             depth += 1;
             part = written_part(field, depth);
         }
@@ -6695,7 +6695,7 @@ fn follow_layout(checker mut* ck, ast.node* size, node_list mut* operands,
         }
         ast.sym* s = sym_of_binding(ck, lookup(ck, part->name));
         if (s == null || s->kind != ast.sym_kind.s_struct || resolving(s->node)) {
-            pending_part(ck, part, null, true, operands);
+            pending_part(ck, part, null, true, operands, fields);
         } else if (!s->error && !resolved(s->node) && strmap.put(records, s->name, 1)) {
             for (u64 mut i = 0; i < ast.ast_len(s->node); i++) {
                 ast.node* member = ast.ast_child(s->node, i);
@@ -6708,7 +6708,7 @@ fn follow_layout(checker mut* ck, ast.node* size, node_list mut* operands,
 }
 
 fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
-                node_list mut* operands) ast.node* {
+                node_list mut* operands, node_list mut* fields) ast.node* {
     if (n == null) {
         return null;
     }
@@ -6764,7 +6764,13 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         return null;
     }
     if (operands != null && n->kind == ast.ast_kind.k_sizeof) {
-        layout_operands(ck, n, operands);
+        // A field extent can ask for the size of the same struct.
+        // Keep that size on the walk that already saw the struct.
+        if (fields == null) {
+            layout_operands(ck, n, operands);
+        } else {
+            push_node(fields, n);
+        }
         return null;
     }
     ast.node* mut pending = null;
@@ -6783,7 +6789,7 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         }
         ast.node* part = i < children.len ? children[i] : ast.ast_child(n, i - children.len);
         bool stored = n->kind != ast.ast_kind.k_type_fn && (i != 0 || base);
-        ast.node* input = pending_part(ck, part, scan, stored, operands);
+        ast.node* input = pending_part(ck, part, scan, stored, operands, fields);
         if (input != null) {
             if (scan == null) {
                 return input;
