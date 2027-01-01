@@ -137,10 +137,10 @@ push run. A nightly full matrix tests `main`. Queue no PR while its latest `ci-s
 
 ### Agents
 - The coordinator is the main Codex session. Seven TOML roles live in `.codex/agents/` (T-139). Each
-  role sets effort. Pass its text, model, and effort. Use named roles only after loading is proved.
-  Restart Codex after a role changes. Each implementor runs on Fable 5.2 (user, 2026-11-11: "The
-  implementors must use the fable 5.2 model"). The coordinator runs each reviewer on the same model.
-  The ticket Log names the model of each hand-off. Do not resume an agent that ran on another model.
+  role inherits the coordinator's model and sets its own effort. Use this model for implementors
+  and reviewers. Verify that Codex loads the named roles before use. Restart Codex after a role
+  changes. Record the model in the ticket Log at each hand-off. Do not resume an agent that ran
+  on another model.
 - Implementors use full tools: `impl-mech` (medium) for work the specification pins completely,
   transcription and coverage; `impl-std` (high) for ordinary tickets that need data-structure
   design; `impl-hard` (xhigh) for cross-cutting invariants, the calling convention, memory layout,
@@ -157,7 +157,7 @@ push run. A nightly full matrix tests `main`. Queue no PR while its latest `ci-s
 ### Review Workflow
 - Coordinator: picks an unblocked ticket. Create `.worktrees/fort-<id>` and branch
   `feat/<id>-<slug>`. Record branch, worktree, and assignee. Move the ticket to `inprogress/`.
-  Give the worker its role text, model, effort, ticket path, and worktree.
+  Give the worker its role text, effort, ticket path, and worktree.
 - Implementor: reads the ticket and its cited specification sections; codes and tests there. Follow
   the Change Implementation Loop above. Hand off a clean SHA and development evidence in 40 lines.
   Do not run a local final gate or start review.
@@ -168,7 +168,7 @@ push run. A nightly full matrix tests `main`. Queue no PR while its latest `ci-s
         -c 'model_reasoning_effort="high"' \
         -c 'developer_instructions="Read and follow .codex/agents/rev-std.toml."' --base origin/main
   Fetch `origin/main` before review. Add the ticket's absolute path to `developer_instructions`.
-  Set `<coordinator-model>` to the implementor model (Agents). Never pass `[PROMPT]` with `--base`.
+  Set `<coordinator-model>` to the coordinator's model. Never pass `[PROMPT]` with `--base`.
   Keep the ticket in `inreview/`. Relay findings. Run CI for source fixes; review behavior changes.
 - Reviewer: follows its TOML. Check tests, citations, commits, scope, xfail, and the ticket.
   Pending PR CI remains pending. Never edit or merge. Route learning below.
