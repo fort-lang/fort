@@ -1,0 +1,228 @@
+//! run
+//! flags: -I ../../src -I support
+//! stdout:
+//| diagnostics ok
+//| guards ok
+//| runtime ok
+/// Check the candidate through the driver. The default compiler keeps the original checks.
+import capture;
+import fort.driver;
+import fort.fir.owner;
+import std.io;
+import std.os;
+import std.str;
+import std.strbuf;
+import std.sys;
+
+fn write(string path, string@ lines) void {
+    strbuf.str_buf mut b = strbuf.create();
+    defer del(b.data);
+    for (u64 mut i = 0; i < lines.len; i++) {
+        strbuf.append(&b, lines[i]);
+        strbuf.push(&b, '\n');
+    }
+    assert(io.write_file(path, strbuf.bytes(&b)));
+}
+
+// The allocation site in this test requests one i32. No second allocation can overlap it.
+string[7] RUNTIME = {
+    "fn fail_null(bool c, char* p, u32 l, u32 k) noreturn { while (true) {} }",
+    "fn args_init(i32 argc, char* mut* argv) void {}",
+    "fn args() string@ { string@ a = {}; return a; }",
+    "fn shutdown() void {}",
+    "i32 mut cell = 0;",
+    "fn alloc(u64 s, u64 n, char* p, u32 l, u32 k) void mut* { return cast(&cell, void mut*); }",
+    "fn release(void* x, char* p, u32 l, u32 k) void {}",
+};
+
+string[6] PROGRAM = {
+    "fn address(i32 x) i32 { i32* p = &x; return *p; }",
+    "fn fresh() i32 { i32 mut* own p = new(i32); i32 x = *p; del(p); return x; }",
+    "fn again(i32* p) i32 { i32 x = *p; return *p; }",
+    "fn clear(i32* mut* q) void { *q = null; }",
+    "fn changed(i32* mut p) i32 { i32 v = *p; clear(&p); return *p; }",
+    "fn main() i32 { i32 x = 7; if (again(&x) != 7) { return 1; } return address(0); }",
+};
+
+fn count(string mut text, string part) u64 {
+    u64 mut n = 0;
+    while (true) {
+        i64 at = str.find(text, part);
+        if (at < 0) {
+            return n;
+        }
+        n += 1;
+        text = text[cast(at, u64) + part.len..];
+    }
+}
+
+fn invoke(string@ args, bool trial, i32 status, u64 errors, u64 unresolved) void {
+    owner.candidate mut c = owner.candidate{};
+    i32 out = capture.begin(io.STDOUT, "out.txt");
+    i32 err = capture.begin(io.STDERR, "err.txt");
+    i32 got = driver.run_with(args, trial ? &c : null);
+    capture.end(io.STDERR, err);
+    capture.end(io.STDOUT, out);
+    string own message = capture.text("err.txt");
+    defer del(message);
+    if (got != status || errors != c.errors || unresolved != c.unresolved) {
+        eprintln(message);
+    }
+    assert(status == got && errors == c.errors && unresolved == c.unresolved);
+    assert(!trial || (c.visited == c.selected && c.selected > 0));
+    if (status == 0) {
+        assert(message.len == 0);
+    } else {
+        string own output = capture.text("out.txt");
+        defer del(output);
+        assert(output.len == 0);
+        assert(!os.can_access("main.ll", 0));
+    }
+}
+
+fn rejects(string body, string expected, u64 unresolved) void {
+    string[1] source = {body};
+    write("main.ft", source[..]);
+    string[3] check = {"fort", "--check", "main.ft"};
+    invoke(check[..], false, 0, 0, 0);
+    invoke(check[..], true, 1, 1, unresolved);
+    string own first = capture.text("err.txt");
+    defer del(first);
+    assert(str.find(first, expected) == 0 && count(first, "error: ") == 1);
+    string[5] modes = {"--check", "--fir", "--fir-after=lower", "--fir-after=build-mode", "-S"};
+    for (string mode : modes) {
+        string[4] args = {"fort", mode, "main.ft", "--release"};
+        for (u64 mut n = 3; n <= args.len; n++) {
+            invoke(args[..n], true, 1, 1, unresolved);
+            string own message = capture.text("err.txt");
+            defer del(message);
+            assert(message == first);
+        }
+    }
+    string[3] build = {"fort", "main.ft", "--release"};
+    invoke(build[..2], true, 1, 1, unresolved);
+    invoke(build[..], true, 1, 1, unresolved);
+}
+
+// The default driver reports the owner error and its note. The candidate adds
+// a null diagnostic only when a separate read dereferences the null value.
+fn vacated(string body, bool separate) void {
+    string[4] source = {
+        "fn main() i32 {",
+        "    i32 mut* own p = null;",
+        body,
+        "}",
+    };
+    write("main.ft", source[..]);
+    string[3] check = {"fort", "--check", "main.ft"};
+    invoke(check[..], false, 1, 0, 0);
+    string own original = capture.text("err.txt");
+    defer del(original);
+    assert(count(original, "error: use after move or del: 'p'") == 1);
+    assert(count(original, "note: 'p' is deleted here") == 1);
+    string[3] stages = {"--check", "--fir", "-S"};
+    for (string stage : stages) {
+        string[4] args = {"fort", stage, "main.ft", "--release"};
+        for (u64 mut n = 3; n <= args.len; n++) {
+            invoke(args[..n], true, 1, separate ? 2 : 1, 0);
+            string own message = capture.text("err.txt");
+            defer del(message);
+            assert(count(message, original) == 1);
+            assert(count(message, "error: ") == (separate ? 2 : 1));
+            if (separate) {
+                assert(str.find(message, "main.ft:3:13: error: null dereference") == 0);
+            } else {
+                assert(message == original);
+            }
+        }
+    }
+}
+
+fn diagnostics() void {
+    vacated("    del(p); return *p;", false);
+    vacated("    del(p); return *p | *p;", false);
+    vacated("    i32 x = *p; del(p); i32* v = p; return x;", true);
+    rejects("fn main() i32 { i32* p = null; return *p; }",
+            "main.ft:1:39: error: null dereference", 0);
+    rejects("fn main() i32 { i32 mut* p = null; *p = 3; return 0; }",
+            "main.ft:1:36: error: null dereference", 0);
+    rejects("struct t { i32 x; }\nfn main() i32 { t* p = null; return p->x; }",
+            "main.ft:2:38: error: null dereference", 0);
+    // The unresolved call still blocks output. It cannot hide the definite-null diagnostic.
+    rejects("fn main() i32 { fn () i32 f = null; return f(); }",
+            "main.ft:1:45: error: null call", 1);
+}
+
+fn ir(bool trial, bool release) void {
+    string[6] args = {"fort", "-S", "main.ft", "-o", "-", "--release"};
+    invoke(args[..(release ? 6 : 5)], trial, 0, 0, 0);
+    string own text = capture.text("out.txt");
+    defer del(text);
+    i64 address = str.find(text, "define dso_local i32 @\"main.address\"");
+    i64 fresh = str.find(text, "define dso_local i32 @\"main.fresh\"");
+    i64 again = str.find(text, "define dso_local i32 @\"main.again\"");
+    i64 clear = str.find(text, "define dso_local void @\"main.clear\"");
+    i64 changed = str.find(text, "define dso_local i32 @\"main.changed\"");
+    assert(address >= 0 && address < fresh && fresh < again && again < clear && clear < changed);
+    string fail = "call void @\"std.rt.fail_null\"(i1 zeroext false";
+    assert(count(text[address..fresh], fail) == (trial ? 0 : 1));
+    assert(count(text[fresh..again], fail) == (trial ? 0 : 1));
+    assert(count(text[fresh..again], "call ptr @\"std.rt.alloc\"") == 1);
+    assert(count(text[fresh..again], "call void @\"std.rt.release\"") == 1);
+    assert(count(text[again..clear], fail) == (trial ? 1 : 2));
+    assert(count(text[clear..changed], fail) == 1);
+    assert(count(text[changed..], fail) == 2);
+    assert(count(text, "icmp eq ptr") == (trial ? 4 : 7));
+}
+
+fn guards() void {
+    write("main.ft", PROGRAM[..]);
+    string[3] stages = {"--fir", "--fir-after=lower", "--fir-after=build-mode"};
+    for (string stage : stages) {
+        string[4] args = {"fort", stage, "main.ft", "--release"};
+        for (u64 mut n = 3; n <= args.len; n++) {
+            invoke(args[..n], true, 0, 0, 0);
+            string own text = capture.text("out.txt");
+            defer del(text);
+            u64 want = stage == "--fir-after=build-mode" ? 4 : 7;
+            assert(count(text, ", null, const false)") == want);
+        }
+    }
+    ir(false, false);
+    ir(false, true);
+    ir(true, false);
+    ir(true, true);
+    string[3] run = {"fort", "--fir-run", "main.ft"};
+    assert(driver.run(run[..]) == 0);
+}
+
+fn runtime() void {
+    write("std/rt.ft", RUNTIME[1..]);
+    string[1] safe = {"fn main() i32 { i32 x = 0; i32* p = &x; return *p; }"};
+    write("main.ft", safe[..]);
+    string[3] args = {"fort", "--check", "main.ft"};
+    invoke(args[..], true, 0, 0, 0);
+    write("main.ft", PROGRAM[..]);
+    invoke(args[..], true, 1, 0, 0);
+    string own message = capture.text("err.txt");
+    defer del(message);
+    assert(count(message, "no entry `fail_null`") == 3);
+}
+
+fn main(string@ args) i32 {
+    if (args.len > 1) {
+        owner.candidate mut c = owner.candidate{};
+        return driver.run_with(args, &c);
+    }
+    assert(sys.set_env("FORT_STD_DIR", "std"));
+    assert(os.make_dir("std", 0o700));
+    write("std/rt.ft", RUNTIME[..]);
+    diagnostics();
+    println("diagnostics ok");
+    guards();
+    println("guards ok");
+    runtime();
+    write("std/rt.ft", RUNTIME[..]);
+    println("runtime ok");
+    return 0;
+}

@@ -196,7 +196,7 @@ fn func_copy(func* source) func {
         u64 count = original->statements.len;
         out.blocks.items[b] = block{.number = original->number, .term = original->term,
             .terminated = original->terminated,
-            .proofs = bound_proofs{new(bound_proof, original->proofs.len), original->proofs.len},
+            .proofs = guard_proofs{new(guard_proof, original->proofs.len), original->proofs.len},
             .statements = statement_vec{new(statement, count), count}};
         for (u64 mut i = 0; i < original->proofs.len; i += 1) {
             out.blocks.items[b].proofs.items[i] = original->proofs.items[i];
@@ -1549,7 +1549,8 @@ struct arm_vec {
 /// `switch` are entries `arms_first` to `arms_first + arms_len - 1` of the function's arm vector,
 /// and `otherwise` is the block for no match. `check` is the kind of a `check` or a `fail`, whose
 /// reported operands are entries `args_first` to `args_first + args_len - 1` of the operand
-/// vector. `place` is the place of `check(overwrite: p)`. `loc`, `exit_loc` and `stmt` are as a
+/// vector. `place` holds the destination of an overwrite check or the tested place of a
+/// proved null check. `loc`, `exit_loc` and `stmt` are as a
 /// statement has them.
 struct terminator {
     term_kind kind;
@@ -1805,7 +1806,7 @@ fn null_test(func* f, u32 b, place mut* out) bool {
 // The last comparison before a bounds check or a loop test must read the index
 // local and field 1 of a span or string. Only the reporting cast can come between
 // the comparison and a check. Keep both destinations for the alias check.
-fn header_test(func* f, u32 b, bound_proof mut* out) bool {
+fn header_test(func* f, u32 b, guard_proof mut* out) bool {
     terminator* t = &block_at(f, b)->term;
     bool loop = t->kind == term_kind.tk_switch;
     u32 n = block_statement_count(f, b);
@@ -1853,7 +1854,8 @@ fn header_test(func* f, u32 b, bound_proof mut* out) bool {
         || (kind != types.type_kind.k_span && kind != types.type_kind.k_string)) {
         return false;
     }
-    *out = bound_proof{header, index.place.local, 0, test->place.local, report->place.local};
+    *out = guard_proof{header, cast(index.place.local, u64) + 1, 0, test->place.local,
+                       report->place.local};
     return true;
 }
 
@@ -1886,10 +1888,18 @@ fn term_removable(check_kind kind, bool release) bool {
     }
 }
 
-// A proof removes only a guard. A failure always needs its runtime entry.
-fn proved_guard(terminator* t) bool {
-    return t->kind == term_kind.tk_check && t->proved_safe
-        && (t->check == check_kind.chk_bounds || t->check == check_kind.chk_span);
+// The runtime check and the rewrite must agree before the rewrite prunes the flag.
+// A null proof applies only to the place that the comparison tested.
+fn proved_guard(func* f, u32 b) bool {
+    terminator* t = &block_at(f, b)->term;
+    if (t->kind != term_kind.tk_check || !t->proved_safe) {
+        return false;
+    }
+    if (t->check == check_kind.chk_null) {
+        place mut p = place{};
+        return null_test(f, b, &p) && is_same_place(f, p, t->place);
+    }
+    return t->check == check_kind.chk_bounds || t->check == check_kind.chk_span;
 }
 
 /// The name of the `std.rt` function that a failure of `kind` calls. It is empty for `overwrite`,
@@ -2002,26 +2012,26 @@ fn check_reported(check_kind kind, u32 i, types.table mut* tt) types.node* {
 
 // ---- blocks ----------------------------------------------------------------------------
 
-// A removed bounds check compared index with header.len before statement position.
-// The verifier checks the flag and reporting writes even after a block merge.
+// A removed guard proved a fact about this place before statement position.
+// V17 uses zero for a non-null fact and one plus the index local for bounds.
 // Without a reporting cast, report names the flag too.
-struct bound_proof {
-    place header;
-    u32 index;
+struct guard_proof {
+    place tested;
+    u64 index;
     u32 position;
     u32 flag;
     u32 report;
 }
 
-struct bound_proofs {
-    bound_proof mut@ own items;
+struct guard_proofs {
+    guard_proof mut@ own items;
     u64 len;
 }
 
-fn push_proof(bound_proofs mut* v, bound_proof proof) void {
+fn push_proof(guard_proofs mut* v, guard_proof proof) void {
     if (v->len == v->items.len) {
         u64 cap = grown_capacity(v->len, "fir.push_proof: capacity overflow");
-        bound_proof mut@ own bigger = new(bound_proof, cap);
+        guard_proof mut@ own bigger = new(guard_proof, cap);
         for (u64 mut i = 0; i < v->len; i += 1) {
             bigger[i] = v->items[i];
         }
@@ -2037,7 +2047,7 @@ fn push_proof(bound_proofs mut* v, bound_proof proof) void {
 struct block {
     u32 number;
     statement_vec statements;
-    bound_proofs proofs;
+    guard_proofs proofs;
     terminator term;
     bool terminated;
 }

@@ -1,0 +1,575 @@
+/// Prove the value of a pointer or a function at its FIR null check.
+import fort.diag;
+import fort.fir;
+import fort.fir_flow;
+import fort.fir_verify;
+import fort.owner.place;
+import fort.owner.prover;
+import fort.prim;
+import fort.types;
+
+// A known Boolean uses the same two alternatives as a pointer. Unknown has no bit.
+// Keep one pair of bit sets per block input. A join intersects the two sets separately.
+enum value {
+    unknown,
+    zero,
+    nonzero,
+}
+
+struct word {
+    u64 zero;
+    u64 nonzero;
+}
+
+struct state {
+    fir_verify.null_facts* keys;
+    word mut@ current;
+    word mut@ inputs;
+    bool mut@ reached;
+    u64@ loose;
+    fir_flow.work_list mut* work;
+}
+
+fn is_pointer(types.node* t) bool {
+    return types.is_ptr_like(t) || t->kind == types.type_kind.k_fn;
+}
+
+// Intern the values that an operand reads. The lowering also reads each guarded
+// place in the comparison. The verifier supplies index dependencies and the escape set.
+fn track(fir_verify.null_facts mut* keys, fir.operand o) void {
+    if (o.kind == fir.operand_kind.ok_const) {
+        return;
+    }
+    types.node* ty = fir.place_type(keys->f, o.place);
+    if ((is_pointer(ty) || types.is_prim(ty, prim.prim_kind.prim_bool))
+        && fir_verify.null_fact_of(keys, o.place, 0) == keys->len) {
+        fir_verify.null_fact_push(keys, o.place, 0);
+    }
+}
+
+fn collect(fir_verify.null_facts mut* keys) void {
+    fir.func* f = keys->f;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+            fir.statement* a = fir.block_statement(f, b, i);
+            if (a->kind == fir.stmt_kind.st_assign) {
+                for (u32 mut j = 0; j < a->value.ops_len; j++) {
+                    track(keys, fir.rvalue_operand(f, a->value, j));
+                }
+            }
+        }
+        fir.terminator* t = &fir.block_at(f, b)->term;
+        if (t->kind == fir.term_kind.tk_switch
+            || (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_user)) {
+            track(keys, t->cond);
+        }
+    }
+}
+
+fn slot(state* s, fir.place p) u64 {
+    return fir_verify.null_fact_of(s->keys, p, 0);
+}
+
+fn read(state* s, u64 k) value {
+    if (k < s->keys->len) {
+        word w = s->current[k / fir_flow.WORD_BITS];
+        u64 bit = fir_flow.bit_mask(cast(k, u32));
+        if ((w.zero & bit) != 0) {
+            return value.zero;
+        }
+        if ((w.nonzero & bit) != 0) {
+            return value.nonzero;
+        }
+    }
+    return value.unknown;
+}
+
+fn set(state* s, u64 k, value v) void {
+    if (k < s->keys->len) {
+        word mut* w = &s->current[k / fir_flow.WORD_BITS];
+        u64 bit = fir_flow.bit_mask(cast(k, u32));
+        w->zero = (w->zero & ~bit) | (v == value.zero ? bit : 0);
+        w->nonzero = (w->nonzero & ~bit) | (v == value.nonzero ? bit : 0);
+    }
+}
+
+fn invert(value v) value {
+    if (v == value.unknown) {
+        return v;
+    }
+    return v == value.zero ? value.nonzero : value.zero;
+}
+
+fn operand(state* s, fir.operand o) value {
+    if (o.kind != fir.operand_kind.ok_const) {
+        return read(s, slot(s, o.place));
+    }
+    if (place.is_zero_constant(o)) {
+        return value.zero;
+    }
+    if (o.value.kind == fir.const_kind.ck_bool) {
+        return o.value.value.mag == 0 ? value.zero : value.nonzero;
+    }
+    return o.value.kind == fir.const_kind.ck_fn ? value.nonzero : value.unknown;
+}
+
+// The operands can occur in either order. Never treat equality of two places as a null test.
+fn compared(state* s, fir.rvalue r) u64 {
+    if (r.kind == fir.rvalue_kind.rv_eq || r.kind == fir.rvalue_kind.rv_ne) {
+        fir.operand a = fir.rvalue_operand(s->keys->f, r, 0);
+        fir.operand b = fir.rvalue_operand(s->keys->f, r, 1);
+        if (a.kind == fir.operand_kind.ok_copy && place.is_zero_constant(b)) {
+            return slot(s, a.place);
+        }
+        if (b.kind == fir.operand_kind.ok_copy && place.is_zero_constant(a)) {
+            return slot(s, b.place);
+        }
+    }
+    return s->keys->len;
+}
+
+fn evaluate(state* s, fir.rvalue r) value {
+    fir.func* f = s->keys->f;
+    switch (r.kind) {
+    case fir.rvalue_kind.rv_addr, fir.rvalue_kind.rv_alloc:
+        // std.rt.alloc either returns storage or terminates the program.
+        return value.nonzero;
+    case fir.rvalue_kind.rv_use:
+        return operand(s, fir.rvalue_operand(f, r, 0));
+    case fir.rvalue_kind.rv_cast:
+        fir.operand x = fir.rvalue_operand(f, r, 0);
+        if (is_pointer(r.ty) && is_pointer(fir.operand_type(f, x))) {
+            return operand(s, x);
+        }
+    case fir.rvalue_kind.rv_eq, fir.rvalue_kind.rv_ne:
+        value v = read(s, compared(s, r));
+        return r.kind == fir.rvalue_kind.rv_eq ? invert(v) : v;
+    case fir.rvalue_kind.rv_not:
+        return invert(operand(s, fir.rvalue_operand(f, r, 0)));
+    default:
+        break;
+    }
+    return value.unknown;
+}
+
+fn forget_loose(state* s) void {
+    for (u64 mut i = 0; i < s->loose.len; i++) {
+        s->current[i].zero &= ~s->loose[i];
+        s->current[i].nonzero &= ~s->loose[i];
+    }
+}
+
+// A write through a pointer can change a pointer or an index in its own access path.
+// Only a private base followed by one dereference and fixed fields survives that write.
+fn stable(state* s, fir.place p) bool {
+    if (p.proj_len == 0) {
+        return true;
+    }
+    for (u32 mut i = 0; i < p.proj_len; i++) {
+        fir.projection pj = fir.place_projection(s->keys->f, p, i);
+        if (pj.kind == fir.proj_kind.pj_index) {
+            return false;
+        }
+        if (pj.kind == fir.proj_kind.pj_deref && (i != 0 || p.base != fir.base_kind.bk_local
+            || fir_flow.bits_get(s->keys->taken, p.local))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Forget an old value, all its dependent places and any possible aliases.
+// A store to a fixed field keeps the other fixed fields of the same local.
+fn forget(state* s, fir.place p) void {
+    fir_verify.null_facts* keys = s->keys;
+    if (!fir.place_fixed(keys->f, p)) {
+        forget_loose(s);
+        return;
+    }
+    if (fir_flow.bits_get(keys->taken, p.local)) {
+        forget_loose(s);
+    }
+    u64 mut link = keys->first[cast(p.local, u64)];
+    while (link != 0) {
+        fir_verify.null_read dep = keys->reads[link - 1];
+        u64 k = cast(dep.fact, u64);
+        fir.place q = keys->items[k].place;
+        if (p.proj_len == 0 || !fir.same_base(p, q)
+            || fir.place_compare(keys->f, p, q) != fir.place_rel.pc_disjoint) {
+            set(s, k, value.unknown);
+        }
+        link = dep.next;
+    }
+}
+
+// Zeroing a local clears its pointer fields. Only a fixed subplace of the
+// destination reads those bytes. A pointer through that subplace reads another object.
+fn fill(state* s, fir.place p, fir.rvalue r, bool zero) void {
+    fir_verify.null_facts* keys = s->keys;
+    if (!fir.place_fixed(keys->f, p) || !stable(s, p)) {
+        return;
+    }
+    u64 mut link = keys->first[cast(p.local, u64)];
+    while (link != 0) {
+        fir_verify.null_read dep = keys->reads[link - 1];
+        link = dep.next;
+        u64 k = cast(dep.fact, u64);
+        fir.place q = keys->items[k].place;
+        if (q.proj_len <= p.proj_len || !fir.place_fixed(keys->f, q)) {
+            continue;
+        }
+        fir.place mut prefix = q;
+        prefix.proj_len = p.proj_len;
+        if (!fir.is_same_place(keys->f, prefix, p)) {
+            continue;
+        }
+        if (zero) {
+            set(s, k, value.zero);
+        } else {
+            fir.projection field = fir.place_projection(keys->f, q, p.proj_len);
+            if (field.kind == fir.proj_kind.pj_field && q.proj_len == p.proj_len + 1
+                && field.field < r.ops_len) {
+                fir.operand member = fir.rvalue_operand(keys->f, r, field.field);
+                // A whole private source outside the destination can still supply its value.
+                if (member.kind == fir.operand_kind.ok_const
+                    || (fir.local_copy(member) && member.place.local != p.local
+                        && !fir_flow.bits_get(keys->taken, member.place.local))) {
+                    set(s, k, operand(s, member));
+                }
+            }
+        }
+    }
+}
+
+fn empty(state* s, fir.place p) void {
+    forget(s, p);
+    if (stable(s, p)) {
+        set(s, slot(s, p), value.zero);
+        fill(s, p, fir.rvalue{}, true);
+    }
+}
+
+fn statement(state* s, fir.statement* a) void {
+    switch (a->kind) {
+    case fir.stmt_kind.st_live:
+        empty(s, fir.place_local(a->local));
+    case fir.stmt_kind.st_dead:
+        forget(s, fir.place_local(a->local));
+    case fir.stmt_kind.st_del:
+        forget_loose(s);
+        empty(s, a->place);
+    case fir.stmt_kind.st_assign:
+        fir.rvalue r = a->value;
+        u64 k = slot(s, a->place);
+        value v = k < s->keys->len ? evaluate(s, r) : value.unknown;
+        bool mut moved = false;
+        // Capture a moved value before clearing its slot. The call follows its arguments.
+        for (u32 mut j = 0; j < r.ops_len; j++) {
+            fir.operand arg = fir.rvalue_operand(s->keys->f, r, j);
+            if (arg.kind == fir.operand_kind.ok_move) {
+                moved = true;
+                empty(s, arg.place);
+            }
+        }
+        if (r.kind == fir.rvalue_kind.rv_call || r.kind == fir.rvalue_kind.rv_alloc
+            || r.kind == fir.rvalue_kind.rv_regrow) {
+            forget_loose(s);
+        }
+        forget(s, a->place);
+        if (k < s->keys->len && stable(s, a->place)) {
+            set(s, k, v);
+        }
+        bool zero = r.kind == fir.rvalue_kind.rv_use
+            && place.is_zero_constant(fir.rvalue_operand(s->keys->f, r, 0));
+        if (zero || (r.kind == fir.rvalue_kind.rv_aggregate && !moved)) {
+            fill(s, a->place, r, zero);
+        }
+    }
+}
+
+// Follow adjacent copies and negations of the flag. Any other statement can
+// separate the comparison from the branch. Never refine a changed place.
+fn tested(state* s, u32 b, fir.operand mut flag, bool mut* inverse) u64 {
+    fir.func* f = s->keys->f;
+    for (u32 mut i = fir.block_statement_count(f, b); i > 0; i--) {
+        fir.statement* a = fir.block_statement(f, b, i - 1);
+        if (!fir.local_copy(flag) || fir_flow.bits_get(s->keys->taken, flag.place.local)
+            || a->kind != fir.stmt_kind.st_assign || !fir.is_same_place(f, a->place, flag.place)) {
+            break;
+        }
+        fir.rvalue r = a->value;
+        if (r.kind == fir.rvalue_kind.rv_use || r.kind == fir.rvalue_kind.rv_not) {
+            flag = fir.rvalue_operand(f, r, 0);
+            if (r.kind == fir.rvalue_kind.rv_not) {
+                *inverse = !*inverse;
+            }
+        } else {
+            u64 k = compared(s, r);
+            if (k < s->keys->len && is_pointer(fir.place_type(f, s->keys->items[k].place))) {
+                *inverse = *inverse != (r.kind == fir.rvalue_kind.rv_eq);
+                return k;
+            }
+            break;
+        }
+    }
+    return s->keys->len;
+}
+
+// A flag write to escaped storage can change the tested pointer itself.
+fn guard(state* s, u32 b) u64 {
+    fir.func* f = s->keys->f;
+    fir.place mut p = fir.place{};
+    if (fir.null_test(f, b, &p)) {
+        u64 k = slot(s, p);
+        u32 flag = fir.block_at(f, b)->term.cond.place.local;
+        if (!s->keys->items[k].loose || !fir_flow.bits_get(s->keys->taken, flag)) {
+            return k;
+        }
+    }
+    return s->keys->len;
+}
+
+fn walk(state* s, u32 b) void {
+    u64 start = cast(b, u64) * s->current.len;
+    for (u64 mut i = 0; i < s->current.len; i++) {
+        s->current[i] = s->inputs[start + i];
+    }
+    fir.func* f = s->keys->f;
+    for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
+        statement(s, fir.block_statement(f, b, i));
+    }
+}
+
+// A first edge supplies its facts. A later edge can only remove facts.
+fn join(state* s, u32 target) void {
+    u64 at = cast(target, u64);
+    u64 start = at * s->current.len;
+    bool first = !s->reached[at];
+    bool mut changed = first;
+    for (u64 mut i = 0; i < s->current.len; i++) {
+        word mut v = s->current[i];
+        word mut* old = &s->inputs[start + i];
+        if (!first) {
+            v.zero &= old->zero;
+            v.nonzero &= old->nonzero;
+            changed = changed || v.zero != old->zero || v.nonzero != old->nonzero;
+        }
+        *old = v;
+    }
+    if (changed) {
+        s->reached[at] = true;
+        fir_flow.work_push(s->work, target);
+    }
+}
+
+fn arm(state* s, u32 target, fir.operand flag, u64 k, bool inverse, bool yes) void {
+    value v = operand(s, flag);
+    value wanted = yes ? value.nonzero : value.zero;
+    if (v != value.unknown && v != wanted) {
+        return;
+    }
+    value prior = read(s, k);
+    value required = inverse ? invert(wanted) : wanted;
+    if (prior != value.unknown && prior != required) {
+        return;
+    }
+    u64 id = flag.kind == fir.operand_kind.ok_copy ? slot(s, flag.place) : s->keys->len;
+    set(s, id, wanted);
+    set(s, k, required);
+    join(s, target);
+    set(s, k, prior);
+    set(s, id, v);
+}
+
+fn follow(state* s, u32 b) void {
+    fir.func* f = s->keys->f;
+    fir.terminator* t = &fir.block_at(f, b)->term;
+    bool branch = t->kind == fir.term_kind.tk_switch;
+    if (branch && t->cond.kind == fir.operand_kind.ok_const) {
+        join(s, fir_verify.selected_target(f, t));
+        return;
+    }
+    if (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_null) {
+        u64 k = guard(s, b);
+        if (read(s, k) != value.zero) {
+            set(s, k, value.nonzero);
+            join(s, t->target);
+        }
+        return;
+    }
+    if ((branch && types.is_prim(fir.operand_type(f, t->cond), prim.prim_kind.prim_bool))
+        || (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_user)) {
+        bool mut inverse = false;
+        u64 k = tested(s, b, t->cond, &inverse);
+        if (branch) {
+            arm(s, place.bool_target(f, t, true), t->cond, k, inverse, true);
+            arm(s, place.bool_target(f, t, false), t->cond, k, inverse, false);
+        } else {
+            arm(s, t->target, t->cond, k, inverse, true);
+        }
+        return;
+    }
+    u32 mut target = 0;
+    for (u32 mut i = 0; fir.term_targets(f, t, i, &target); i++) {
+        join(s, target);
+    }
+}
+
+// The lowering gives each dereference its own flag. Several checks can precede
+// a single item. The flag identifies which check belongs to the reported read.
+fn guarded_path(fir.func* f, fir.place path, u32 depth, u32 flag) bool {
+    if (path.proj_len <= depth) {
+        return false;
+    }
+    fir.projection step = fir.place_projection(f, path, depth);
+    return step.kind == fir.proj_kind.pj_deref && step.check == flag;
+}
+
+fn guarded_read(fir.func* f, fir.terminator* check, prover.use* u) bool {
+    u32 flag = check->cond.place.local;
+    u32 depth = u->read.proj_len;
+    fir.operand mut op = fir.operand{};
+    if (u->index == fir.block_statement_count(f, u->block)) {
+        fir.terminator* t = &fir.block_at(f, u->block)->term;
+        for (u32 mut i = 0; fir_verify.term_operand(f, t, i, &op); i++) {
+            if (op.kind != fir.operand_kind.ok_const && guarded_path(f, op.place, depth, flag)) {
+                return true;
+            }
+        }
+        return t->kind == fir.term_kind.tk_check_overwrite
+            && guarded_path(f, t->place, depth, flag);
+    }
+    fir.statement* s = fir.block_statement(f, u->block, u->index);
+    if (s->kind == fir.stmt_kind.st_assign) {
+        fir.rvalue r = s->value;
+        if (guarded_path(f, s->place, depth, flag)
+            || ((r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice)
+                && guarded_path(f, r.place, depth, flag))) {
+            return true;
+        }
+        // A raw slice reads its pointer immediately after the check, without a dereference.
+        if (r.kind == fir.rvalue_kind.rv_slice_ptr && u->block == check->target && u->index == 0) {
+            fir.operand ptr = fir.rvalue_operand(f, r, 0);
+            if (ptr.kind == fir.operand_kind.ok_copy && fir.is_same_place(f, ptr.place, u->read)) {
+                return true;
+            }
+        }
+    }
+    for (u32 mut i = 0; fir.stmt_reads(f, s, i, &op); i++) {
+        if (op.kind != fir.operand_kind.ok_const && guarded_path(f, op.place, depth, flag)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Prefer the owner diagnostic and its note only for this read of this place.
+fn reported(fir.func* f, prover.proof* prior, fir.terminator* check, fir.place p) bool {
+    if (prior != null && prior->use_unproved != 0 && p.base == fir.base_kind.bk_local) {
+        for (u64 mut i = 0; i < prior->uses.len; i++) {
+            prover.use* u = &prior->uses[i];
+            if (!u->proved && u->local == p.local && fir.is_same_place(f, u->read, p)
+                && guarded_read(f, check, u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// A loop can weaken an early result. Report and mark checks only after convergence.
+fn solve(state* s, fir.func mut* f, diag.sink mut* out, prover.proof* prior) u64 {
+    join(s, 0);
+    while (s->work->len > 0) {
+        u32 b = fir_flow.work_pop(s->work);
+        walk(s, b);
+        follow(s, b);
+    }
+    u64 mut errors = 0;
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.terminator mut* t = &fir.block_mut(f, b)->term;
+        if (t->kind != fir.term_kind.tk_check || t->check != fir.check_kind.chk_null) {
+            continue;
+        }
+        t->proved_safe = false;
+        t->place = fir.place{};
+        if (!s->reached[cast(b, u64)]) {
+            continue;
+        }
+        walk(s, b);
+        u64 k = guard(s, b);
+        value v = read(s, k);
+        if (v == value.nonzero) {
+            t->place = s->keys->items[k].place;
+            t->proved_safe = true;
+        } else if (v == value.zero) {
+            if (reported(f, prior, t, s->keys->items[k].place)) {
+                continue;
+            }
+            if (out != null) {
+                types.node* ty = fir.place_type(f, s->keys->items[k].place);
+                bool call = ty->kind == types.type_kind.k_fn;
+                diag.error(out, t->loc, call ? "null call" : "null dereference");
+            }
+            errors += 1;
+        }
+    }
+    return errors;
+}
+
+fn needed(fir.func* f) bool {
+    for (u32 mut b = 0; b < fir.block_count(f); b++) {
+        fir.terminator* t = &fir.block_at(f, b)->term;
+        if (t->kind == fir.term_kind.tk_check && t->check == fir.check_kind.chk_null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn prove(fir.func mut* f, diag.sink mut* out, prover.proof* prior) u64 {
+    if (!needed(f)) {
+        return 0;
+    }
+    u32 count = fir.local_count(f);
+    fir_flow.bits mut taken = fir_flow.bits_new(count);
+    defer del(taken.words);
+    fir_flow.bits mut held = fir_flow.bits_new(count);
+    defer del(held.words);
+    fir_verify.null_roles(f, &taken, &held);
+    u64 mut@ own first = new(u64, cast(count, u64));
+    defer del(first);
+    fir_verify.null_facts mut keys = fir_verify.null_facts{.f = f, .taken = &taken,
+        .held = &held, .first = first};
+    defer {
+        del(keys.items);
+        del(keys.buckets);
+        del(keys.reads);
+    }
+    collect(&keys);
+    return run(&keys, f, out, prior);
+}
+
+fn run(fir_verify.null_facts* keys, fir.func mut* f, diag.sink mut* out, prover.proof* prior) u64 {
+    u64 n = cast(fir.block_count(f), u64);
+    u64 width = (keys->len + fir_flow.WORD_BITS - 1) / fir_flow.WORD_BITS;
+    word mut@ own current = new(word, width);
+    defer del(current);
+    word mut@ own inputs = new(word, width * n);
+    defer del(inputs);
+    bool mut@ own reached = new(bool, n);
+    defer del(reached);
+    u64 mut@ own loose = new(u64, width);
+    defer del(loose);
+    for (u64 mut k = 0; k < keys->len; k++) {
+        if (keys->items[k].loose) {
+            loose[k / fir_flow.WORD_BITS] |= fir_flow.bit_mask(cast(k, u32));
+        }
+    }
+    fir_flow.work_list mut* own work = new(fir_flow.work_list);
+    defer fir_flow.work_list_drop_made(move(work));
+    work->ring = new(u32, n);
+    work->listed = fir_flow.bits_new(fir.block_count(f));
+    state s = state{keys, current, inputs, reached, loose, work};
+    return solve(&s, f, out, prior);
+}
