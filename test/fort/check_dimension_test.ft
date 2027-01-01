@@ -3629,7 +3629,67 @@ fn place_errors(check_env.env mut* e) void {
     orders(e, "u64 K=1/((true?&A:&f(1/0))->len-2);", a, f, 0, bad, DIVIDE);
 }
 
+// A dereference does not repair the invalid address in its operand.
+// Compare the selected types only after the address check succeeds.
+fn nested_addresses(check_env.env mut* e) void {
+    string a = "u8[2][K] A={};";
+    string m = "u8[2][K] mut A={};";
+    string f = "fn f() u8[2][K]{return u8[2][K]{};}";
+    string field = "struct S{u16[2][K] x;}";
+    string bad = "'&' requires an lvalue";
+    orders(e, "u64 K=(true?A:*&u16[2][2]{}).len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?*&u16[2][2]{}:A).len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?A:*&u16[2][K]{}).len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?A:*&u8[2][K]{}).len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?A:*&f()).len;", a, f, 0, bad, "");
+    orders(e, "u64 K=(true?A:(*&S{}).x).len;", a, field, 0, bad, "");
+    orders(e, "u64 K=(true?A:(&S{})->x).len;", a, field, 0, bad, "");
+    orders(e, "u64 K=(true?A:(*&u8[1][2][K]{})[0]).len;", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&*&u16[2][2]{})->len;", m, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&*&f())->len;", m, f, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&(*&u8[1][2][K]{})[..][0])->len;", m, READ, 0, bad, "");
+    orders(e, "u64 K=1/((true?A:*&u8[2][K]{}).len-2);", a, READ, 0, bad, "");
+    orders(e, "u64 K=1/((true?A:*&f()).len-2);", a, f, 0, bad, "");
+    orders(e, "u64 K=1/((true?*&u8[2][K]{}:A).len-2);", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&*&A)->len;", m, READ, 2, "", "");
+    orders(e, "u64 K=(true?A:*&A).len;", a, READ, 2, "", "");
+}
+
+// The index into a span gives an lvalue. Keep an earlier error at
+// the slice. The index or an argument can have an independent error.
+fn nested_slices(check_env.env mut* e) void {
+    string a = "u8[2][K] A={};";
+    string m = "u8[2][K] mut A={};";
+    string b = "u8[1][2][K] mut B={};";
+    string span = "fn f() u8[1][2][K]{return u8[1][2][K]{};}";
+    string field = "struct S{u8[2][K] x;}";
+    string bad = "a span of a fixed array needs an lvalue";
+    string literal = "u64 K=(true?&A:&u8[1][2][2]{}[..][0])->len;";
+    string repeated = "u64 K=(true?&A:&u8[1][2][K]{}[..][..][0])->len;";
+    string index = "u64 K=1/((true?A:u8[1][2][K]{}[..][1/0]).len-2);";
+    string same = "u64 K=1/((true?A:u8[1][2][K]{}[..][0]).len-2);";
+    string other = "u64 K=(true?A:u16[1][2][2]{}[..][0]).len;";
+    orders(e, literal, m, READ, 0, bad, "");
+    orders(e, literal, a, READ, 0, bad, "");
+    orders(e, repeated, m, READ, 0, bad, "");
+    orders(e, index, a, READ, 0, bad, DIVIDE);
+    orders(e, same, a, READ, 0, bad, "");
+    orders(e, other, a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&u8[1][2][K]{}[..][0]:&A)->len;", m, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&f()[..][0])->len;", m, span, 0, bad, "");
+    orders(e, "u64 K=(true?A:f()[..][0]).len;", a, span, 0, bad, "");
+    orders(e, "u64 K=(true?A:S[1]{}[..][0].x).len;", a, field, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&S[1]{}[..][0].x)->len;", m, field, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&(true?B:B)[..][0])->len;", m, b, 0, bad, "");
+    orders(e, "u64 K=1/((true?u8[1][2][K]{}[..][0]:A).len-2);", a, READ, 0, bad, "");
+    orders(e, "u64 K=(true?&A:&B[..][0])->len;", m, b, 2, "", "");
+    orders(e, "u64 K=(true?&A:&(true?B[..]:B[..])[0])->len;", m, b, 2, "", "");
+    orders(e, "u64 K=(true?&A:&B[..][..][0])->len;", m, b, 2, "", "");
+}
+
 fn main() i32 {
+    check_env.run(nested_addresses);
+    check_env.run(nested_slices);
     check_env.run(projected_casts);
     check_env.run(cast_inputs);
     check_env.run(cast_sources);

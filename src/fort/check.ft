@@ -3497,7 +3497,6 @@ struct arm_type {
     bool slice;
     bool lvalue;
     bool writable;
-    ast.node mut* invalid_place;
 }
 
 struct request {
@@ -3507,6 +3506,7 @@ struct request {
     u64 index;
     bool compare;
     bool temporary; // the selection applies to a conditional result
+    bool sliced; // an index into a span gives an lvalue
     arm_type mut* arm;
 }
 
@@ -3515,6 +3515,8 @@ struct answer {
     bool dimension;
     bool untyped_null;
     bool disagreement;
+    ast.node mut* invalid_place;
+    bool function;
     bool failed;
     bool ready;
     u64 count;
@@ -3599,6 +3601,8 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (kind != types.suffix_kind.s_array) {
                 lvalue = true;
                 writable = (part_flags(written, depth) & ast.FLAG_MUT) != 0;
+            } else if (q->sliced) {
+                lvalue = true;
             }
         } else if (signature_part(part)) {
             u64 arity = ast.ast_len(part);
@@ -3861,12 +3865,57 @@ fn report_place(checker mut* ck, ast.node mut* n, bool function) void {
     n->ty = types.type_error(&ck->types);
 }
 
-fn report_arm_place(checker mut* ck, arm_type arm) void {
-    ast.node mut* n = arm.invalid_place;
-    if (n != null) {
-        report_place(ck, n, arm.written->kind == ast.ast_kind.k_fn_decl
-                     && (n->a->kind == ast.ast_kind.k_ident || qualifier(ck, n->a) != null));
+fn report_arm_place(checker mut* ck, answer arm) void {
+    if (arm.invalid_place != null) {
+        report_place(ck, arm.invalid_place, arm.function);
     }
+}
+
+// Check the operand where the reference starts. A later projection
+// can discard this level, but it cannot replace the original error.
+fn select_reference(checker mut* ck, ast.node mut* n, request* q, bool address) answer {
+    request mut object = address ? *q->next : *q;
+    object.compare = q->compare;
+    if (!address) {
+        object.sliced = true;
+        object.temporary = false;
+    }
+    arm_type mut base = arm_type{};
+    object.arm = &base;
+    answer mut result = select_part(ck, n->a, &object);
+    if (base.written == null) {
+        return result;
+    }
+    if (address && q->next->arm != null) {
+        *q->next->arm = base;
+        q->next->arm->lvalue = true;
+    }
+    bool mut needs_place = address;
+    if (address) {
+        base.address = true;
+    } else if (!base.slice) {
+        ast.node* part = written_part(base.written, base.depth);
+        if (part == null || part->kind != ast.ast_kind.k_type_suffix) {
+            return result;
+        }
+        needs_place = part->a != null;
+        base.slice = true;
+        base.depth += 1;
+        if (!needs_place) {
+            base.writable = (part_flags(base.written, base.depth) & ast.FLAG_MUT) != 0;
+        }
+    }
+    if (q->compare && needs_place && !base.lvalue && result.dimension && result.known
+        && result.invalid_place == null) {
+        result.invalid_place = n;
+        result.function = base.written->kind == ast.ast_kind.k_fn_decl
+            && (n->a->kind == ast.ast_kind.k_ident || qualifier(ck, n->a) != null);
+    }
+    if (q->arm != null) {
+        *q->arm = base;
+        q->arm->lvalue = false;
+    }
+    return result;
 }
 
 fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
@@ -3893,12 +3942,12 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         }
         // An invalid address or slice has no mutability to compare.
         // Leave complete operands to the ordinary expression check.
-        if (arm.compare && (a.invalid_place != null || b.invalid_place != null)) {
+        if (arm.compare && (left.invalid_place != null || right.invalid_place != null)) {
             if ((left.ready || left.untyped_null) && (right.ready || right.untyped_null)) {
                 return answer{.disagreement = true};
             }
-            report_arm_place(ck, a);
-            report_arm_place(ck, b);
+            report_arm_place(ck, left);
+            report_arm_place(ck, right);
             // Keep the deferred check for independent operand errors.
             return answer{.known = true, .dimension = true};
         }
@@ -3981,22 +4030,7 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         step.kind = selection.element;
     case ast.ast_kind.k_unary:
         if (op_of(n->op) == lexer.tok_kind.amp && q->kind == selection.pointee) {
-            request mut object = *q->next;
-            object.compare = q->compare;
-            if (q->arm == null) {
-                return select_part(ck, n->a, &object);
-            }
-            object.arm = q->arm;
-            answer result = select_part(ck, n->a, &object);
-            if (q->next->arm != null) {
-                *q->next->arm = *q->arm;
-            }
-            if (result.dimension && result.known && q->arm->written != null && !q->arm->lvalue) {
-                q->arm->invalid_place = n;
-            }
-            q->arm->address = true;
-            q->arm->lvalue = false;
-            return result;
+            return select_reference(ck, n, q, true);
         }
         if (op_of(n->op) != lexer.tok_kind.star) {
             return answer{};
@@ -4006,21 +4040,7 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (q->kind != selection.element) {
             return answer{};
         }
-        answer result = select_part(ck, n->a, q);
-        if (q->arm != null && q->arm->written != null && !q->arm->slice) {
-            arm_type mut* a = q->arm;
-            ast.node* part = written_part(a->written, a->depth);
-            if (result.dimension && result.known && part->a != null && !a->lvalue) {
-                a->invalid_place = n;
-            }
-            a->slice = true;
-            a->lvalue = false;
-            a->depth += 1;
-            if (part->a == null) {
-                a->writable = (part_flags(a->written, a->depth) & ast.FLAG_MUT) != 0;
-            }
-        }
-        return result;
+        return select_reference(ck, n, q, false);
     default:
         return answer{};
     }
