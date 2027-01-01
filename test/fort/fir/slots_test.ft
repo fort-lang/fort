@@ -817,6 +817,76 @@ fn indirect_layout() void {
     }
 }
 
+// The caller does not project the link fields. A call can still follow the
+// cycle and release a child. The two calls share one range of each type.
+fn call_graph() void {
+    string[7] source = {
+        "struct box { i32 mut* own child; }",
+        "struct link { link mut* next; box mut* item; }",
+        "fn clear(link mut** p) void { del((*p)->next->item->child); }",
+        "fn probe(link mut** pp, i32* saved) void {",
+        "    clear(pp);",
+        "    clear(pp);",
+        "}",
+    };
+    lower_env.env mut* own e = lower_env.make();
+    defer lower_env.drop_made(move(e));
+    fir.func mut* own f = lower(e, source[..]);
+    defer fir.func_drop_made(move(f));
+    slots.layout mut* own l = slots.make(f);
+    defer slots.drop_made(move(l));
+    types.node* ptr = fir.local_at(f, 1)->ty->elem;
+    types.node* link_type = ptr->elem;
+    types.node* box = fir.struct_field_type(link_type, 1)->elem;
+    slots.target outer = slots.summary(l, ptr);
+    slots.target links = slots.summary(l, link_type);
+    slots.target child = slots.summary(l, box);
+    assert(l->len == l->known + 4);
+    assert(outer.count == 1 && links.count == 2 && child.count == 1);
+    assert(outer.weak && links.weak && child.weak);
+    assert(outer.object == 0 && links.object == 0 && child.object == 0);
+    assert(l->items[links.first].ty == ptr);
+    assert(l->items[links.first + 1].ty->elem == box);
+    assert(l->items[child.first].ty->is_own);
+    slots.fact mut@ own state = new(slots.fact, l->len);
+    defer del(state);
+    owner.initialize(l, state);
+    owner.walk mut w = owner.walk{.f = f, .layout = l, .state = state};
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    slots.fact input = state[l->locals[1].first];
+    assert(input.to.count == 1);
+    slots.fact first = state[input.to.first];
+    state[input.to.first] = slots.zero();
+    state[input.to.first].access = slots.SHARED;
+    owner.follow(&w);
+    for (u64 mut i = l->known; i < l->len; i++) {
+        assert(!owner.is_exposed(&w, i));
+    }
+    state[input.to.first] = first;
+    owner.follow(&w);
+    assert(!owner.is_exposed(&w, outer.first));
+    u8 both = slots.SHARED | slots.WRITABLE;
+    slots.fact mut expected = slots.input(slots.target{});
+    expected.access = both;
+    same(state[links.first], expected);
+    same(state[links.first + 1], expected);
+    same(state[child.first], expected);
+    u64 saved = l->locals[2].first;
+    assert(!state[saved].released.present);
+    slots.event at = slots.event{1, 2, 0, true};
+    w.site = at;
+    owner.call_effects(&w, fir.rvalue{}, false);
+    assert(slots.is_same_event(state[saved].released, at));
+    assert(slots.is_same_event(state[child.first].vacated, at));
+    w.site = slots.event{1, 3, 0, true};
+    owner.call_effects(&w, fir.rvalue{}, false);
+    assert(slots.is_same_event(state[saved].released, at));
+    assert(slots.is_same_event(state[child.first].vacated, at));
+    assert(l->len == l->known + 4);
+}
+
 fn main() i32 {
     joins();
     println("joins ok");
@@ -836,6 +906,7 @@ fn main() i32 {
     regrow_facts();
     active_storage();
     call_access();
+    call_graph();
     call_releases();
     println("layout ok");
     return 0;

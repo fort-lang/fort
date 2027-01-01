@@ -577,9 +577,13 @@ fn view(layout mut* l, target d, types.node* src, types.node* dst) target {
 // The summary has no object number. It cannot prove that an address is unique.
 fn summary(layout* l, types.node* t) target {
     if (types.type_pointer_count(t) != 0) {
-        for (u64 mut i = l->known; i < l->len; i++) {
+        // The last offset gives the width of a complete summary.
+        u64 mut i = l->len;
+        while (i > l->known) {
+            u64 n = l->items[i - 1].offset + 1;
+            i -= n;
             if (types.type_equal(l->items[i].root, t)) {
-                return target{.first = i, .count = width(l, t), .weak = true};
+                return target{.first = i, .count = n, .weak = true};
             }
         }
     }
@@ -605,6 +609,13 @@ fn reserve_summary(layout mut* l, fir.func* f, fir.place p) void {
     }
     if (root != null && types.type_pointer_count(t) != 0 && summary(l, root).count == 0) {
         append_object(l, root, 0);
+    }
+}
+
+fn reserve_target(layout mut* l, types.node* t) void {
+    if ((t->kind == types.type_kind.k_ptr || t->kind == types.type_kind.k_span)
+        && types.type_pointer_count(t->elem) != 0 && summary(l, t->elem).count == 0) {
+        append_object(l, t->elem, 0);
     }
 }
 
@@ -635,6 +646,7 @@ fn make(fir.func* f) layout mut* own {
         l->items[i].pointee = target{n + i + 1, start, l->len - start, false, false, 0};
     }
     l->known = l->len;
+    bool mut calls = false;
     for (u32 mut b = 0; b < fir.block_count(f); b++) {
         for (u32 mut i = 0; i < fir.block_statement_count(f, b); i++) {
             fir.statement* s = fir.block_statement(f, b, i);
@@ -644,8 +656,25 @@ fn make(fir.func* f) layout mut* own {
                 fir.rvalue r = s->value;
                 if (r.kind == fir.rvalue_kind.rv_addr || r.kind == fir.rvalue_kind.rv_slice) {
                     reserve_summary(l, f, r.place);
+                } else if (r.kind == fir.rvalue_kind.rv_call) {
+                    calls = true;
+                    // A global argument need not occur in a local slot.
+                    for (u32 mut j = 0; j < r.ops_len; j++) {
+                        types.node* t = fir.operand_type(f, fir.rvalue_operand(f, r, j));
+                        u64 count = width(l, t);
+                        for (u64 mut k = 0; k < count; k++) {
+                            reserve_target(l, member(l, t, k));
+                        }
+                    }
                 }
             }
+        }
+    }
+    // Calls can also reach inputs and earlier escapes. Include the fields
+    // of each new summary. A repeated type adds no slots, even in a cycle.
+    if (calls) {
+        for (u64 mut i = 0; i < l->len; i++) {
+            reserve_target(l, l->items[i].ty);
         }
     }
     return l;

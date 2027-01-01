@@ -1658,9 +1658,13 @@ came here.
   callee empties a slot. Follow the arguments, input pointees and earlier escapes before
   changing the slots. A read-only slot can still contain a pointer to writable storage.
   A release-only function can clear an owner through memory but cannot refill it (D17.9).
-  In `fir.owner.follow`, the set of addressable slots stays fixed during one search.
-  Test an unknown target once per pointer type in that search. Follow known targets
-  separately. A later call can reach new slots (`test/fort/fir/slots_test.ft`).
+  Use the access of the parameter when it borrows a mutable argument for reading.
+  A call through a returned pointer can reach a field before its first local store.
+  Reserve one weak summary per reachable target type. Follow the fields of each new
+  summary until no type remains. At a call, include the possible entry value of each
+  shared summary slot before following its pointer. Visit each slot once. Only a target
+  without a field selection can share that search by type (`test/fort/fir/slots_test.ft`,
+  `call_graph`). A later call can reach new slots.
   Apply possible releases to the entry values before updating writable slots.
   One unknown release reaches all loans and duplicates in those values. A duplicate
   owner can also invalidate a separate owner. A call can write a view before it

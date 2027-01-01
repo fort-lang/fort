@@ -518,13 +518,24 @@ fn mark_target(walk* w, types.node* t, slots.fact v, u8 access) void {
     if (unknown && typed && types.type_pointer_count(t->elem) == 0) {
         return;
     }
+    if (unknown && typed) {
+        // The callee can be the first to reach an object outside this
+        // function. Its summary need not have a previous local store.
+        slots.target fields = d.count == 0 ? slots.summary(w->layout, t->elem) : d;
+        u64 size = slots.extent(w->layout, fields);
+        for (u64 mut k = 0; k < size; k++) {
+            u64 i = slots.position(w->layout, fields, k);
+            w->state[i].access |= access;
+        }
+    }
     u64 n = unknown ? w->state.len : slots.extent(w->layout, d);
     for (u64 mut k = 0; k < n; k++) {
         u64 i = unknown ? k : slots.position(w->layout, d, k);
         if ((w->state[i].access & access) == access) {
             continue;
         }
-        if (unknown && !(typed ? has_alias(w, t->elem, i, t->is_mut) : is_exposed(w, i))) {
+        if (unknown && !(typed ? has_overlap(w, d, t->elem, d.count, i, t->is_mut)
+                               : is_exposed(w, i))) {
             continue;
         }
         w->state[i].access |= access;
@@ -628,14 +639,19 @@ fn follow(walk* w) void {
                 continue;
             }
             seen[i] = true;
+            if (i >= w->layout->known) {
+                // An untracked object can already contain a reference.
+                // Join this input before following the slot for the first time.
+                slots.merge(&w->state[i], slots.input(slots.target{}));
+            }
             slots.fact v = w->state[i];
             if ((v.flags & slots.OCCUPIED) == 0) {
                 continue;
             }
             types.node* t = w->layout->items[i].ty;
-            // Addressability stays fixed during this search. Unknown targets
-            // of the same type reach the same slots, even in a cycle.
-            if (!has_range(v.to)) {
+            // Saved addresses can select different parts of one summary.
+            // Only a target without a selection depends on its type alone.
+            if (v.to.count == 0) {
                 if (has_type(unknown[..count], t)) {
                     continue;
                 }
@@ -712,6 +728,7 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
         for (u32 mut i = 0; i < r.ops_len; i++) {
             fir.operand o = fir.rvalue_operand(w->f, r, i);
             types.node* t = fir.operand_type(w->f, o);
+            types.node* param = fir_verify.position_type(w->f, r, i);
             u64 n = slots.width(w->layout, t);
             for (u64 mut j = 0; j < n; j++) {
                 types.node* part = slots.member(w->layout, t, j);
@@ -720,7 +737,10 @@ fn operands(walk mut* w, fir.statement* s, slots.fact mut@ values) void {
                     transferred = transferred || (v.flags & slots.OCCUPIED) != 0;
                     invalidate(w, v);
                 }
-                expose(w, part, values[at + j]);
+                // A parameter can borrow a mutable argument for reading only.
+                // The variadic tail of an extern has no parameter type.
+                types.node* formal = param == null ? part : slots.member(w->layout, param, j);
+                mark_target(w, part, values[at + j], permissions(formal));
             }
             at += n;
         }

@@ -2877,6 +2877,140 @@ fn indirect_fields() void {
     accept(header[..]);
 }
 
+// A call can be the first operation to reach storage outside the known objects.
+fn indirect_calls() void {
+    string[11] mut pointer = {
+        "struct box { i32* view; }",
+        "fn make() box mut* own { return new(box); }",
+        "fn fill(box mut* b, i32* p) void { b->view = p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own b = make();",
+        "    fill(b, p);",
+        "    del(p);",
+        "    i32 n = *b->view;",
+        "    del(b);",
+        "    return n;",
+        "}",
+    };
+    stale(pointer[..], 8, 13, prover.operation_kind.op_del, 7, 5);
+    pointer[6] = "    defer del(p);";
+    accept(pointer[..]);
+    pointer[2] = "fn poison(box mut* b, i32 mut* own p) void { b->view = p; del(p); }";
+    pointer[5] = "    poison(b, move(p));";
+    pointer[6] = "";
+    stale(pointer[..], 8, 13, prover.operation_kind.op_call, 6, 5);
+
+    string[12] mut span = {
+        "struct box { i32* view; }",
+        "fn make() box mut@ own { return new(box, 1); }",
+        "fn fill(box mut* b, i32* p) void { b->view = p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut@ own mut s = make();",
+        "    fill(&s[0], p);",
+        "    del(p);",
+        "    s = regrow(move(s), 2);",
+        "    i32 n = *s[0].view;",
+        "    del(s);",
+        "    return n;",
+        "}",
+    };
+    stale(span[..], 9, 13, prover.operation_kind.op_del, 7, 5);
+    span[2] = "fn fill(box mut@ b, i32* p) void { b[0].view = p; }";
+    span[5] = "    fill(s, p);";
+    stale(span[..], 9, 13, prover.operation_kind.op_del, 7, 5);
+    span[0] = "struct box { i32 x; i32* view; }";
+    span[6] = "    i32* saved = &s[0].x; defer del(p);";
+    span[8] = "    i32 n = *saved;";
+    stale(span[..], 9, 13, prover.operation_kind.op_move, 8, 9);
+
+    string[7] mut nested = {
+        "struct box { i32* view; }",
+        "fn fill(box mut* b, i32* p) void { b->view = p; }",
+        "fn probe(box mut** pp, i32 mut* own p) i32 {",
+        "    fill(*pp, p);",
+        "    del(p);",
+        "    return *(*pp)->view;",
+        "}",
+    };
+    stale(nested[..], 6, 12, prover.operation_kind.op_del, 5, 5);
+    nested[1] = "fn fill(box mut** pp, i32* p) void { (*pp)->view = p; }";
+    nested[3] = "    fill(pp, p);";
+    stale(nested[..], 6, 12, prover.operation_kind.op_del, 5, 5);
+    nested[4] = "    defer del(p);";
+    accept(nested[..]);
+
+    // A field address keeps its offset when the call writes through it.
+    string[12] mut fields = {
+        "struct box { i32* left; i32* right; }",
+        "fn make() box mut* own { return new(box); }",
+        "fn fill(i32* mut* dest, i32* p) void { *dest = p; }",
+        "fn probe(i32 mut* own p) i32 {",
+        "    box mut* own b = make();",
+        "    i32 n = 2; b->right = &n;",
+        "    fill(&b->left, p);",
+        "    del(p);",
+        "    i32 x = *b->left;",
+        "    del(b);",
+        "    return x;",
+        "}",
+    };
+    stale(fields[..], 9, 13, prover.operation_kind.op_del, 8, 5);
+    fields[8] = "    i32 x = *b->right;";
+    accept(fields[..]);
+}
+
+fn indirect_releases() void {
+    string[16] mut child = {
+        "struct box { i32 mut* own child; }",
+        "fn make() box mut* own {",
+        "    box mut* own b = new(box);",
+        "    b->child = new(i32);",
+        "    return b;",
+        "}",
+        "fn drop_child(box mut* b) void { del(b->child); }",
+        "fn finish(box mut* own b) void { del(b->child); del(b); }",
+        "fn probe() i32 {",
+        "    box mut* own b = make();",
+        "    i32* v = b->child;",
+        "    drop_child(b);",
+        "    i32 n = *v;",
+        "    finish(move(b));",
+        "    return n;",
+        "}",
+    };
+    stale(child[..], 13, 13, prover.operation_kind.op_call, 12, 5);
+    child[6] = "fn inspect(box* b) i32 { return *b->child; }";
+    child[11] = "    i32 other = inspect(b);";
+    child[14] = "    return n + other;";
+    accept(child[..]);
+    child[11] = "    box* loan = b; i32 other = inspect(loan);";
+    accept(child[..]);
+    child[10] = "    i32 x = 7; i32* v = &x;";
+    child[6] = "fn drop_child(box mut* b) void { del(b->child); }";
+    child[11] = "    drop_child(b);";
+    child[14] = "    return n;";
+    accept(child[..]);
+
+    string[7] mut nested = {
+        "struct box { i32 mut* own child; }",
+        "fn clear(box mut** pp) void { del((*pp)->child); }",
+        "fn probe(box mut** pp) i32 {",
+        "    i32* v = (*pp)->child;",
+        "    clear(pp);",
+        "    return *v;",
+        "}",
+    };
+    stale(nested[..], 6, 12, prover.operation_kind.op_call, 5, 5);
+    nested[1] = "fn clear(box mut* b) void { del(b->child); }";
+    nested[4] = "    clear(*pp);";
+    stale(nested[..], 6, 12, prover.operation_kind.op_call, 5, 5);
+    nested[1] = "fn inspect(box* b) i32 { return *b->child; }";
+    nested[2] = "fn probe(box** pp) i32 {";
+    nested[4] = "    i32 n = inspect(*pp);";
+    nested[5] = "    return *v + n;";
+    accept(nested[..]);
+}
+
 fn main() i32 {
     assert(sys.set_env("FORT_STD_DIR", "std"));
     assert(os.make_dir("std", 0o700));
@@ -2922,6 +3056,8 @@ fn main() i32 {
     indirect_views();
     indirect_storage();
     indirect_fields();
+    indirect_calls();
+    indirect_releases();
     println("indirect views ok");
     global_aliases();
     println("global aliases ok");
