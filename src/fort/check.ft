@@ -3508,6 +3508,7 @@ struct request {
     bool temporary; // the selection applies to a conditional result
     bool sliced; // an index into a span gives an lvalue
     arm_type mut* arm;
+    size_inputs* inputs;
 }
 
 struct answer {
@@ -3653,6 +3654,15 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
 
 fn select_symbol(checker mut* ck, scope.binding* b, request* q) answer {
     ast.sym* s = sym_of_binding(ck, b);
+    // Compare an independent arm only after its initializer passes.
+    // Use the same blockers as the size walk. An initializer that
+    // needs the result of this query still waits for the count.
+    if (q->compare && q->inputs != null && s != null && !s->error
+        && s->node != null && s->node->kind == ast.ast_kind.k_var_decl
+        && !resolved(s->node) && !resolving(s->node) && owning_module(s) == ck->module_sym
+        && waiting_input(q->inputs, s->node) == null) {
+        size_operands(ck, s->node, q->inputs);
+    }
     // A failed arm cannot supply a count. Keep its operand check
     // without forcing the other arm to complete a pending type.
     if (q->compare && (b == null || (s != null && s->error))) {
@@ -3965,7 +3975,12 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (left.disagreement || right.disagreement) {
             return answer{.disagreement = true};
         }
-        if (!left.known || !right.known
+        // One array and one non-array can disagree before the
+        // pending array type is complete. A withheld count during
+        // the full operand check cannot establish a disagreement.
+        bool partial = arm.compare && left.dimension != right.dimension
+            && ((left.known && !left.ready) || (right.known && !right.ready));
+        if ((!partial && (!left.known || !right.known))
             || (left.ty != null && !types.type_equal(left.ty, right.ty))) {
             return answer{};
         }
@@ -3975,7 +3990,7 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         // it can see only a result, such as the return type of a call.
         // A provisional arity or parameter query checks only one
         // part of the signature. It cannot supply a length.
-        if (combined.dimension && (!combined.ready || q->kind != selection.length)
+        if ((partial || combined.dimension) && (!combined.ready || q->kind != selection.length)
             && a.written != null && b.written != null) {
             bool mut failed = false;
             bool mismatch = different_arms(ck, a, b, &failed);
@@ -3992,13 +4007,16 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
                 return answer{.failed = true};
             }
         }
+        if (partial) {
+            return answer{};
+        }
         if (left.count != right.count) {
             // Zero can be a failed extent. Its diagnostic already exists.
             return answer{.disagreement = left.count != 0 && right.count != 0};
         }
         return combined;
     }
-    request mut step = request{.next = q, .compare = q->compare};
+    request mut step = request{.next = q, .compare = q->compare, .inputs = q->inputs};
     switch (n->kind) {
     case ast.ast_kind.k_ident:
         scope.binding* b = lookup(ck, n->name);
@@ -4021,7 +4039,7 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         step.name = n->name;
         if (n->kind == ast.ast_kind.k_arrow) {
             request deref = request{.kind = selection.pointee, .next = &step,
-                                    .compare = q->compare};
+                                    .compare = q->compare, .inputs = q->inputs};
             return select_part(ck, n->a, &deref);
         }
     case ast.ast_kind.k_call:
@@ -4048,8 +4066,13 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
 }
 
 fn query_dimension(checker mut* ck, ast.node mut* n, bool arrow) answer {
-    request bound = request{.kind = selection.length};
-    request deref = request{.kind = selection.pointee, .next = &bound};
+    strmap.str_map mut names = strmap.create();
+    defer del(names.entries);
+    node_list mut waiting = node_list{};
+    defer del(waiting.items);
+    size_inputs inputs = size_inputs{&names, &waiting, ck->declaration};
+    request bound = request{.kind = selection.length, .inputs = &inputs};
+    request deref = request{.kind = selection.pointee, .next = &bound, .inputs = &inputs};
     answer result = select_part(ck, n, arrow ? &deref : &bound);
     // Equal counts alone do not establish equal element types.
     // Compare the complete arms when no dimension still needs this count.

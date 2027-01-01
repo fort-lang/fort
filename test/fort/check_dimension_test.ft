@@ -3687,7 +3687,88 @@ fn nested_slices(check_env.env mut* e) void {
     orders(e, "u64 K=(true?&A:&B[..][..][0])->len;", m, b, 2, "", "");
 }
 
+// Check the independent initializer before the comparison. A failed
+// scalar cannot force A to complete its pending array type. A failed
+// array cannot give either a disagreement or a count.
+fn arm_initializers(check_env.env mut* e) void {
+    string a = "u8[2][K] A={};";
+    string query = "u64 K=(true?A:B).len;";
+    string reverse = "u64 K=(false?B:A).len;";
+    string division = "u64 K=1/((true?A:B).len-2);";
+    string scalar = "u8 B=300;";
+    string array = "u8[2] B=bad;";
+    string element = "u8[2] B={300,0};";
+    string nested = "u8[2][2] B={{300,0},{0,0}};";
+    string other = "u8[2] B={};";
+    string bad = "unknown name 'bad'";
+    string conversion = "constant 300 does not fit u8";
+    string mismatch = "'?:' takes two operands of the same type";
+    string count = "needs 2 elements, 1 given";
+    orders(e, query, a, scalar, 0, conversion, "");
+    orders(e, reverse, a, scalar, 0, conversion, "");
+    orders(e, division, a, scalar, 0, conversion, "");
+    orders(e, query, a, "u8 B=C;u8 C=300;", 0, conversion, "");
+    orders(e, query, a, "u8 B=1/0;", 0, DIVIDE, "");
+    orders(e, query, a, "u8 B=bad;", 0, bad, "");
+    orders(e, query, a, "u8 B=B;", 0, "'B' is defined in terms of itself", "");
+    orders(e, query, a, array, 0, bad, "");
+    orders(e, reverse, a, array, 0, bad, "");
+    orders(e, division, a, array, 0, bad, "");
+    orders(e, query, a, "u8[2] B=C;u8[2] C=bad;", 0, bad, "");
+    orders(e, query, a, "u8[2] B={1};", 0, count, "");
+    orders(e, query, a, "u8[2] B={1/0,0};", 0, DIVIDE, "");
+    orders(e, query, a, element, 0, conversion, "");
+    orders(e, query, a, nested, 0, conversion, "");
+    orders(e, division, a, nested, 0, conversion, "");
+    orders(e, query, a, "u8 B=1;", 0, mismatch, "");
+    orders(e, reverse, a, "u8 B=1;", 0, mismatch, "");
+    orders(e, division, a, "u8 B=1;", 0, mismatch, "");
+    orders(e, query, a, other, 0, mismatch, "");
+    orders(e, reverse, a, other, 0, mismatch, "");
+    orders(e, division, a, other, 0, mismatch, "");
+    orders(e, query, a, "u8[2][K] B={};", 2, "", "");
+    orders(e, query, a, "u8[2][B.len] B={};", 2, "", "");
+    orders(e, query, a, "u8[2][2] B={};", 2, "", "");
+    orders(e, division, a, "u8[2][2] B={};", 0, DIVIDE, "");
+    orders(e, query, a, "u8[2][E.a] B={};enum E{a=K}", 2, "", "");
+}
+
+// The declaration that supplies a field, element or call can fail
+// before its result reaches the comparison. Repeated uses must not
+// repeat the initializer error.
+fn projected_initializers(check_env.env mut* e) void {
+    string a = "u8[2][K] A={};";
+    string scalar = "u8 B=300;";
+    string array = "u8[2] B=bad;";
+    string element = "u64 K=(true?A:B[0]).len;";
+    string nested = "u64 K=(true?A:(false?B:B)).len;";
+    string field = "u64 K=(true?A:B.x).len;";
+    string call = "u64 K=(true?A:B()).len;";
+    string slice = "u64 K=(true?A:B[..][0]).len;";
+    string bad = "unknown name 'bad'";
+    string conversion = "constant 300 does not fit u8";
+    string mismatch = "'?:' takes two operands of the same type";
+    string value = "struct S{u8 x;}S B={.x=300};";
+    string values = "struct S{u8[2] x;}S B={.x={300,0}};";
+    orders(e, nested, a, scalar, 0, conversion, "");
+    orders(e, nested, a, array, 0, bad, "");
+    orders(e, element, a, "u8[1] B={300};", 0, conversion, "");
+    orders(e, element, a, "u8[1][2] B={{300,0}};", 0, conversion, "");
+    orders(e, slice, a, "u8[1] B={300};", 0, conversion, "");
+    orders(e, slice, a, "u8[1][2] B={{300,0}};", 0, conversion, "");
+    orders(e, field, a, value, 0, conversion, "");
+    orders(e, field, a, values, 0, conversion, "");
+    orders(e, call, a, "fn() u8 B=bad;", 0, bad, "");
+    orders(e, call, a, "fn B() u8{return 1;}", 0, mismatch, "");
+    orders(e, call, a, "fn B() u8[2][K]{return u8[2][K]{};}", 2, "", "");
+    orders(e, "u64 K=(true?&A:B)->len;", a, "u8* B=bad;", 0, bad, "");
+    orders(e, "u64 K=(true?A:B).len;u8 L=1/0;", a, array, 0, bad, DIVIDE);
+    orders(e, "u64 K=(true?A:B).len;u8 L=1/0;", a, scalar, 0, conversion, DIVIDE);
+}
+
 fn main() i32 {
+    check_env.run(arm_initializers);
+    check_env.run(projected_initializers);
     check_env.run(nested_addresses);
     check_env.run(nested_slices);
     check_env.run(projected_casts);

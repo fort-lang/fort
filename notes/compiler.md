@@ -300,6 +300,10 @@ came here.
   Check for an lvalue before comparing the mutability of addresses
   or fixed array spans. A field or fixed element keeps the storage
   of its base. A conditional or call result has no storage.
+  At 8e573be22, a later index hid an invalid slice in a conditional
+  arm. Check the base at each address or slice. Keep the first
+  invalid operator through subsequent selections. Indexing a span
+  gives an lvalue. See `nested_slices`.
   A reference has its own size. A size query can use a separate layout
   with only the size and alignment of the references (D3.8). Check the
   complete type when the outer declaration finishes. Only the full layout
@@ -311,6 +315,11 @@ came here.
   extent can ask for the same size again. See `field_sizes`.
   An initializer alone cannot change the declared type. An element that
   fails its conversion invalidates the initializer even if it is constant.
+  At 8e573be22, a failed scalar initializer could cause a false cycle
+  when the other arm needed the count. Before comparing the arms,
+  check an independent declaration with the same inputs as a size
+  query. Keep one pending input per shared declaration in the query.
+  See `arm_initializers`.
   Each parameter and field has its own type. A by-value field contributes
   to the layout. A known failure in another extent invalidates the
   declaration even when the query can read one dimension or a pointer size.
@@ -324,9 +333,11 @@ came here.
   the final arrow in the operand walk. Link the extents of each
   stored type that a dereference, field or call makes available.
   At 6ff87fa53, a cast could use an invalid forward struct. Link
-  both types of a cast through one reference. Include both arms
-  of a conditional source. Leave the layouts inside an index or
-  span bound for the later operand check.
+  both types of a cast through one reference. At 8e573be22, an
+  index after a conditional hid the layout of its second arm.
+  Apply the remaining operations to both arms. Visit each index
+  and argument once. Leave the layouts inside an index or span
+  bound for the later operand check. See `projected_casts`.
   At 6c528af15, 8192 uses of one forward constant in a size query
   scanned its initializer 8192 times. Keep one pending declaration
   per constant during the scan. Check it again when that input resolves
