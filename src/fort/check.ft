@@ -908,7 +908,7 @@ fn sized_drain(checker mut* ck) void {
             ck->resolve_depth += 1;
             // The enclosing value is now available. Resolve the chain
             // from its leaves before the ordinary type check reads it.
-            pending_type(ck, c.use->a, false);
+            pending_type(ck, c.use->a, null);
             types.node* t = sizeof_type(ck, c.use);
             ck->resolve_depth -= 1;
             ck->query = query;
@@ -3581,7 +3581,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (q->kind == selection.length && kind == types.suffix_kind.s_array) {
                 answer mut bound = read_dimension(ck, decl, written, part, depth, literal);
                 bound.dimension = true;
-                bound.ready = ready && ready_arm(ck, written);
+                bound.ready = ready && ready_arm(ck, decl, written);
                 return bound;
             }
             if (kind == types.suffix_kind.s_ptr ? q->kind != selection.pointee
@@ -3608,7 +3608,7 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (q->kind != selection.call) {
                 return answer{};
             }
-            ready = ready && ready_arm(ck, written);
+            ready = ready && ready_arm(ck, decl, written);
             written = part->a;
             writable = false;
             depth = 0;
@@ -3621,12 +3621,13 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
             if (owner == null || owner->error) {
                 return answer{};
             }
-            decl = struct_field(owner, q->name);
-            if (decl == null) {
+            ast.node mut* field = struct_field(owner, q->name);
+            if (field == null) {
                 return answer{};
             }
+            ready = ready && ready_arm(ck, decl, written);
+            decl = field;
             declare_field(ck, owner, decl);
-            ready = ready && ready_arm(ck, written);
             written = decl->a;
             literal = false;
             depth = 0;
@@ -3639,6 +3640,11 @@ fn select_written(checker mut* ck, ast.node mut* mut decl, ast.node mut* mut wri
 
 fn select_symbol(checker mut* ck, scope.binding* b, request* q) answer {
     ast.sym* s = sym_of_binding(ck, b);
+    // A failed arm cannot supply a count. Keep its operand check
+    // without forcing the other arm to complete a pending type.
+    if (q->compare && (b == null || (s != null && s->error))) {
+        return answer{.known = true, .dimension = true};
+    }
     if (s == null || s->error || s->node == null) {
         return answer{};
     }
@@ -3653,17 +3659,27 @@ fn select_symbol(checker mut* ck, scope.binding* b, request* q) answer {
 
 // A conditional needs both complete types when they are available.
 // Do not force an extent that can depend on the requested count.
-fn ready_arm(checker mut* ck, ast.node* mut n) bool {
+fn ready_arm(checker mut* ck, ast.node* decl, ast.node mut* mut n) bool {
+    bool mut stored = decl != null && (decl->kind == ast.ast_kind.k_var_decl
+        || decl->kind == ast.ast_kind.k_field_decl) && n == decl->a;
     while (n->kind == ast.ast_kind.k_type && n->ty == null) {
+        stored = stored && suffixes_store_base(n);
         for (u64 mut i = 0; i < ast.ast_len(n); i++) {
             ast.node* suffix = ast.ast_child(n, i);
-            if (suffix->a != null && !resolved(suffix) && pending_type(ck, suffix->a, true)) {
+            if (suffix->a != null && !resolved(suffix)
+                && (resolving(suffix) || pending_type(ck, suffix->a, decl))) {
                 return false;
             }
         }
         n = n->a;
     }
-    return n->ty != null || !signature_part(n) || !pending_type(ck, n, true);
+    // A field or variable resolves a stored enum when it builds
+    // the declared type. A struct can publish its identity first.
+    if (stored && n->kind == ast.ast_kind.k_type_name && n->ty == null) {
+        ast.sym* s = sym_of_binding(ck, lookup(ck, n->name));
+        return s == null || s->kind != ast.sym_kind.s_enum || !pending_type(ck, n, decl);
+    }
+    return n->ty != null || !signature_part(n) || !pending_type(ck, n, decl);
 }
 
 // A marker outside a group still marks the same storage. Count
@@ -3699,7 +3715,7 @@ fn inner_arm(arm_type parent, ast.node mut* written) arm_type {
 fn compared_count(checker mut* ck, arm_type arm, ast.node mut* suffix, u64 depth) u64 {
     if (!resolved(suffix) && !resolving(suffix) && !ck->checking_lengths
         && (suffix->a->kind != ast.ast_kind.k_int || suffix->a->ival == 0)
-        && !pending_type(ck, suffix->a, true)) {
+        && !pending_type(ck, suffix->a, arm.decl)) {
         read_dimension(ck, arm.decl, arm.written, suffix, depth, arm.literal);
     }
     return extent_count(suffix);
@@ -3838,6 +3854,10 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
         if (left.failed || right.failed) {
             return answer{.failed = true};
         }
+        if ((left.known && left.dimension && left.count == 0)
+            || (right.known && right.dimension && right.count == 0)) {
+            return answer{.known = true, .dimension = true};
+        }
         if (left.untyped_null || right.untyped_null) {
             if (left.untyped_null && right.untyped_null) {
                 return left;
@@ -3888,7 +3908,11 @@ fn select_part(checker mut* ck, ast.node mut* n, request* q) answer {
     request mut step = request{.next = q, .compare = q->compare};
     switch (n->kind) {
     case ast.ast_kind.k_ident:
-        return select_symbol(ck, lookup(ck, n->name), q);
+        scope.binding* b = lookup(ck, n->name);
+        if (b == null && check_builtin(ck, n->name) != null) {
+            return answer{};
+        }
+        return select_symbol(ck, b, q);
     case ast.ast_kind.k_null:
         return answer{.untyped_null = true};
     case ast.ast_kind.k_cast:
@@ -6472,15 +6496,15 @@ fn check_cast(checker mut* ck, ast.node mut* n, expr mut* out) void {
 struct size_inputs {
     strmap.str_map mut* names;
     node_list mut* waiting;
-    bool compare;
+    ast.node* comparison; // declaration of the arm type, null for a size
 }
 
-fn pending_type(checker mut* ck, ast.node* written, bool compare) bool {
+fn pending_type(checker mut* ck, ast.node* written, ast.node* comparison) bool {
     strmap.str_map mut names = strmap.create();
     defer del(names.entries);
     node_list mut waiting = node_list{};
     defer del(waiting.items);
-    size_inputs scan = size_inputs{&names, &waiting, compare};
+    size_inputs scan = size_inputs{&names, &waiting, comparison};
     return pending_name(ck, written, &scan) != null;
 }
 
@@ -6548,7 +6572,7 @@ fn follow_operands(checker mut* ck, ast.node* root, size_inputs* scan, node_list
                 blocked = parent;
             } else if (blocked == null || blocked == parent) {
                 if (parent->sym->kind == ast.sym_kind.s_struct) {
-                    // The size query supplies the separate field layout.
+                    // The containing declaration requests the actual layout.
                     strmap.put(active, parent->name, -1);
                 } else {
                     resolve_sym(ck, parent->sym);
@@ -6593,6 +6617,47 @@ fn pending_name(checker mut* ck, ast.node* n, size_inputs* scan) ast.node* {
     return pending_part(ck, n, scan, true, null);
 }
 
+// A nested sizeof can use struct_storage. Follow only the stored
+// dimensions, even in a nested record. Keep this walk separate from
+// the declarations that require complete field types.
+fn layout_operands(checker mut* ck, ast.node* size, node_list mut* operands) void {
+    strmap.str_map mut records = strmap.create();
+    defer del(records.entries);
+    node_list mut fields = node_list{};
+    defer del(fields.items);
+    follow_layout(ck, size, operands, &fields, &records);
+}
+
+fn follow_layout(checker mut* ck, ast.node* size, node_list mut* operands,
+                 node_list mut* fields, strmap.str_map mut* records) void {
+    push_node(fields, size);
+    while (fields->len != 0) {
+        fields->len -= 1;
+        ast.node mut* field = fields->items[fields->len]->a;
+        u64 mut depth = 0;
+        ast.node* mut part = written_part(field, depth);
+        while (part->kind == ast.ast_kind.k_type_suffix && part->a != null) {
+            pending_part(ck, part, null, true, operands);
+            depth += 1;
+            part = written_part(field, depth);
+        }
+        if (part->kind != ast.ast_kind.k_type_name) {
+            continue;
+        }
+        ast.sym* s = sym_of_binding(ck, lookup(ck, part->name));
+        if (s == null || s->kind != ast.sym_kind.s_struct || resolving(s->node)) {
+            pending_part(ck, part, null, true, operands);
+        } else if (!s->error && !resolved(s->node) && strmap.put(records, s->name, 1)) {
+            for (u64 mut i = 0; i < ast.ast_len(s->node); i++) {
+                ast.node* member = ast.ast_child(s->node, i);
+                if (member->kind == ast.ast_kind.k_field_decl) {
+                    push_node(fields, member);
+                }
+            }
+        }
+    }
+}
+
 fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
                 node_list mut* operands) ast.node* {
     if (n == null) {
@@ -6601,7 +6666,7 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
     if (n->kind == ast.ast_kind.k_ident || n->kind == ast.ast_kind.k_type_name) {
         ast.sym mut* s = sym_of_binding(ck, lookup(ck, n->name));
         if (s == null || s->node == null || s->error || resolved(s->node)
-            || s->kind == ast.sym_kind.s_module || (scan != null && enum_self(ck, s))
+            || s->kind == ast.sym_kind.s_module
             || (!storage && n->kind == ast.ast_kind.k_type_name && s->nominal != null)) {
             return null;
         }
@@ -6609,11 +6674,16 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
             push_node(operands, s->node);
             return null;
         }
-        if (scan == null || (s->kind == ast.sym_kind.s_struct && !scan->compare)) {
+        ast.node* current = ck->declaration;
+        // The full check rejects a reference in the member itself.
+        // A different declaration can wait for that member's value.
+        if (scan != null && enum_self(ck, s)) {
+            return scan->comparison == null || scan->comparison == current ? null : s->node;
+        }
+        if (scan == null || (s->kind == ast.sym_kind.s_struct && scan->comparison == null)) {
             return s->node;
         }
         ast.node* d = s->node;
-        ast.node* current = ck->declaration;
         if (d == current || waiting_input(scan, d) != null) {
             return d;
         }
@@ -6622,7 +6692,7 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         // Only a plain alias can wait for an unrelated value. A
         // comparison needs the complete type even through an alias.
         if (d->kind != ast.ast_kind.k_var_decl || (value != null
-            && (scan->compare || value->kind != ast.ast_kind.k_ident))) {
+            && (scan->comparison != null || value->kind != ast.ast_kind.k_ident))) {
             return size_operands(ck, d, scan) == null ? null : d;
         }
         if (resolving(d)) {
@@ -6644,23 +6714,9 @@ fn pending_part(checker mut* ck, ast.node* n, size_inputs* scan, bool storage,
         push_node(operands, ck->declaration);
         return null;
     }
-    // A size inside an initializer needs only stored inputs. Let
-    // its own query check dimensions behind the first reference.
-    if (operands != null && (n->kind == ast.ast_kind.k_sizeof
-        || n->kind == ast.ast_kind.k_field_decl)) {
-        for (u64 mut depth = 0; true; depth++) {
-            ast.node* part = written_part(n->a, depth);
-            if (part->kind != ast.ast_kind.k_type_suffix) {
-                if (part->kind == ast.ast_kind.k_type_name) {
-                    pending_part(ck, part, null, true, operands);
-                }
-                return null;
-            }
-            if (part->a == null) {
-                return null;
-            }
-            pending_part(ck, part->a, null, true, operands);
-        }
+    if (operands != null && n->kind == ast.ast_kind.k_sizeof) {
+        layout_operands(ck, n, operands);
+        return null;
     }
     ast.node* mut pending = null;
     // A reference needs the identity of its target. Only a stored
@@ -6748,7 +6804,7 @@ fn struct_storage(checker mut* ck, ast.sym mut* s) types.node* {
 // depend on a withheld value. Keep any fixed dimensions outside it
 // and let the type table check the complete size for overflow.
 fn reference_storage(checker mut* ck, ast.node mut* written, u64 depth) types.node* {
-    if (depth == 0 && !ck->checking_lengths && !pending_type(ck, written, false)) {
+    if (depth == 0 && !ck->checking_lengths && !pending_type(ck, written, null)) {
         return null;
     }
     ast.node mut* part = written_part(written, depth);

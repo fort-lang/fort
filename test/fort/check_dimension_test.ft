@@ -1693,7 +1693,7 @@ fn size_inputs(check_env.env mut* e) void {
     defer del(names.entries);
     check.node_list mut waiting = check.node_list{};
     defer del(waiting.items);
-    check.size_inputs scan = check.size_inputs{&names, &waiting, false};
+    check.size_inputs scan = check.size_inputs{&names, &waiting, null};
     scan_inputs(e, &scan);
     e->ck.require_main = false;
     assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
@@ -2518,7 +2518,7 @@ fn shared_operands(check_env.env mut* e) void {
     defer del(names.entries);
     check.node_list mut waiting = check.node_list{};
     defer del(waiting.items);
-    check.size_inputs scan = check.size_inputs{&names, &waiting, false};
+    check.size_inputs scan = check.size_inputs{&names, &waiting, null};
     scan_chain(e, &scan);
     constant(e, "K", 8);
     constant(e, "U0", 11);
@@ -3110,7 +3110,291 @@ fn cast_storage(check_env.env mut* e) void {
     orders(e, call, fn_ptr, "struct S{u8[bad] y;}u64 L=1/0;", 0, missing, DIVIDE);
 }
 
+// K determines a field type. A separate size gives K before the
+// field type is complete. Each check must leave the real layout,
+// including the types behind the references, on S.
+fn guarded_orders(check_env.env mut* e, string count, string source, string record,
+                  i64 want, u64 size) void {
+    string[4] parts = {"u64 K=sizeof(u8[N]*);", count, source, record};
+    u64 mut runs = 0;
+    for (u64 mut i = 0; i < 4; i++) {
+        for (u64 mut j = 0; j < 4; j++) {
+            if (i == j) {
+                continue;
+            }
+            for (u64 mut k = 0; k < 4; k++) {
+                if (i == k || j == k) {
+                    continue;
+                }
+                strbuf.str_buf mut text = strbuf.create();
+                defer del(text.data);
+                strbuf.append(&text, parts[i]);
+                strbuf.append(&text, "\n");
+                strbuf.append(&text, parts[j]);
+                strbuf.append(&text, "\n");
+                strbuf.append(&text, parts[k]);
+                strbuf.append(&text, "\n");
+                strbuf.append(&text, parts[6-i-j-k]);
+                string program = strbuf.view(&text);
+                if (!check_env.check_decls(e, program)) {
+                    show(e, program);
+                    assert(false);
+                }
+                assert(check_env.reports(e) == 0);
+                constant(e, "K", 8);
+                constant(e, "N", want);
+                record_layout(e, "S", size, 8);
+                finished(e);
+                check_env.reopen(e);
+                runs += 1;
+            }
+        }
+    }
+    assert(runs == 24);
+}
+
+fn guarded_fields(check_env.env mut* e) void {
+    string ptr = "struct S{u8[K]* p;}";
+    string span = "struct S{u8[K]@ p;}";
+    string grouped = "struct S{(u8[K]*)[3] p;}";
+    string function = "struct S{fn(u8[K]) void p;}";
+    string result = "struct S{fn() u8[K] p;}";
+    string nested = "struct T{u8[K]* p;}struct S{T[2] t;}";
+    string shared = "struct S{T l;T r;}struct T{u8[K]@ x;}";
+    string linked = "struct S{S* next;u8[K]* p;}";
+    string field = "struct S{u8[3] x;u8[K]* p;}";
+    string value = "S[1] A={};";
+    string length = "u64 N=A.len;";
+    string call = "u64 N=f(S{}).len;";
+    string parameter = "fn f(S s) u8[1]{return u8[1]{};}";
+    string returned = "fn f() S[1]{return S[1]{};}";
+    guarded_orders(e, length, value, ptr, 1, 8);
+    guarded_orders(e, length, value, span, 1, 16);
+    guarded_orders(e, length, value, grouped, 1, 24);
+    guarded_orders(e, length, value, function, 1, 8);
+    guarded_orders(e, length, value, result, 1, 8);
+    guarded_orders(e, length, value, nested, 1, 16);
+    guarded_orders(e, length, value, shared, 1, 32);
+    guarded_orders(e, length, value, linked, 1, 16);
+    guarded_orders(e, "u64 N=A.x.len;", "S A={};", field, 3, 16);
+    guarded_orders(e, "u64 N=A[0].x.len;", value, field, 3, 16);
+    guarded_orders(e, "u64 N=(true?A:A).len;", value, ptr, 1, 8);
+    guarded_orders(e, call, parameter, ptr, 1, 8);
+    guarded_orders(e, call, parameter, span, 1, 16);
+    guarded_orders(e, call, parameter, grouped, 1, 24);
+    guarded_orders(e, call, parameter, function, 1, 8);
+    guarded_orders(e, call, parameter, result, 1, 8);
+    guarded_orders(e, call, parameter, nested, 1, 16);
+    guarded_orders(e, call, parameter, shared, 1, 32);
+    guarded_orders(e, call, parameter, linked, 1, 16);
+    guarded_orders(e, "u64 N=f().len;", returned, ptr, 1, 8);
+    guarded_orders(e, "u64 N=f().len;", returned, span, 1, 16);
+    guarded_orders(e, "u64 N=f().len;", returned, function, 1, 8);
+    guarded_orders(e, "u64 N=f().len;", returned, nested, 1, 16);
+    guarded_orders(e, "u64 N=f().len;", returned, shared, 1, 32);
+    guarded_orders(e, "u64 N=f().len;", returned, grouped, 1, 24);
+    guarded_orders(e, "u64 N=f().len;", returned, linked, 1, 16);
+    guarded_orders(e, "u64 N=f().x.len;", "fn f() S{return S{};}", field, 3, 16);
+    guarded_orders(e, "u64 N=f(S[1]{}).len;", "fn f(S[1] s) u8[2]{return u8[2]{};}",
+                   ptr, 2, 8);
+}
+
+// A size and a by-value declaration can use the same struct within
+// one scan. A completed layout does not make the field types ready.
+fn mixed_layouts(check_env.env mut* e) void {
+    string first = "u64 N=sizeof(S)+A.len;";
+    string last = "u64 N=A.len+sizeof(S);";
+    string record = "struct S{u8[K]* p;}";
+    string pair = "struct T{u8[K]* p;}struct S{T a;T b;}";
+    string value = "S[1] A={};";
+    string function = "fn f(S s) u8[1]{return u8[1]{};}";
+    guarded_orders(e, first, value, record, 9, 8);
+    guarded_orders(e, last, value, record, 9, 8);
+    guarded_orders(e, first, value, pair, 17, 16);
+    guarded_orders(e, last, value, pair, 17, 16);
+    guarded_orders(e, "u64 N=sizeof(S)+f(S{}).len;", function, record, 9, 8);
+    guarded_orders(e, "u64 N=f(S{}).len+sizeof(S);", function, record, 9, 8);
+    guarded_orders(e, "u64 N=sizeof(S)+f(S{}).len;", function, pair, 17, 16);
+    guarded_orders(e, "u64 N=f(S{}).len+sizeof(S);", function, pair, 17, 16);
+    string query = "u64 K=(true?A:B).len;";
+    string arrays = "u8[2][N] A={};u8[2][N] B={};";
+    string count = "u64 N=Z.len;S[1] Z={};struct S{u8[K]* p;}";
+    string call = "u64 N=f(S{}).len;fn f(S s) u8[1]{return u8[1]{};}struct S{u8[K]* p;}";
+    orders(e, query, arrays, count, 2, "", "");
+    orders(e, query, arrays, call, 2, "", "");
+    orders(e, query, "u8[2][1] A={};u8[2][N] B={};", count, 2, "", "");
+    orders(e, query, "u8[2][N] A={};u8[2][1] B={};", call, 2, "", "");
+}
+
+// The pointer cannot hide a value cycle or an error in another
+// field. A failed declaration also invalidates the size and count.
+fn guarded_errors(check_env.env mut* e) void {
+    string size = "u64 K=sizeof(u8[N]*);";
+    string value = "u64 N=A.len;S[1] A={};";
+    string call = "u64 N=f(S{}).len;fn f(S s) u8[1]{return u8[1]{};}";
+    string infinite = "struct S{u8[K]* p;S s;}";
+    string missing = "struct S{u8[K]* p;u8[bad] y;}";
+    string divide = "struct S{u8[K]* p;u8[1/0] y;}";
+    string invalid = "struct S{u8[K]* p;u8[BAD] y;}u8 BAD=300;";
+    string two = "struct S{u8[K]* p;u8[BAD] y;}u8 BAD=300;u8 OTHER=1/0;";
+    string conversion = "constant 300 does not fit u8";
+    string field = "struct S{u8[K]* p;}";
+    orders(e, size, value, infinite, 0, "struct S has infinite size", "");
+    orders(e, size, "u64 N=A.len;S[N] A={};", field, 0, "'N' is defined in terms of itself", "");
+    orders(e, size, value, missing, 0, "unknown name 'bad'", "");
+    orders(e, size, value, divide, 0, DIVIDE, "");
+    orders(e, size, value, invalid, 0, conversion, "");
+    orders(e, size, value, two, 0, conversion, DIVIDE);
+    orders(e, size, value, "struct S{u8[K/0]* p;}", 0, DIVIDE, "");
+    orders(e, size, call, missing, 0, "unknown name 'bad'", "");
+    orders(e, size, call, divide, 0, DIVIDE, "");
+    orders(e, size, call, invalid, 0, conversion, "");
+    orders(e, size, call, two, 0, conversion, DIVIDE);
+}
+
+// The enum reads a count. The other dimensions can use the member
+// because their declarations are outside the member expression.
+fn enum_dimensions(check_env.env mut* e) void {
+    string choice = "enum E{a=(true?A:B).len}u64 K=cast(E.a,u64);";
+    string arrow = "enum E{a=(false?A:B)->len}u64 K=cast(E.a,u64);";
+    string element = "enum E{a=(false?A:B)[0].len}u64 K=cast(E.a,u64);";
+    string call = "enum E{a=(true?A:B)().len}u64 K=cast(E.a,u64);";
+    string field = "enum E{a=(true?A:B).x.len}u64 K=cast(E.a,u64);";
+    string fields = "enum E{a=(false?A.x:B.x).len}u64 K=cast(E.a,u64);";
+    string a = "u8[2][E.a] A={};";
+    string b = "u8[2][E.a] B={};";
+    string records = "S A={};S B={};";
+    string stored = "struct S{E[2] x;}";
+    string named = "struct S{u8[2][E.a] x;}";
+    string direct = "fn A() u8[2][E.a]{return u8[2][E.a]{};}";
+    string other = "fn B() u8[2][E.a]{return u8[2][E.a]{};}";
+    orders(e, choice, a, b, 2, "", "");
+    orders(e, choice, a, "u8[2][2] B={};", 2, "", "");
+    orders(e, choice, "u8[2][2] A={};", b, 2, "", "");
+    orders(e, choice, "u8[2][cast(E.a,u64)+0] A={};", b, 2, "", "");
+    orders(e, choice, a, "u8[2][cast(E.a,u64)+0] B={};", 2, "", "");
+    orders(e, choice, "u8[2][J] A={};u64 J=cast(E.a,u64);", b, 2, "", "");
+    orders(e, choice, "u8[2][1][E.a] A={};", "u8[2][1][E.a] B={};", 2, "", "");
+    orders(e, choice, "(u8[E.a])[2] A={};", "(u8[E.a])[2] B={};", 2, "", "");
+    orders(e, choice, "E[2] A={};", "E[2] B={};", 2, "", "");
+    orders(e, choice, "E[2][E.a] A={};", "E[2][E.a] B={};", 2, "", "");
+    orders(e, choice, "E*[2] A={};", "E*[2] B={};", 2, "", "");
+    orders(e, choice, "D[2] A={};enum D{d=E.a}", "D[2] B={};", 2, "", "");
+    orders(e, arrow, "u8[2][E.a]* A=null;", "u8[2][E.a]* B=null;", 2, "", "");
+    orders(e, element, "u8[E.a][2] A={};", "u8[E.a][2] B={};", 2, "", "");
+    orders(e, element, "u8[2][E.a]@ A={};", "u8[2][E.a]@ B={};", 2, "", "");
+    orders(e, call, direct, other, 2, "", "");
+    orders(e, call, "fn() u8[2][E.a] A=null;", "fn() u8[2][E.a] B=null;", 2, "", "");
+    orders(e, field, records, named, 2, "", "");
+    orders(e, fields, records, named, 2, "", "");
+    orders(e, field, records, stored, 2, "", "");
+    orders(e, fields, records, stored, 2, "", "");
+    orders(e, "u64 K=(true?A:B).len;", "E[2] A={};E[2] B={};", "enum E{a=K}", 2, "", "");
+}
+
+// An arm written in the member still belongs to the enum. A
+// failed arm supplies no count and cannot force its sibling.
+fn invalid_enum_dimensions(check_env.env mut* e) void {
+    string choice = "enum E{a=(true?A:B).len}u64 K=cast(E.a,u64);";
+    string literal = "enum E{a=(true?A:u8[2][E.a]{}).len}u64 K=cast(E.a,u64);";
+    string casted = "enum E{a=(true?A:u8[2][cast(E.a,u64)]{}).len}u64 K=cast(E.a,u64);";
+    string member = "enum E{a=(true?A:u8[2][E.b]{}).len,b=2}u64 K=cast(E.a,u64);";
+    string a = "u8[2][E.a] A={};";
+    string bad = "u8[2][bad] B={};";
+    string empty = "u8[2][0] B={};";
+    string zero = "an array length must be greater than 0";
+    string self = "'E' is defined in terms of itself";
+    string missing = "unknown name 'bad'";
+    string value = "u64 K=(true?A:B).len;";
+    string dependent = "u8[2][K] A={};";
+    orders(e, literal, a, READ, 0, self, "");
+    orders(e, casted, a, READ, 0, self, "");
+    orders(e, member, a, READ, 0, self, "");
+    orders(e, choice, a, "u8[2][E.a+0] B={};", 0, "'+' takes numeric operands, not E", "");
+    orders(e, choice, a, "u8[2][3] B={};", 0, "not u8[2][2] and u8[2][3]", "");
+    orders(e, choice, a, bad, 0, missing, "");
+    orders(e, choice, a, empty, 0, zero, "");
+    orders(e, choice, a, READ, 0, "unknown name 'B'", "");
+    orders(e, value, dependent, bad, 0, missing, "");
+    orders(e, value, dependent, empty, 0, zero, "");
+    orders(e, value, dependent, READ, 0, "unknown name 'B'", "");
+    orders(e, value, dependent, "u16[2][bad] B={};", 0, missing, "");
+}
+
+// A later visit must recompute the extents and use the real
+// parameter type. A separate layout cannot supply the parameter.
+fn repeat_guarded(check_env.env mut* e) void {
+    string source = "u64 K=sizeof(u8[N]*);u64 N=f(S{}).len;fn f(S s) u8[1]{return u8[1]{};}";
+    check_env.add3(e, "main.ft", source, "struct S{u8 tag;u8[K]* data;}",
+                   "fn main() i32{return 0;}");
+    assert(check_env.check_entry(e, "main.ft"));
+    for (u64 mut i = 0; i < 2; i++) {
+        assert(check_env.reports(e) == 0);
+        constant(e, "K", 8);
+        constant(e, "N", 1);
+        types.node* record = record_layout(e, "S", 16, 8);
+        types.node* f = check_env.sym_main(e, "f")->ty;
+        assert(f->kind == types.type_kind.k_fn);
+        assert(f->params.len == 1);
+        assert(f->params[0] == record);
+        assert(f->elem->kind == types.type_kind.k_array);
+        assert(f->elem->len == 1);
+        types.field data = types.field_at(record, 1);
+        assert(data.at == 8);
+        assert(data.ty->kind == types.type_kind.k_ptr);
+        assert(data.ty->elem->kind == types.type_kind.k_array);
+        assert(data.ty->elem->len == 8);
+        ast.node* field = ast.ast_child(check_env.sym_main(e, "S")->node, 1);
+        dimension(e, field->a, 1, 8);
+        assert(e->ck.sized_len == 0);
+        finished(e);
+        if (i == 0) {
+            ast.node mut* suffix = check.written_part(field->a, 1);
+            suffix->aux = 9;
+            suffix->ty = types.type_error(&e->ck.types);
+            assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
+        }
+    }
+}
+
+fn repeat_enum(check_env.env mut* e) void {
+    string source = "enum E{a=(true?A:B).len}u8[2][E.a] A={};u8[2][E.a] B={};";
+    assert(check_env.check_decls(e, source));
+    for (u64 mut i = 0; i < 2; i++) {
+        assert(check_env.reports(e) == 0);
+        ast.sym* record = check_env.sym_main(e, "E");
+        assert(!record->error);
+        ast.node* member = ast.ast_child(record->node, 0);
+        assert(!member->sym->error);
+        assert(member->ty == record->ty);
+        i64 mut value = 0;
+        assert(consts.cv_to_i64(check.check_node_value(&e->ck, member), &value));
+        assert(value == 2);
+        ast.node mut* a = check_env.sym_main(e, "A")->node->a;
+        ast.node mut* b = check_env.sym_main(e, "B")->node->a;
+        dimension(e, a, 0, 2);
+        dimension(e, a, 1, 2);
+        dimension(e, b, 0, 2);
+        dimension(e, b, 1, 2);
+        assert(types.type_equal(a->ty, b->ty));
+        assert(types.type_sizeof(a->ty) == 4);
+        finished(e);
+        if (i == 0) {
+            check.written_part(a, 1)->aux = 3;
+            check.written_part(b, 1)->ann |= check.ANN_RESOLVING;
+            assert(check_stmt.check_module(&e->ck, check_env.module_at(e, "main")));
+        }
+    }
+}
+
 fn main() i32 {
+    check_env.run(repeat_guarded);
+    check_env.run(repeat_enum);
+    check_env.run(guarded_fields);
+    check_env.run(mixed_layouts);
+    check_env.run(guarded_errors);
+    check_env.run(enum_dimensions);
+    check_env.run(invalid_enum_dimensions);
     check_env.run(cast_storage);
     check_env.run(index_layouts);
     check_env.run(signature_arms);
